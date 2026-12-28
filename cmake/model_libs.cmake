@@ -632,6 +632,13 @@ if(BUILD_TESTING)
   add_executable(inkling2_vision_parity src/models/inkling2/vision_parity.cpp src/models/inkling2/vision.cpp)
   target_include_directories(inkling2_vision_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(inkling2_vision_parity PRIVATE vision_cuda)
+  if(BASALT_TEGEL_OLDGPU)
+    # a card whose experts lend less than the largest picture asks for: the limit, the scaled picture, card against CPU
+    # (the release's projector file as the argument)
+    add_executable(inkling2_pictures_limit_test src/models/inkling2/oldgpu/pictures_limit_test.cpp src/models/inkling2/vision.cpp)
+    target_include_directories(inkling2_pictures_limit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(inkling2_pictures_limit_test PRIVATE tegel_oldgpu warnings)
+  endif()
   # parked conversation round-trip: save_cells / restore_cells + running_state / running_restored + drafter window
   # (Inkling 2 pack: argument or BASALT_INKLING2_PACK; skipped without one)
   add_executable(inkling2_checkpoint_round_trip tests/models/inkling2/checkpoint_round_trip.cpp)

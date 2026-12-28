@@ -220,6 +220,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::reproducible: o.reproducible = true; break;
     case Flag::vision: o.vision = true; o.vision_in_engine = true; break;
     case Flag::vision_external: o.vision = true; break;
+    case Flag::image_full_size: o.image_full_size = true; break;
     case Flag::prompt_cache: o.prompt_cache = (int) v.number; o.prompt_cache_given = true; break;
     case Flag::conversation_cache_dir: o.conversation_cache_dir = text; break;
     case Flag::conversation_cache_prefault_mib: o.conversation_cache_prefault_mib = v.number; break;

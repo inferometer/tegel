@@ -208,12 +208,13 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
             if (!side.lend(at, err)) return false;
         }
         if (i == 0 && s_.picture_bytes > 0) {
-            // the encoder's places end where a long chunk's do and begin no later; too few of them: the CPU encodes
+            // the encoder's places end where a long chunk's do and begin no later: as many as it asks for, or all there are
+            // (picture_room() says how much that is)
             const core::ExpertCache& places = side.card.cache();
             const int64_t want = static_cast<int64_t>(s_.picture_bytes + kLentGap);
             int32_t p = side.lent_from < side.first + end ? side.lent_from - side.first : end;
             while (p > 0 && places.bytes_of(end) - places.bytes_of(p) < want) --p;
-            if (places.bytes_of(end) - places.bytes_of(p) >= want) {
+            if (places.bytes_of(end) - places.bytes_of(p) > static_cast<int64_t>(kLentGap)) {
                 side.picture_from = side.first + p, side.lent_to = side.first + end;
                 picture_at_ = side.card.place(p) + kLentGap, picture_room_ = static_cast<uint64_t>(places.bytes_of(end) - places.bytes_of(p)) - kLentGap;
             }

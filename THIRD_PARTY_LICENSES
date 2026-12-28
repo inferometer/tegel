@@ -93,7 +93,9 @@ the GBNF grammar engine and the JSON-schema-to-grammar builder, reworked from sr
   common/json-schema-to-grammar.cpp into include/basalt/program/grammar/ and src/program/grammar/;
 the Qwen3.5 pre-tokenizer and the Unicode category table, reworked from src/unicode.cpp
   (unicode_regex_split_custom_qwen35, by Kabir Potdar) and src/unicode-data.cpp (unicode_ranges_flags) at commit
-  f5027fb21 into src/program/tokenizer/
+  f5027fb21 into src/program/tokenizer/;
+the form of a few rows' products with 8-bit activations and the grid types' readers, reworked from
+  ggml/src/ggml-cuda/mmvq.cu and vecdotq.cuh at commit 237d04487 into src/oldgpu/q8_block.cuh and q8_rows.cu
 Both projects publish the same licence text, reproduced once below.
 ================================================================================
 

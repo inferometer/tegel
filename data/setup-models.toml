@@ -25,6 +25,7 @@
 #                 the least and the most that a picture borrows of the main card while it is read
 # A size:
 #   pack-bytes    of the finished .basalt; pack: its name, where it is not that of the first file
+#   note          what else to know before it is chosen, shown behind how it fits
 #   expert-types, memory   as `convert.py --headers-only` plans them from the files' headers
 #   speed         of a dense model that does not fit in VRAM, where it was measured: write, tokens a second on such cards; `on` names them,
 #                 cards, arch and vram-gib are what must be the same
@@ -72,6 +73,7 @@ files = [
 
 [[models.sizes]]
 quant = "UD-IQ1_S"
+note = "Clearly less accurate, for PCs where nothing larger starts"
 pack = "Qwen4-35B-A3B-UD-IQ1_S-v3.5.basalt"            # a pack of the file before Unsloth Dynamic v3.5 keeps its name
 pack-bytes = 22605017107
 expert-types = [["IQ1_M", "IQ1_M", "IQ2_XXS"], ["IQ1_M", "IQ2_XS", "IQ2_XXS"], ["IQ1_S", "IQ1_S", "IQ2_XXS"], ["IQ1_S", "IQ2_XS", "IQ2_XXS"], ["IQ2_XXS", "IQ2_XXS", "IQ2_XS"]]
