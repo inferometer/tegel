@@ -437,6 +437,21 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   An RTX 3060 of 12 GB (held at 100 W, Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS, block drafter, 512 tokens of code, prose and a copy, two texts each, equal in both
   programs) wrote 105 to 111 and 116 to 124 tok/s of code, 78 to 82 and 81 to 86 of prose, 137 to 147 and 155 to 165 of the copy with the read above for
   the GSQ-RCO files (f6a481a84 against bb1db13d7); a window of 4 rows took 28.0 ms in place of 29.9, one of 8 46.3 in place of 49.4.
+  **Two down rows a thread:** in this launch a group of four threads holds two rows of the down matrix, as it holds a gate row and its up row, for one
+  read of the activations and one table a block. And IQ3_S keeps its table's entries as four finished bytes, whose sign is one exclusive or. Both
+  products, 7 runs of 2 and 18 of 1, us:
+
+  | Gate, up and down | RTX 3070 | RTX 2070 SUPER | GTX 1080 |
+  |---|---|---|---|
+  | IQ1_S | 106 to 97 | 157 to 144 | 241 to 226 |
+  | IQ2_S | 116 to 111 | 187 to 175 | 284 to 268 |
+  | IQ3_XXS | 130 to 125 | 195 to 188 | 324 to 316 |
+  | IQ3_S | 131 to 120 | 206 to 191 | 313 to 294 |
+
+  RTX 3060 of 12 GB at 100 W, Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS, block drafter, 384 tokens written, order base new new base, equal texts, tok/s: code
+  111.3 and 114.0 to 117.3 and 117.2, prose 81.4 and 83.1 to 84.7 and 84.7, a copy 142.9 and 144.7 to 149.7 and 149.6, plain writing 69.3 to 70.0. A
+  file whose experts are IQ4_XS and K types, such as UD-IQ4_XS, gains nothing. The experts of a single token keep one row a group: with their
+  weights not in the card's cache a GTX 1080 took up to 16 % longer with two.
 
 ### 37 Written rows in 16 bits
 - **Replaced by 40,** which is faster at every window but the widest and has one kernel family less; the code is gone (it is in
@@ -1058,6 +1073,8 @@ it. The CPU's experts in 3 use AVX2 at most.
 
 | What | Result | Why |
 |---|---|---|
+| Qwen4's router and the shared expert's inputs in one launch | RTX 3060, us: 1 token 32.7 to 34.9 in two launches, 32.2 to 33.8 in one; 2 tokens 41 to 43 against 53; 4 tokens 61 against 85 | not traced; likely the BF16 and Q8_0 rows in one kernel hold more registers, so fewer blocks find room |
+| Written experts, four weight rows a thread in place of two; the scales and high bits of a span read as words | 8 / 25 experts of IQ3_S, gate and up, RTX 3070: 27 to 29 / 71 to 73 us, 36 / 87 with four rows; words alone no gain | arithmetic is the limit there: about nine instructions a weight |
 | Muse: every type's written rows in 8 bits (40), the head too | plain 45.9 to 43.6 ms a token (RTX A4000); 72 conversations within the limits (+0.00140, -0.16), the 5 of 16,000 tokens and more not: KL bound +0.00247 (limit +0.002), first choice -0.38 points (limit -0.3) | the head's 202,048 rows in IQ4_XS meet rounded activations last; not shipped |
 | The same without Q8_0 and the head (K types and IQ4_XS in 8 bits) | 45.9 to 45.1 ms; 72 conversations +0.00105 and -0.20; at depth KL +0.00096 but first choice -0.71 points (five conversations, mean -0.16) | 0.8 ms is not worth a missed bound: Q3_K gains nothing on a capped card (0.278 against 0.221 ms a row), IQ4_XS 28 % |
 | The tile of 40 without staging: a warp a chain, weights and codes read in place | 16 rows 1.68 to 1.76 ms (1,024 threads a block), 0.85 on an RTX 3070 with a quarter of a group decoded a thread (256 threads); staged 0.37 to 0.47 | four times the loads a weight of a single row, each its own cache line |

@@ -122,16 +122,22 @@ struct Packed<QuantFormat::IQ3_XXS> : GridIq3 {
     }
 };
 template <>
-struct Packed<QuantFormat::IQ3_S> : GridIq3 {
+struct Packed<QuantFormat::IQ3_S> : GridLanes {
     static constexpr int kBytes = 110, kEntries = 512;
     static constexpr bool kWords = false;
-    ROW_FN static uint16_t entry(int i) { return packed(iq3s_grid[i], 1); }
+    using Entry = uint32_t;
+    /// Four bytes 64 + k, below a set top bit, for the levels 2 k + 1; with its other bits turned over a byte is the negative level's.
+    ROW_FN static uint32_t entry(int i) { return ((iq3s_grid[i] >> 1) & 0x07070707u) | 0xC0C0C0C0u; }
+    ROW_FN static uint32_t turned_over(uint32_t e, uint32_t signs) { return e ^ (((signs * 0x00204081u) & 0x01010101u) * 0x7Fu); }
+    /// 1 + ((byte i & 127) + 1 / 2) / 128
+    ROW_FN static float middle(uint32_t w, int i) { return __uint_as_float(__byte_perm(w, 0x003F8000u, 0x6054u | (static_cast<uint32_t>(i) << 8))); }
     ROW_FN static float unit_of(const uint8_t* b) { return half(u16(b)); }
-    ROW_FN static void at(const uint8_t* b, float d, const uint16_t* grid, int g, int l, float (&v)[8]) {
-        const uint32_t q = u16(b + 2 + 8 * g + 2 * l), high = static_cast<uint32_t>(b[66 + g]) << (8 - 2 * l);
-        // levels 1, 3 to 15
-        values(grid[(q & 255u) | (high & 256u)], grid[(q >> 8) | ((high >> 1) & 256u)], b[74 + 4 * g + l], 0xC7C5C3C1u, 0xCFCDCBC9u, 0xB9BBBDBFu, 0xB1B3B5B7u,
-               odd_multiple(d, (static_cast<uint32_t>(b[106 + (g >> 1)]) >> (4 * (g & 1))) << 19), v);
+    ROW_FN static void at(const uint8_t* b, float d, const uint32_t* grid, int g, int l, float (&v)[8]) {
+        const uint32_t q = u16(b + 2 + 8 * g + 2 * l), high = static_cast<uint32_t>(b[66 + g]) << (8 - 2 * l), signs = b[74 + 4 * g + l];
+        const uint32_t lo = turned_over(grid[(q & 255u) | (high & 256u)], signs & 15u), hi = turned_over(grid[(q >> 8) | ((high >> 1) & 256u)], signs >> 4);
+        const float s = odd_multiple(d, (static_cast<uint32_t>(b[106 + (g >> 1)]) >> (4 * (g & 1))) << 19), a = 256.0f * s, c = -384.0f * s;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = fmaf(a, middle(lo, i), c), v[4 + i] = fmaf(a, middle(hi, i), c);
     }
 };
 
