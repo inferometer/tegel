@@ -557,6 +557,8 @@ private:
         const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(layer)];
         return prompt_products_ && backend_ext::cuda::prompt_experts_cover({ex.gu_fmt, ex.down_fmt, static_cast<int>(gm_.n_embd), static_cast<int>(gm_.n_ff)}, half_cores_);
     }
+    /// Whether the chunk's rows are rounded for the layer's experts before their routes are known.
+    bool rounds_once(int64_t li) const { return long_ && prompt_covers(li) && expert_layers_[static_cast<size_t>(li)].gu_fmt != QuantFormat::MXFP8; }
     int32_t *h_sum_rows_ = nullptr, *d_sum_rows_ = nullptr;       // for every call the rows its outputs go to, and
     int32_t *h_sum_bounds_ = nullptr, *d_sum_bounds_ = nullptr;   // where in d_route_src_ and d_route_w_ theirs start
     // This card's layers' experts in page-locked RAM, which the card reads without a staging copy: all of them, or on a
@@ -673,7 +675,7 @@ private:
     // by the piece too, for longer pieces; the own ones of those are allocated one by one (own_).
     struct ChunkBuffers {
         float *R = nullptr, *mixed = nullptr, *block_out = nullptr, *card_slots = nullptr, *inject = nullptr, *inject2 = nullptr, *router_logits = nullptr;
-        uint8_t* stream = nullptr;
+        uint8_t *rounded = nullptr, *stream = nullptr;
         int parts = 0;
         // what the stages take by the piece
         int64_t piece = 0, select_rows = 0;
@@ -726,6 +728,7 @@ private:
     const float* pending_inject_ = nullptr;   // the injection of a layer's last write, left to the next layer's read
     float* d_head_mixed_ = nullptr;
     float* d_router_logits_ = nullptr;
+    uint8_t* d_rounded_ = nullptr;   // d_mixed_ as the experts' first products take it
     float* d_logits_ = nullptr;
     backend_ext::RowBest *d_best_ = nullptr, *h_best_ = nullptr;
     int logits_from_ = 0, logits_rows_ = 0;   // the last chunk's rows in d_logits_, and whether h_logits_ holds them too
@@ -2264,6 +2267,7 @@ OldGpuQwen4Runtime::ChunkBuffers OldGpuQwen4Runtime::chunk_buffers(uint8_t* at, 
     floats(b.inject, rows * gm_.hc);
     floats(b.inject2, rows * gm_.hc);
     floats(b.router_logits, rows * gm_.n_expert + routes_floats(rows));   // behind the logits what the host takes of a routed chunk
+    part(b.rounded, static_cast<int64_t>(prefill::mmq::q8_bytes(rows, gm_.n_embd)));
     b.parts = parts;
     part(b.stream, static_cast<int64_t>(static_cast<uint64_t>(parts * kStreamBlobs) * stream_blob_ + core::ExpertCache::kReadPast));
     if (rows <= piece_rows_) {   // with the stages' own buffers
@@ -2314,7 +2318,7 @@ uint64_t OldGpuQwen4Runtime::piece_scratch(int64_t piece, int64_t& select_rows) 
 
 void OldGpuQwen4Runtime::use_buffers(const ChunkBuffers& b) {
     d_R_ = b.R, d_mixed_ = b.mixed, d_block_out_ = b.block_out, d_card_slots_ = b.card_slots;
-    d_hc_inject_ = b.inject, d_hc_inject2_ = b.inject2, d_router_logits_ = b.router_logits;
+    d_hc_inject_ = b.inject, d_hc_inject2_ = b.inject2, d_router_logits_ = b.router_logits, d_rounded_ = b.rounded;
     d_stream_buf_ = b.stream, stream_parts_ = b.parts;
     piece_now_ = b.piece, select_rows_ = b.select_rows;
     d_ple_emb_ = b.ple_emb, d_hc_lo_ = b.hc_lo, d_hc_rs_ = b.hc_rs;
@@ -4644,6 +4648,7 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems
         if (c.prompt) {
             backend_ext::PromptExpertsArgs pa;
             pa.x = d_mixed_;
+            if (rounds_once(li)) pa.rounded = d_rounded_, pa.x_rows = rows;
             pa.rows = d_item_rows_ + call.from;
             pa.bounds = d_bounds_ + call.bounds;
             pa.gate_up = d_matrices_ + call.span;
@@ -4787,6 +4792,8 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
         sa.stream = stream;
         if (!check_result(ext_.shared_expert_gated(device_, L.shared, sa), "shared_expert_gated")) return false;
     }
+    // each of a long chunk's rows goes to several experts: rounded once, here, where the card would wait for the routes
+    if (rounds_once(&L - layers_.data())) prefill::mmq::quantize(d_mixed_, nullptr, d_rounded_, static_cast<int>(L.cpu.gate_up_fmt), N, N, rows, stream_);
     if (!mark(kStageShared)) return false;
     while (e == cudaSuccess && more_ahead() && cudaEventQuery(routed_at_) == cudaErrorNotReady) {
         if (!read_on()) return false;

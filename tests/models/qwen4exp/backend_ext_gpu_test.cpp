@@ -1385,6 +1385,14 @@ void test_prompt_products(bool coarse) {
             run(ops->prompt_experts(*device, p, one), "prompt_experts alone");
         }
         same(name, fetch(a.out, want.size()), all);
+        if (sh.gu != QuantFormat::MXFP8) {   // the rows rounded once, then copied for each item
+            ext::PromptExpertsArgs once = a;
+            void* rounded = dev_zero<uint8_t>(prefill::mmq::q8_bytes(rows, sh.N));
+            prefill::mmq::quantize(a.x, nullptr, rounded, static_cast<int>(sh.gu), sh.N, sh.N, rows, stream);
+            once.x = nullptr, once.rounded = rounded, once.x_rows = rows, once.out = dev_zero<float>(want.size());
+            run(ops->prompt_experts(*device, p, once), "prompt_experts of rounded rows");
+            same(name + ", rounded once", fetch(once.out, want.size()), all);
+        }
         const double us = micros([&] { ops->prompt_experts(*device, p, a); }, 20);
         std::printf("  bench %-32s %4zu items %8.1f us\n", name.c_str(), item_rows.size(), us);
         free_all();

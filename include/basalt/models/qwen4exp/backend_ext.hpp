@@ -725,6 +725,8 @@ struct PromptProductsArgs {
 /// past its end by prefill::mmq::read_past_bytes, which must be zeros.
 struct PromptExpertsArgs {
     const float* x = nullptr;                ///< device [..][n_embd]
+    const void* rounded = nullptr;           ///< device, optional: all `x_rows` rows of x as mmq::quantize() rounds them for gate_up's format; the
+    int64_t x_rows = 0;                      ///< items' rows are then copied from there
     const int32_t* rows = nullptr;           ///< device [n_items]: each item's row of x
     const int32_t* bounds = nullptr;         ///< device [n_experts + 1]: expert e has items [bounds[e], bounds[e + 1])
     const void* const* gate_up = nullptr;    ///< device [n_experts]

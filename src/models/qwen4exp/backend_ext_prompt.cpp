@@ -86,6 +86,7 @@ void load_prompt(const Products& p) {
         // the activations' rounding, by one row of what the buffer holds
         const float* x = reinterpret_cast<const float*>(static_cast<const char*>(p.low) + p.activation_bytes / 2);
         mmq::quantize(x, nullptr, p.activations, type, 256, 256, 1, nullptr, wide ? p.low : nullptr);
+        if (experts) mmq::gather_q8(p.activations, 1, p.identity, p.low, 1, 256, nullptr);
         if (experts) mmq::swiglu_clamped_quantize(x, x, p.activations, type, 1, 256, 0.0f, nullptr, nullptr, true);
     };
     for (const auto& [f, rows] : a.matrices) {
@@ -224,7 +225,7 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
     if (args.n_items < 0 || args.n_items > p->size.items || std::max(N, F) > p->size.cols || args.n_experts <= 0 ||
         args.max_rows <= 0)
         return backend::error("qwen4exp extension: prompt_experts: invalid sizes");
-    if (args.x == nullptr || args.rows == nullptr || args.bounds == nullptr || args.gate_up == nullptr ||
+    if ((args.x == nullptr && args.rounded == nullptr) || args.rows == nullptr || args.bounds == nullptr || args.gate_up == nullptr ||
         args.down == nullptr || args.out == nullptr || args.scratch.data == nullptr || (gu_half && args.gate_up_parts == nullptr) || (down_half && args.down_parts == nullptr) ||
         args.scratch.bytes < static_cast<uint64_t>(args.n_items * 2 * F) * sizeof(float))
         return backend::error("qwen4exp extension: prompt_experts: null argument or scratch too small");
@@ -249,7 +250,8 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
     if (gu_half) {
         if (!mx::to_half(stream, args.x, args.rows, half, items, static_cast<int>(N), err) || !parts(args.gate_up_parts, 2 * F, N, gu)) return backend::error("qwen4exp extension: " + err);
     } else {
-        mmq::quantize(args.x, args.rows, p->activations, gu_type, N, N, args.n_items, stream);
+        if (args.rounded != nullptr) mmq::gather_q8(args.rounded, args.x_rows, args.rows, p->activations, args.n_items, N, stream);
+        else mmq::quantize(args.x, args.rows, p->activations, gu_type, N, N, args.n_items, stream);
         m.type = gu_type;
         m.w_rows = 2 * F;
         m.w_cols = N;
