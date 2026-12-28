@@ -29,7 +29,7 @@ public:
     int64_t position() const override { return chat().pos; }
     bool reset() override { return chat() = {}, true; }
     int feed_rows() const override { return 4; }
-    void reading(int64_t tokens) override { chat().reading = tokens; }
+    void reading(int64_t tokens, bool) override { chat().reading = tokens; }
     bool feed(const int32_t* tokens, int n, bool) override {
         Chat& c = chat();
         c.rows.clear();
@@ -80,7 +80,7 @@ static std::vector<float> run(Conversation& c, int32_t first, int n, const std::
     std::vector<float> seen, row;
     std::vector<int32_t> t(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) t[static_cast<size_t>(i)] = first + i;
-    c.reading(n);
+    c.reading(n, false);
     for (int at = 0; at < n; at += c.feed_rows()) {
         const int rows = c.next_rows(n - at);
         check(c.feed(t.data() + at, rows, true), "a prompt feed");
