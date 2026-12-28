@@ -142,35 +142,30 @@ The model has run on these cards:
 ### A longer chat than the card holds
 
 `--kv zha` (experimental, off by default) is only for a chat that does not fit on the card with int8. **Answers change more than with
-int8, in chats clearly so.** Where int8 fits, use int8; the start says so.
+int8.** Where int8 fits, use int8; the start says so.
 
 - **What it does:** the full layers' keys and values lie in RAM in 4 bits, and the card holds the last 1,024 to 1,087 of them in 8 bits and four
-  summaries of every 64. A token reads the recent ones, the first 64 and the 16 % of the other chunks that their summaries rank best, at
-  most 256. Every other chunk counts as its best summary. The windows stay in fp16.
+  summaries of every 64. A token reads the recent ones, the first 64 and up to 256 of the other chunks of 64, those that their summaries rank
+  best: all of them in a chat of up to about 17,000 tokens, a sixth at 100,000. Every other chunk counts as its best summary. The windows stay
+  in fp16.
 - **Memory (calculated):** RAM 1.1 GiB at 131,072 tokens and 2.3 GiB at 262,144. On the card about 0.5 and 0.6 GiB, where int8 takes 2.1 and 4.2.
-- **Accuracy in chats (measured):** 9 to 26 times as far from fp16 as int8, and the replies' own likelihood gets worse. Three public chats that
-  grew turn by turn on an RTX A4000 (1bd090a43), the first 48 tokens of 19 to 45 replies each; +- is the standard error over the replies:
+- **Accuracy (measured):** 1.5 to 2.7 times as far from fp16 as int8. KL divergence from fp16 on an RTX A4000 (int8 1bd090a43, zha 3dfa94465),
+  for the first 48 tokens of 19 to 45 replies in three public chats that grew turn by turn, and for the last 512 rows of four public texts read
+  cold (a manual, a language reference, library code twice); +- is the standard error over the replies or the texts:
 
-  | Chat | KL divergence from fp16, int8 | zha | Same likeliest token, int8 | zha | Negative log likelihood, zha |
+  | Read | int8 | zha | Same likeliest token, int8 | zha | Negative log likelihood, zha |
   |---|---|---|---|---|---|
-  | A coding agent, 34,911 tokens | 0.0009 | 0.0081 +- 0.0033 | 99.3 % | 98.2 % | +0.005 +- 0.005 |
-  | A coding agent, 38,243 tokens | 0.0012 | 0.0111 +- 0.0064 | 99.4 % | 97.2 % | +0.016 +- 0.008 |
-  | Two people over many days, 23,303 tokens | 0.0008 | 0.0207 +- 0.0019 | 98.6 % | 93.3 % | +0.024 +- 0.010 |
+  | A coding agent, 34,911 tokens | 0.0009 +- 0.0003 | 0.0015 +- 0.0004 | 99.3 % | 99.3 % | -0.002 +- 0.002 |
+  | A coding agent, 38,243 tokens | 0.0012 +- 0.0003 | 0.0019 +- 0.0003 | 99.4 % | 98.2 % | +0.002 +- 0.004 |
+  | Two people over many days, 23,303 tokens | 0.0008 +- 0.0001 | 0.0021 +- 0.0005 | 98.6 % | 97.5 % | -0.001 +- 0.002 |
+  | Four texts, 32,000 tokens | 0.0034 +- 0.0010 | 0.0058 +- 0.0020 | 98.3 % | 97.9 % | +0.002 +- 0.001 |
 
-- **Accuracy in plain texts (measured):** about three times as far from fp16 as int8. The last 512 rows of four public texts (a manual, a
-  language reference, library code twice), read cold on the same card; +- is the standard error over the texts:
-
-  | Tokens | int8 | zha | Same likeliest token, int8 | zha |
-  |---|---|---|---|---|
-  | 16,000 | 0.0042 +- 0.0007 | 0.0125 +- 0.0025 | 98.6 % | 97.3 % |
-  | 32,000 | 0.0034 +- 0.0010 | 0.0148 +- 0.0059 | 98.3 % | 97.0 % |
-  | 60,000 | 0.0035 +- 0.0006 | 0.0086 +- 0.0016 | 98.3 % | 97.6 % |
-
-  A GTX 1080 is no worse: 0.0115 and 0.0175 at 16,000 and 32,000 for three of the texts, where the A4000 has 0.0147 and 0.0174.
-  These texts' own likelihood did not change measurably (+0.000 +- 0.003 for all rows).
-- **Limits:** three chats and four texts, with replies by another model or by people, and distances from fp16, which is not exact itself.
-  Beyond 60,000 tokens only ten access codes were asked for, in two texts of 130,700 tokens at 5 to 95 % of their depth: all ten were named.
-- **Speed: not measured yet.**
+- **Limits:** no accuracy figure beyond 38,243 tokens, where a token reads a smaller share of the chunks. The replies are another model's or
+  people's, and fp16 is not exact itself.
+- **The published method also stops at 16 % of the chunks,** which binds up to about 103,000 tokens. It was further off: 0.0081, 0.0111 and 0.0207
+  in the three chats, whose likelihood got worse by 0.005 to 0.024, and 0.0148 for the texts. Reading up to 256 costs 7 % of the reading speed and 3 to 4 % of
+  the writing speed (24,000 and 60,000 tokens, 128 written, RTX A4000, both programs twice).
+- **Speed against int8: not measured yet.**
 - **Not yet:** more than one chat at a time and layers divided between two cards (both stop the start). A second card can compute experts.
 
 The method is CrownedSilverFox's (PolyStrata [#336](https://github.com/simplexai-labs/PolyStrata/pull/336), MIT, after
