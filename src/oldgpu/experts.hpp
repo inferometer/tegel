@@ -40,7 +40,7 @@ public:
         int max_rows = 0;
         int own_rows = 0;                                    ///< chunks of more rows borrow places (ready); 0: none does
         uint64_t lent_bytes = 0;                             ///< what the owner's buffers for such a chunk take on the main card (lent)
-        uint64_t picture_bytes = 0;                          ///< what the owner's picture encoder may borrow of the main card (lend_pictures); 0: it has none
+        uint64_t picture_bytes = 0;                          ///< what the owner's picture encoder may borrow of the main card at most (lend_pictures; the experts of those places keep a copy in RAM); 0: it has none
         bool full_chunks = false;                            ///< the context holds more than one chunk of max_rows
         double half_life = core::ExpertHeat::kHalfLife;      ///< tokens in which a use of an expert loses half its weight
         int device = 0;
@@ -52,6 +52,7 @@ public:
         core::PooledKv* kv = nullptr;                        ///< the main card's K/V, which grows into the experts' places (hold_kv); it outlives them
         core::SharedKvPool* kv_pool = nullptr;
         int64_t kv_positions = 0;                            ///< that it backs at the full context
+        std::vector<core::PooledKv*> more_kv;                ///< further conversations' K/Vs of the same pool and positions, each grown through hold_kv(.., kv)
         double cpu_share = -1.0;                             ///< --prefill-cpu-share; below 0: by the measured times
         double link[2] = {0.0, 0.0};                         ///< bytes a second from the host to the main card and the helper (link_rate); 0: fill() times it
     };
@@ -80,17 +81,22 @@ public:
     /// leave the card as a long chunk's do, and the next ready() gives the places back, empty. Null without `err`: they are too
     /// few, and nothing has moved.
     uint8_t* lend_pictures(uint64_t bytes, std::string& err);
+    /// The most lend_pictures() gives: Setup::picture_bytes or more, or less when the main card has fewer places; 0: none.
+    uint64_t picture_room() const { return picture_at_ != nullptr ? picture_room_ : 0; }
     /// The places that long chunks borrow, on every card.
     int64_t lendable() const;
-    /// The places that stay when the K/V backs the whole context.
+    /// The places that stay when the K/V backs the whole context: with several conversations, when they hold that much together.
     int64_t steady() const { return slots_ - (sides_.empty() ? 0 : taken_most_); }
 
     /// Room in the K/V for the first `positions` positions, with no work on the stage's stream; the main card's last places
     /// give way for it. `give_back`: they return where a conversation before was far longer. After a failure `refused` says
-    /// whether only the room was lacking and everything is as it was.
-    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err);
+    /// whether only the room was lacking and everything is as it was. `kv`: another conversation's K/V of the same pool
+    /// and the same caches (one of Setup::more_kv); null is Setup::kv. All of them together take no
+    /// more places than one K/V of the whole context: past that a growth is refused.
+    /// `left`: with give_back, whatever it has past `positions` goes, not only from two steps on: its conversation left the card.
+    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, core::PooledKv* kv = nullptr, bool left = false);
     /// Whether hold_kv() has anything to do.
-    bool moves_kv(int64_t positions, bool give_back) const;
+    bool moves_kv(int64_t positions, bool give_back, const core::PooledKv* kv = nullptr, bool left = false) const;
 
     /// Before a forward's layers, with no work on the stage's stream: the experts decoded tokens missed that are now
     /// used more than residents start on their way into the tier. A prompt waits for them. `rounded`: the calls' (Call).

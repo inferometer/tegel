@@ -13,7 +13,7 @@ target_link_libraries(artifact INTERFACE platform warnings)
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps
 # shared code from including src/models and models from including each other.
-add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/oldgpu_flags.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp src/model/host_sampler.cpp src/model/conversation_session.cpp)
+add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/oldgpu_flags.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp src/model/host_sampler.cpp src/model/conversation_session.cpp src/model/conversation_slots.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model PUBLIC core artifact warnings)
@@ -64,11 +64,15 @@ if(BASALT_TEGEL_OLDGPU)
     src/models/qwen4exp/backend_ext_row_products_v2_ahead.cu
     src/models/qwen4exp/backend_ext_row_products_v4.cu
     src/models/qwen4exp/backend_ext_row_products_v4_ahead.cu
+    src/models/qwen4exp/backend_ext_row_products_v8.cu
+    src/models/qwen4exp/backend_ext_row_products_v8_ahead.cu
     src/models/qwen4exp/backend_ext_row_products_v1_rare.cu
     src/models/qwen4exp/backend_ext_row_products_v4_rare.cu
+    src/models/qwen4exp/backend_ext_row_products_v8_rare.cu
     src/models/qwen4exp/backend_ext_row_products_of.cu
     src/models/qwen4exp/backend_ext_row.cu
     src/models/qwen4exp/backend_ext_hc_read.cu
+    src/models/qwen4exp/backend_ext_hc_read_rows.cu
     src/models/qwen4exp/backend_ext_qsa.cu
     src/models/qwen4exp/backend_ext_qsa_select.cu
     src/models/qwen4exp/oldgpu_history.cu)
@@ -639,6 +643,13 @@ if(BUILD_TESTING)
   add_executable(inkling2_vision_parity src/models/inkling2/vision_parity.cpp src/models/inkling2/vision.cpp)
   target_include_directories(inkling2_vision_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(inkling2_vision_parity PRIVATE vision_cuda)
+  if(BASALT_TEGEL_OLDGPU)
+    # a card whose experts lend less than the largest picture asks for: the limit, the scaled picture, card against CPU
+    # (the release's projector file as the argument)
+    add_executable(inkling2_pictures_limit_test src/models/inkling2/oldgpu/pictures_limit_test.cpp src/models/inkling2/vision.cpp)
+    target_include_directories(inkling2_pictures_limit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(inkling2_pictures_limit_test PRIVATE tegel_oldgpu warnings)
+  endif()
   # parked conversation round-trip: save_cells / restore_cells + running_state / running_restored + drafter window
   # (Inkling 2 pack: argument or BASALT_INKLING2_PACK; skipped without one)
   add_executable(inkling2_checkpoint_round_trip tests/models/inkling2/checkpoint_round_trip.cpp)

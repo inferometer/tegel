@@ -168,8 +168,9 @@ private:
 /// A tier over a model's experts, room for `resident` of the first layer's on each card, and the stage around it.
 class Bench {
 public:
-    /// `lent`: bytes the stage borrows for chunks over kOwn rows; 0: no chunk borrows. `kv_positions`: of a K/V that grows, 0: none.
-    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0)
+    /// `lent`: bytes the stage borrows for chunks over kOwn rows; 0: no chunk borrows. `kv_positions`: of a K/V that grows, 0: none;
+    /// `two`: and of a second conversation's beside it.
+    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0, bool two = false)
         : model_(model), section_(section), lent_(lent) {
         cudaSetDevice(main_card);
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
@@ -185,6 +186,11 @@ public:
             for (uint8_t*& c : cells) c = static_cast<uint8_t*>(kv.add(kCell, kv_positions, err));
             if (!kv_pool.open_reservoir(err) || !kv.back(kKvStep, kv_pool, stream, refused, err)) std::exit(1);
             s.kv = &kv, s.kv_pool = &kv_pool, s.kv_positions = kv_positions;
+            if (two) {
+                for (uint8_t*& c : others) c = static_cast<uint8_t*>(other.add(kCell, kv_positions, err));
+                if (!other.back(kKvStep, kv_pool, stream, refused, err)) std::exit(1);
+                s.more_kv.push_back(&other);
+            }
         }
         bool ok = tier.open(s, err);
         const size_t want = static_cast<size_t>(resident * static_cast<double>(model.shape().layers[0].bytes)) + basalt::core::ExpertCache::kReadPast;
@@ -237,8 +243,8 @@ public:
 
     static constexpr uint64_t kCell = 2048;
     basalt::core::SharedKvPool kv_pool;
-    basalt::core::PooledKv kv;
-    uint8_t* cells[2] = {};
+    basalt::core::PooledKv kv, other;
+    uint8_t *cells[2] = {}, *others[2] = {};
     cudaStream_t stream = nullptr;
     RoutedExperts tier;
     std::string err;
@@ -398,6 +404,64 @@ void growing(int helper, const Named& model, const std::vector<uint8_t>& section
     check(ok, "and gave them back " + b.err);
 }
 
+/// Two conversations' K/Vs take the last places in turn and keep their rows; together they stop at one whole context's
+/// room, and what one gives back the other can take.
+void two_kvs(int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, uint64_t lent) {
+    constexpr int64_t kMost = 12 * kKvStep, kEach = 5 * kKvStep;
+    Bench b(0, helper, model, section, path, lent > 0 ? 230.0 : 130.0, UINT64_MAX, lent, 0, kMost, true);
+    basalt::core::PooledKv& other = b.other;
+    uint8_t* const* others = b.others;
+    const auto any = [&](int) { return static_cast<int>(b.rng() % kExperts); };
+    const auto use = [&] {
+        bool good = b.forward(kRows, true, true, any) && b.forward(48, true, false, any);
+        for (int i = 0; i < 10; ++i) good = good && b.forward(1, false, false, any);
+        return good;
+    };
+    const auto mark = [&](uint8_t* const* cells, int64_t p, int add) {
+        for (int i = 0; i < 2; ++i) cudaMemset(cells[i] + (p - 1) * Bench::kCell, add + static_cast<int>(p / kKvStep), Bench::kCell);
+    };
+    const auto marked = [&](uint8_t* const* cells, int64_t to, int add) {
+        std::vector<uint8_t> row(Bench::kCell);
+        bool kept = true;
+        for (int64_t p = kKvStep; p <= to; p += kKvStep)
+            for (int i = 0; i < 2; ++i) {
+                cudaMemcpy(row.data(), cells[i] + (p - 1) * Bench::kCell, row.size(), cudaMemcpyDeviceToHost);
+                kept &= std::all_of(row.begin(), row.end(), [&](uint8_t v) { return v == static_cast<uint8_t>(add + p / kKvStep); });
+            }
+        return kept;
+    };
+    const int64_t first = b.tier.slots();
+    bool ok = use() && others[0] != nullptr && others[1] != nullptr, refused = false;
+    for (int64_t p = kKvStep; ok && p <= kEach; p += kKvStep) {
+        ok = b.tier.hold_kv(p, false, refused, b.err) && b.tier.hold_kv(p, false, refused, b.err, &other) && use();
+        mark(b.cells, p, 0), mark(others, p, 100);
+    }
+    const int64_t both = b.tier.slots();
+    check(ok && both < first && both > b.tier.steady() && marked(b.cells, kEach, 0) && marked(others, kEach, 100),
+          "two K/Vs grew in turn into " + std::to_string(first - both) + " of " + std::to_string(first) + " places and kept their rows " + b.err);
+    std::string why;
+    const int64_t backed = other.backed();
+    const bool held = b.tier.hold_kv(kMost, false, refused, why, &other);
+    check(!held && refused, "more than one whole context's room is refused " + why);
+    ok = b.tier.slots() == both && other.backed() == backed && use() && marked(b.cells, kEach, 0) && marked(others, kEach, 100);
+    check(ok, "and nothing moved: " + std::to_string(b.tier.slots()) + " places, " + std::to_string(other.backed()) + " positions " + b.err);
+    ok = b.tier.hold_kv(1, true, refused, b.err) && b.tier.slots() > both && marked(others, kEach, 100) && use() &&
+         b.tier.hold_kv(kEach + 3 * kKvStep, false, refused, b.err, &other) && marked(others, kEach, 100) && use();
+    check(ok, "what one gave back the other took, with its rows kept " + b.err);
+    // alone, a K/V reaches the whole context as often as it likes: pages a trim left in the pool do not count against it
+    ok = b.tier.hold_kv(1, true, refused, b.err, &other);
+    for (int again = 0; ok && again < 2; ++again)
+        ok = b.tier.hold_kv(kMost, false, refused, b.err) && b.tier.slots() == b.tier.steady() && use() && b.tier.hold_kv(1, true, refused, b.err) && use();
+    check(ok && b.tier.slots() == first, "one of them alone grows to the whole context twice " + b.err);
+    // a step is too little to give back while its conversation may go on; one that left the card gives it at once
+    ok = b.tier.hold_kv(kKvStep, false, refused, b.err, &other) && b.tier.moves_kv(1, true, &other, true) && !b.tier.moves_kv(1, true, &other) &&
+         !b.tier.hold_kv(kMost, false, refused, why) && refused;
+    check(ok, "a step that the other keeps is missing for the whole context " + b.err);
+    ok = b.tier.hold_kv(1, true, refused, b.err, &other, true) && !b.tier.moves_kv(1, true, &other, true) && b.tier.hold_kv(kMost, false, refused, b.err) &&
+         b.tier.slots() == b.tier.steady() && use() && marked(others, 1, 100);
+    check(ok, "a conversation that left the card gave its step back, and the other one grew to the whole context " + b.err);
+}
+
 /// Experts of a chunk stay in places whose own experts are still on their way to RAM when the layer runs again.
 void late_place(const std::vector<uint8_t>& section, const std::string& path) {
     const Named model(1);
@@ -450,6 +514,8 @@ int main() {
     std::printf("a K/V that grows\n");
     growing(-1, large, section, path.string(), 0), growing(-1, large, section, path.string(), kLent);
     if (cards > 1) growing(1, large, section, path.string(), kLent);
+    two_kvs(-1, large, section, path.string(), 0), two_kvs(-1, large, section, path.string(), kLent);
+    if (cards > 1) two_kvs(1, large, section, path.string(), kLent);
     std::printf("a form in RAM\n");
     const Named formed(3, true);
     moving(cards > 1 ? 1 : -1, formed, section, path.string(), UINT64_MAX);

@@ -105,6 +105,7 @@ struct LoadRequest {
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
+    bool image_full_size = false;     ///< --image-full-size: a picture larger than the card encodes is not scaled down
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
@@ -360,6 +361,8 @@ public:
     virtual bool lookup_held() const { return false; }
     /// The widest window the draft policy and a copy that has not held yet choose from.
     int policy_window() const { return lookup_held() ? max_window() : max_lookup_window(); }
+    /// Up to here every window size is worth its rows; above, the kernels take whole tiles (DraftPolicy::whole_tiles_above). 0: all sizes.
+    virtual int every_window_to() const { return 0; }
     /// A solo slot may take drafts from the request that drew its first token in this session.
     virtual bool draft_on_admission() const { return false; }
     /// Whether a fully verified greedy series of this width can save the next neural draft pass.

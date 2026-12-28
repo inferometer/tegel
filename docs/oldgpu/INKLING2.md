@@ -189,6 +189,56 @@ the order threads finish in, so that a chat gives the same logits after a restor
 - Results from other pairs of cards are welcome on Inferometer: [`tegel bench`](../community.md) takes the same flags and uploads the
   run. Trouble with a pair goes to the [issues](https://github.com/inferometer/tegel/issues).
 
+## Several chats at once
+
+- **`--max-running N`** (2 to 4, with `--serve`) holds N conversations on the cards and runs their requests at the same
+  time. Without the flag, or with 1, nothing changes: one conversation, the same bits, the same memory.
+- **What a chat owns:** its position, its convolution inputs, its windows' rings and its caches of the full layers. A change
+  of chat swaps which of them the layers work on and copies nothing.
+- **How they run:** chats that write at the same time go through the weights together, a token of each in one pass:
+  the mix, the projections, the router, the experts and the output run once for all rows, and each chat's rows attend
+  over its own caches. On one card; with a second card that takes layers the chats take turns, a token each. A prompt is
+  still read in one piece: the others wait for it.
+- **Same output:** a chat's logits have the bits they have alone. Checked on a GTX 1080 (PCIe 3.0 x8, 180 W) with
+  `--max-running 3 --max-context 32768`, with `--kv fp16` and with `--kv int8`: three chats of two turns each, prompts of
+  279 to 5,254 tokens, 48 tokens written, greedy; all six answers and the logits of all 276 decoded rows were those the
+  same chats got one after the other on a start without the flag. On an RTX A4000 with four chats and fp16, 800 rows were
+  each decoded alone and beside one, two and three other chats: every row had one hash
+  (`--exp concur9_logit_hash=1` prints them).
+- **Memory:** every further chat takes room from the experts at the start, for its rings, its convolution inputs and the
+  first 2,048 positions of its caches. On that GTX 1080 at 32,768 tokens of context, fp16: 1,154 of the 3,072 experts in
+  VRAM with one chat, 1,030 with two slots, 912 with three: about 120 experts (0.55 GiB) a further chat. With int8:
+  1,195 with one, 1,055 with three (70 experts, 0.33 GiB, a further chat).
+- **Speed:** every chat has less than alone, all of them together more, and a chat stands still while another chat's
+  prompt is read. Tokens a second of all chats together, each count twice, fp16, `--max-context 32768`, prompts read
+  beforehand:
+
+  | Card and start | 1 chat writes | 2 write | 3 write | 4 write |
+  |---|---|---|---|---|
+  | GTX 1080, no slots | 20.8, 22.0 | | | |
+  | GTX 1080, `--max-running 2` | 20.1, 21.5 | 24.9, 24.9 | | |
+  | GTX 1080, `--max-running 3` | 18.0, 18.6 | 23.1, 21.9 | 26.2, 24.8 | |
+  | RTX A4000 16 GB, `--max-running 4` | 47.8 to 49.4 | 59.0, 59.5 | 67.2, 66.8 | 71.9, 72.0 |
+
+  GTX 1080 (PCIe 3.0 x8, 180 W): three chats of about 4,155 tokens, 160 written each, over the whole round through the
+  server. RTX A4000 (2,157 of 3,072 experts on the card): four chats of 3,700 to 4,000 tokens, 200 written each, through
+  the engine's own lines, on a rented PC whose second card may have run another job. On the GTX 1080 a start with three
+  slots is about a tenth slower for one chat than a start without: fewer experts are on the card. With cold prompts of
+  3,253 to 4,649 tokens that start together, the reads (477 to 610 tokens a second, one after the other) stop the
+  writers, and the third chat's first token comes after all three reads.
+- **The caches share one context:** all chats together hold at most the K/V of one whole `--max-context` in the experts'
+  last places; a growth past that is refused before anything moves (the tier's test). The server then moves idle chats
+  to RAM, or lets a chat wait for another's window, and a chat that left the card gives back all but its first 2,048
+  positions at once. Checked on that GTX 1080 with `--max-context 8192` and three chats that grew to 4,526, 5,673 and
+  5,780 tokens: every turn was answered and reused its chat's start, nothing was refused. Chats that together pass the
+  room swap through RAM every few tokens, which is slow; it was not timed. Where every expert fits beside one whole K/V
+  but not beside N, the chats still share that one context's room, and the memory beside the experts stays unused.
+- **A chat that its client closes** while others write leaves them as they are: checked with three chats on that GTX
+  1080, the two others gave the text they give alone and the closed chat's next request reused its prompt.
+- **Not with** `--kv zha` or `--vision`: the index and a prompt's pictures are one conversation's, and the start refuses
+  them with `--max-running` 2 or more.
+- **Not measured yet:** two cards (a helper card, divided layers), and RTX cards' speeds.
+
 ## Output
 
 - Generated tokens, and prompts that add up to 64 tokens to a conversation, are computed in FP32, with the same bits on the card
@@ -311,20 +361,32 @@ stayed on a 16 GB card). A picture's rows take the place of its cells' token row
 upstream does. A pack without the projector, or a start without `--vision`, refuses a picture and reads text with the same bits as
 before.
 
-**The limit is 4,096 cells** of 40 pixels, 2,560 x 2,560 pixels for example. Up to there the card encodes: it borrows 671 MiB for a
-picture of 196 cells, 792 MiB for 1,024 and 1,052 MiB for 4,096. A larger picture, or a card with too few expert places to lend, is
-encoded on the CPU, which never fails for memory but is far slower: 208 s for a picture of 4,480 cells (Core i7-13700), against about
-a second on the card for 4,096. Keep pictures below the limit.
+**A picture is read whole and on the card**, up to the release's limit of 10,609 cells of 40 pixels (4,120 x 4,120 pixels): the
+encoder borrows the room from the experts' last places only while the picture is read (671 MiB for 196 cells, 1,073 MiB for 4,480,
+1,234 MiB for 7,500, 1,400 MiB for 10,609), and no place is taken at the start. The experts of those places keep a copy in RAM,
+up to 1.4 GiB more where the card holds every expert; the start's log line gives the limit, the room and the copies. A card whose
+experts have less room gets a lower limit, the most cells that fit, and a larger picture is scaled down to it in the way the
+release scales one over its own limit; the engine's log says so. `--image-full-size` reads such a picture at its own size on the
+CPU instead: 199 s for 4,480 cells, 17 minutes for 10,530 (Core i7-13700). Where no card can lend room at all the CPU encodes,
+and a picture of more than 1,024 cells is scaled down.
 
-Measured on one RTX A4000 and on two (split layers and helper), IQ4_NL, commit 1e879bedd: three drawn pictures with known answers
-were all answered right in every mode (three red circles and two blue squares; a number and a code word read from the picture; the
-tallest of four bars), with the same tokens on one card and on two; a picture of 192 cells was encoded in 0.1 s with 792 MiB
-borrowed; and a text's logits had the same bits without the projector, with it, and with `--vision`. That commit's encoder used
-cuBLAS for its products. Since then the products are the engine's own, on every card and without cuBLAS (FP16 tensor cores on RTX
-cards, FP32 rows and FP32 attention on GTX 10): on an RTX 3070 their rows differ from the CPU encoder's by 0.9 and 1.0 % of the rows'
-norm for pictures of 196 and 1,024 cells, encoded in 30 and 167 ms. The answers were not asked again with these products, and no
-picture has been read on a GTX 10 or RTX 20 card yet.
+Measured on an RTX A4000 (commit 4edb0d3d1), the encoder alone: 1.35 s for 4,480 cells, 2.3 s for 6,400, 3.05 s for 7,500, 4.25 s
+for 9,130 and 5.35 s for 10,609; the model then reads the picture's rows as a prompt (2.4 s for 4,480 rows, 3.9 s for 7,500).
+Drawings of 4,480 and 7,500 cells and pages of ordinary print of 6,400, 7,500, 9,130 and 10,609 cells were answered right. One
+kind of picture was read wrong: two lines in letters 7 to 8 cells high (about 300 pixels) in a picture of 10,530 cells came back as
+"TEGEL 412 2" for "TEGEL 4172" and "waitut" for "walnut". The same letters were read right at 7,840 cells and smaller, and with
+doubt in a cut of 5,346 cells. On that very picture the card's rows differ from Basalt's CPU tower by 1.2 % of their size (0.9 to
+1.0 % on every other picture, the limit of the test is 2 %), so the encoder gives the model what Basalt's gives it; whether
+Basalt's own runtime reads that picture right has not been run.
+
+Measured on an RTX A4000, IQ4_NL, commit b55e626e4, with the engine's own products (no cuBLAS: FP16 tensor cores on RTX cards, FP32
+rows and FP32 attention on GTX 10): three drawn pictures with known answers were all answered right (three red circles and two blue
+squares; a number and a code word read from the picture; the tallest of four bars); pictures of 160 and 192 cells were encoded in 74
+and 80 ms with 665 and 670 MiB borrowed; and a text's logits had the same bits without the projector, with it, and with `--vision`. On two
+A4000 with split layers and with a helper card the same pictures were answered right too, with the same tokens as on one card
+(commit 1e879bedd, whose encoder still took its products from cuBLAS). On an RTX 3070 the card's rows differ from the CPU encoder's
+by 0.9 and 1.0 % of the rows' norm for pictures of 196 and 1,024 cells. No picture has been read by the model on a GTX 10 or RTX 20 card yet.
 
 ## Not there yet
 
-One conversation at a time, no video, no drafting, `--kv` fp16, int8 or zha only.
+At most four conversations at a time, which take turns ([several chats](#several-chats-at-once)); no video, no drafting, `--kv` fp16, int8 or zha only.
