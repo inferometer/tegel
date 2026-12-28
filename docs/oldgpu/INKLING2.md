@@ -156,6 +156,7 @@ Where int8 fits, use int8; the start says so.
   | 32,000 | 0.0034 +- 0.0010 | 0.0148 +- 0.0059 | 98.3 % | 97.0 % |
   | 60,000 | 0.0035 +- 0.0006 | 0.0086 +- 0.0016 | 98.3 % | 97.6 % |
 
+  A GTX 1080 is no worse: 0.0115 and 0.0175 at 16,000 and 32,000 for three of the texts, where the A4000 has 0.0147 and 0.0174.
   The text's own likelihood did not change measurably (+0.000 +- 0.003 for all rows). **Limits:** four texts and no conversations; it is the
   distance from fp16, which is not exact itself. Beyond 60,000 tokens only this is tested: ten access codes in two texts of 130,700 tokens, at 5 to
   95 % of their depth, and it named all ten.
