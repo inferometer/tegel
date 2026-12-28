@@ -600,6 +600,8 @@ def test_a_pack_that_is_there_comes_first(pc, tmp_path, monkeypatch):
     rows = arrive(pc, "choose")["models"]
     assert [(m["id"], m["installed"]) for m in rows] == [("flash-next/GSQ-RCO-IQ3_XXS", True), ("qwen4", False)]    # and not a second time below
     pc.begin(rows[0]["size"])
+    arrive(pc, "use")
+    pc.answer("mix", False)
     arrive(pc, "settings")
     pc.back()
     (tmp_path / "models/q.basalt").unlink()
