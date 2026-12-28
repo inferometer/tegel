@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
@@ -18,6 +19,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -97,7 +99,7 @@ void compare(const char* what, const std::vector<float>& ref, const std::vector<
 
 // --file GGUF: the release's projector file itself, read as the runtime reads it, and one small picture through the CPU steps:
 // the names, types and sizes fit, and the rows come out finite with a mean square of 1. No card.
-int real_file(const char* path, int w, int h, const char* raw, const char* out) {
+int real_file(const char* path, int w, int h, const char* raw, const char* out, bool card = false) {
     std::unique_ptr<basalt::GgufFile> f;
     try {
         f = std::make_unique<basalt::GgufFile>(path);
@@ -118,7 +120,8 @@ int real_file(const char* path, int w, int h, const char* raw, const char* out) 
     std::string err;
     if (!Tower::geometry(all, number, 6656, 1e-5f, g, err)) return std::printf("FAILED geometry: %s\n", err.c_str()), 1;
     Tower tower;
-    if (!tower.open(g, all, false, false, false, w > 0 ? 8 : 2, err)) return std::printf("FAILED open: %s\n", err.c_str()), 1;
+    const int threads = w > 0 ? std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 8, 32) : 2;
+    if (!tower.open(g, all, card, card, false, threads, err)) return std::printf("FAILED open: %s\n", err.c_str()), 1;
     if (w > 0) {   // a raw RGB picture of whole cells
         Tower::Rgb a;
         a.w = w, a.h = h, a.px.resize(static_cast<size_t>(w) * h * 3);
@@ -131,7 +134,28 @@ int real_file(const char* path, int w, int h, const char* raw, const char* out) 
         std::FILE* o = std::fopen(out, "wb");
         if (o == nullptr) return std::printf("FAILED to write %s\n", out), 1;
         std::fwrite(head, sizeof head, 1, o), std::fwrite(rows.data(), 4, rows.size(), o), std::fclose(o);
-        return std::printf("wrote %d rows\n", head[0]), 0;
+        std::printf("wrote %d rows\n", head[0]);
+        if (!card) return 0;
+        // the same picture on the card with the file's weights: both kinds of products against the CPU rows, and the time of
+        // a second pass (the first one brings the kernels up)
+        const uint64_t bytes = tower.region_bytes((w / 14) * (h / 14));
+        void* region = nullptr;
+        if (cudaMalloc(&region, bytes) != cudaSuccess) return std::printf("no card memory for %llu bytes\n", static_cast<unsigned long long>(bytes)), 77;
+        for (const bool cores : {false, true}) {
+            std::vector<float> got;
+            double ms = 0;
+            for (int pass = 0; pass < 2; ++pass) {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!tower.on_card(a, nullptr, 1, static_cast<uint8_t*>(region), cores, got, err)) return std::printf("FAILED on the card: %s\n", err.c_str()), 1;
+                ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+            std::printf("%d x %d, %d patches, %s: %.0f ms, region %.0f MiB\n", w, h, (w / 14) * (h / 14), cores ? "rounded products" : "FP32 products", ms,
+                        static_cast<double>(bytes) / 1048576.0);
+            compare(cores ? "the file's tower, a prompt's rounded products" : "the file's tower, FP32 products", rows, got, 6656, cores ? 2.0 : 0.05, cores ? 0.98 : 0.9995);
+        }
+        tower.done();
+        cudaFree(region);
+        return failed ? 1 : 0;
     }
     const Tower::Rgb a = frame(56, 84);
     std::vector<float> rows;
@@ -151,6 +175,9 @@ int main(int argc, char** argv) {
     // compare the layout with llama.cpp's encoder for the same file (its clip_image_encode on the same values)
     if (argc == 8 && std::string(argv[1]) == "--file" && std::string(argv[3]) == "--raw")
         return real_file(argv[2], std::atoi(argv[4]), std::atoi(argv[5]), argv[6], argv[7]);
+    // the same with a ninth word "card": the picture then also runs on the card, against those CPU rows, with its time
+    if (argc == 9 && std::string(argv[1]) == "--file" && std::string(argv[3]) == "--raw" && std::string(argv[8]) == "card")
+        return real_file(argv[2], std::atoi(argv[4]), std::atoi(argv[5]), argv[6], argv[7], true);
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards < 1) return std::printf("no card\n"), 77;
     Tower::Geometry g;
