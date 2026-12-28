@@ -30,8 +30,8 @@ public:
 #if defined(BASALT_TEGEL_OLDGPU)
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<oldgpu::Model>(); }
     bool before_sm80() const override { return true; }
-    std::vector<model::Flag> unread_flags() const override {   // one conversation at a time, and the drafter takes no token list
-        return {model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::draft_vocab};
+    std::vector<model::Flag> unread_flags() const override {   // the drafter takes no token list
+        return {model::Flag::resident_budget_gib, model::Flag::draft_vocab};
     }
     bool shares_prompt_experts() const override { return true; }
 #else
