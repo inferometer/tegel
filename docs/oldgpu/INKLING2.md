@@ -311,11 +311,19 @@ stayed on a 16 GB card). A picture's rows take the place of its cells' token row
 upstream does. A pack without the projector, or a start without `--vision`, refuses a picture and reads text with the same bits as
 before.
 
-**The card encodes up to 4,096 cells** of 40 pixels, 2,560 x 2,560 pixels for example: it borrows 671 MiB for a picture of 196
-cells, 792 MiB for 1,024 and 1,052 MiB for 4,096. A larger picture, a phone's photo of 4,000 x 3,000 for example, is scaled down to
-4,096 cells in the way the release scales one over its own limit of 10,609, and the engine's log says so. `--image-full-size` reads
-it at its own size instead, on the CPU: 199 s for a picture of 4,480 cells (Core i7-13700), against about a second on the card for
-4,096. A card with too few expert places to lend also leaves the picture to the CPU, which never fails for memory.
+**A picture is read at up to 7,500 cells** of 40 pixels, a photo of 4,000 x 3,000 pixels for example, whole and on the card: the
+encoder borrows the room from the experts' last places only while the picture is read (671 MiB for 196 cells, 1,073 MiB for 4,480,
+1,234 MiB for 7,500), and no place is taken at the start. The experts of those places keep a copy in RAM, up to 1.2 GiB more where
+the card holds every expert; the start's log line gives the limit, the room and the copies. A card whose experts have less room
+gets a lower limit, the most cells that fit. A larger picture is scaled down to the limit in the way the release scales one over
+its own limit of 10,609, and the engine's log says so. `--image-full-size` reads it at its own size instead, on the CPU where the
+card has no room: 199 s for a picture of 4,480 cells (Core i7-13700). Where no card can lend room at all the CPU encodes, and a
+picture of more than 1,024 cells is scaled down.
+
+On an RTX A4000 (commit 4edb0d3d1) the encoder took 1.35 s for 4,480 cells and 3.05 s for 7,500, and the model then reads the
+picture's rows as a prompt in 2.4 and 3.9 s more; drawings of both sizes were answered right. The release's own limit of 10,609
+cells is not used yet: the room is there (1,400 MiB, 5.6 s), but a text enlarged to 7,200 x 2,880 pixels, read at 162 x 65 cells,
+was read wrong, and it is not known yet whether the encoder or the model is the cause.
 
 Measured on an RTX A4000, IQ4_NL, commit b55e626e4, with the engine's own products (no cuBLAS: FP16 tensor cores on RTX cards, FP32
 rows and FP32 attention on GTX 10): three drawn pictures with known answers were all answered right (three red circles and two blue
@@ -323,8 +331,7 @@ squares; a number and a code word read from the picture; the tallest of four bar
 and 80 ms with 665 and 670 MiB borrowed; and a text's logits had the same bits without the projector, with it, and with `--vision`. On two
 A4000 with split layers and with a helper card the same pictures were answered right too, with the same tokens as on one card
 (commit 1e879bedd, whose encoder still took its products from cuBLAS). On an RTX 3070 the card's rows differ from the CPU encoder's
-by 0.9 and 1.0 % of the rows' norm for pictures of 196 and 1,024 cells. No picture has been read on a GTX 10 or RTX 20 card yet,
-and the scaling of large pictures is checked by its arithmetic only.
+by 0.9 and 1.0 % of the rows' norm for pictures of 196 and 1,024 cells. No picture has been read by the model on a GTX 10 or RTX 20 card yet.
 
 ## Not there yet
 

@@ -77,6 +77,9 @@ private:
     static constexpr int kChunk = 4096;   ///< a prompt's rows at a time
     static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gets back the experts' room a long one took
     static constexpr int kParts = 2;      ///< of a feed, side by side in the chunk's buffers
+    /// The most cells a picture is read at. The release's limit is 10,609 (kMaxCells); pictures of up to 7,500 cells were answered
+    /// right here, a text enlarged to 10,530 cells (162 x 65) was not, and until that is explained a larger picture is scaled to this.
+    static constexpr int kMostCells = 7500;
     static constexpr int kCpuCells = 1024;     ///< where no card encodes, a larger picture is scaled to so many cells (the CPU takes seconds a hundred cells)
     int picture_cells_ = 0;                    ///< the most cells of a picture the first card encodes in the places its experts lend, the release's limit at most; 0: the CPU encodes
     /// Sets picture_cells_ from what the first stage's experts lend, and says it.
