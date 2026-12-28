@@ -2,6 +2,7 @@
 // calls reach its own conversation, in any order, and give what the same calls give a runtime that holds only that one.
 #include "model/conversation_slots.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <functional>
 #include <memory>
@@ -60,8 +61,15 @@ public:
     std::vector<ModelSession::CardKv> card_kv() const override { return {}; }
     WeightPlaces weight_places() const override { return {}; }
     const std::string& error() const override { return err_; }
+    int slots_rows() const override { return 4; }
+    bool feed_slots(std::span<const SlotRows> rows) override {
+        ++passes;
+        for (const SlotRows& r : rows)
+            if (!select(r.slot) || !feed(r.tokens, r.n, false)) return false;
+        return true;
+    }
     int64_t reading_of(int slot) const { return chats_[static_cast<size_t>(slot)].reading; }
-    int switches = 0;
+    int switches = 0, passes = 0;
 
 private:
     struct Chat {
@@ -134,6 +142,37 @@ int main() {
     // a session over a slot is a session like any other
     std::unique_ptr<ModelSession> s = make_conversation_session(*b, "fp16");
     check(s != nullptr && s->max_window() == 4, "a slot serves through the shared session");
+
+    // the windows of two slots' sessions go to the runtime as one pass, and each session has the picks of its own rows:
+    // those of the same windows one after the other
+    const auto windows = [](Summing& rt, bool together, int32_t* picks, int& passes) {
+        std::unique_ptr<Conversation> c[2] = {conversation_slot(rt, rt, 0), conversation_slot(rt, rt, 1)};
+        std::unique_ptr<ModelSession> s[2] = {make_slot_session(*c[0], rt, 0, "fp16"), make_slot_session(*c[1], rt, 1, "fp16")};
+        const int32_t first[] = {5}, second[] = {1, 0}, third[] = {2, 3, 1}, fourth[] = {7};
+        DecodeRequest r[2];
+        r[0].tokens = first, r[0].n_tokens = 1, r[0].row_tokens = picks;
+        r[1].tokens = second, r[1].n_tokens = 2, r[1].row_tokens = picks + 1;
+        ModelSession* both[2] = {s[0].get(), s[1].get()};
+        const auto run = [&] {
+            if (together) return s[0]->decode_batch(both, r, 2).ok();
+            return s[0]->decode_window(r[0]).ok() && s[1]->decode_window(r[1]).ok();
+        };
+        bool ok = s[0]->batch_rows() == 4 && run();
+        const int kept[2] = {1, 1};   // the second slot keeps the first of its two rows
+        ok = ok && s[0]->decode_kept(both, kept, 2).ok();
+        r[0].tokens = third, r[0].n_tokens = 3, r[0].pos = 1, r[0].row_tokens = picks + 3;
+        r[1].tokens = fourth, r[1].n_tokens = 1, r[1].pos = 1, r[1].row_tokens = picks + 6;
+        ok = ok && run();
+        passes = rt.passes;
+        return ok;
+    };
+    Summing in_turn(2), at_once(2);
+    int32_t want[7] = {-1, -1, -1, -1, -1, -1, -1}, got[7] = {-2, -2, -2, -2, -2, -2, -2};
+    int turns = 0, passes = 0;
+    check(windows(in_turn, false, want, turns) && turns == 0, "windows one after the other are no pass of several");
+    check(windows(at_once, true, got, passes) && passes == 2, "two sessions' windows are one pass each time");
+    check(std::equal(want, want + 7, got), "and every row has the pick it has in its own window");
+    check(s->batch_rows() == 0, "a session that is not a slot's has no batch");
 
     if (failures) return std::printf("%d failed\n", failures), 1;
     std::printf("conversation_slots_test: all passed\n");

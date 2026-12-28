@@ -97,6 +97,12 @@ public:
         int lacking(int part, int out[kRows]) const;
     };
     /// What a stage runs of a feed.
+    /// A conversation's rows in a feed that holds several: `rows` written tokens from its position `pos` on.
+    struct Piece {
+        int chat = 0;
+        int64_t pos = 0;
+        int rows = 0;
+    };
     struct Rows {
         Streams* streams = nullptr;
         const int32_t* tokens = nullptr;   ///< for the run that begins with the model's first layer
@@ -106,6 +112,10 @@ public:
         bool prompt = false;
         bool cores = false;                ///< with a long prompt read's products, whose sums round otherwise than a row's; every chunk of such a read takes them
         float* across = nullptr;           ///< the stage gives the streams the other one lacks here afterwards; null: give_rows() does, or nobody reads them
+        /// The feed's rows are those of several conversations, piece after piece, each at its own position: the attention and
+        /// the convolutions run a piece at a time on its conversation, the experts once for all rows. The stage works on the
+        /// last piece's conversation afterwards. None: all rows go on with the conversation the stage works on.
+        std::span<const Piece> pieces;
     };
     /// Its layers' visits in a row: one, or one a pass with the cut inside the core.
     int runs() const { return static_cast<int>(runs_.size()); }
@@ -197,8 +207,10 @@ private:
     /// One piece's rows; `tail`: leaves its last convolution there, for moe() to do.
     /// The rows of the piece at position `pos`, of `left`: a long read's pieces end where the index's tiles do.
     int piece_rows(int64_t pos, int left, int rows) const;
-    bool attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, Conv* tail, std::string& err);
-    bool moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, const Conv& tail, std::string& err);
+    /// `mixed`: where the rows' attention output lies until `tail` is run; of several pieces each has its own.
+    bool attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, Conv* tail, float* mixed, std::string& err);
+    /// `tails`: the attention's convolution left to the mix, one for all rows or one a piece of `pieces`.
+    bool moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, std::span<const Conv> tails, std::span<const Piece> pieces, std::string& err);
     /// A chunk's rows, for `rows` of them, from `at` on; from null it only counts.
     struct ChunkRows {
         float* rows[kRows] = {};
@@ -274,6 +286,7 @@ private:
     };
     Projected of_rows_, of_row_;         ///< of a piece; of a single row, one after the other as the matrices lie
     float *heads_ = nullptr, *mixed_ = nullptr, *attend_work_ = nullptr;
+    std::vector<Conv> tails_;   ///< of the layer under way: the attention's convolutions that its mix runs
     float* logits_ = nullptr;
     // host memory the card reads or writes
     float *emb_h_ = nullptr, *x_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr;

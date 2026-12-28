@@ -76,6 +76,10 @@ private:
     /// With several slots: the conversation the calls above work on. The one before keeps its position, state and cells;
     /// the rows of its last feed are gone.
     bool select(int slot) override;
+    /// Written rows of several conversations in one forward, on one card: the attention a conversation at a time, the experts
+    /// of all rows together.
+    int slots_rows() const override { return second_ ? 0 : kSlotsRows; }
+    bool feed_slots(std::span<const model::SlotRows> rows) override;
 
     /// Room in every stage's caches for the first `positions` positions, before anything of a feed is computed.
     bool hold_kv(int64_t positions, bool give_back, bool left = false);
@@ -86,6 +90,7 @@ private:
 
 public:
     static constexpr int kMostChats = 4;  ///< conversations side by side (--max-running)
+    static constexpr int kSlotsRows = kMostChats;   ///< rows of a pass that holds several of them: a written token of each
 
 private:
     static constexpr int kPictureCells = 4096;   ///< the card encodes pictures of up to so many cells (2,560 x 2,560 pixels), the CPU larger ones
@@ -125,6 +130,13 @@ private:
         bool long_read = false;
     };
     std::vector<Chat> chats_;  ///< by slot, with several
+    /// A conversation's rows of the last feed_slots(), in last_[0]'s streams; none after a feed of its own or of another's.
+    struct SlotsRow {
+        int at = 0, rows = 0;
+    };
+    std::vector<SlotsRow> together_;             ///< by slot; empty: the last feed was one conversation's
+    std::vector<Stage::Piece> pieces_;           ///< of the feed_slots() under way
+    std::vector<int32_t> pieces_tokens_;
     int chat_ = 0;             ///< the one the members above are of
     std::vector<std::unique_ptr<model::Conversation>> slots_;   ///< each slot's view of the model, which its session serves
     basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back

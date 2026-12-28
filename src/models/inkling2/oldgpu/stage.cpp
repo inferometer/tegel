@@ -609,7 +609,7 @@ int Stage::piece_rows(int64_t pos, int left, int rows) const {
     return std::min(kPiece - static_cast<int>(pos % zha::kTile), left);
 }
 
-bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, Conv* tail, std::string& err) {
+bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, Conv* tail, float* mixed, std::string& err) {
     const int E = g_.n_embd, heads = g_.n_head, kv = g_.n_head_kv, qd = heads * g_.head_dim;
     const Slot& slot = slots_[static_cast<size_t>(v.slot)];
     // the inputs of Q, K and V: one row over depth for all three, or in a full layer one each
@@ -654,18 +654,20 @@ bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64
         attend(a, p.q + h, {p.rel + static_cast<size_t>(r) * heads * g_.rel, rel.table, rel.n_rel, rel.extent}, p.sink + static_cast<size_t>(r) * heads, p.gate + h, pos0 + r, n,
                heads_ + h, attend_work_, cores ? chunk_way_ : Way::Rows, stream_);
     }
-    if (!dense_.run(stream_, w.out, heads_, mixed_, rows, cores, err)) return false;
-    const Conv c{mixed_, w.out_conv, slot.out_conv, w.boundary, to + at};
+    if (!dense_.run(stream_, w.out, heads_, mixed, rows, cores, err)) return false;
+    const Conv c{mixed, w.out_conv, slot.out_conv, w.boundary, to + at};
     if (tail != nullptr) *tail = c;
     else conv_rows(c, rows, E, stream_);
     return true;
 }
 
-bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, const Conv& tail, std::string& err) {
+bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, std::span<const Conv> tails, std::span<const Piece> pieces, std::string& err) {
     const size_t E = static_cast<size_t>(g_.n_embd);
     const bool off_card = s_.helper >= 0 || !cores;   // a long read's experts all run on the card
-    for (int r = 0; r < rows; r += kPiece) {
-        const int m = std::min(kPiece, rows - r);
+    size_t piece = 0;
+    for (int r = 0, m = 0; r < rows; r += m, ++piece) {
+        m = pieces.empty() ? std::min(kPiece, rows - r) : pieces[piece].rows;
+        const Conv tail = pieces.empty() ? tails[0] : tails[piece];
         const size_t at = static_cast<size_t>(r) * E;
         float *const to = ffn_in_ + at, *const copy = off_card ? x_h_ + at : nullptr;
         Mix d[2] = {states(*t_, w.ffn_mix, 1, base_ + at)};
@@ -692,7 +694,12 @@ bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, bool core
     const bool many = rows > kFewRows;
     if (many) basalt::oldgpu::fetch(off_h_, off_, (static_cast<size_t>(rows) * g_.n_used + 3) / 4 * 4, stream_);
     basalt::oldgpu::combine_pairs(pairs_, pairs_h_, many ? off_ : off_h_, weights_, rows, g_.n_used, g_.n_embd, ffn_out_, stream_);
-    conv_rows({ffn_out_, w.ffn_conv, slots_[static_cast<size_t>(v.slot)].ffn_conv, false, cur()}, rows, g_.n_embd, stream_);
+    if (pieces.empty()) conv_rows({ffn_out_, w.ffn_conv, slots_[static_cast<size_t>(v.slot)].ffn_conv, false, cur()}, rows, g_.n_embd, stream_);
+    for (int r = 0; const Piece& p : pieces) {   // each conversation's own inputs
+        select(p.chat);
+        conv_rows({ffn_out_ + static_cast<size_t>(r) * E, w.ffn_conv, slots_[static_cast<size_t>(v.slot)].ffn_conv, false, cur() + static_cast<size_t>(r) * E}, p.rows, g_.n_embd, stream_);
+        r += p.rows;
+    }
     return true;
 }
 
@@ -731,6 +738,13 @@ bool Stage::forward(int rows, int64_t pos0, const Rows& how, std::string& err) t
     const core::OnDevice on(s_.device);
     if (rows < 1 || how.at < 0 || how.at + rows > how.feed || how.feed > s_.chunk || pos0 + rows > s_.context || how.run < 0 || how.run >= runs() || how.streams == nullptr)
         return err = "rows outside the stage's chunk, context or layers", false;
+    int in_pieces = 0;
+    for (const Piece& p : how.pieces) {
+        if (p.rows < 1 || p.pos + p.rows > s_.context || p.chat < 0 || p.chat >= std::max(1, s_.chats)) return err = "a piece outside the context or the stage's conversations", false;
+        in_pieces += p.rows;
+    }
+    if (!how.pieces.empty() && (in_pieces != rows || rows > kPiece || how.prompt || how.cores || how.at != 0 || runs() != 1 || index_.on()))
+        return err = "pieces of several conversations are written rows of one whole stage", false;
     // a stage's every run begins as a forward of its experts: between two of them the other part of a feed may run here
     if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !ready(how.feed, err) || !experts_.begin(how.prompt, how.cores, err)) return false;
     t_ = how.streams, base_ = static_cast<size_t>(how.at) * g_.n_embd;
@@ -753,12 +767,17 @@ bool Stage::forward(int rows, int64_t pos0, const Rows& how, std::string& err) t
         t.enter(g_, v);
         if (how.prompt && !experts_.read_ahead(v.layer - s_.first, rows, err)) return false;
         const int to = w.boundary ? t.fresh() : t.cur;
-        Conv tail;
-        for (int r = 0, m = 0; r < rows; r += m)
-            if (m = piece_rows(pos0 + r, rows - r, rows); !attention(w, v, stream_at(to), m, pos0 + r, static_cast<size_t>(r) * g_.n_embd, how.cores, rows <= kPiece ? &tail : nullptr, err)) return false;
+        tails_.assign(std::max<size_t>(1, how.pieces.size()), Conv{});
+        for (int r = 0, m = 0; how.pieces.empty() && r < rows; r += m)
+            if (m = piece_rows(pos0 + r, rows - r, rows); !attention(w, v, stream_at(to), m, pos0 + r, static_cast<size_t>(r) * g_.n_embd, how.cores, rows <= kPiece ? &tails_[0] : nullptr, mixed_, err)) return false;
+        for (size_t p = 0, r = 0; p < how.pieces.size(); r += static_cast<size_t>(how.pieces[p++].rows)) {
+            const Piece& piece = how.pieces[p];
+            select(piece.chat);
+            if (!attention(w, v, stream_at(to), piece.rows, piece.pos, r * g_.n_embd, false, &tails_[p], mixed_ + r * g_.n_embd, err)) return false;
+        }
         t.wrote(to, s_.part);
         t.attended(w.boundary, to);
-        if (!moe(w, v, rows, how.prompt, how.cores, tail, err)) return false;
+        if (!moe(w, v, rows, how.prompt, how.cores, tails_, how.pieces, err)) return false;
         t.wrote(t.cur, s_.part);
     }
     if (how.run + 1 == runs()) experts_.end(rows);
