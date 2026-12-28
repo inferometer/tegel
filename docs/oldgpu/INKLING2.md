@@ -138,6 +138,24 @@ The model has run on these cards:
 | One GTX 1080 Ti | 1,984 |
 | One RTX 3070 | 300 with the generated ones |
 
+### A longer chat than the card holds
+
+`--kv zha` (experimental, off by default) is for a chat that does not fit on the card with int8. **Answers change more than with int8.**
+Where int8 fits, use int8; the start says so.
+
+- **What it does:** the full layers' keys and values lie in RAM in 4 bits, and the card holds the last 1,024 to 1,087 of them in 8 bits and four
+  summaries of every 64. A token reads the recent ones, the first 64 and the 16 % of the other chunks that their summaries rank best, at
+  most 256. Every other chunk counts as its best summary. The windows stay in fp16.
+- **Memory (calculated):** RAM 1.1 GiB at 131,072 tokens and 2.3 GiB at 262,144. On the card about 0.5 and 0.6 GiB, where int8 takes 2.1 and 4.2.
+- **Accuracy and speed here: not measured yet.** Its author reports for PolyStrata on an RTX 4060 a KL divergence of 0.0156, the same
+  likeliest token in 97.1 % of the rows at 32K, and codes found in chats up to 1,024K. Those are that program's figures, not this one's.
+- **Not yet:** more than one chat at a time, and the layers divided between two cards; both stop the start. A second card can compute
+  experts. The context ends at 524,288 tokens.
+
+The method is CrownedSilverFox's (PolyStrata [#336](https://github.com/simplexai-labs/PolyStrata/pull/336), MIT, after
+[arXiv 2610.42112](https://arxiv.org/abs/2610.42112)): most kernels are adapted from it. New here: a choice that does not depend on
+the order threads finish in, so that a chat gives the same logits after a restore and however its prompt is cut into chunks.
+
 ### When to use split
 
 - **Measured, one pair only** (RTX 3070 with RTX 2070 SUPER, the table above): with the best cut 8,191 tokens are read about as fast as on
