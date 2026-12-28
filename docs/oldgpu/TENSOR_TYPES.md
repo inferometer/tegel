@@ -259,7 +259,9 @@ and repacks it to Q8_0 on GTX 10.
   | UD-IQ3_XXS (v3.5) | 29.5 GB | 0.0636 ± 0.0064 | 0.197 | 93.9 % ± 0.5 | ebbd340a8 |
   | UD-IQ1_S (v3.5) | 22.6 GB | 0.293 ± 0.024 | 0.455 | 85.9 % ± 0.9 | ebbd340a8 |
 
-  UD-IQ1_S is clearly the least accurate. llama.cpp read UD-IQ3_XXS with nearly the same result on five of the conversations (640 tokens: the
+  UD-IQ1_S is clearly the least accurate. llama.cpp b13759 on the same conversations with the same UD-IQ4_XS file: KLD 0.0493 and the same
+  first choice in 94.66 %, against 0.0488 and 94.70 % for Tegel's release arithmetic there. That difference is within the noise
+  (KLD -0.0005 ± 0.0009), so on this file neither is more accurate than the other. llama.cpp read UD-IQ3_XXS with nearly the same result on five of the conversations (640 tokens: the
   same first choice in 98.3 %, the loss here 0.006 ± 0.004 higher). This UD-IQ1_S has not been compared with another program; in the
   20 layers with two types only this engine's reading is known.
 - UD-Q6_K and Q8_0 of Qwen4 (51 and 60 GB) have run on an RTX 3070 with an RTX 2070 SUPER, split, in a PC with 60 GB of RAM and with prompts up to 8,046

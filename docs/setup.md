@@ -218,14 +218,15 @@ Setup names each file by its version on Hugging Face and its checksum. When the 
 is shown first under its own name with "On this PC", and works as before. Setup neither replaces nor deletes it. The newer one gets a name of its own.
 
 On 28 December 2026 Unsloth replaced eleven sizes of Qwen4-35B-A3B with files made by "Unsloth Dynamic v3.5". Of the six sizes that setup
-offers this changed four. [How accurate they are](oldgpu/TENSOR_TYPES.md) has been measured for all but UD-Q6_K:
+offers this changed four. How often each picks the same next token as the full-precision model was measured on
+[136 conversations](oldgpu/TENSOR_TYPES.md#choosing-a-pack):
 
-- UD-IQ1_S is the new file, `...-UD-IQ1_S-v3.5.basalt`. It is 0.6 GB larger, and in 20 of its 40 layers the experts' gate rows are in another
-  type than their up rows.
-- UD-IQ3_XXS and UD-Q4_K_XL are the new files. Setup did not offer the ones before.
-- UD-Q6_K is the new file, `...-UD-Q6_K-v3.5.basalt`, with the same tensor types and the same size as before.
+- UD-IQ1_S is the new file, `...-UD-IQ1_S-v3.5.basalt`: 85.9 %. It is 0.6 GB larger than the one before, and in 20 of its 40 layers the
+  experts' gate rows are in another type than their up rows.
+- UD-IQ3_XXS and UD-Q4_K_XL are the new files: 93.9 % and 95.7 %. Setup did not offer the ones before.
+- UD-Q6_K is the new file, `...-UD-Q6_K-v3.5.basalt`, with the same tensor types and the same size as before. It has not been measured.
 
-UD-IQ4_XS and Q8_0 are the same files as before.
+UD-IQ4_XS (94.8 %) and Q8_0 (not measured) are the same files as before.
 
 ## Another model from Hugging Face
 
