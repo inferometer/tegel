@@ -1,0 +1,99 @@
+# Hy4-flash and Hy4.1-flash on GTX 10, RTX 20 and RTX 30 cards
+
+An old-GPU build has a runtime of its own for both models, `src/models/hy4flash/oldgpu`, on the shared kernels of `src/oldgpu`.
+The upstream runtime needs FP8 and FP4 tensor cores and CUDA graphs of sm_80 and later.
+
+**State: written and compiled, never run on a model.** The program links for sm_61 and for sm_75 with sm_86, and the kernels this
+model added have parity tests against plain host references. No prompt has been read and no token written with it, so this page
+has no speed and no accuracy figure. Everything below that is not a count of bytes is a description of the code, and the first
+runs may change it.
+
+## What the model is
+
+42 layers of width 3,072 over four residual streams (hyper-connections), each layer a latent attention and a feed-forward part:
+
+- **Attention.** A query goes through a 1,024-wide bottleneck, a key and value row through a 576-wide one (512 latent values and
+  64 rotated ones); a key and value matrix per head lifts the latent. 12 layers are sparse: 32 heads over the 2,048 positions an
+  indexer picks (16 heads of 128 values, a pooled key per 4 positions, the best 511 groups and the row's own tail). 30 layers
+  attend a window of the last 512 positions with 64 heads.
+- **Feed-forward.** Block 0 is a plain FFN of 13,824. Layers 1 to 41 route each row to 16 of 512 experts in a latent of 1,536,
+  beside a shared expert.
+- **Engram.** Layers 1, 11, 21 and 31 add 16 rows of a table of 660 million rows, picked by hashes of the last tokens.
+
+## Pack
+
+The program has to be built with `hy4flash` in `BASALT_MODELS`, or with every model.
+
+`tools/convert/convert.py --gguf FIRST.gguf --hf-dir DIR --out NAME.basalt` takes the GGUFs of llama.cpp's `hy_v4_flash`
+architecture; `DIR` holds the model's `config.json` and `LICENSE` from Hugging Face (the Hy4.1 start profile is chosen by that
+config). The converter changes three things for the small files:
+
+- **Q1_0 experts** (an FP16 step and 128 signs a block, in the two smallest GSQ-RCO builds) are stored as Q2_0 rows of the same
+  values: a block becomes two with its step and the codes for +1 and -1. The values are exact and the rows take twice the bytes
+  (2.25 bits a weight for those tensors). The engine has products for Q2_0 on the cards, on the CPU and in a prompt's integer
+  tiles; it has none for Q1_0.
+- **The Engram table stays as the file has it:** BF16 (the checkpoint's own values, 192 bytes a row), IQ4_NL (54 bytes) or
+  E4M3 (96 bytes, Basalt's rounding). The start says which one a pack holds. The model was trained with a BF16 table; the
+  two others are roundings somebody else made, and their price has not been measured here.
+- **A next-n block is not needed.** The small files have none.
+
+A pack is a copy: converting needs the GGUF's size again on the disk, the Engram table included (35.6 GB as IQ4_NL, 126.7 GB as
+BF16).
+
+## Memory
+
+Counts from the published files' headers, not measurements:
+
+| Part | Bytes | Where |
+|---|---|---|
+| Dense matrices | 6.0 GiB (GSQ-RCO builds), 7.1 GiB (all Q8_0 with a BF16 head) | the cards, by layer |
+| Token embedding | 0.4 to 0.7 GiB | RAM |
+| K/V of the 12 sparse layers | 13,824 + 768 bytes a position in FP16: 1.79 GiB at 128K | the card that runs the layer; grows with the chat |
+| Window rings and indexer rows | 24 MiB | the cards; this is the state a checkpoint keeps |
+| Experts | 34.7 GiB (GSQ-RCO IQ2_XXS) to 53 GiB (IQ3_XXS) | what fits beside the rest on the cards, the others in RAM |
+| Engram table | 35.6 to 126.7 GB | the file; 64 rows a token are read from it |
+
+The dense part and the K/V of a long context do not fit one 8 GB card together, so on two such cards the split is tried before
+the helper.
+
+## Cards
+
+- **One card:** every layer on it. Where the context does not fit beside the dense matrices (128K on 8 GB), the start is
+  refused with the bytes the layers take and the bytes that are free; a smaller `--max-context` is the way then.
+- **Two cards, split** (`--gpu 0,1 --gpu-mode split`): the first card runs the first layers, the second the rest and the output
+  matrix, each with its K/V, its rings and its experts. The four streams of a chunk's rows and their Engram rows go from card
+  to card through page-locked RAM.
+- **Two cards, helper** (`--gpu 0,1 --gpu-mode peer`): the second card holds and computes experts only.
+- **`--gpu-mode auto`** tries the split first.
+
+## K/V
+
+FP16 rows by default: the checkpoint is BF16 and names no K/V rounding. `--kv fp8` stores the latent as E4M3 with a scale a row,
+the row vLLM serves this model with (8,640 against 14,592 bytes a position); it changes the output a little, upstream measured
++0.0043 KLD on its cards, and it is off unless asked for. The window layers' rings are always FP16.
+
+The sparse layers' rows start small and grow into the places of experts as the chat gets longer.
+
+## What is not there yet
+
+- **The model's drafters** (DFly2 of Hy4-flash, DFly2.1 of Hy4.1-flash). `--spec N` still verifies windows of up to 8 rows with
+  drafts copied from the context.
+- **Images.** `--vision` is refused.
+- **More than one conversation at a time.**
+- **`--ple-io ram`, `--route-prior`.** Refused with a sentence. `--route-tail-skip` skips experts and is refused for good.
+- **Tensor-core forms of the attention.** The latent attention, the products per head and the indexer run in FP32 in prompts of
+  any length; only the matrices of `oldgpu::Dense` and the experts use the integer cores in a long prompt.
+- **One 8 GB card at 128K.** It would need block 0's FFN and the Engram projections on the CPU.
+
+## Tests
+
+`hy4flash_oldgpu_parity`, `oldgpu_mla_parity`, `oldgpu_heads_product_parity` and `oldgpu_pooled_index_parity` hold each new
+kernel against a double-precision host reference with a tolerance, and check on the card that a row alone and the same row in a
+batch give the same bits. `tools/convert/test_convert_hy4flash_small.py` converts a tiny file with Q1_0 experts and an IQ4_NL or
+BF16 Engram table and verifies the pack against its source.
+
+## Sources
+
+The model's arithmetic follows Basalt's `src/models/hy4flash` (MIT), read stage by stage; the layout of Q1_0 is llama.cpp's
+`ggml-common.h` and `dequantize_row_q1_0` (MIT). The skeleton of stages, the tier of experts, the growing K/V and the split are
+Tegel's shared `src/oldgpu`.
