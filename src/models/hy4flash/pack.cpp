@@ -167,12 +167,14 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         const int type = (int) num_or(ej->get("type_id"), 0);
 #if defined(BASALT_TEGEL_OLDGPU)   // the old-card runtime decodes the rows on the host, as the GGUF has them (oldgpu/kernels_host.cpp)
         const bool typed = type == 43 || type == 30 || type == 20;
+        const char* const rows_as = "F8_E4M3, BF16 or IQ4_NL rows";
 #else
         const bool typed = type == 43;
+        const char* const rows_as = "F8_E4M3 rows";
 #endif
         if (!sec || !typed || !rj || !rj->is_number() || rj->neg ||
             !rbj || !rbj->is_number() || rbj->neg || !rvj || !rvj->is_number() || rvj->neg) {
-            err = path + ": meta.engram has no section, missing table geometry, or is not F8_E4M3 rows";
+            err = path + ": meta.engram has no section, missing table geometry, or is not " + rows_as;
             return false;
         }
         e.present = true;
