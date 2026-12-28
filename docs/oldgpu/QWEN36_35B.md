@@ -58,10 +58,14 @@ card than the table says.
   the others in RAM. The log line `card N: layers A to B, experts: M of T in VRAM` says what was placed.
 - **Two cards:** `--gpu 0,1` with `--gpu-mode split` (the layers divided, each card with the experts of its own layers), `--gpu-mode peer`
   (every layer on the first card, the second holds and computes experts) or `--gpu-mode auto`. `auto` takes the split when both cards then
-  hold every expert of their layers beside the K/V of the whole context, else the helper card, and falls back to the split when the first
-  card alone has room for fewer than 1,024 prompt tokens at a time. That rule is calculated from bytes; the 1,024 is NemoChonk's measured
-  figure, borrowed. Which is faster for this model has not been measured.
-- A long prompt is read 2,048 tokens at a time where the card has the room, else in halves of that down to 512.
+  have a place for every expert of their layers beside the K/V of the whole context, else the helper card, and falls back to the split when
+  the first card alone has room for fewer than 1,024 prompt tokens at a time. That rule is calculated from the places the expert tier would
+  make in the memory each card has free (a place is a little larger than the expert in the file); the 1,024 is NemoChonk's measured figure,
+  borrowed. Which is faster for this model has not been measured. If a card ends with fewer places than experts after `auto` chose the
+  split, the log warns and names `--gpu-mode peer`.
+- A long prompt is read 2,048 tokens at a time where the card has the room, else in halves of that down to 512. The buffers that only a
+  chunk over 512 tokens needs (146 MiB at 2,048 tokens, calculated from the shape) lie in the places of the least used experts while such a
+  chunk runs; written tokens and short prompts have those places for experts. The start line says how many places are lent.
 
 `--max-context` is 16,384 unless given, up to the model's 262,144. The K/V is FP16, the model's authors name no other, and takes 20,480 bytes
 a position over the 10 attention layers (2.4 GiB at 128K), 22,528 with the drafter. It is backed 2,048 positions at a time as the
@@ -101,12 +105,14 @@ layer of width 256, 8 or 64 experts, 2 used a row, random Q8_0 weights). On an R
   rows that were kept were the right tokens the test fed: a drafter of random weights guessed none, so this shows that drafting runs
   and does no harm, not that it predicts.
 
+The same checks passed on an RTX 2070 SUPER (sm_75), with 77 % of the experts off the card in the third.
+
 `oldgpu_routing_parity` checks the gated sum against a double-precision definition and the card against the host, bit for bit, and
 `oldgpu_hybrid_parity` that K/V heads reserved apart give the bits of heads end to end; both passed on an RTX 3070 and an RTX 2070 SUPER.
 The converter's test (`tools/convert/test_convert_qwen35moe.py`) compares every byte of a pack with its synthetic GGUF.
 
 Not checked: the real model in any way; a GTX 10 card (the sm_61 build compiles, no test of this page ran on one); two cards in either mode;
-expert types other than Q8_0 in this model's layers (the tier's own tests cover the types); an RTX 20 card with this test; conversations longer than 6,200 tokens; the server.
+expert types other than Q8_0 in this model's layers (the tier's own tests cover the types); conversations longer than 6,200 tokens; the server.
 
 **Owed before any speed figure:** the same output hashes on a GTX 1080, an RTX 2070 SUPER and an RTX 3070 for a short prompt and written
 tokens; KL divergence against llama.cpp on the same GGUF, FP32 path and long-prompt path; the same text with `--spec 0` and `--spec 8`.
