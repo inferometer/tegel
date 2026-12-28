@@ -44,6 +44,8 @@
 #include "oldgpu/card_rates.hpp"
 #include "oldgpu/cell_copies.hpp"
 #include "oldgpu/dflash2.hpp"
+#include "oldgpu/picture_positions.hpp"
+#include "oldgpu/pictures.hpp"
 #include "oldgpu/host_share.hpp"
 #include "oldgpu/head_shortlist.hpp"
 #include "oldgpu/miss_share.hpp"
@@ -89,6 +91,8 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/model/rope_flags.hpp"
+#include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
@@ -284,8 +288,41 @@ public:
     std::vector<model::ModelSession::CardKv> card_kv() const override;
     model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
+    bool takes_pictures() const override { return o_.vision; }
+    int32_t picture_token() const override { return static_cast<int32_t>(o_.image_pad_id); }
+    bool encode_picture(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
+    bool reads_patches() const override { return pictures_.opened(); }
+    bool encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
+    void pictures_done() override;
+    void pictures(std::span<const model::PrefillImageSpan> spans) override { spans_ = spans; }
 
 private:
+    // Pictures. A picture's rows stand in for the embeddings of its cells' tokens, and its cells rotate by time, height
+    // and width (oldgpu/picture_positions.hpp). The kernels read a cell's cos and sin at the cell's row of the table, so
+    // with pictures in the conversation the rows from the first picture on hold those angles, pair by pair (pair i turns
+    // by axis i % 3), and the kernels are the ones a text runs.
+    using Picture = basalt::oldgpu::Picture;
+    static constexpr int kMostPictures = core::kRunningMaxImages;
+    static constexpr int64_t kTableStep = 4096;   // cells the table's rows are made ahead of a conversation with pictures
+    std::vector<Picture> pics_;          // the conversation's, by position; a later card's are those of the chunk it was handed
+    std::span<const model::PrefillImageSpan> spans_;   // of the read under way
+    basalt::oldgpu::PatchPictures pictures_;           // the encoder, with --vision in the engine
+    bool region_lent_ = false;           // the encoder has the tier's last places
+    std::vector<float> h_cos_, h_sin_;   // the table as built, kept with --vision
+    std::vector<float> cos_rows_, sin_rows_;
+    std::vector<Picture> table_pics_;    // the pictures the card's table has rows for
+    int64_t good_to_ = 0;                // the table's rows below this are those of table_pics_
+    int64_t dirty_to_ = 0;               // the rows from this on are as built
+    bool open_pictures();
+    uint8_t* lend_region(uint64_t bytes);
+    void end_region();
+    bool note_pictures(int64_t from, int n, bool prompt);
+    void drop_pictures(int64_t from) { std::erase_if(pics_, [&](const Picture& q) { return q.start >= from; }); }
+    const float* picture_row(int64_t cell) const;
+    bool place_rows(int64_t to);
+    bool encode_canvas(const std::vector<float>& patches, basalt::vision::Size canvas, std::vector<float>& rows);
+    size_t pictures_head() const { return o_.vision ? sizeof(int32_t) * (1 + 4 * static_cast<size_t>(kMostPictures)) : 0; }
+
     struct LayerRuntime {
         HcPlan hc_attn;
         HcPlan hc_ffn;
@@ -1645,8 +1682,8 @@ bool OldGpuQwen4Runtime::validate_request() {
         err_ = "the old-GPU Qwen4 v1 runtime serves one request at a time; use --max-running 1";
         return false;
     }
-    if (o_.vision || !o_.images.empty()) {
-        err_ = "vision/image input is not implemented in the old-GPU Qwen4 v1 runtime (text-only)";
+    if (!o_.images.empty() && !o_.vision_in_engine) {
+        err_ = "--image needs --vision";
         return false;
     }
     if (!o_.drafter.empty() || !o_.dflash2.empty() || !o_.dmtp.empty()) {
@@ -2254,8 +2291,12 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
 bool OldGpuQwen4Runtime::build_rope_tables() {
     max_pos_ = o_.max_context + 4;
     const int half = static_cast<int>(gm_.n_rot / 2);
-    std::vector<float> cos_host(static_cast<size_t>(max_pos_) * half);
-    std::vector<float> sin_host(static_cast<size_t>(max_pos_) * half);
+    std::vector<float> cos_built, sin_built;
+    std::vector<float>& cos_host = o_.vision ? h_cos_ : cos_built;
+    std::vector<float>& sin_host = o_.vision ? h_sin_ : sin_built;
+    cos_host.resize(static_cast<size_t>(max_pos_) * half);
+    sin_host.resize(static_cast<size_t>(max_pos_) * half);
+    good_to_ = max_pos_;
     basalt::kernels::build_rope_table(static_cast<int>(gm_.n_rot), rope_scaling_, static_cast<int>(max_pos_),
                                       cos_host.data(), sin_host.data());
     d_cos_ = alloc_dev<float>(cos_host.size(), "rope cos table");
@@ -2364,6 +2405,7 @@ bool OldGpuQwen4Runtime::end_loan() {
 /// Room in the K/V for the first `positions` positions.  The tier's last places give way for it; `give_back`: they return
 /// where a conversation before was far longer.
 bool OldGpuQwen4Runtime::ready_cells(int64_t positions, bool give_back) {
+    end_region();
     basalt::oldgpu::KvMove m;
     m.want = basalt::oldgpu::kv_step(positions, kv_cells_);
     refused_ = false;
@@ -2431,6 +2473,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     const size_t N = static_cast<size_t>(gm_.n_embd);
     const size_t D = static_cast<size_t>(gm_.hc) * N;
     if (!build_rope_tables()) return false;
+    if (o_.vision_in_engine && lo_ == 0 && !open_pictures()) return false;
 
     d_shared_out_ = alloc_dev<float>(C * N, "shared_out");
     const size_t K = static_cast<size_t>(gm_.n_expert_used);
@@ -2934,6 +2977,7 @@ bool OldGpuQwen4Runtime::decode_ple_rows(const uint8_t* rows, int from, int to, 
 
 bool OldGpuQwen4Runtime::fill_chunk_meta(int rows, int64_t pos0) {
     if (n_qsa_ <= 0) return true;
+    if (!place_rows(pos0 + rows)) return false;
     const int64_t idx_block = gm_.idx_block;
     const int64_t topk_w = gm_.idx_top_k + gm_.idx_block - 1;
     for (int i = 0; i < rows; ++i) {
@@ -3005,7 +3049,9 @@ bool OldGpuQwen4Runtime::run_chunk(const std::vector<int32_t>& seq, int rows, in
                 return false;
             }
             std::string derr;
-            if (!dequantize_row_host(embed_fmt_, embed_base_ + static_cast<uint64_t>(tok) * static_cast<uint64_t>(embed_row_bytes_),
+            if (const float* seen = picture_row(pos0 + i)) {
+                std::memcpy(h_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N), seen, static_cast<size_t>(N) * sizeof(float));
+            } else if (!dequantize_row_host(embed_fmt_, embed_base_ + static_cast<uint64_t>(tok) * static_cast<uint64_t>(embed_row_bytes_),
                                      embed_cols_, embed_row_bytes_, h_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N), derr)) {
                 e = "token embedding row decode: " + derr;
                 return false;
@@ -3161,6 +3207,7 @@ bool OldGpuQwen4Runtime::hand_on(int rows, int64_t pos0, bool prompt, bool aside
     n.read_to_ = read_to_, n.written_ = written_;
     n.aside_next_ = aside;
     n.chunk_tokens_ = chunk_tokens_;
+    n.pics_ = pics_;
     n.tap_slot_ = tap_slot_;
     n.long_ = false;
     n.beside_ = [this, rows] {
@@ -3196,6 +3243,7 @@ bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt, bool asi
     n.read_to_ = read_to_, n.written_ = written_;
     n.aside_next_ = aside;
     n.chunk_tokens_ = chunk_tokens_;
+    n.pics_ = pics_;
     n.tap_slot_ = tap_slot_;
     n.long_ = long_;
     if (!long_ || n.helped_) {   // the CPU experts serve one card at a time, and a chunk that is helped has both
@@ -5756,14 +5804,23 @@ void OldGpuQwen4Runtime::state_of(core::RunningState& s, bool aside) const {
         std::memcpy(s.head.data(), &from, sizeof from);
         block_->drafter.rings(s.regions);
     }
-    if (next_ == nullptr) return;
-    core::RunningState there;
-    if (aside) next_->aside_state(there);
-    else next_->running_state(there);
-    s.head = std::move(there.head);
-    s.peer_regions = std::move(there.regions);
-    s.peer_stream = there.stream;
-    s.peer_device = next_->dev_index_;
+    if (next_ != nullptr) {
+        core::RunningState there;
+        if (aside) next_->aside_state(there);
+        else next_->running_state(there);
+        s.head = std::move(there.head);
+        s.peer_regions = std::move(there.regions);
+        s.peer_stream = there.stream;
+        s.peer_device = next_->dev_index_;
+    }
+    if (lo_ != 0 || pictures_head() == 0) return;
+    // the pictures, after what the last card gave: a state's positions follow from them
+    std::vector<int32_t> named(pictures_head() / sizeof(int32_t), 0);
+    named[0] = static_cast<int32_t>(pics_.size());
+    for (size_t i = 0; i < pics_.size(); ++i) std::memcpy(&named[1 + 4 * i], &pics_[i], sizeof(Picture));
+    const size_t before = s.head.size();
+    s.head.resize(before + pictures_head());
+    std::memcpy(s.head.data() + before, named.data(), pictures_head());
 }
 
 /// The QSA layers' K/V pages, which lie in the order of their positions, and the indexer's rows.
@@ -5818,6 +5875,7 @@ bool OldGpuQwen4Runtime::hold(int64_t positions) {
 
 void OldGpuQwen4Runtime::restored(int64_t position) {
     position_ = position;
+    drop_pictures(position);
     forget_cells(position - 1);
     forget_context(position);
     forget_rows();
@@ -5829,6 +5887,14 @@ void OldGpuQwen4Runtime::restored(int64_t position) {
 
 void OldGpuQwen4Runtime::restored_head(const uint8_t* head) {
     OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
+    if (pictures_head() != 0) {   // the state's own pictures, those that start below it
+        const uint8_t* at = head + (last.block_ != nullptr ? sizeof(int64_t) : 0);
+        int32_t n = 0;
+        std::memcpy(&n, at, sizeof n);
+        pics_.assign(static_cast<size_t>(std::clamp(n, 0, kMostPictures)), Picture{});
+        if (!pics_.empty()) std::memcpy(pics_.data(), at + sizeof n, pics_.size() * sizeof(Picture));
+        drop_pictures(position_);
+    }
     if (last.block_ == nullptr) return;
     Block& b = *last.block_;
     int64_t from = 0;
@@ -5839,9 +5905,12 @@ void OldGpuQwen4Runtime::restored_head(const uint8_t* head) {
 }
 
 /// The block drafter's context is made with its own weights: another file of the same shape cannot go on with it.
+/// A state of an engine without --vision has no pictures in its head.
 std::string OldGpuQwen4Runtime::state_form() const {
     const OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
-    return last.block_ != nullptr ? "drafter " + std::to_string(core::conversation_store_hash_file(o_.mtp, 1)) : std::string();
+    std::string form = last.block_ != nullptr ? "drafter " + std::to_string(core::conversation_store_hash_file(o_.mtp, 1)) : std::string();
+    if (pictures_head() != 0) form += form.empty() ? "pictures" : " pictures";   // its head names the conversation's pictures
+    return form;
 }
 
 bool OldGpuQwen4Runtime::copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
@@ -5890,6 +5959,7 @@ bool OldGpuQwen4Runtime::reset() {
         }
     history_tokens_.clear();
     position_ = 0;
+    pics_.clear();
     forget_cells(0);
     forget_context(0);
     forget_rows();
@@ -5939,6 +6009,7 @@ bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     }
     history_tokens_.resize(static_cast<size_t>(position_));
     history_tokens_.insert(history_tokens_.end(), tokens, tokens + n);
+    if (!note_pictures(position_, n, prompt)) return false;
     // A short part goes through the rows' path a few tokens at a time: one read of the weights serves them, where the
     // chunk's exact products take a token's time for each.
     OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
@@ -6199,9 +6270,176 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     return generate();
 }
 
+// ---- pictures
+
+bool OldGpuQwen4Runtime::open_pictures() {
+    const unsigned cores = std::thread::hardware_concurrency();
+    std::string why;
+    if (!pictures_.open(model_file_.range("vision/mmproj"), "qwen3vl_merger", static_cast<int>(gm_.n_embd), true,
+                        static_cast<int>(std::max(1u, cores / 2)), why)) {
+        err_ = "--vision: " + why;
+        return false;
+    }
+    basalt::log::info("basalt generate", "pictures: the vision tower waits in RAM (%.2f GiB page-locked), a picture borrows its room from the experts",
+                      static_cast<double>(pictures_.host_bytes()) / 1073741824.0);
+    return true;
+}
+
+/// The tier's last places for the encoder, their experts off the card; null when they are too few.
+uint8_t* OldGpuQwen4Runtime::lend_region(uint64_t bytes) {
+    end_region();
+    if (!tier_.valid() || !end_loan() || !drain() || !uploads_.collect(true, err_)) return nullptr;
+    if (const cudaError_t e = flights_.settle(); e != cudaSuccess) return nullptr;
+    int64_t from = places_;
+    while (from >= 0 && static_cast<uint64_t>(tier_.bytes_of(places_) - tier_.bytes_of(from)) < bytes) --from;
+    if (from < 0) return nullptr;
+    heat_.lend(from);
+    region_lent_ = true;
+    return tier_.device_slot(static_cast<int32_t>(from));
+}
+
+/// The places are the experts' again, empty until one misses.
+void OldGpuQwen4Runtime::end_region() {
+    if (!region_lent_) return;
+    pictures_.done();
+    region_lent_ = false;
+    heat_.reclaim(0, places_);
+}
+
+void OldGpuQwen4Runtime::pictures_done() {
+    const core::OnDevice on(dev_index_);
+    end_region();
+}
+
+bool OldGpuQwen4Runtime::encode_canvas(const std::vector<float>& patches, basalt::vision::Size canvas, std::vector<float>& rows) {
+    if (!pictures_.opened()) {
+        err_ = "this engine encodes no pictures itself: start it with --vision dynamic";
+        return false;
+    }
+    const core::OnDevice on(dev_index_);
+    if (!settle()) return false;
+    std::string why;
+    if (pictures_.encode(patches, canvas, [this](uint64_t bytes) { return lend_region(bytes); }, rows, why)) return true;
+    end_region();
+    err_ = why;
+    return false;
+}
+
+bool OldGpuQwen4Runtime::encode_picture(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+    namespace vision = basalt::vision;
+    vision::Image img;
+    std::vector<uint8_t> alpha;
+    if (!vision::decode_image(data, bytes, img, err_, vision::kMaxImagePixels, &alpha)) return false;
+    vision::over_white(img, alpha);
+    const vision::Geometry geo = vision_geometry();
+    const vision::Size sz = vision::fit_size(img.w, img.h, geo);
+    std::vector<float> planar, patches;
+    vision::normalize_planar(vision::to_canvas(img, sz), planar);
+    vision::patchify(planar, sz, geo, patches);
+    if (!encode_canvas(patches, sz, rows)) return false;
+    n_rows = static_cast<int>(rows.size() / static_cast<size_t>(gm_.n_embd));
+    grid = {sz.w / (geo.patch * geo.merge), sz.h / (geo.patch * geo.merge)};
+    return true;
+}
+
+bool OldGpuQwen4Runtime::encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) {
+    return encode_canvas(patches, basalt::vision::Size{w, h}, rows);
+}
+
+/// The pictures of a feed of `n` tokens from `from` on: what stood there before is gone, and the read's pictures that
+/// start in it join the conversation.
+bool OldGpuQwen4Runtime::note_pictures(int64_t from, int n, bool prompt) {
+    drop_pictures(from);
+    if (!prompt) return true;
+    for (const model::PrefillImageSpan& sp : spans_) {
+        if (sp.pos < from || sp.pos >= from + n || sp.n_rows <= 0) continue;
+        if (static_cast<int>(pics_.size()) >= kMostPictures) {
+            err_ = "the conversation holds " + std::to_string(kMostPictures) + " pictures already";
+            return false;
+        }
+        pics_.push_back({static_cast<int32_t>(sp.pos), sp.n_rows, sp.grid.nx, sp.grid.ny});
+    }
+    return true;
+}
+
+/// The row that stands at `cell` in place of its token's embedding, null for a text cell.
+const float* OldGpuQwen4Runtime::picture_row(int64_t cell) const {
+    for (const model::PrefillImageSpan& sp : spans_)
+        if (cell >= sp.pos && cell < sp.pos + sp.n_rows && sp.rows != nullptr) return sp.rows + (cell - sp.pos) * gm_.n_embd;
+    return nullptr;
+}
+
+/// The table's rows below `to` are this card's pictures': the rows from the first cell that another list placed
+/// otherwise are made again, a step ahead, and without pictures the rows are as built again.
+bool OldGpuQwen4Runtime::place_rows(int64_t to) {
+    if (pics_.empty() && table_pics_.empty()) return true;
+    size_t same = 0;
+    while (same < pics_.size() && same < table_pics_.size() && pics_[same] == table_pics_[same]) ++same;
+    if (same < pics_.size() || same < table_pics_.size()) {
+        int64_t first = max_pos_;
+        if (same < pics_.size()) first = std::min<int64_t>(first, pics_[same].start);
+        if (same < table_pics_.size()) first = std::min<int64_t>(first, table_pics_[same].start);
+        good_to_ = std::min(good_to_, first);
+        table_pics_ = pics_;
+    }
+    // a drafter's cells lie past the chunk's
+    const int64_t from = good_to_, need = std::min(max_pos_, to + kRowTokens * 4);
+    if (!pics_.empty() && from >= need) return true;
+    const int64_t end = pics_.empty() ? dirty_to_ : std::min(max_pos_, need + kTableStep);
+    const size_t half = static_cast<size_t>(gm_.n_rot / 2);
+    if (end > from) {
+        cos_rows_.resize(static_cast<size_t>(end - from) * half);
+        sin_rows_.resize(cos_rows_.size());
+        std::vector<int64_t> at(static_cast<size_t>(end - from) * 3);
+        basalt::oldgpu::picture_positions(pics_, from, end, at.data());
+        for (int64_t c = 0; c < end - from; ++c) {
+            const size_t row = static_cast<size_t>(c) * half;
+            for (size_t i = 0; i < half; ++i) {
+                const size_t src = static_cast<size_t>(std::min<int64_t>(at[static_cast<size_t>(c) * 3 + i % 3], max_pos_ - 1)) * half + i;
+                cos_rows_[row + i] = h_cos_[src];
+                sin_rows_[row + i] = h_sin_[src];
+            }
+        }
+        const size_t bytes = cos_rows_.size() * sizeof(float);
+        if (!copy_h2d_async(d_cos_ + static_cast<size_t>(from) * half, cos_rows_.data(), bytes, "rope rows of the pictures") ||
+            !copy_h2d_async(d_sin_ + static_cast<size_t>(from) * half, sin_rows_.data(), bytes, "rope rows of the pictures"))
+            return false;
+    }
+    if (pics_.empty()) good_to_ = max_pos_, dirty_to_ = 0;
+    else good_to_ = end, dirty_to_ = std::max(dirty_to_, end);
+    return true;
+}
+
 /// One prompt and its reply (the command line without --serve).
 int OldGpuQwen4Runtime::generate() {
-    const std::vector<int32_t> prompt(o_.tokens.begin(), o_.tokens.end());
+    std::vector<int32_t> prompt(o_.tokens.begin(), o_.tokens.end());
+    // each --image's rows go before the token at its --image-at, the picture's token at their positions
+    std::vector<std::vector<float>> seen(o_.images.size());
+    std::vector<model::PrefillImageSpan> spans;
+    if (o_.images.size() != o_.image_at.size()) {
+        basalt::log::error("basalt generate", "every --image needs an --image-at");
+        return 2;
+    }
+    for (size_t i = 0, added = 0; i < o_.images.size(); ++i) {
+        std::vector<uint8_t> bytes;
+        std::string why;
+        int n = 0;
+        model::ImageGrid grid;
+        const int64_t at = o_.image_at[i];
+        if (at < 0 || at >= static_cast<int64_t>(o_.tokens.size()) || (i > 0 && at < o_.image_at[i - 1])) {
+            basalt::log::error("basalt generate", "--image-at must rise and stay inside the prompt");
+            return 2;
+        }
+        if (!core::read_range(core::FileRange(o_.images[i]), bytes, why) || !encode_picture(bytes.data(), bytes.size(), seen[i], n, grid)) {
+            basalt::log::error("basalt generate", "%s: %s", o_.images[i].c_str(), why.empty() ? err_.c_str() : why.c_str());
+            return 1;
+        }
+        prompt.insert(prompt.begin() + static_cast<ptrdiff_t>(at + added), static_cast<size_t>(n), picture_token());
+        spans.push_back({at + static_cast<int64_t>(added), seen[i].data(), n, grid});
+        added += static_cast<size_t>(n);
+    }
+    pictures_done();
+    pictures(spans);
     const int64_t n_prompt = static_cast<int64_t>(prompt.size());
     const auto t0 = std::chrono::steady_clock::now();
     stage_t0_ = t0;

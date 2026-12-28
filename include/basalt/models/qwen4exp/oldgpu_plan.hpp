@@ -109,7 +109,6 @@ struct PlanOptions {
     /// Requested KV format name (Qwen4 `--kv`); only fp16 and int8 are accepted by the old-GPU QSA v1 path.
     std::string kv = "fp16";
     bool split = false;               ///< the layers are divided over the cards, and the dense weights with them
-    bool vision_requested = false;    ///< image requests / --vision; v1 is text-only (M-RoPE deferred)
     bool drafter_requested = false;   ///< MTP/DFlash2/DMTP requested; v1 starts without drafters
     uint64_t vram_reserve_bytes = 512ull << 20;  ///< kept free on every card (desktop/driver/workspace)
     uint64_t pin_table_bytes = 0;     ///< what page-locking the experts takes on every card

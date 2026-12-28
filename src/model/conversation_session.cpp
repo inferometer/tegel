@@ -43,8 +43,14 @@ public:
     }
 
     Result read_chunk(const PrefillRequest& r, const std::function<bool()>& stop) {
-        if (r.n_images > 0) return {Status::NotImplemented, "this runtime takes no images"};
+        if (r.n_images > 0 && !c_.takes_pictures()) return {Status::NotImplemented, "this runtime takes no images"};
         if (Result s = seek(r.pos, r.n_tokens); !s.ok()) return s;
+        // the read's pictures, until it returns whichever way
+        struct Named {
+            Conversation& c;
+            ~Named() { c.pictures({}); }
+        } named{c_};
+        if (r.n_images > 0) c_.pictures({r.images, static_cast<size_t>(r.n_images)});
         const auto hand_aside = [&] {   // the states set aside go to their checkpoints, the earlier first
             bool taken = true;
             for (const int i : aside_at_[0] <= aside_at_[1] ? std::array<int, 2>{0, 1} : std::array<int, 2>{1, 0}) {
@@ -101,6 +107,33 @@ public:
         int ends = 0;
         for (int left = r.n_tokens - at; (left -= c_.next_rows(left)) > 0;) ++ends;
         return ends % 2 == 1;
+    }
+
+    Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) override {
+        if (!c_.takes_pictures()) return {Status::NotImplemented, "this runtime takes no images"};
+        return c_.encode_picture(data, bytes, rows, n_rows, grid) ? Result{} : Result{Status::Error, c_.error()};
+    }
+    bool reads_patches() const override { return c_.takes_pictures() && c_.reads_patches(); }
+    Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override {
+        if (!reads_patches()) return {Status::NotImplemented, "this model reads no video"};
+        return c_.encode_patches(patches, w, h, rows) ? Result{} : Result{Status::Error, c_.error()};
+    }
+    void images_done() override { c_.pictures_done(); }
+    /// A picture's rows alone: a read of its positions, which hold the picture's token.
+    Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid, const PrefillCallbacks& calls) override {
+        if (!c_.takes_pictures()) return {Status::NotImplemented, "this runtime takes no images"};
+        const std::vector<int32_t> pads(static_cast<size_t>(std::max(n_rows, 0)), c_.picture_token());
+        const PrefillImageSpan span{pos, rows, n_rows, grid};
+        PrefillRequest r;
+        static_cast<PrefillCallbacks&>(r) = calls;
+        r.tokens = pads.data();
+        r.n_tokens = n_rows;
+        r.pos = pos;
+        r.total_tokens = n_rows;
+        r.more = true;
+        r.images = &span;
+        r.n_images = 1;
+        return prefill_chunk(r);
     }
 
     bool checkpoints_in_read() const override { return true; }

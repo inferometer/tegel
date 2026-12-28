@@ -569,14 +569,7 @@ void test_planner_refusals() {
         }
     }
 
-    // 5. Request-level refusals: vision, drafter, dense OOM, host RAM overrun.
-    {
-        PlanOptions o = text_options();
-        o.vision_requested = true;
-        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, o);
-        check(!p.supported && contains(p.reason, "vision/image input is not implemented"), "vision request refused");
-        check(contains(first_line(p), "REFUSED: vision/image input"), "the first line names the request's refusal");
-    }
+    // 5. Request-level refusals: drafter, dense OOM, host RAM overrun.
     {
         PlanOptions o = text_options();
         o.drafter_requested = true;
