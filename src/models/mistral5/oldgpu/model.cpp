@@ -237,8 +237,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.context = context_;
     s.fp8_kv = req.kv == "fp8";
     s.chats = std::max(1, req.sessions);
-    // a window's rows and the state before it are one conversation's: several write a token at a time
-    s.window = window_ = s.chats > 1 ? 1 : std::clamp(req.spec, 1, kWindow);
+    s.window = window_ = std::clamp(req.spec, 1, kWindow);
     // every chunk brings up most of the experts off the card, so a long prompt goes in fewer; a short context keeps the room
     const int chunk = static_cast<int>(std::min<int64_t>(context_ > kLongChunk ? kLongChunk : kChunk, context_));
     const int reserve = req.vram_reserve_given ? req.vram_reserve_mib : models::old_gpu_reserve_mib(models::kMistral5Reserve.mib, platform::gpu_memory_pages());
@@ -342,6 +341,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                           static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_), t->fp8_kv() ? "fp8" : "fp16",
                           static_cast<double>(t->kv_bytes()) / kGiB, static_cast<double>(t->most_kv_bytes()) / kGiB,
                           static_cast<long long>(t->experts().lendable()), Stage::kPiece);
+    if (s.chats > 1)
+        basalt::log::info("basalt mistral5", "%d conversations: a recurrent state of %.0f MiB each on the cards and as much kept free for its checkpoint; their K/V share one context's room; "
+                          "while several write, each writes a token a pass%s",
+                          s.chats, static_cast<double>(static_cast<uint64_t>(g.gdp_layers()) * state_layout(g.gdp).block() * sizeof(float)) / 1048576.0,
+                          window_ > 1 ? ", and the lookup windows of --spec are for one that writes alone" : "");
     if (helper)
         for (const auto& side : first_->experts().sides())
             basalt::log::info("basalt mistral5", "card %d%s: %lld experts, %.0f%% of a prompt's uploads", side->device(), side->helper() ? " (experts only)" : "",

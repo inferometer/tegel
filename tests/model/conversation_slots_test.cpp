@@ -62,6 +62,7 @@ public:
     WeightPlaces weight_places() const override { return {}; }
     const std::string& error() const override { return err_; }
     int slots_rows() const override { return 4; }
+    int chat_rows() const override { return most; }
     bool feed_slots(std::span<const SlotRows> rows) override {
         ++passes;
         for (const SlotRows& r : rows)
@@ -69,7 +70,7 @@ public:
         return true;
     }
     int64_t reading_of(int slot) const { return chats_[static_cast<size_t>(slot)].reading; }
-    int switches = 0, passes = 0;
+    int switches = 0, passes = 0, most = 4;   // `most`: rows of one conversation a pass takes
 
 private:
     struct Chat {
@@ -172,6 +173,12 @@ int main() {
     check(windows(in_turn, false, want, turns) && turns == 0, "windows one after the other are no pass of several");
     check(windows(at_once, true, got, passes) && passes == 2, "two sessions' windows are one pass each time");
     check(std::equal(want, want + 7, got), "and every row has the pick it has in its own window");
+    // a runtime whose pass takes one row of a conversation runs the longer windows each in its turn
+    Summing single(2);
+    single.most = 1;
+    int32_t apart[7] = {-3, -3, -3, -3, -3, -3, -3};
+    check(windows(single, true, apart, passes) && passes == 0, "windows longer than a pass takes are no pass");
+    check(std::equal(want, want + 7, apart), "and have the same picks");
     check(s->batch_rows() == 0, "a session that is not a slot's has no batch");
 
     if (failures) return std::printf("%d failed\n", failures), 1;

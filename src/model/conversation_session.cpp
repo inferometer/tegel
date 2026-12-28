@@ -154,6 +154,8 @@ public:
     /// The windows of several conversations of one runtime in one pass, where it has one; else each in its turn.
     Result decode_batch(ModelSession* const* sessions, const DecodeRequest* reqs, int n) override {
         if (slots_ == nullptr || slots_->slots_rows() <= 0 || n < 2) return ModelSession::decode_batch(sessions, reqs, n);
+        for (int i = 0; i < n; ++i)   // a window longer than a pass takes of one conversation (forced rows): each in its turn
+            if (reqs[i].n_tokens > slots_->chat_rows()) return ModelSession::decode_batch(sessions, reqs, n);
         std::vector<SlotRows> rows;
         for (int i = 0; i < n; ++i) {
             Session& s = static_cast<Session&>(*sessions[i]);   // sessions of one model: all are of this class and runtime
@@ -166,6 +168,11 @@ public:
         return {};
     }
     int batch_rows() const override { return slots_ != nullptr ? slots_->slots_rows() : 0; }
+    /// Several conversations write as many rows each as a pass takes of one; one that writes alone has its whole window.
+    int round_rows(int slots) const override {
+        if (slots_ == nullptr) return 0;
+        return slots >= 2 ? std::min(slots_->slots_rows(), slots * slots_->chat_rows()) : std::max(slots_->slots_rows(), c_.lookup_rows());
+    }
 
     /// A window's place: the conversation stands where it starts.
     Result window_begin(const DecodeRequest& r) {
