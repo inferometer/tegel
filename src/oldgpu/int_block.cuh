@@ -192,4 +192,120 @@ __global__ void __launch_bounds__(T) int_block_kernel(const uint8_t* __restrict_
             if (const int o = first + kBlockGroups * m + (lane >> 2); o < n_out && r0 + k < rows) out[static_cast<int64_t>(r0 + k) * ld_out + o] = acc[m][k];
 }
 
+// ---- a window's rows on the int8 tensor cores -----------------------------------------------------------------------------
+//
+// The same sums as int_block_kernel, so the same bits: a group of 32 values is one product of 16 rows of codes (the A
+// operand, read from shared memory, where the window's codes of a span are staged once) with 8 weight rows (the B operand,
+// which a thread decodes straight into its two registers: a weight never passes shared memory). Rows after the first cost a
+// product's time, not a decode's. The shape (activations staged once, weights decoded into registers, 16 rows a product) is
+// that of Strata's 16-row tiles for sm_86 (Niko1221/Strata #10799, MIT) and of Basalt's window_gemm; the arithmetic and the
+// code are this file's.
+
+/// Whether a type's integer factor changes within a group of 32 values (it then holds for 16: the threads l < 2 and l >= 2).
+template <QuantFormat F>
+inline constexpr bool kFactorOf16 = F == QuantFormat::IQ1_M || F == QuantFormat::IQ2_XS || F == QuantFormat::IQ2_S;
+
+/// c[row][col] = the sum over 32 bytes of a[row][] b[][col]: rows g and g + 8 of 16, columns 2 l and 2 l + 1 of 8, on thread 4 g + l.
+/// a: the thread's bytes 4 l to 4 l + 3 of rows g (a[0]) and g + 8 (a[1]), and 16 further (a[2], a[3]); b: of column g, likewise.
+ROW_FN void mma_bytes(int (&c)[4], const int (&a)[4], const int (&b)[2]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};" : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(b[0]));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};" : "+r"(c[0]), "+r"(c[1]) : "r"(a[2]), "r"(b[1]));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};" : "+r"(c[2]), "+r"(c[3]) : "r"(a[1]), "r"(b[0]));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};" : "+r"(c[2]), "+r"(c[3]) : "r"(a[3]), "r"(b[1]));
+#endif
+}
+
+inline constexpr int kTileRows = 16;   ///< rows of activations a product takes
+
+/// Block (b, r) of T threads: T / 4 weight rows with the 16 rows of activations from 16 r on, those past `rows` left out.
+template <QuantFormat F, int T>
+__global__ void __launch_bounds__(T) int_tile_kernel(const uint8_t* __restrict__ w, int64_t row_bytes, int n_out, int n_in, IntCodes x, int rows,
+                                                    float* __restrict__ out, int64_t ld_out) {
+    using Type = Packed<F>;
+    using Span = IntSpan<F>;
+    constexpr int V = kTileRows, M = 1;
+    constexpr int kRow = kSpan / 16;             // a row's codes of a span, in 16 bytes
+    constexpr int kFours = 2 * V * kRow;         // the window's, both planes
+    constexpr int kMine = (kFours + T - 1) / T;
+    __shared__ BlockRoom<F, M, T> room;
+    __shared__ uint4 held[2][V][2][4][kSpan / 64];   // [span & 1][row][high, low][thread][]
+    room.fill();
+    const int first = (blockIdx.x * (T / 32) + (threadIdx.x >> 5)) * kBlockGroups, r0 = blockIdx.y * V;
+    const auto at = [=](int i) { return w + min(first + i, n_out - 1) * row_bytes; };
+    const int lane = threadIdx.x & 31, l = lane & 3, g4 = lane >> 2;
+    typename Copy<F, M>::Room& mine = room.rows[threadIdx.x >> 5];
+    const Copy<F, M> copy(at, lane);
+    const uint32_t start = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(at(g4)));
+    typename Copy<F, M>::Words next;
+    uint4 codes[kMine];
+    const auto read = [&](int s) {
+        copy.load(next, s / kSpan * Type::kBytes, Type::kBytes);
+#pragma unroll
+        for (int i = 0; i < kMine; ++i) {   // 16 bytes j: row j / (2 kRow), plane j / kRow % 2; a row past the last is the last again
+            const int j = min(i * T + static_cast<int>(threadIdx.x), kFours - 1);
+            const int8_t* from = j / kRow & 1 ? x.low : x.high;
+            codes[i] = reinterpret_cast<const uint4*>(from + static_cast<int64_t>(min(r0 + j / (2 * kRow), rows - 1)) * n_in + s)[j % kRow];
+        }
+    };
+    const int64_t scales0 = static_cast<int64_t>(min(r0 + g4, rows - 1)) * (n_in / kSpan), scales1 = static_cast<int64_t>(min(r0 + g4 + 8, rows - 1)) * (n_in / kSpan);
+    float acc[4] = {};   // rows g4 and g4 + 8 of the window, weight rows 2 l and 2 l + 1 of the warp: [2 row + column]
+    read(0);
+    for (int s = 0; s < n_in; s += kSpan) {
+        const int off = s / kSpan * Type::kBytes;
+        uint4 (&now)[V][2][4][kSpan / 64] = held[s / kSpan & 1];
+        copy.store(next, off, lane, mine);
+#pragma unroll
+        for (int i = 0; i < kMine; ++i)
+            if (const int j = i * T + static_cast<int>(threadIdx.x); j < kFours) (&now[0][0][0][0])[j] = codes[i];
+        if (s + kSpan < n_in) read(s + kSpan);
+        __syncthreads();
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(mine[g4]) + Copy<F, M>::begin(start + off);
+        int high[4] = {}, low[4] = {};
+        const uint4 *h0 = now[g4][0][l], *h1 = now[g4 + 8][0][l], *o0 = now[g4][1][l], *o1 = now[g4 + 8][1][l];
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {   // two groups' codes in one read of 16 bytes
+            const uint4 wh0 = h0[pair], wh1 = h1[pair], wo0 = o0[pair], wo1 = o1[pair];
+#pragma unroll
+            for (int half_pair = 0; half_pair < 2; ++half_pair) {
+                const int g = 2 * pair + half_pair;
+                uint32_t v[2];
+                int f;
+                Span::at(b, room.table, g, l, v, f);
+                const int ah[4] = {static_cast<int>(half_pair ? wh0.z : wh0.x), static_cast<int>(half_pair ? wh1.z : wh1.x), static_cast<int>(half_pair ? wh0.w : wh0.y),
+                                   static_cast<int>(half_pair ? wh1.w : wh1.y)};
+                const int al[4] = {static_cast<int>(half_pair ? wo0.z : wo0.x), static_cast<int>(half_pair ? wo1.z : wo1.x), static_cast<int>(half_pair ? wo0.w : wo0.y),
+                                   static_cast<int>(half_pair ? wo1.w : wo1.y)};
+#pragma unroll
+                for (int half = 0; half < (kFactorOf16<F> ? 2 : 1); ++half) {
+                    const bool in = !kFactorOf16<F> || (l >> 1) == half;
+                    const int bw[2] = {in ? static_cast<int>(v[0]) : 0, in ? static_cast<int>(v[1]) : 0};
+                    // the factors of the weight rows 2 l and 2 l + 1, which their own threads hold
+                    const int f0 = __shfl_sync(0xFFFFFFFFu, f, 8 * l + 2 * half), f1 = __shfl_sync(0xFFFFFFFFu, f, 8 * l + 4 + 2 * half);
+                    int ch[4] = {}, cl[4] = {};
+                    mma_bytes(ch, ah, bw);
+                    mma_bytes(cl, al, bw);
+                    high[0] += f0 * ch[0], high[1] += f1 * ch[1], high[2] += f0 * ch[2], high[3] += f1 * ch[3];
+                    low[0] += f0 * cl[0], low[1] += f1 * cl[1], low[2] += f0 * cl[2], low[3] += f1 * cl[3];
+                }
+            }
+        }
+        const float unit = Span::unit(b), u0 = __shfl_sync(0xFFFFFFFFu, unit, 8 * l), u1 = __shfl_sync(0xFFFFFFFFu, unit, 8 * l + 4);
+        const float s0 = x.scales[scales0 + s / kSpan], s1 = x.scales[scales1 + s / kSpan];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const long long sum = 256 * static_cast<long long>(high[i]) + low[i];
+            acc[i] = fmaf(i < 2 ? s0 : s1, (i & 1 ? u1 : u0) * static_cast<float>(sum), acc[i]);
+        }
+        __syncwarp();   // the weights are read before the next are stored
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        if (const int o = first + 2 * l + (i & 1), r = r0 + g4 + (i < 2 ? 0 : 8); o < n_out && r < rows) out[static_cast<int64_t>(r) * ld_out + o] = acc[i];
+}
+
 }  // namespace basalt::oldgpu::row

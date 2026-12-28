@@ -8,7 +8,13 @@
 namespace basalt::models::qwen4exp::backend_ext::cuda {
 
 constexpr int kProductThreads = 128;
-constexpr int kProductRows = kProductThreads / oldgpu::row::kRowThreads;   ///< rows of a block
+constexpr int kProductRows = kProductThreads / oldgpu::row::kRowThreads;   ///< groups of threads of a block
+/// The weight rows of a group of threads in a product with so many tokens.  Two share a read of the activations, which is most of
+/// what a third and fourth token cost; with two tokens, or in the kernel for short rows, it costs more than it saves, and before
+/// sm_70 with four, too.
+__host__ __device__ constexpr int weight_rows(int tokens, bool ahead, bool before_sm70) {
+    return ahead && (tokens == 3 || (tokens == 4 && !before_sm70)) ? 2 : 1;
+}
 constexpr int kLaneRows = kProductThreads / 32;   ///< the same with one lane to a thread
 constexpr int kConvTaps = 4;
 constexpr int kFewProducts = 20;   ///< what one token's layer needs at most

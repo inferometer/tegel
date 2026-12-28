@@ -162,15 +162,15 @@ against 16 bits everywhere, ± one standard error:
 
 No difference is more than 2.2 of its errors, so no row is shown to be better than 16 bits.
 
-Since 28 December 2026 the attention of such a feed rounds queries and softmax weights to FP16 once instead of twice. It and `--kv int8` were measured against the exact FP32 arithmetic of short feeds (`UD-IQ4_XS`, RTX 2070; equal bits on an RTX A4000), each minus the program before with `--kv fp16`: the last 128 rows of 136 conversations (17,408 rows),
-and 995 rows spread over each of nine texts cut at 16,000 and at 32,000 tokens (8,955 rows). The project's limit, with 95 % confidence on one side: KLD at most +0.002, top-1 at least -0.3 points.
-One rounding stays inside it everywhere. int8 K/V does not at 16,000 tokens and does at 32,000, so it is not shown to be free in long chats: on old cards fp16 is the setting for them, int8 the one that saves VRAM.
+For one release (28 December 2026) the attention of such a feed rounded queries and softmax weights to FP16 once instead of twice. It and `--kv int8` were measured against the exact FP32 arithmetic of short feeds (`UD-IQ4_XS`; RTX 2070 and rented sm_86 cards, equal bits), each minus the program before with `--kv fp16`: the last 128 rows of 136 conversations (17,408 rows), and 995 rows spread over each of nine texts cut at 16,000 and 32,000 tokens and of eight cut at 60,000. The project's limit, with 95 % confidence on one side: KLD at most +0.002, top-1 at least -0.3 points.
+One rounding passes up to 32,000 tokens and FAILS at 60,000, so the attention has two halves again. int8 K/V fails at 16,000 tokens and passes at 32,000, so it is not shown to be free in long chats: on old cards fp16 is the setting for them, int8 the one that saves VRAM.
 
 | Text | One rounding: KLD | at most | top-1, points | at least | `--kv int8`: KLD | at most | top-1, points | at least |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 136 conversations | -0.0004 | +0.0004 | +0.08 | -0.10 | -0.0003 | +0.0009 | +0.03 | -0.18 |
 | 16,000 tokens | -0.0015 | +0.0005 | +0.01 | -0.16 | +0.0012 | **+0.0029** | -0.08 | -0.28 |
 | 32,000 tokens | -0.0008 | +0.0006 | +0.16 | -0.21 | -0.0005 | +0.0006 | +0.29 | +0.04 |
+| 60,000 tokens | +0.0016 | **+0.0030** | -0.04 | **-0.38** | not measured | | | |
 
 On RTX cards the GDN recurrence of such a feed also takes 16 rows at once, its products on the FP16 tensor cores with the state
 in FP32, the hyper-connections' products take rows and weights in FP16 there in place of the integer codes, and the

@@ -18,6 +18,7 @@ namespace basalt::models::qwen4exp {
 namespace {
 constexpr float kRelaxedDraftingDefault = 0.5f;
 constexpr int kTopK = 10;                // the routed experts per token
+constexpr float kHeadShortlistBare = 4.0f;   // --head-shortlist alone: in logits
 constexpr float kRoutePriorBare = 0.5f;  // --route-prior alone: on the log probability
 }  // namespace
 
@@ -75,6 +76,18 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
                 args.take();
                 if (!(v > 0.0f && v <= 1.0f)) { basalt::log::error("basalt", "--relaxed-drafting: P must be in (0, 1]"); { code = 2; return true; } }
                 o.relaxed_drafting = v;
+            }
+        }
+        break;
+    case Flag::head_shortlist:   // the value is optional
+        o.head_shortlist = kHeadShortlistBare;
+        if (args.peek() != nullptr) {
+            char* e = nullptr;
+            const float v = std::strtof(args.peek(), &e);
+            if (e != args.peek() && *e == '\0') {
+                args.take();
+                if (!(v > 0.0f && v <= 64.0f)) { basalt::log::error("basalt", "--head-shortlist: MARGIN must be in (0, 64]"); { code = 2; return true; } }
+                o.head_shortlist = v;
             }
         }
         break;
@@ -184,6 +197,10 @@ std::optional<int> finish_flags(Options& o) {
     if (o.relaxed_drafting > 0.0f) {
         std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
         o.lossy.push_back({"--relaxed-drafting", effect});
+    }
+    if (o.head_shortlist > 0.0f) {
+        std::snprintf(effect, sizeof effect, "--head-shortlist %g scores only the tokens an estimate names and may miss one", (double) o.head_shortlist);
+        o.lossy.push_back({"--head-shortlist", effect});
     }
     return model::finish_route_flags(o, kTopK, kRoutePriorBare, "basalt");
 }

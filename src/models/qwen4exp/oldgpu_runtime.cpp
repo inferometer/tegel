@@ -47,6 +47,7 @@
 #include "oldgpu/picture_positions.hpp"
 #include "oldgpu/pictures.hpp"
 #include "oldgpu/host_share.hpp"
+#include "oldgpu/head_shortlist.hpp"
 #include "oldgpu/miss_share.hpp"
 #include "oldgpu/pack_form.hpp"
 #include "oldgpu/parts.hpp"
@@ -778,6 +779,9 @@ private:
     int logits_from_ = 0, logits_rows_ = 0;   // the last chunk's rows in d_logits_, and whether h_logits_ holds them too
     int logits_under_way_ = 0;                // rows from logits_from_ on that launch_logits started
     bool logits_on_host_ = false;
+    basalt::oldgpu::HeadShortlist head_short_;   // open: with --head-shortlist, d_logits_ may hold the likeliest tokens' scores alone
+    bool scores_all_ = true;                     // whether it holds every token's
+    bool all_wanted_ = false;                    // the last draw took more than those, so the next head is whole at once
     int32_t likeliest_[backend_ext::kRowTokens] = {};      // of those rows
     TopLogit *d_top_ = nullptr, *h_top_ = nullptr;   // their top_logits lists over top_listed_ values, 0: none
     int top_listed_ = 0;
@@ -1056,6 +1060,7 @@ private:
     bool set_rows_by(int done, int rows);
     bool launch_logits(int from, int rows);
     bool run_head(int rows);
+    bool score_all();
     bool take_head(const float* mixed, cudaEvent_t sent, int rows);
     bool fetch_logits(float* host, int rows);
     double head_speed();
@@ -1088,6 +1093,7 @@ void OldGpuQwen4Runtime::cleanup() {
     help_.reset();
     uploads_.close();
     flights_.close();
+    head_short_.close();
     host_.close();
     card_clock_.close();
     if (stream_ != nullptr) (void) cudaStreamSynchronize(stream_);
@@ -2536,12 +2542,21 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         err_ = std::string("hc read counts: ") + cuda_text(e);
         return false;
     }
-    d_head_mixed_ = alloc_dev<float>(kRowTokens * N, "head mixed");
+    d_head_mixed_ = alloc_dev<float>((kRowTokens + 1) * N, "head mixed");   // the last row is the draft layer's
     d_logits_ = alloc_dev<float>(kRowTokens * static_cast<size_t>(std::max<int64_t>(head_rows_, 1)), "logits");
     d_best_ = alloc_dev<backend_ext::RowBest>(kRowTokens, "likeliest tokens");
     d_top_ = alloc_dev<TopLogit>(kRowTokens * top_room(kMostTop), "highest logits");
     if (!own_.hc_lo || !own_.hc_rs || !d_head_mixed_ || !d_logits_ || !d_best_ || !d_top_)
         return false;
+    if (o_.head_shortlist > 0.0f && head_rows_ > 0) {
+        const QuantFormat fmt = product(head_plan_.weight, d_head_mixed_, d_logits_, 1).fmt;
+        if (!basalt::oldgpu::HeadShortlist::takes(static_cast<int>(fmt), head_rows_, gm_.n_embd)) {
+            basalt::log::info("basalt generate", "head-shortlist is off: it takes an output matrix in Q6_K, this one is in %s", backend::quant_format_name(fmt));
+        } else if (const cudaError_t e = head_short_.open(gm_.n_embd); e != cudaSuccess) {
+            err_ = std::string("head shortlist: ") + cuda_text(e);
+            return false;
+        }
+    }
 
     if (n_qsa_ > 0) {
         const size_t NH = static_cast<size_t>(gm_.n_head);
@@ -3268,7 +3283,9 @@ bool OldGpuQwen4Runtime::logits(int row, std::vector<float>& out) {
     }
     const core::OnDevice on(dev_index_);
     if (!compute_logits(row)) return false;
+    all_wanted_ = true;
     if (!logits_on_host_) {
+        if (!score_all()) return false;
         if (!fetch_logits(h_logits_, logits_rows_)) return false;
         if (head_peer_ != nullptr) {
             const core::OnDevice there(head_peer_->dev_index_);
@@ -3295,6 +3312,7 @@ bool OldGpuQwen4Runtime::likeliest(int row, int32_t& token) {
     }
     const core::OnDevice on(dev_index_);
     if (!compute_logits(row)) return false;
+    all_wanted_ = false;
     token = likeliest_[row - logits_from_];
     return true;
 }
@@ -3313,6 +3331,11 @@ bool OldGpuQwen4Runtime::shortlist(int row, int n, float temperature, model::Sho
     int most = basalt::oldgpu::most_top(static_cast<int>(head_rows_));
     if (head_peer_ != nullptr) most = std::min(most, basalt::oldgpu::most_top(static_cast<int>(head_peer_->head_rows_)));
     if (n > most) return true;
+    all_wanted_ = n > basalt::oldgpu::HeadShortlist::kListed || temperature > 0.0f;   // the sums are over all tokens
+    if (all_wanted_ && !scores_all_) {
+        if (!score_all()) return false;
+        top_listed_ = 0;
+    }
     if (top_listed_ < n || (temperature > 0.0f && top_temperature_ != temperature)) {
         top_listed_ = 0;
         if (!find_top(logits_rows_, n, temperature)) return false;
@@ -4970,6 +4993,7 @@ bool OldGpuQwen4Runtime::launch_logits(int from, int rows) {
             return false;
         }
         const core::OnDevice there(peer->dev_index_);
+        peer->all_wanted_ = all_wanted_;
         if (!peer->take_head(h_head_mixed_, head_sent_, rows)) {
             err_ = peer->err_;
             return false;
@@ -5020,7 +5044,29 @@ bool OldGpuQwen4Runtime::compute_logits(int row) {
 
 /// This card's rows of the head over d_head_mixed_, and the likeliest of them on its way to h_best_.
 bool OldGpuQwen4Runtime::run_head(int rows) {
-    return row_products({product(head_plan_.weight, d_head_mixed_, d_logits_, rows)}, "head") && find_best(d_logits_, rows, head_rows_);
+    scores_all_ = !head_short_.is_open() || all_wanted_;
+    if (scores_all_) {
+        if (!row_products({product(head_plan_.weight, d_head_mixed_, d_logits_, rows)}, "head")) return false;
+    } else {
+        const WeightPlan& w = head_plan_.weight;
+        const cudaError_t e = head_short_.run(stream_, static_cast<const uint8_t*>(w.data), product(w, d_head_mixed_, d_logits_, rows).as_bf16, static_cast<int>(head_rows_),
+                                              static_cast<int>(gm_.n_embd), d_head_mixed_, rows, o_.head_shortlist, d_logits_);
+        if (e != cudaSuccess) return err_ = std::string("head shortlist: ") + cuda_text(e), false;
+    }
+    return find_best(d_logits_, rows, head_rows_);
+}
+
+/// Every token's score where the last head left some out: d_head_mixed_ still holds its input, on each card of the head.
+bool OldGpuQwen4Runtime::score_all() {
+    if (scores_all_) return true;
+    if (head_peer_ != nullptr) {
+        const core::OnDevice there(head_peer_->dev_index_);
+        if (!head_peer_->row_products({product(head_peer_->head_plan_.weight, head_peer_->d_head_mixed_, head_peer_->d_logits_, logits_rows_)}, "head"))
+            return err_ = head_peer_->err_, false;
+        head_peer_->scores_all_ = true;
+    }
+    if (!row_products({product(head_plan_.weight, d_head_mixed_, d_logits_, logits_rows_)}, "head")) return false;
+    return scores_all_ = true;
 }
 
 bool OldGpuQwen4Runtime::take_head(const float* mixed, cudaEvent_t sent, int rows) {
@@ -5456,7 +5502,8 @@ bool OldGpuQwen4Runtime::mtp_cells(const float* R, const int32_t* next, int64_t 
     float* R1 = m.d_R + last * D;
     if (!row_products({product(L.qsa_o_plan.weight, d_attn_gated_ + last * NH * HD, d_block_out_, 1)}, "draft layer attention output") ||
         !row_hc_read(R1, L.hc_ffn, d_mixed_, d_hc_inject2_, 1) || !run_row_moe(L, 1, false) ||
-        !row_hc_read(R1, m.out_hc, d_head_mixed_, nullptr, 1) || !row_products({product(m.head.weight, d_head_mixed_, m.d_logits, 1)}, "draft head") ||
+        !row_hc_read(R1, m.out_hc, d_head_mixed_ + kRowTokens * gm_.n_embd, nullptr, 1) ||
+        !row_products({product(m.head.weight, d_head_mixed_ + kRowTokens * gm_.n_embd, m.d_logits, 1)}, "draft head") ||
         !copy_d2h_sync(m.h_logits, m.d_logits, static_cast<size_t>(m.head.weight.rows) * f, "draft logits D2H"))
         return false;
     const float* best = std::max_element(m.h_logits, m.h_logits + m.head.weight.rows);

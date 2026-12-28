@@ -1,6 +1,6 @@
 // tests/oldgpu/int_rows_test.cpp - oldgpu::int_product against the same arithmetic written plainly from its definition
 // (int_rows.hpp): every type it takes, 1 to 64 rows, bit for bit, so a row's result cannot depend on the rows beside it.
-// --times: also the time of 1 to 16 rows, beside that of the FP32 rows (row_product.hpp).
+// --times: also the time of 1 to 64 rows, beside that of the FP32 rows (row_product.hpp). --times N_OUT N_IN: the times of that shape only.
 #include "oldgpu/int_rows.hpp"
 #include "oldgpu/row_product.hpp"
 
@@ -78,7 +78,7 @@ std::vector<float> reference(QuantFormat f, const std::vector<uint8_t>& w, int n
     return out;
 }
 
-bool check(QuantFormat f, const char* name, int n_out, int n_in, bool times) {
+bool check(QuantFormat f, const char* name, int n_out, int n_in, bool times, bool bits = true) {
     constexpr int kRows = 64;
     const std::vector<uint8_t> w = random_rows(f, n_out, n_in, 5u * static_cast<unsigned>(f) + static_cast<unsigned>(n_in));
     std::vector<float> x(static_cast<size_t>(kRows) * static_cast<size_t>(n_in));
@@ -86,17 +86,21 @@ bool check(QuantFormat f, const char* name, int n_out, int n_in, bool times) {
     std::normal_distribution<float> normal(0.0f, 1.0f);
     for (float& v : x) v = normal(rng);
     std::fill(x.begin(), x.begin() + 256, 0.0f);   // a span without a value
-    const std::vector<float> want = reference(f, w, n_out, n_in, x, kRows);
+    const std::vector<float> want = bits ? reference(f, w, n_out, n_in, x, kRows) : std::vector<float>();
     const size_t ld = static_cast<size_t>(n_out) + 3;   // the rows of out stand apart
     const Dev dw(w.size(), w.data()), dx(x.size() * 4, x.data()), dy(ld * kRows * 4), room(basalt::oldgpu::int_codes_bytes(kRows, n_in));
     const auto weights = static_cast<const uint8_t*>(dw.p);
     const auto codes = basalt::oldgpu::int_codes_at(room.p, kRows, n_in);
     size_t wrong = 0;
-    for (const int rows : {1, 2, 3, 4, 5, 7, 8, 9, 13, 16, 64})
+    if (bits)
+    for (const int way : {-1, 0, 1})   // as int_product chooses, the rows' byte dot products, the tensor cores' tiles
+    for (const int rows : {1, 2, 3, 4, 5, 7, 8, 9, 13, 16, 17, 31, 64})
         for (const int first : {0, kRows - rows}) {
+            const size_t before = wrong;
             ck(cudaMemset(dy.p, 0xff, ld * kRows * 4));
             ck(basalt::oldgpu::int_codes(nullptr, static_cast<const float*>(dx.p) + static_cast<size_t>(first) * static_cast<size_t>(n_in), rows, n_in, codes));
-            ck(basalt::oldgpu::int_product(nullptr, f, weights, n_out, n_in, codes, rows, static_cast<float*>(dy.p), static_cast<int64_t>(ld)));
+            if (way < 0) ck(basalt::oldgpu::int_product(nullptr, f, weights, n_out, n_in, codes, rows, static_cast<float*>(dy.p), static_cast<int64_t>(ld)));
+            else ck(basalt::oldgpu::int_product_by(nullptr, f, weights, n_out, n_in, codes, rows, static_cast<float*>(dy.p), static_cast<int64_t>(ld), way));
             std::vector<float> got(ld * kRows);
             ck(cudaMemcpy(got.data(), dy.p, got.size() * 4, cudaMemcpyDeviceToHost));
             for (size_t r = 0; r < kRows; ++r)
@@ -106,11 +110,13 @@ bool check(QuantFormat f, const char* name, int n_out, int n_in, bool times) {
                     if (r < static_cast<size_t>(rows) && o < static_cast<size_t>(n_out)) std::memcpy(&right, &want[(static_cast<size_t>(first) + r) * static_cast<size_t>(n_out) + o], 4);
                     wrong += bits != right;
                 }
+            if (wrong != before) std::printf("  way %d, %d rows from %d: %zu wrong\n", way, rows, first, wrong - before);
         }
-    std::printf("%-8s %d x %d: %zu wrong\n", name, n_out, n_in, wrong);
+    if (bits) std::printf("%-8s %d x %d: %zu wrong\n", name, n_out, n_in, wrong);
+    else std::printf("%-8s %d x %d\n", name, n_out, n_in);
     const auto time = [&](const char* what, const std::function<void(int)>& f) {
         std::printf("  %s:", what);
-        for (const int rows : {1, 2, 3, 4, 8, 16}) {
+        for (const int rows : {1, 2, 3, 4, 5, 8, 16, 32, 64}) {
             float best = 0.0f;
             cudaEvent_t a, b;
             ck(cudaEventCreate(&a)), ck(cudaEventCreate(&b));
@@ -128,7 +134,8 @@ bool check(QuantFormat f, const char* name, int n_out, int n_in, bool times) {
     if (times) {
         std::string err;
         time("FP32 rows", [&](int n) { basalt::oldgpu::row_product(nullptr, f, weights, n_out, n_in, static_cast<const float*>(dx.p), static_cast<float*>(dy.p), n_out, n, err); });
-        time("16 bits  ", [&](int n) { ck(basalt::oldgpu::int_product(nullptr, f, weights, n_out, n_in, codes, n, static_cast<float*>(dy.p), n_out)); });
+        time("16 bits  ", [&](int n) { ck(basalt::oldgpu::int_product_by(nullptr, f, weights, n_out, n_in, codes, n, static_cast<float*>(dy.p), n_out, 0)); });
+        time("the tiles", [&](int n) { ck(basalt::oldgpu::int_product_by(nullptr, f, weights, n_out, n_in, codes, n, static_cast<float*>(dy.p), n_out, 1)); });
         time("the codes", [&](int n) { ck(basalt::oldgpu::int_codes(nullptr, static_cast<const float*>(dx.p), n, n_in, codes)); });
     }
     return wrong == 0;
@@ -142,6 +149,10 @@ int main(int argc, char** argv) {
     std::printf("%s\n", card.name);
     if (card.major * 10 + card.minor < 75) return std::printf("no byte dot products\n"), 77;
     const bool times = argc > 1 && std::strcmp(argv[1], "--times") == 0;
+    if (times && argc > 3) {   // --times N_OUT N_IN: the times of that shape alone, no bits
+        for (const auto& [f, name] : {std::pair<QuantFormat, const char*>{IQ3_S, "IQ3_S"}, {IQ2_S, "IQ2_S"}}) check(f, name, std::atoi(argv[2]), std::atoi(argv[3]), true, false);
+        return 0;
+    }
     bool ok = !basalt::oldgpu::int_rows_take(Q8_0, 4096) && !basalt::oldgpu::int_rows_take(IQ3_S, 4096 + 128);
     const std::pair<QuantFormat, const char*> types[] = {{IQ1_S, "IQ1_S"}, {IQ1_M, "IQ1_M"}, {IQ2_XXS, "IQ2_XXS"}, {IQ2_XS, "IQ2_XS"}, {IQ2_S, "IQ2_S"}, {IQ3_XXS, "IQ3_XXS"}, {IQ3_S, "IQ3_S"}};
     for (const auto& [f, name] : types) {
