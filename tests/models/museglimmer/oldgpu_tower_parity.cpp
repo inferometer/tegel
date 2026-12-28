@@ -99,7 +99,7 @@ void compare(const char* what, const std::vector<float>& ref, const std::vector<
 
 // --file GGUF: the release's projector file itself, read as the runtime reads it, and one small picture through the CPU steps:
 // the names, types and sizes fit, and the rows come out finite with a mean square of 1. No card.
-int real_file(const char* path, int w, int h, const char* raw, const char* out, bool card = false) {
+int real_file(const char* path, int w, int h, const char* raw, const char* out, bool card = false, bool alone = false) {
     std::unique_ptr<basalt::GgufFile> f;
     try {
         f = std::make_unique<basalt::GgufFile>(path);
@@ -129,7 +129,7 @@ int real_file(const char* path, int w, int h, const char* raw, const char* out, 
         if (in == nullptr || std::fread(a.px.data(), 1, a.px.size(), in) != a.px.size()) return std::printf("FAILED to read %s\n", raw), 1;
         std::fclose(in);
         std::vector<float> rows;
-        if (!tower.on_host(a, nullptr, 1, rows, err)) return std::printf("FAILED on the CPU: %s\n", err.c_str()), 1;
+        if (!alone && !tower.on_host(a, nullptr, 1, rows, err)) return std::printf("FAILED on the CPU: %s\n", err.c_str()), 1;
         const int32_t head[2] = {static_cast<int32_t>(rows.size() / 6656), 6656};
         std::FILE* o = std::fopen(out, "wb");
         if (o == nullptr) return std::printf("FAILED to write %s\n", out), 1;
@@ -151,7 +151,7 @@ int real_file(const char* path, int w, int h, const char* raw, const char* out, 
             }
             std::printf("%d x %d, %d patches, %s: %.0f ms, region %.0f MiB\n", w, h, (w / 14) * (h / 14), cores ? "rounded products" : "FP32 products", ms,
                         static_cast<double>(bytes) / 1048576.0);
-            compare(cores ? "the file's tower, a prompt's rounded products" : "the file's tower, FP32 products", rows, got, 6656, cores ? 2.0 : 0.05, cores ? 0.98 : 0.9995);
+            if (!alone) compare(cores ? "the file's tower, a prompt's rounded products" : "the file's tower, FP32 products", rows, got, 6656, cores ? 2.0 : 0.05, cores ? 0.98 : 0.9995);
         }
         tower.done();
         cudaFree(region);
@@ -176,8 +176,9 @@ int main(int argc, char** argv) {
     if (argc == 8 && std::string(argv[1]) == "--file" && std::string(argv[3]) == "--raw")
         return real_file(argv[2], std::atoi(argv[4]), std::atoi(argv[5]), argv[6], argv[7]);
     // the same with a ninth word "card": the picture then also runs on the card, against those CPU rows, with its time
-    if (argc == 9 && std::string(argv[1]) == "--file" && std::string(argv[3]) == "--raw" && std::string(argv[8]) == "card")
-        return real_file(argv[2], std::atoi(argv[4]), std::atoi(argv[5]), argv[6], argv[7], true);
+    // "time" in its place: the card alone, no CPU rows and no comparison, for a trace or a time of a large picture
+    if (argc == 9 && std::string(argv[1]) == "--file" && std::string(argv[3]) == "--raw" && (std::string(argv[8]) == "card" || std::string(argv[8]) == "time"))
+        return real_file(argv[2], std::atoi(argv[4]), std::atoi(argv[5]), argv[6], argv[7], true, std::string(argv[8]) == "time");
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards < 1) return std::printf("no card\n"), 77;
     Tower::Geometry g;
