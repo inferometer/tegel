@@ -12,7 +12,7 @@ from pathlib import Path
 from serve import setup_link as linked
 from tools import pack_plan
 from tools.gguf_reader import GGML_TYPES
-from tools.model_file import ModelFile
+from tools.model_file import ModelFile, undo_append
 
 UNCHECKED = ".unchecked"                    # behind the name of a pack that setup made and has not yet compared with its source files
 
@@ -50,6 +50,28 @@ def whole(path: Path) -> bool:
     """Whether every section of the pack has the checksum it was written with."""
     pack = ModelFile(str(path))
     return all(pack.verify(name) for name in pack.sections)
+
+
+def reads_pictures(path: Path) -> bool:
+    """Whether the pack has the part for pictures."""
+    try:
+        return "vision/mmproj" in ModelFile(str(path)).sections
+    except (OSError, ValueError, struct.error):
+        return False
+
+
+def take_back(path: Path, undo: Path) -> None:
+    """Undoes an addition to the pack that did not end, from what convert.py kept in `undo`, and deletes that folder. If it is not whole, the
+    pack was not touched yet."""
+    with contextlib.suppress(FileNotFoundError, ValueError, struct.error):
+        undo_append(str(path), str(undo))
+    forget(undo)
+
+
+def forget(undo: Path) -> None:
+    for name in ("header.bin", "meta.bin"):
+        (undo / name).unlink(missing_ok=True)
+    undo.rmdir()
 
 
 def _facts(meta: dict, known: list[dict]) -> dict | None:
