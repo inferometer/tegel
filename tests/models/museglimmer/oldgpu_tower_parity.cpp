@@ -1,7 +1,8 @@
 // tests/models/museglimmer/oldgpu_tower_parity.cpp - the vision tower of oldgpu/tower.hpp on the card against the same steps
 // on the CPU, with a small synthetic tower in Q8_0: a picture that spans several windows and more rows than a product takes
 // at once, and a video group of two frames with its 2 x 2 pool. FP32 products must agree to rounding; the rounded products
-// of a long prompt must stay close. 77: no card.
+// of a long prompt must stay close. 77: no card. With --file GGUF it reads the release's projector file instead (CPU only).
+#include "basalt/artifact/gguf_reader.hpp"
 #include "models/museglimmer/oldgpu/tower.hpp"
 
 #include <cuda_runtime.h>
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -90,7 +92,44 @@ void compare(const char* what, const std::vector<float>& ref, const std::vector<
 
 }  // namespace
 
-int main() {
+// --file GGUF: the release's projector file itself, read as the runtime reads it, and one small picture through the CPU steps:
+// the names, types and sizes fit, and the rows come out finite with a mean square of 1. No card.
+int real_file(const char* path) {
+    std::unique_ptr<basalt::GgufFile> f;
+    try {
+        f = std::make_unique<basalt::GgufFile>(path);
+    } catch (const std::exception& e) {
+        return std::printf("FAILED %s\n", e.what()), 1;
+    }
+    const basalt::oldgpu::Tensors all = [&](const std::string& name, PackTensor& out) {
+        const basalt::TensorInfo* t = f->find(name);
+        if (t == nullptr) return false;
+        out.type = static_cast<int>(t->type), out.at = f->tensor_data(*t), out.bytes = basalt::tensor_payload_bytes(*t);
+        return out.bytes != 0;
+    };
+    const auto number = [&](const std::string& key) {
+        const basalt::MetaValue* v = f->get(key);
+        return v != nullptr && v->is_num() ? v->num() : 0.0;
+    };
+    Tower::Geometry g;
+    std::string err;
+    if (!Tower::geometry(all, number, 6656, 1e-5f, g, err)) return std::printf("FAILED geometry: %s\n", err.c_str()), 1;
+    Tower tower;
+    if (!tower.open(g, all, false, false, false, 2, err)) return std::printf("FAILED open: %s\n", err.c_str()), 1;
+    const Tower::Rgb a = frame(56, 84);
+    std::vector<float> rows;
+    if (!tower.on_host(a, nullptr, 1, rows, err)) return std::printf("FAILED on the CPU: %s\n", err.c_str()), 1;
+    double sq = 0;
+    bool finite = true;
+    for (const float v : rows) sq += static_cast<double>(v) * v, finite = finite && std::isfinite(v);
+    const double mean = sq / static_cast<double>(rows.size());
+    const bool ok = finite && rows.size() == 6u * 6656u && std::fabs(mean - 1.0) < 1e-3;
+    std::printf("%s the file's tower: %d layers of %d, %zu values for 6 cells, mean square %.6f\n", ok ? "ok" : "FAILED", g.layers, g.width, rows.size(), mean);
+    return ok ? 0 : 1;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--file") return real_file(argv[2]);
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards < 1) return std::printf("no card\n"), 77;
     Tower::Geometry g;
