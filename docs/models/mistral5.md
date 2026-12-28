@@ -29,8 +29,8 @@ a GTX 10 card.
   Follow-up turns are then read faster than on `fp16`'s split at the same context. Two turns of 500 and two of 4,000 new tokens at a depth of 40,000,
   128 written after each: 15.8 and 15.9 s in all, against 20.5 and 20.5 s; 40,000 tokens read cold take 21.7 against 20.3 s (6d9ecf0d0). The gain is the
   helper's: `fp16` at a context of 151,552, where the helper fits too, takes 15.9 s for the same turns, and on the split `fp8` is no faster.
-  `fp8` changes the output a little. On texts of up to 5,120 tokens the next token's log-likelihood lost 0.0005 nats, at most
-  0.0010 with 95 % confidence (62,088 rows); whether that holds at 16,000 tokens and more is still being measured, so `fp16` stays the default.
+  `fp8` changes the output. The loss on the next token stayed within the limit set for it up to 60,000 tokens, but the KLD against `fp16` was over its
+  limit at 60,000 (0.00602 against 0.00504), so `fp16` is the default. 120,000 tokens were seen on two texts only, longer ones on none ([figures](../precision/mistral5.md#old-gpu-build---kv-fp8-against-fp16)).
 - **Pictures** (the release reads images, no video): written and compiled, **not yet run with the model**. A pack made from the GGUF
   holds no image tower; the public projector (`mmproj-BF16.gguf` of Unsloth's page, 3.4 GB) is attached as it is with
   `tools/convert/convert.py --mmproj mmproj-BF16.gguf --into PACK --undo-dir DIR`, and the start takes `--vision dynamic`. The tower

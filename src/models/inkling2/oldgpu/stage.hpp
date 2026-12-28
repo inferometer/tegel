@@ -11,6 +11,7 @@
 #include "oldgpu/experts.hpp"
 #include "oldgpu/read_stop.hpp"
 #include "oldgpu/row_experts.hpp"
+#include "oldgpu/zha.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/pooled_kv.hpp"
@@ -26,6 +27,7 @@
 #include <vector>
 
 namespace basalt::models::inkling2::oldgpu {
+namespace zha = basalt::oldgpu::zha;
 using basalt::oldgpu::Dense, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts, basalt::oldgpu::RowExperts;
 
 class Stage {
@@ -44,6 +46,7 @@ public:
         int other = -1;                    ///< the card of the other stage
         int64_t context = 0;
         Kv kv = Kv::Fp16;                  ///< every cache's, the windows' rings included
+        bool zha = false;                  ///< the full layers read their keys through an index (oldgpu/zha.hpp) and have no cache; on one stage only
         int chunk = 0;                     ///< rows a prompt chunk has at most
         uint64_t keep_free = 0;
         uint64_t picture_bytes = 0;        ///< RoutedExperts::Setup's: what a picture encoder may borrow of this card
@@ -126,12 +129,16 @@ public:
         uint8_t *k = nullptr, *v = nullptr;
     };
     std::vector<Cells> full_cells() const;
+    /// The full layers' index with --kv zha, whose layers are the visits `index_slots()` names; else it is not on().
+    zha::Index& index() { return index_; }
+    const zha::Index& index() const { return index_; }
+    const std::vector<int>& index_slots() const { return index_slots_; }
     size_t cell_bytes() const { return kv_cell_bytes(s_.kv, g_.n_head_kv); }
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
     int layers() const { return s_.last - s_.first; }
     /// The caches' bytes on the card now, and at the full context.
-    uint64_t kv_bytes() const { return rings_bytes_ + kv_.backing(); }
+    uint64_t kv_bytes() const { return rings_bytes_ + kv_.backing() + (index_.on() ? zha::Index::card_bytes(index_.shape()) : 0); }
     uint64_t most_kv_bytes() const { return kv_bytes() + kv_.growth(kv_positions_); }
     const RoutedExperts& experts() const { return experts_; }
 
@@ -152,6 +159,7 @@ private:
     struct Slot {                                              ///< one application's state
         uint8_t *k = nullptr, *v = nullptr;
         int ring = 0;
+        int index = -1;                                        ///< the visit's layer in the index, k and v then are a piece's rows on their way there
         float *k_conv = nullptr, *v_conv = nullptr, *out_conv = nullptr, *ffn_conv = nullptr;
     };
 
@@ -168,6 +176,8 @@ private:
     bool experts_setup(RoutedExperts::Setup& e, std::string& err);
     bool load(std::string& err);
     bool buffers(std::string& err);
+    zha::Shape index_shape(int64_t context) const;
+    bool open_index(std::string& err);
 
     bool embed(const int32_t* tokens, int rows, int64_t pos0, std::string& err);
     /// The row that stands at `cell` in place of its token's embedding, null for a text cell.
@@ -179,6 +189,8 @@ private:
     /// Puts messages through the controllers of streams [first, first + n): cur into ctl_, normed by `norm` into `out`.
     void control(const Layer& w, int first, int n, const float* const* cur, const float* const* norm, float* const* out, int rows, float* copy = nullptr);
     /// One piece's rows; `tail`: leaves its last convolution there, for moe() to do.
+    /// The rows of the piece at position `pos`, of `left`: a long read's pieces end where the index's tiles do.
+    int piece_rows(int64_t pos, int left, int rows) const;
     bool attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, Conv* tail, std::string& err);
     bool moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, const Conv& tail, std::string& err);
     /// A chunk's rows, for `rows` of them, from `at` on; from null it only counts.
@@ -219,6 +231,9 @@ private:
     core::PooledKv kv_;                  ///< the full layers' caches, which take the experts' last places as they grow
     std::unique_ptr<RowExperts> expert_model_;
     RoutedExperts experts_;
+
+    zha::Index index_;
+    std::vector<int> index_slots_;
 
     // the conversation
     uint8_t* state_ = nullptr;           ///< the convolutions' inputs and the windows' rings

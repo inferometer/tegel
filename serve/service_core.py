@@ -17,6 +17,7 @@ from serve.engine.image_source import ImageSources
 from serve.engine.vision import VIDEO_MAX_TOKENS, Vision
 from serve.config import GRAMMAR_DEFAULT
 from serve.monitor import Monitor
+from serve.turn_line import ORDERS, PASSES, TurnLine
 
 
 # trailing effort turn (effort_end): sentences for the non-default efforts
@@ -35,6 +36,8 @@ ANSWER_RESERVE_MIN = 512
 WRAP_SOFT_MAX = 32          # tokens a budget wrap that stops the engine softly may keep past the budget
 QUOTE_CONTINUE_MAX = 8      # markers the answer may end on inside a quote that the reply goes on past
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often
+TURN_ORDER = ORDERS[0]      # --turn-order: who goes next among the requests waiting for the single turn
+TURN_PASSES = PASSES        # --turn-passes: later requests that may go before a waiting one, then it is next
 KEEPALIVE_S = 10.0          # a stream quiet this long (a held-back tool argument) gets a keep-alive
 # the engine ended a running request with finish `room`: the KV pool could not back its next tokens
 KV_GROW_ERR = ("the KV pool had no room for this conversation to grow while every running request waited for room; "
@@ -348,6 +351,7 @@ class ServiceCore:
         self.gbnf_grammar = bool(gbnf_grammar and grammar_engine)
         self.sampling_defaults = dict(sampling_defaults or {})   # the model file's sampling defaults
         self.fifo = threading.Lock()
+        self.turns = TurnLine(TURN_ORDER, TURN_PASSES)               # the requests waiting for the single turn, and their order
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}
         self.vram_applied: dict | None = None           # the last one applied: {"reserve_mib": ..., "at": ...}

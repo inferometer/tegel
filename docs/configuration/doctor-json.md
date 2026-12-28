@@ -39,7 +39,7 @@ exists. With a model file in the settings, its own folder is the one reported; `
   compute capability. `usable_gpus` are the numbers of the cards
   this program has code for: Tegel's archive for GTX 10 cards does not run on an RTX card, and the other way round.
 - `models` are the architectures this program runs on cards before RTX 40, and `expert_types` the types it reads there in
-  routed experts: the up and down rows of an expert may have two types of the same group, and its gate rows have the up rows' type.
+  routed experts: the gate, up and down rows of an expert may each have any type of the same group.
   `tegel setup` judges a model from Hugging Face by both before it downloads it.
 - `kv` is the format in which each of these models keeps a chat when `kv` is not set. `tegel setup` calculates with it.
 - `cpu.cores` are the physical cores the process may use, `performance_cores` those of them that are not efficiency cores, `l3_cores` how

@@ -40,7 +40,7 @@ TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/gguf_reader.py", "t
          "tools/pack_plan.py", "tools/migrations/config_v1_to_v2.py")
 FILES = ("pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "data/flags.toml", "data/setup-models.toml")
 LINUX_FILES = ("data/tegel.desktop",)
-TREES = ("serve", "tools/convert", "data/profiles", "data/draft-vocab", "data/bench", "docs")
+TREES = ("serve", "tools/convert", "data/profiles", "data/draft-vocab", "data/zha", "data/bench", "docs")
 SKIP_DIRS = {"__pycache__", "tests", "testdata", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
 SKIP_SUFFIXES = (".pyc",)
 

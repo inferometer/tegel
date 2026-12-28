@@ -259,7 +259,7 @@ Pictures::~Pictures() = default;
 
 bool Pictures::open(const core::FileRange& section, int width, int threads, std::string& err) {
     if (section.empty() || section.size() == 0) {
-        err = "the pack has no vision tower (section vision/mmproj): attach one with tools/convert/vision_attach.py";
+        err = "the pack has no vision tower (section vision/mmproj): attach one with tools/convert/convert.py --mmproj FILE --into PACK";
         return false;
     }
     vision::Mmproj mp;

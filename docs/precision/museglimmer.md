@@ -67,6 +67,36 @@ Eight prompts as above, against A16:
 | int8 | 0.0098 | 94.5% |
 | fp8 | 0.0168 | 93.3% |
 
+### Old-GPU build: 8-bit keys and values, measured and not offered
+
+An old-GPU build keeps Muse's K/V in FP16. Whether the 13 global layers could hold theirs in 8 bits was measured with GSQ-RCO-IQ3_S on an RTX A4000,
+before writing any kernel for it: an experiment program rounded their FP16 cells to signed 8-bit codes with a scale for every 128 values. The window
+layers stayed in FP16.
+
+- **Up to 32,500 tokens it held the limits.** 72 conversations, 9,216 rows against the BF16 model: KLD 0.11529 with 8 bits, 0.11499 with FP16,
+  one-sided bound of the difference +0.00059 (limit +0.002); first choice right 0.02 points less often, lower bound -0.11 (limit -0.3).
+- **At 60,000 tokens it missed both limits**, the one for the KLD narrowly, so there is no `--kv int8` for Muse in an old-GPU build.
+
+The limits at 60,000 tokens were fixed before those runs. The loss on the real next token may rise by less than 0.002 nats (upper bound, 95 %, texts resampled),
+and KLD(FP16 ‖ 8 bits) may be at most twice the KLD of a yardstick on the same rows: FP16 cells with the prompt attention in FP32 instead of FP16.
+The yardstick's program also wrote its rows with [activations of 16 bits](../oldgpu/TECHNIQUES.md#37-written-rows-in-16-bits), the other two in FP32; on
+the 72 conversations that alone moved nothing (KLD 0.00000), at 60,000 tokens it was not measured alone. It probably makes the yardstick, and so the limit, larger rather than smaller.
+The yardstick rule was chosen after the figures up to 32,500 tokens were known. Eight texts, the last 2,000 tokens of each, 15,992 rows, one run:
+
+| Against FP16 | Loss | Its upper bound | KLD | Same first choice | KLD, two rows of chats | KLD, six other texts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8-bit K/V | -0.0069 | **+0.0103** | **0.02128** | 98.48% | 0.0709, 0.0982 | 0.00013 to 0.00027 |
+| yardstick | -0.0060 | +0.0028 | 0.01046 | 98.81% | 0.0410, 0.0420 | 0.00007 to 0.00020 |
+| limit | | +0.0020 | 0.02092 | | | |
+
+- **The two rows of chats decide the result.** They are 62 and 63 public conversations one after another, and each brings much the same system prompt again: 59 and
+  37 % of the tokens that count stand word for word earlier in the text, against 0 to 6 % in the others. There the model changes between copying and not
+  copying, and small roundings tip it. The yardstick misses the loss limit too. On the 1,470 rows of the assistant's own words in them the KLD is
+  0.00004 and 0.00039. This was looked at afterwards and does not change the verdict; another try needs texts without such repeats.
+- **The rule used for [Mistral 5 Nano](mistral5.md#old-gpu-build---kv-fp8-against-fp16)**, at most twice the KLD on short texts, would be 0.00098 here, and is
+  missed as well: 0.00127 from 13,000 to 32,500 tokens already, on six conversations, where the yardstick has 0.00135. Mistral's 8 bits at 32,000 tokens also lie at about
+  twice their own yardstick (0.00488 against 0.00254).
+
 ## Quality suite
 
 [Quality suite v2](quality-suite.md) against Meta's BF16 model (meta-models/Muse-Glimmer-1.5-30B; the BF16 model wrote the

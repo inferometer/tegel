@@ -129,8 +129,8 @@ def family(facts: dict, known: list[dict]) -> dict | None:
 
 
 def with_family(model: dict, family: dict, facts: dict) -> dict:
-    """The entry with its family's arguments. A drafter that is a file of its own goes with every version of its model; one inside a
-    pack is known only of the table's files. The card memory beside the tensors goes by the width, and for the context also by the layers."""
+    """The entry with its family's arguments. A drafter that is a file of its own goes with every version of its model, as the
+    part for pictures does; a drafter inside a pack is known only of the table's files. The card memory beside the tensors goes by the width, and for the context also by the layers."""
     convert = list(family["convert"])
     if "--name" in convert:
         at = convert.index("--name")
@@ -141,7 +141,7 @@ def with_family(model: dict, family: dict, facts: dict) -> dict:
     for key in {"context-kib", "history-kib"} & takes.keys():
         takes[key] *= (facts.get(f"{arch}.block_count") or layers) / layers
     out = {k: v for k, v in model.items() if k != "two-cards"}
-    shared = ["arch", "two-cards", "context", *(["drafter"] if "source" in family.get("drafter", {}) else [])]
+    shared = ["arch", "two-cards", "context", "pictures", *(["drafter"] if "source" in family.get("drafter", {}) else [])]
     return {**out, **{k: family[k] for k in shared if k in family}, "takes": takes, "convert": [*convert, "--name", model["name"]]}
 
 

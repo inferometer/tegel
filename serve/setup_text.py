@@ -11,7 +11,7 @@ from serve import setup_disk as disk
 
 GB = 1e9
 HEADINGS = {"check": "Checking this PC", "choose": "Which model?", "look": "Looking at Hugging Face", "inspect": "Getting the model",
-            "confirm": "Ready to download", "use": "What is it for?", "download": "Getting the model", "convert": "Getting the model",
+            "confirm": "Ready to download", "use": "What should it do?", "download": "Getting the model", "convert": "Getting the model",
             "verify": "Getting the model", "settings": "How should it run?", "ready": "Tegel is set up", "start": "Starting Tegel",
             "running": "Tegel is running", "failed": "That did not work"}
 STAGES = {"This PC": ("check",), "Model": ("choose", "look", "inspect", "confirm", "use", "download", "convert", "verify"), "Settings": ("settings",),
@@ -90,6 +90,14 @@ def drafter(source: dict | None) -> dict:
     if source:
         text += f" It is a download of its own, {source['repo']} on Hugging Face. {licence(source.get('licence'))}"
     return {"title": "Use the drafter", "text": text}
+
+
+def pictures(size: int, card_mib: list[int], there: bool) -> dict:
+    """`there`: the model's file has the part already."""
+    part = (f"The part for that is in the model's file already: {gb(size)} that stay in RAM." if there else
+            f"That takes one more part of {gb(size)}, which is added to the model's file and stays in RAM.")
+    return {"title": "Read pictures too", "text": f"This model can also read pictures that you send it. {part} While a picture is read, it borrows "
+            f"{card_mib[0]} to {card_mib[1]} MB of card memory."}
 
 
 def tokens(n: int) -> str:
@@ -238,13 +246,19 @@ def download(m: dict, models_dir: str) -> str:
     return downloads([(m["download_bytes"], m["pack_bytes"])])
 
 
-def downloads(parts: list[tuple[int, int]]) -> str:
-    """`parts`: of each file that is still to be made, the bytes to download and those of the file."""
-    load, made = sum(p[0] for p in parts), " and ".join(gb(p[1]) for p in parts)
-    if not parts:
+def downloads(parts: list[tuple[int, int]], added: int | None = None) -> str:
+    """`parts`: of each file that is still to be made, the bytes to download and those of the file. `added`: the bytes to download of the
+    part for pictures, None where it is not to be added."""
+    load, made = sum(p[0] for p in parts) + (added or 0), " and ".join(gb(p[1]) for p in parts)
+    steps = [f"downloads {gb(load)}"] if load else []
+    if parts:
+        steps.append(f"makes {'files' if len(parts) > 1 else 'a file'} of {made} from {'it' if load else 'them'}")
+    if added is not None:
+        steps.append("adds the part for pictures")
+    if not steps:
         return ""
-    files = f"{'files' if len(parts) > 1 else 'a file'} of {made}"
-    return f"Downloads {gb(load)} and makes {files} from it" if load else f"The files are downloaded. Makes {files} from them"
+    text = " and ".join([", ".join(steps[:-1]), steps[-1]] if len(steps) > 1 else steps)
+    return ("" if load else "The files are downloaded. ") + text[0].upper() + text[1:]
 
 
 def unchecked(pack: str) -> str:

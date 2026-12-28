@@ -185,12 +185,15 @@ Flow SessionRequest::prepare_image() {
         bad = manifest ? "extra media manifest records" : "the prompt and its images do not match";
     if (ef != nullptr) std::fclose(ef);
     if (bad.empty() && is_pad(ids[(size_t) (n - 1)])) bad = "the prompt must end with text";
+    bool asks_rows = false;
     if (bad.empty() && std::any_of(blocks_.begin(), blocks_.end(), [](const Block& b) { return !b.rows; })) {
         ids32.assign(ids.begin(), ids.end());
         bad = rows_needed(held_tokens());   // asked for now: a refusal after the restore would cost the conversation
+        asks_rows = !bad.empty();
     }
     if (!bad.empty()) {
-        emit_err("%s", bad.c_str());
+        if (asks_rows) emit_rows_needed(bad);
+        else emit_err("%s", bad.c_str());
         std::fflush(stdout);
         return Flow::next;
     }
@@ -229,7 +232,7 @@ Flow SessionRequest::read_to(int64_t to) {
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
         if (const std::string need = rows_needed(at); !need.empty()) {   // what held those pictures could not be taken
             rt_.session().end_prompt();
-            emit_err("%s", need.c_str());
+            emit_rows_needed(need);
             return Flow::next;
         }
     }
