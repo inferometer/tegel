@@ -474,6 +474,9 @@ struct QsaIndexArgs {
 ///   n_bid+1 for every active row, pooled_stride >= idx_dim.
 struct QsaSelectPlan {
     QsaShape shape;
+    bool cores = false;   ///< the scores against finished blocks take the query and the pooled key rounded once to FP16, on a
+                          ///< card with FP16 tensor cores: other bits than the exact scores, the same on those cards and for
+                          ///< any division of the rows
 };
 
 struct QsaSelectArgs {

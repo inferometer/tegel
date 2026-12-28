@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <numeric>
@@ -954,6 +955,86 @@ void test_qsa_select() {
                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20);
         free_all();
     }
+}
+
+/// A chunk's scores on the tensor cores (QsaSelectPlan::cores): close to the exact ones, the unfinished block's equal,
+/// places past it untouched, and the same bits when the rows come in pieces.  Its time beside the exact kernel's.
+void test_qsa_select_cores(int rows, int first_cells) {
+    if (!core::device_tensor_cores()) return;
+    const int64_t BL = 4, ID = 128, IH = 4, topk = 2048, cap = topk + BL - 1, mb = (first_cells + rows) / BL + 40;
+    const std::vector<float> q = randn(static_cast<size_t>(rows * IH * ID)), pooled = randn(static_cast<size_t>(mb * ID)), dead = randn(static_cast<size_t>(ID));
+    std::vector<int32_t> steps;
+    for (int r = 0; r < rows; ++r) {
+        const int n = r % 97 == 50 ? 0 : first_cells + r;   // a quiet row among them
+        const int32_t st[] = {n - 1, n, static_cast<int32_t>(n / BL), static_cast<int32_t>(std::min<int64_t>(n, cap))};
+        steps.insert(steps.end(), st, st + 4);
+    }
+    ext::QsaSelectPlan plan;
+    plan.shape.idx_dim = ID, plan.shape.idx_n_head = IH, plan.shape.idx_block = BL, plan.shape.idx_top_k = topk;
+    const std::vector<int32_t> blank(static_cast<size_t>(rows * cap), -7);
+    const std::vector<float> unscored(static_cast<size_t>(rows * mb), -7.0f);
+    ext::QsaSelectArgs d;
+    d.q_idx = dev(q), d.pooled = dev(pooled), d.pooled_stride = ID, d.dead = dev(dead), d.steps = dev(steps);
+    d.cap = cap, d.max_blocks = mb, d.rows = rows, d.cells = first_cells + rows;
+    const uint64_t sb = ext::qsa_select_scratch_bytes(rows, mb);
+    d.scratch = {dev_zero<uint8_t>(sb), sb};
+    d.stream = bstream();
+    std::vector<float> score[3];
+    std::vector<int32_t> cells[3];
+    double micros[2] = {0.0, 0.0};
+    for (int form = 0; form < 3; ++form) {   // exact, on the cores, on the cores in pieces
+        plan.cores = form > 0;
+        float* scores = dev(unscored);
+        int32_t* ids = dev(blank);
+        const int piece = form == 2 ? 23 : rows;   // the last piece is a row alone
+        for (int from = 0; from < rows; from += piece) {
+            ext::QsaSelectArgs o = d;
+            o.rows = std::min(piece, rows - from), o.q_idx += from * IH * ID, o.steps += from * 4, o.ids = ids + from * cap, o.scores = scores + from * mb;
+            run(ops->qsa_select(*device, plan, o), "qsa_select on the cores");
+        }
+        score[form] = fetch(scores, unscored.size());
+        cells[form].resize(blank.size());
+        cu(cudaMemcpy(cells[form].data(), ids, blank.size() * 4, cudaMemcpyDeviceToHost), "fetch ids");
+        if (form == 2) continue;
+        d.ids = ids, d.scores = scores;
+        cu(cudaStreamSynchronize(stream), "bench");
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 10; ++i) ops->qsa_select(*device, plan, d);
+        cu(cudaStreamSynchronize(stream), "bench");
+        micros[form] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 10;
+    }
+    double worst = 0.0;
+    int64_t tails = 0, past = 0, kept = 0, chosen = 0;
+    for (int r = 0; r < rows; ++r) {
+        const int32_t n_kv = steps[static_cast<size_t>(r) * 4 + 1], n_bid = steps[static_cast<size_t>(r) * 4 + 2];
+        const float* exact = score[0].data() + static_cast<size_t>(r) * mb;
+        const float* got = score[1].data() + static_cast<size_t>(r) * mb;
+        for (int64_t b = 0; b < mb; ++b) {
+            if (n_kv <= 0 || b > n_bid) past += std::memcmp(exact + b, got + b, 4) != 0 || got[b] != -7.0f;
+            else if (b == n_bid) tails += std::memcmp(exact + b, got + b, 4) != 0;
+            else worst = std::max(worst, static_cast<double>(std::fabs(exact[b] - got[b])));
+        }
+        const int32_t* a = cells[0].data() + static_cast<size_t>(r) * cap;
+        const int32_t* c = cells[1].data() + static_cast<size_t>(r) * cap;
+        const int64_t width = std::min<int64_t>(n_kv, cap);
+        std::vector<int32_t> both;
+        if (n_kv > 0) std::set_intersection(a, a + width, c, c + width, std::back_inserter(both)), chosen += width;
+        kept += static_cast<int64_t>(both.size());
+    }
+    const std::string name = "qsa_select on the cores, " + std::to_string(rows) + " rows from " + std::to_string(first_cells) + " cells";
+    check(worst < 0.1, name + ": scores within 0.1 of the exact ones");
+    check(tails == 0, name + ": the unfinished block's score is the exact one");
+    check(past == 0, name + ": places past a row's blocks are untouched");
+    check(std::memcmp(score[1].data(), score[2].data(), score[1].size() * 4) == 0 && cells[1] == cells[2], name + ": the same bits in pieces");
+    uint64_t hash = 1469598103934665603ull;
+    for (const float v : score[1]) {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        hash = (hash ^ u) * 1099511628211ull;
+    }
+    std::printf("  bench %s: exact %.1f us, cores %.1f us, largest difference %.4f, cells in common %.3f %%, bits %016llx\n", name.c_str(), micros[0], micros[1],
+                worst, 100.0 * static_cast<double>(kept) / static_cast<double>(std::max<int64_t>(chosen, 1)), static_cast<unsigned long long>(hash));
+    free_all();
 }
 
 /// Experts of [gate | up | down] blobs on the shared launch.
@@ -2412,6 +2493,11 @@ int main(int argc, char** argv) {
                 for (const bool once : {true, false}) bench_prompt_qsa_chunk(mode, once, spread);
         return 0;
     }
+    if (argc > 2 && std::string(argv[2]) == "select-cores") {   // a chunk's scores alone, at 8,192 and 32,768 cells
+        for (const int first : {6144, 30720}) test_qsa_select_cores(2048, first);
+        std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
+        return fails == 0 ? 0 : 1;
+    }
     test_linear();
     test_hc();
     test_hc_as_bf16();
@@ -2427,6 +2513,7 @@ int main(int argc, char** argv) {
     test_qsa_attention(24, 2, 256, 3, true);
     test_qsa_attention(16, 2, 256, 75, true, true);
     test_qsa_select();
+    for (const int first : {1, 2040, 6144}) test_qsa_select_cores(first == 6144 ? 2048 : 70, first);
     for (const bool coarse : {false, true}) test_prompt_products(coarse);
     test_prompt_hc_cores();
     test_prompt_bf16_cores();

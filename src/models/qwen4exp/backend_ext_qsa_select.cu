@@ -1,6 +1,13 @@
 // src/models/qwen4exp/backend_ext_qsa_select.cu - the choice of cells of the Qwen4 old-GPU QSA extension ops
 // (qsa_index_append, qsa_select).  Plain sm_60+ compatible CUDA.  Exact semantics and layouts are documented in
 // include/basalt/models/qwen4exp/backend_ext.hpp.
+//
+// qsa_select_cores_kernel is written new for RTX 20 and RTX 30 after the idea of Basalt-Ampere's block_scores_bf16_kernel
+// (src/models/qwen4exp/kernels/qsa_select_scores.cuh, 4aaccf2ab, itself adapted from NInfer's indexer_score_tile,
+// Apache-2.0: see THIRD_PARTY_LICENSES): a block holds a tile of queries as tensor-core fragments and walks the pooled
+// keys in stages, the next stage read under this one's products.
+#include "basalt/core/device.hpp"
+#include "models/qwen4exp/backend_ext_cores.cuh"
 #include "models/qwen4exp/backend_ext_qsa.cuh"
 
 namespace basalt::models::qwen4exp::backend_ext {
@@ -308,6 +315,121 @@ __global__ void qsa_select_scores_kernel(QsaSelectKernelArgs a, float* scores) {
         if (lane < kIndexKeys && b <= bmax) scores[row * a.max_blocks + b] = b == n_bid && n_kv % a.idx_block != 0 ? score + 1e9f : score;
         if (swap) dead_in();
     }
+}
+
+// ---- a chunk's scores on the FP16 tensor cores --------------------------------------------------------------------
+
+constexpr int kCoreDim = 128, kCoreHeads = 4;        ///< the index head it is written for
+constexpr int kCoreQueries = 32, kCoreKeys = 32;     ///< rows of a block, pooled keys of a stage
+constexpr int kCoreWalk = 8;                         ///< stages a block walks when every pooled key is read
+constexpr int kCoreLd = kCoreDim + 8;                ///< a key's halves: eight neighbouring keys reach different banks
+
+/// The blocks a row scores from pooled keys: the finished ones.
+__device__ __forceinline__ int finished_blocks(const QsaSelectKernelArgs& a, int64_t row) {
+    if (row >= a.rows) return 0;
+    const int32_t* st = a.steps + row * kQsaStepCount;
+    if (st[kQsaStepNBid] < 0 || st[kQsaStepNKv] <= 0) return 0;
+    return static_cast<int>(min(static_cast<int64_t>(st[kQsaStepNBid]), a.max_blocks));
+}
+
+/// The scores of a chunk's rows against the finished blocks, with the query and the pooled key each rounded once to FP16
+/// and their products summed in FP32 by the tensor cores, sixteen values at a time as two steps of eight, which RTX 20
+/// and RTX 30 both have: a head's sum has the same bits on either.  Then, as the exact kernel, the sum over the heads of
+/// the positive ones, here (0 + 1) + (2 + 3).  A warp has four rows' four heads as the products' sixteen rows; block
+/// (x, y) has rows 32 y on and every gridDim.x-th stage of 32 keys from stage x on.
+__global__ void __launch_bounds__(256) qsa_select_cores_kernel(QsaSelectKernelArgs a, float* scores) {
+    __shared__ __align__(16) uint16_t stage[2][kCoreKeys][kCoreLd];
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31, gid = lane >> 2, tid = lane & 3;
+    const int64_t row0 = static_cast<int64_t>(blockIdx.y) * kCoreQueries;
+    int deepest = finished_blocks(a, row0 + lane);   // of the block's rows
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) deepest = max(deepest, __shfl_xor_sync(0xFFFFFFFFu, deepest, off));
+    const int64_t first = static_cast<int64_t>(blockIdx.x) * kCoreKeys, stride = static_cast<int64_t>(gridDim.x) * kCoreKeys;
+    if (first >= deepest) return;
+    uint32_t q[kCoreDim / 16][4];
+    int64_t row[2];
+    int blocks[2];
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = gid + 8 * half;   // the products' row: (row of the warp, head)
+        row[half] = row0 + warp * 4 + (r >> 2);
+        blocks[half] = finished_blocks(a, row[half]);
+        const float* from = a.q_idx + (min(row[half], a.rows - 1) * kCoreHeads + (r & 3)) * kCoreDim + 2 * tid;
+#pragma unroll
+        for (int j = 0; j < kCoreDim / 8; ++j) {
+            const float2 v = *reinterpret_cast<const float2*>(from + 8 * j);
+            q[j / 2][2 * (j & 1) + half] = cuda::cores::halves_within(v.x, v.y);
+        }
+    }
+    constexpr int kReads = kCoreKeys * kCoreDim / 4 / 256;   // four values each
+    float4 next[kReads];
+    const auto fetch = [&](int64_t b0) {
+#pragma unroll
+        for (int i = 0; i < kReads; ++i) {
+            const int e = i * 256 + t, key = e / (kCoreDim / 4), at = e % (kCoreDim / 4) * 4;
+            next[i] = b0 + key < deepest ? *reinterpret_cast<const float4*>(a.pooled + (b0 + key) * a.pooled_stride + at) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    };
+    const auto put = [&](int to) {
+#pragma unroll
+        for (int i = 0; i < kReads; ++i) {
+            const int e = i * 256 + t, key = e / (kCoreDim / 4), at = e % (kCoreDim / 4) * 4;
+            *reinterpret_cast<uint2*>(stage[to][key] + at) = make_uint2(cuda::cores::halves_within(next[i].x, next[i].y), cuda::cores::halves_within(next[i].z, next[i].w));
+        }
+    };
+    fetch(first);
+    put(0);
+    __syncthreads();
+    int at_stage = 0;
+    for (int64_t b0 = first; b0 < deepest; b0 += stride, at_stage ^= 1) {
+        const bool more = b0 + stride < deepest;
+        if (more) fetch(b0 + stride);
+        float sum[kCoreKeys / 8][4];
+#pragma unroll
+        for (int n = 0; n < kCoreKeys / 8; ++n) sum[n][0] = sum[n][1] = sum[n][2] = sum[n][3] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < kCoreDim / 16; ++j)
+#pragma unroll
+            for (int n = 0; n < kCoreKeys / 8; ++n) {
+                const uint16_t* k = stage[at_stage][n * 8 + gid] + 16 * j + 2 * tid;
+                cuda::cores::product(sum[n], q[j], *reinterpret_cast<const uint32_t*>(k), *reinterpret_cast<const uint32_t*>(k + 8));
+            }
+#pragma unroll
+        for (int n = 0; n < kCoreKeys / 8; ++n)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float v = fmaxf(sum[n][i], 0.0f);
+                v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);    // the head beside it
+                v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);    // the other pair
+                const int64_t b = b0 + n * 8 + 2 * tid + (i & 1);
+                if ((gid & 3) == 0 && b < blocks[i >> 1]) scores[row[i >> 1] * a.max_blocks + b] = v;
+            }
+        if (more) put(at_stage ^ 1);
+        __syncthreads();
+    }
+}
+
+/// The unfinished block's score for the rows of qsa_select_cores_kernel, from the dead key and with the exact kernel's
+/// bits: a warp a row.
+__global__ void qsa_select_tail_kernel(QsaSelectKernelArgs a, float* scores) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    if (row >= a.rows) return;
+    const int32_t* st = a.steps + row * kQsaStepCount;
+    const int64_t n_kv = st[kQsaStepNKv], n_bid = st[kQsaStepNBid];
+    if (n_bid < 0 || n_kv <= 0 || n_bid >= a.max_blocks) return;
+    const int lane = threadIdx.x & 31;
+    float score = 0.0f;
+#pragma unroll
+    for (int h = 0; h < kCoreHeads; ++h) {
+        const float* q = a.q_idx + (row * kCoreHeads + h) * kCoreDim;
+        float d = 0.0f;
+#pragma unroll
+        for (int u = 0; u < kCoreDim / 32; ++u) d = fmaf(a.dead[lane + 32 * u], q[lane + 32 * u], d);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xFFFFFFFFu, d, off);
+        if (d > 0.0f) score += d;
+    }
+    if (lane == 0) scores[row * a.max_blocks + n_bid] = n_kv % a.idx_block != 0 ? score + 1e9f : score;
 }
 
 constexpr int kTopkThreads = 256;
@@ -747,7 +869,12 @@ Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelec
                            args.cap};
     cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
     const unsigned tiles = static_cast<unsigned>((args.max_blocks + kScoreTile - 1) / kScoreTile);
-    if (args.rows == 1) qsa_select_scores_kernel<1><<<tiles, 256, 0, stream>>>(ka, scores);
+    if (plan.cores && plan.shape.idx_dim == kCoreDim && plan.shape.idx_n_head == kCoreHeads && args.pooled_stride % 4 == 0 &&
+        reinterpret_cast<uintptr_t>(args.pooled) % 16 == 0 && reinterpret_cast<uintptr_t>(args.q_idx) % 8 == 0 && core::device_tensor_cores()) {
+        const dim3 grid(static_cast<unsigned>((args.max_blocks + kCoreKeys * kCoreWalk - 1) / (kCoreKeys * kCoreWalk)), static_cast<unsigned>((args.rows + kCoreQueries - 1) / kCoreQueries));
+        qsa_select_cores_kernel<<<grid, 256, 0, stream>>>(ka, scores);
+        qsa_select_tail_kernel<<<static_cast<unsigned>((args.rows + 7) / 8), 256, 0, stream>>>(ka, scores);
+    } else if (args.rows == 1) qsa_select_scores_kernel<1><<<tiles, 256, 0, stream>>>(ka, scores);
     else qsa_select_scores_kernel<kScoreRows><<<dim3(tiles, static_cast<unsigned>((args.rows + kScoreRows - 1) / kScoreRows)), 256, 0, stream>>>(ka, scores);
     if (Result r = launch_check("qsa_select scores"); !r.ok()) return r;
     // Both launches choose the same cells, so the host's count picks one and a wrong count costs time only: what the deep
@@ -768,7 +895,7 @@ Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelec
 }
 
 void load_qsa_select_kernels() {
-    oldgpu::load_kernels(qsa_index_append_kernel, qsa_index_pool_blocks_kernel, qsa_index_tail_kernel, qsa_select_scores_kernel<1>, qsa_select_scores_kernel<kScoreRows>, qsa_select_topk_kernel,
+    oldgpu::load_kernels(qsa_index_append_kernel, qsa_index_pool_blocks_kernel, qsa_index_tail_kernel, qsa_select_scores_kernel<1>, qsa_select_scores_kernel<kScoreRows>, qsa_select_cores_kernel, qsa_select_tail_kernel, qsa_select_topk_kernel,
                          qsa_select_maxima_kernel, qsa_select_deep_kernel);
 }
 
