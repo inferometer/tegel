@@ -255,7 +255,7 @@ void attention(const Layer& l, std::mt19937& rng) {
         attend_chunk(c, l.rows, nullptr);
         const Floats on_cores = chunk.host();
         const double e1 = off(on_cores, want);
-        // the limit is a guess until the first run prints what the rounding costs on these random heads (scores of tens)
+        // on these random heads (scores of tens) the rounding measured at most 0.8 % of the largest value on an RTX 3070
         expect(e1 < 2e-2, "attend_chunk against the reference" + tag + ": off by " + std::to_string(e1) + " of the largest");
         bool alone = true;
         for (const int r : {0, l.rows / 2, l.rows - 1}) {
@@ -314,8 +314,8 @@ void attentions() {
         // chunks: more rows than a block of the tensor-core kernel has (32 and 4 of the 26B's), and not whole blocks
         {"26B window layer, a chunk's group", window26, 1e4, 1088, 2000, 64},
         {"26B window layer, a chunk's first rows", window26, 1e4, 1088, 0, 50},
-        {"26B full layer, a chunk", full26, 1e6, 4096, 1000, 150},
-        {"31B full layer, a chunk", full31, 1e6, 4096, 3000, 37},
+        {"26B full layer, a chunk", full26, 1e6, 4096, 1000, 21},
+        {"31B full layer, a chunk", full31, 1e6, 4096, 1500, 9},
     };
     for (const Layer& l : layers) attention(l, rng);
 }

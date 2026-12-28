@@ -88,7 +88,7 @@ public:
     // peer: the second card holds and computes experts; split: it runs the later layers; auto: by what fits (oldgpu/lay.hpp)
     program::GpuModes gpu_modes() const override { return {2, 2, 0, true, false, true}; }
     int max_slots() const override { return 1; }
-    model::KvFormats kv_formats() const override { return {{"fp16"}, {}}; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}}; }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt gemma4")) return code;
         // the assistant drafter is not written for these cards: a window's rows come from the chat's own text (--suffix-draft)
