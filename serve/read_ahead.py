@@ -42,7 +42,7 @@ class ReadAhead:
 
     def __init__(self, svc):
         self.svc, self.lock = svc, threading.Lock()
-        self.asked = 0              # requests so far: a pause that another request ended says nothing
+        self.turns = 0              # requests the engine has taken, of every API: after another one it holds another chat
         self.last = None            # the last request's messages
         self.timer = None
 
@@ -53,7 +53,6 @@ class ReadAhead:
     def begins(self, messages) -> bool:
         """A request; whether it goes on with the chat of the one before it."""
         with self.lock:
-            self.asked += 1
             if self.timer is not None:
                 self.timer.cancel()
             before, self.last = self.last, messages
@@ -61,20 +60,20 @@ class ReadAhead:
 
     def ended(self, messages, tools, kwargs, reply, thought: bool) -> None:
         with self.lock:
-            asked = self.asked
+            turns = self.turns
             messages = sent_back(messages, kwargs, reply, thought)
             if messages is None:
                 return
-            self.timer = threading.Timer(PAUSE_S, self.tell, (asked, messages, tools, kwargs))
+            self.timer = threading.Timer(PAUSE_S, self.tell, (turns, messages, tools, kwargs))
             self.timer.daemon = True
             self.timer.start()
 
-    def tell(self, asked, messages, tools, kwargs) -> None:
+    def tell(self, turns, messages, tools, kwargs) -> None:
         svc = self.svc
         try:
             def quiet():
                 with svc.status_lock:
-                    return asked == self.asked and not svc.status.get("busy") and not svc.status.get("queued")
+                    return turns == self.turns and not svc.status.get("busy") and not svc.status.get("queued")
             if not quiet() or not svc.engine.alive():
                 return
             text, plain, cuts, drop = next_begins(svc.render_text, messages, tools, svc.thinking_kwargs(kwargs),

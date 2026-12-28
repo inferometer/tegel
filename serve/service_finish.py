@@ -29,6 +29,7 @@ class ServiceFinish:
                 self.live_reqs[id(st)] = (st, rate)
                 self.status.update(st)
             self.last_request_at = time.time()
+            self.ahead.turns += 1
             rate.clear()                    # drop the previous request's samples
 
     def _count_pass(self, st, run_last, pass_last0, pass_tokens):

@@ -3,6 +3,8 @@
 // middle of the read; and what was on the card is there again, cell by cell.
 #include "digest_server.hpp"
 
+#include <utility>
+
 using namespace digest;
 
 namespace {
@@ -93,12 +95,37 @@ void in_the_middle(int rows) {
     check(cut.s.ask(next) == plain.s.ask(next) && cut.s.read == plain.s.read, what + "the turn is as without");
 }
 
+/// Two requests come into the read, this chat's next turn and another chat's, in either order: one waits while the other is served.
+void two_in_the_middle(bool this_chat_first) {
+    const std::string what = this_chat_first ? "the next turn, another chat waits: " : "another chat, the next turn waits: ";
+    const Tokens begin = with(chat(1, 1003, 1003, 300), dropped(110)), next = with(begin, message(30)), other = chat(2, 900, 100, 50);
+    const std::vector<Tokens> asked = this_chat_first ? std::vector<Tokens>{next, other} : std::vector<Tokens>{other, next};
+    Case cut, plain;
+    bool come = false;
+    cut.s.model.while_reading = [&] {
+        if (std::exchange(come, true)) return;
+        for (const Tokens& t : asked) cut.s.rt->in_lines.push_back(Server::line("GEN 3", t));
+    };
+    cut.foresee(begin);
+    cut.s.model.while_reading = nullptr;
+    check(cut.s.rt->in_lines.size() == 2 && !cut.held() && same(cut, plain), what + "it stops and everything is back");
+    for (const Tokens& t : asked) {
+        Digest& m = cut.s.model;
+        m.answered = false, m.rows_read = 0;
+        check(cut.s.rt->dispatch() == Flow::next && m.answered, what + "the request is answered");
+        const int64_t read = m.rows_read;
+        check(m.answer == plain.s.ask(t) && read == plain.s.read && same(cut, plain), what + "as without the read");
+    }
+    check(cut.s.rt->in_lines.empty(), what + "none is left");
+}
+
 }  // namespace
 
 int main() {
     for (const int64_t reply : {20, 62, 63, 64, 65, 80, 100, 118})
         for (const int64_t user : {1, 15, 40, 200}) turns(reply, user);
     in_the_middle(64);
+    two_in_the_middle(true), two_in_the_middle(false);
     {
         Case off;
         off.s.opts.read_ahead = basalt::program::CommonOptions::ReadAhead::auto_mode;

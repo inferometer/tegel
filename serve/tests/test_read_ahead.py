@@ -2,6 +2,7 @@
 thinking of earlier replies; nothing is said for one that sends it back, nor while chats take turns or a request is there."""
 import http.client
 import json
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -58,6 +59,15 @@ class ReadAheadTest(unittest.TestCase):
             body = r.read().decode()
             self.assertEqual(r.status, 200, body)
             return None if stream else json.loads(body)["choices"][0]["message"]
+        finally:
+            c.close()
+
+    def raw(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
+        try:
+            c.request("POST", "/v1/completions", json.dumps({"prompt": "Once upon a time", "max_tokens": 2}), {"Content-Type": "application/json"})
+            r = c.getresponse()
+            self.assertEqual(r.status, 200, r.read())
         finally:
             c.close()
 
@@ -125,6 +135,48 @@ class ReadAheadTest(unittest.TestCase):
         self.wait(0)
         self.ask(chat)                          # back from another chat
         self.wait(0)
+
+    def beside(self, first, *others):
+        """`first` asked, and the `others` while the engine writes its reply; all of them answered."""
+        n, read_ahead.PAUSE_S = len(self.engine.requests), 0.4      # the others end within the pause
+        self.engine.delay = 0.02
+        jobs = [threading.Thread(target=job) for job in (first, *others)]
+        for i, job in enumerate(jobs):
+            job.start()
+            until = time.time() + 3
+            while time.time() < until and not (len(self.engine.requests) > n and self.svc.status["queued"] >= i):
+                time.sleep(0.005)
+            self.engine.delay = 0.02 if i == 0 else 0.0
+        for job in jobs:
+            job.join(10)
+        self.assertEqual(len(self.engine.requests), n + len(jobs))
+        time.sleep(0.6)
+
+    def test_another_waited(self):
+        chat = self.turns(self.bare)
+        self.wait(1)
+        self.beside(lambda: self.ask(chat), lambda: self.ask([{"role": "user", "content": "Another chat"}]))
+        self.assertEqual(len(self.engine.said), 1)      # the engine holds the other chat
+
+    def test_a_raw_prompt_came_between(self):
+        chat = self.turns(self.bare)
+        self.wait(1)
+        self.beside(lambda: self.ask(chat), self.raw)
+        self.assertEqual(len(self.engine.said), 1)
+
+    def test_a_request_during_the_read_and_another_that_waits(self):
+        chat = self.turns(self.bare)
+        self.wait(1)                                    # the engine reads ahead from here on
+        self.beside(lambda: self.ask([{"role": "user", "content": "Another chat"}]), lambda: self.ask([{"role": "user", "content": "A third chat"}]))
+        self.assertEqual(len(self.engine.said), 1)
+        self.engine.delay = 0.0
+        self.ask(chat)                                  # back after others: its next turn is not foreseen
+        time.sleep(0.6)
+        self.assertEqual(len(self.engine.said), 1)
+        chat += [{"role": "assistant", "content": "An answer."}, {"role": "user", "content": "On we go"}]
+        self.ask(chat)                                  # it goes on: told again
+        time.sleep(0.6)
+        self.assertEqual(len(self.engine.said), 2)
 
     def test_an_engine_without_it(self):
         self.engine.info = {"text_prompt": 1}
