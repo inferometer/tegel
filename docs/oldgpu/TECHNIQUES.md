@@ -46,6 +46,7 @@ The last two are dense: they have no experts.
 | [20 K/V in INT8](#20-kv-in-ram-and-in-int8) | yes | yes | **COULD** | **COULD** | yes | **COULD** | **COULD** |
 | [21 Park chats in RAM](#21-park-chats-in-ram) | yes | yes | yes | yes | yes | **COULD** | **COULD** |
 | [22 Lookup drafting](#22-lookup-drafting) | yes | yes (g) | yes | yes | **COULD** | yes (h) | yes (h) |
+| [22 Copies read as a prompt](#22-lookup-drafting) (a flag, changes output) | yes | yes (m) | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** |
 | [23 Keep and replay recurrent state](#23-keep-and-replay-recurrent-state) | yes | yes | yes | yes | **COULD** | yes | - |
 | [24 The model's own drafter](#24-the-models-own-drafter) | yes | **COULD** | **COULD** | - | **COULD** | yes | yes |
 | [24 Draft with a part of the output matrix](#24-the-models-own-drafter) | yes | - | - | - | - | yes | **COULD** |
@@ -68,6 +69,7 @@ The last two are dense: they have no experts.
 - (j) Its small FP32 products of a prompt (norms, gates, low-rank parts) were not read for this.
 - (k) `RoutedExperts` decides expert by expert what the link, the CPU and the other card may take, and its experts change places. Fixed places are not tried there.
 - (l) Only in a run whose cards have no tensor cores (GTX 10, GTX 16): see 1.
+- (m) The same runtime and the same flag. Never run with this model.
 
 ## Experts and the link
 
@@ -617,6 +619,49 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   reply kept trying copies that did not hold. A new reply keeps two windows' weight of such successes, and all it knows of failures. Simulated:
   a JSON answer of 46 tokens after a file costs 5 to 8 % over plain writing instead of 10 to 15 %; a file written again costs the same.
 - **Output:** the same tokens. The bits of a row must not depend on the rows beside it.
+- **Copies read as a prompt** (`--copy-window ROWS`, off by default, up to 256; the idea is strata-relic's, KyokoTanaami, MIT, which verifies
+  copied text in wide windows; written new here). A lookup window has 4 rows because the rows' path is exact and costs by the row. A long chunk
+  costs about 170 ms and then 1 ms a row, in a prompt's arithmetic. So a copy that has held is verified in windows of up to ROWS tokens that are
+  read as a prompt is. The width is earned (`HeldCopy`): a copy that held `s` tokens holds `w` more with a chance of `s / (s + w)`, and the width
+  with the most tokens a millisecond of the server's own measured rounds is taken; the first wide window comes after a quarter of the widest, and
+  a wide window that broke off doubles that wait.
+  - **Where a copy ends:** the token behind a copy is no copy, and it is where the model is least sure. The cards go back to the copy they set
+    aside before the window (recurrent state, K/V by position) and read the kept rows again: the whole blocks of 16 as before, which gives the
+    same bits as the first read (`--diag-copy-check`: 65 of 65 windows the same), and at least the last 64 kept rows as single rows, the last
+    one alone. The token behind the copy is drawn from that row, with the draw the window gave it; a window that held to its end ends the same
+    way unless the copy goes on with the token its last row chose. Log probabilities and a guard's second draw read the rows before it as the
+    window computed them.
+  - **Measured,** Qwen4 UD-IQ4_XS, a file written again with small changes, greedy, the server, one timed run, tokens a second, first ask /
+    second ask (7f505a359 with the runtime's change; single card a9d777965040, pair 212cca9897ae):
+
+    | Cards | Text | Lookup | Lookup + drafter | 64 rows | 128 rows | 256 rows |
+    |---|---|---|---|---|---|---|
+    | RTX 3070 | Python, 1,793 tokens, one name in 6 places | 156 / 155 | 155 / 155 | 292 / 288 | 300 / 296 | 302 / 299 |
+    | RTX 3070 | C++, 3,018 tokens, 3 changes | 155 / 154 | 151 / 151 | 343 / 342 | 386 / 384 | 438 / 446 |
+    | RTX 3070 + RTX 2070 SUPER, split | Python | 186 / 187 | 187 / 187 | 465 / 473 | 380 / 447 | 391 / 422 |
+    | the same | C++ | 187 / 188 | 178 / 183 | 581 / 572 | 447 / 450 | 540 / 529 |
+
+    Every arm wrote the same text. The Python text broke 6 windows a reply, the C++ text 3.
+    These runs are from before the last 64 kept rows were read as single rows, and the pair's from before copy windows left the short
+    prompt's help between cards.
+  - **Output: not the same bits.** Rows inside a wide window are a prompt's rows (8-bit products, the prompt attention), so the reply may differ
+    from the one written without the flag. It is the difference between a text read as a prompt and the same text written row by row, which
+    the next request's read of this reply has too. That is why it is a flag, off by default, refused with `--reproducible`, and not in setup. An
+    ordinary prompt and a reply without long copies keep their bits.
+  - **The price, measured:** 21 public texts to write again with small changes (licences, standard library documentation), greedy, 20
+    alternatives a token, RTX A4000, 16 texts with copied stretches of 200+ characters, 60 to 65 ends of a copy. KLD of the flag's row against
+    the row written without it, over the texts with a one-sided 95 % bound; the limits set before the runs were an upper bound of 0.002 and
+    the likeliest token the same in 99.7 % as the lower bound:
+
+    | Read as single rows where a copy ends | The row behind a copy: KLD, bound | the same token, bound | 32 rows from there: KLD, bound | Replies that part |
+    |---|---|---|---|---|
+    | nothing (the window's own row) | 0.0046, 0.0101 | 96.9 %, 92.9 % | 0.00034, 0.00060 (42 texts) | 2 of 21 |
+    | the last row | 0.0022, 0.0054 | 98.3 %, 95.2 % | 0.00014, 0.00028 | 1 of 21 |
+    | the last 32 rows | 0.0016, 0.0039 | 100 %, 100 % | 0.00008, 0.00019 | 0 of 21 |
+    | the last 64 rows (what is built) | 0.0006, 0.0014 | 100 %, 100 % | 0.00004, 0.00007 | 0 of 21 |
+
+    Over all rows from the first copied stretch on (27,603) the KLD is 0.00002. The first two forms did not hold the limits on the row behind
+    a copy, which is why the 64 rows are read again; that form was chosen after the limits had failed twice, so the flag stays off by default.
 
 ### 23 Keep and replay recurrent state
 - **What:** a refused draft must leave no trace. K/V rows are written over, a recurrent state is not: keep the state before the window and run it
