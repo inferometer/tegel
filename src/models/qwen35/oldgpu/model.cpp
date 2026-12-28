@@ -141,10 +141,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         if (!stages_.back()->open(s, err_)) return fail(err_);
         if (moe) {
             const Stage& t = *stages_.back();
-            basalt::log::info("basalt qwen35", "card %d: layers %d to %d, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, fp16 KV %s at the full context%s%s",
+            basalt::log::info("basalt qwen35", "card %d: layers %d to %d, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, fp16 KV %s at the full context, %lld of the experts' places lent to prompt chunks over %d tokens%s%s",
                               s.device, s.first, s.last - 1, static_cast<long long>(t.experts().slots()), static_cast<long long>(t.experts().total()),
                               static_cast<double>(t.experts().bytes()) / kGiB, static_cast<double>(t.experts().held_bytes()) / kGiB, static_cast<long long>(context_),
-                              gib(t.kv_bytes()).c_str(), s.helper >= 0 ? ", a helper card for experts" : "", s.window > 1 && s.last == pack_.geo.n_layers ? ", the drafter" : "");
+                              gib(t.kv_bytes()).c_str(), static_cast<long long>(t.lends() ? t.experts().lendable() : 0), Dense::kPiece,
+                              s.helper >= 0 ? ", a helper card for experts" : "", s.window > 1 && s.last == pack_.geo.n_layers ? ", the drafter" : "");
             // the plan's promise against what the card gave: the free memory it was calculated from may have moved since
             if (auto_split_ && t.experts().slots() < t.experts().total())
                 basalt::log::warn("basalt qwen35", "gpu-mode auto divided the layers expecting a place for every expert, and card %d has %lld of %lld: --gpu-mode peer may be the faster one",

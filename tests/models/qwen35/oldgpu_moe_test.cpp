@@ -8,6 +8,8 @@
 //   moe                  different experts: a short prompt has the same bits in one call, in pieces and as written tokens; a
 //                        long prompt the same bits in two reads; with almost no room for experts on the card (most computed
 //                        on the CPU or sent up) the same bits as with all of them there, short and long
+//                        the same with a card that holds part of the experts and reads 1,024 or 2,048 tokens at a time,
+//                        where the long chunks' buffers lie in experts' places (when such a load is found)
 //   auto rule            what --gpu-mode auto asks of a card (Stage::holds_all): the experts' bytes in the pack are not room
 //                        enough for their places, the places' bytes and what the tier keeps free are, to the byte
 //   drafter              the next-token layer drafts through its own experts; windows of drafts, right ones and wrong ones,
@@ -69,6 +71,13 @@ struct Run {
         return r.ok() && sessions.size() == 1;
     }
     model::ModelSession& s() { return *sessions.front(); }
+    /// The tokens of a prompt it reads at a time.
+    int chunk() {
+        const std::string words = s().info_words();
+        const size_t at = words.find("chunk=");
+        return at == std::string::npos ? 0 : std::atoi(words.c_str() + at + 6);
+    }
+
     /// Reads tokens [from, from + n) of `t`, a part of a piece of `piece` tokens; the logits after each row to `rows`.
     bool read(const std::vector<int32_t>& t, int from, int n, int piece, Rows* rows) {
         model::PrefillRequest r;
@@ -225,6 +234,23 @@ void pieces_and_places(const std::string& dir) {
     ok = short_text(few, t, 40, 8, few_rows);
     check(ok && few_rows == whole, "afterwards a short prompt and written tokens have the bits they had with every expert on the card" + (ok ? std::string() : ": " + few.err));
     if (ok && few_rows != whole) std::printf("     off by %s of their size\n", num(apart(few_rows, whole)).c_str());
+    // a card that holds part of the experts and still reads long chunks: their buffers borrow experts' places for the chunk
+    // and give them back to the tokens written behind it (Stage::ready). Less kept free than the least, step by step.
+    for (int less = 2; less <= 48 && less <= lo; less += 2) {
+        Run part;
+        if (!part.open(pack, 0, lo - less)) return check(false, "the pack loads with " + std::to_string(lo - less) + " MiB kept free: " + part.err);
+        const double out = part.s().off_card_expert_share();
+        if (out == 0.0) break;   // from here on the long chunks have memory of their own
+        if (part.chunk() <= 512) continue;
+        Rows part_long, part_rows;
+        ok = long_text(part, 6200, part_long);
+        std::printf("     %d MiB kept free, %d tokens at a time, %.0f %% of the experts without a place at the start\n", lo - less, part.chunk(), 100.0 * out);
+        check(ok && part_long == longer, "long chunks in experts' places: the long prompt and the tokens written behind it have the same bits" + (ok ? std::string() : ": " + part.err));
+        ok = short_text(part, t, 40, 8, part_rows) && long_text(part, 2100, part_long);
+        check(ok && part_rows == whole && part_long == long_rows, "then a short prompt, written tokens and a long prompt again have their bits" + (ok ? std::string() : ": " + part.err));
+        return;
+    }
+    std::printf("skip no load held part of the experts with chunks over 512 tokens: buffers in experts' places were NOT tested on this card\n");
 }
 
 /// What --gpu-mode auto asks of each card before it divides the layers.

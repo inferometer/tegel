@@ -22,6 +22,7 @@
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "oldgpu/blocks.hpp"
+#include "oldgpu/chunk_buffers.hpp"
 #include "oldgpu/growing_kv.hpp"
 #include "oldgpu/routing.hpp"
 #include "oldgpu/staged_model.hpp"
@@ -126,16 +127,39 @@ bool Stage::caches_room(std::string& err) {
     return kv_.back(std::min<int64_t>(basalt::oldgpu::kKvStep, s_.context), kv_pool_, stream_, refused, err);
 }
 
-/// A chunk's rows for the routed FFN. The CPU computes experts for a few rows only; a helper card reads every row from
-/// host memory and returns its pairs there for a short chunk.
+/// A chunk's rows for the routed FFN. The device buffers of a chunk over kPiece rows are not the stage's: they lie in the
+/// experts' last places for as long as such a chunk runs (ready), so written tokens and short prompts have those places for
+/// experts. At Qwen3.6-35B-A3B's shape and 2,048 rows they are 146 MiB, 128 of them the pairs (calculated: 2048 x 8 x 2048 x 4 B).
+/// The CPU computes experts for a few rows only; a helper card reads every row from host memory and returns its pairs
+/// there for a short chunk.
+Stage::RoutedRows Stage::routed_rows(uint8_t* at, int rows) const {
+    const dense::Geometry& g = s_.pack->geo;
+    const size_t R = static_cast<size_t>(rows), E = static_cast<size_t>(g.n_embd), k = static_cast<size_t>(g.moe_used);
+    RoutedRows r;
+    basalt::oldgpu::ChunkBuffers part(at);
+    part(r.h, R * E), part(r.rlog, R * static_cast<size_t>(g.moe_experts + 1)), part(r.weights, R * k), part(r.ids, R * k), part(r.pairs, R * k * E);
+    r.bytes = part.bytes();
+    return r;
+}
+
 bool Stage::routed_buffers(std::string& err) {
     const dense::Geometry& g = s_.pack->geo;
     const size_t R = static_cast<size_t>(s_.chunk), E = static_cast<size_t>(g.n_embd), k = static_cast<size_t>(g.moe_used);
     const size_t H = s_.helper >= 0 ? R : std::min<size_t>(R, kFewRows);
-    const char* what = "the experts' rows";
-    return room(h_, R * E, what, err) && room(rlog_, R * static_cast<size_t>(g.moe_experts + 1), what, err) && room(weights_, R * k, what, err) &&
-           room(ids_, R * k, what, err) && room(pairs_, R * k * E, what, err) && host_room(ids_h_, R * k, err) && host_room(off_h_, R * k, err) &&
-           host_room(h_h_, H * E, err) && host_room(pairs_h_, H * k * E, err);
+    lends_ = s_.chunk > kPiece;
+    const int own = lends_ ? kPiece : s_.chunk;
+    if (!room(own_routed_, routed_rows(nullptr, own).bytes, "the experts' rows", err)) return false;
+    if (!counting_) use_rows(routed_rows(own_routed_, own));
+    return host_room(ids_h_, R * k, err) && host_room(off_h_, R * k, err) && host_room(h_h_, H * E, err) && host_room(pairs_h_, H * k * E, err);
+}
+
+bool Stage::ready(int rows, std::string& err) {
+    const bool lent = rows > kPiece;
+    if (!lends_ || lent == lent_now_) return true;
+    if (!drain(err) || !experts_.ready(rows, err)) return false;
+    use_rows(lent ? routed_rows(experts_.lent(), s_.chunk) : routed_rows(own_routed_, kPiece));
+    lent_now_ = lent;
+    return true;
 }
 
 RoutedExperts::Setup Stage::experts_setup() {
@@ -160,6 +184,7 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.stream = stream_;
     e.cpu_share = s_.cpu_share;
     if (!kv_.empty()) e.kv = &kv_, e.kv_pool = &kv_pool_, e.kv_positions = s_.context;
+    if (lends_) e.own_rows = kPiece, e.lent_bytes = routed_rows(nullptr, s_.chunk).bytes;
     for (const auto& [layer, expert] : s_.ranked) {
         if (layer >= s_.first && layer < s_.last) e.ranked.emplace_back(layer - s_.first, expert);
         else if (layer == g.n_layers && drafter_tier()) e.ranked.emplace_back(s_.last - s_.first, expert);

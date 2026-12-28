@@ -376,7 +376,7 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
     if (routes && !cores && rows > kFewRows) return err = "more rows than are computed one by one", false;
     const size_t E = static_cast<size_t>(g.n_embd);
     // the experts that decoded tokens missed take their places now, and a prompt's first layer sends its experts ahead
-    if (routes && (!drain(err) || !experts_.begin(prompt, cores, err) || (prompt && !experts_.read_ahead(0, rows, err)))) return false;
+    if (routes && (!drain(err) || !ready(rows, err) || !experts_.begin(prompt, cores, err) || (prompt && !experts_.read_ahead(0, rows, err)))) return false;
     bool any = false;
     for (const Layer& l : layers_) {
         if (!routes && prompt && !stop_.go_on(stream_, err)) return false;
@@ -464,6 +464,7 @@ bool Stage::draft_rows(float* hidden, const float* next, int64_t cell0, int rows
     if (!attention(draft_, answer ? draft_update_ : nullptr, rows, cell0, cores, err)) return false;
     if (!answer) return true;
     const size_t tail = static_cast<size_t>(rows - 1) * static_cast<size_t>(E);   // only the last row answers
+    if (moe() && (!drain(err) || !ready(1, err))) return false;   // its one row has the stage's own buffers, as a written token's
     add_norm(draft_x_ + tail, draft_update_ + tail, draft_.ffn_norm, 1, E, g.eps, moe() ? h_ : normed_, stream_);
     if (moe()) {   // the drafter's experts are the tier's last layer; a draft is no token of the conversation, so their use ages nothing
         if (!drain(err) || !experts_.begin(false, false, err) || !routed(draft_, draft_update_, 1, Rows::window, err)) return false;

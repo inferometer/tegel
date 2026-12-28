@@ -6,7 +6,8 @@
 //
 // The routed-expert variant (qwen35moe, Qwen3.6-35B-A3B) has the same mixers and, where the dense model has an MLP, a
 // router, the layer's experts in the shared tier (oldgpu/experts.hpp) and a gated shared expert (stage_experts.cpp). Its K/V
-// grows with the conversation into the experts' last places.
+// grows with the conversation into the experts' last places, and the buffers that only a chunk over kPiece rows needs are
+// lent from those places for that chunk, as Nemotron's and NemoChonk's stages do it (oldgpu/experts.hpp).
 #pragma once
 
 #include "backend/common/weight_memory.hpp"
@@ -145,6 +146,8 @@ public:
     /// The routed experts' places and counts; empty for the dense model.
     basalt::oldgpu::ExpertTally tally() const;
     const basalt::oldgpu::RoutedExperts& experts() const { return experts_; }
+    /// Whether prompt chunks over kPiece rows borrow experts' places for their buffers.
+    bool lends() const { return lends_; }
     /// Room in the K/V for the first `positions` positions (RoutedExperts::hold_kv), with nothing of the stage under way;
     /// moves_kv(): whether anything has to move for it. The dense model's K/V is whole from the start.
     bool moves_kv(int64_t positions, bool give_back) const { return grows_ && experts_.moves_kv(positions, give_back); }
@@ -186,6 +189,17 @@ private:
     bool router_matrix(const std::string& p, Matrix& out, std::string& err);
     bool caches_room(std::string& err);
     bool routed_buffers(std::string& err);
+    /// The routed FFN's device buffers for chunks of `rows` rows, from `at` on (from null only their bytes).
+    struct RoutedRows {
+        float *h = nullptr, *rlog = nullptr, *weights = nullptr, *pairs = nullptr;
+        int32_t* ids = nullptr;
+        uint64_t bytes = 0;
+    };
+    RoutedRows routed_rows(uint8_t* at, int rows) const;
+    void use_rows(const RoutedRows& r) { h_ = r.h, rlog_ = r.rlog, weights_ = r.weights, pairs_ = r.pairs, ids_ = r.ids; }
+    /// Before the routed FFN of `rows` rows, with no work on the stage's stream: its buffers are the stage's own, or, for a
+    /// chunk over kPiece rows, lie in the experts' last places (RoutedExperts::ready), which a shorter one gives back.
+    bool ready(int rows, std::string& err);
     basalt::oldgpu::RoutedExperts::Setup experts_setup();
     /// The FFN of a layer with routed experts over the chunk's rows in h_: router, experts, the gated shared expert; their sum to `out`.
     bool routed(const Layer& l, float* out, int rows, Rows how, std::string& err);
@@ -251,6 +265,9 @@ private:
     std::unique_ptr<basalt::oldgpu::RowExperts> model_;
     basalt::oldgpu::RoutedExperts experts_;
     cudaEvent_t routed_ev_ = nullptr;
+    bool lends_ = false;                     ///< chunks over kPiece rows borrow experts' places for the buffers below
+    bool lent_now_ = false;                  ///< they point into the lent places
+    uint8_t* own_routed_ = nullptr;          ///< the stage's own: a chunk's, or kPiece rows' where the longer ones are lent
     float *h_ = nullptr;                     ///< a chunk's rows through the FFN's norm
     float *rlog_ = nullptr, *weights_ = nullptr, *pairs_ = nullptr;   ///< [rows][n_expert + 1], [rows][n_used], [rows * n_used][n_embd]
     int32_t* ids_ = nullptr;
