@@ -74,6 +74,8 @@ public:
     /// end_pictures() gives them back and the chunk's buffers are where they were.
     uint8_t* lend_pictures(uint64_t bytes, std::string& err);
     bool end_pictures(std::string& err);
+    /// The most lend_pictures() gives (RoutedExperts::picture_room).
+    uint64_t picture_room() const { return experts_.picture_room(); }
 
     /// A feed's residual streams by the numbers of the buffers they lie in, which the stages of a split count alike.
     struct Streams {

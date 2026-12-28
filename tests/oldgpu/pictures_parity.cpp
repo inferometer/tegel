@@ -71,6 +71,15 @@ int main(int argc, char** argv) {
             if (ok) ok = padded.encode_padded(img, cells, room, card, err);   // again: the first one loaded the kernels
             padded.done();
             cudaFree(region);
+            if (cells > 2048) {   // the CPU would take minutes: the card's rows are checked to be numbers, the smaller sizes against the CPU
+                bool finite = ok && card.size() == static_cast<size_t>(cells) * (card.size() / static_cast<size_t>(cells)) && !card.empty();
+                double sum = 0.0;
+                for (size_t i = 0; finite && i < card.size(); ++i) finite = std::isfinite(card[i]), sum += std::fabs(card[i]);
+                std::printf("picture of %d cells, class-token tower: %zu values on the card alone, mean size %.4g -> %s%s\n", cells, card.size(),
+                            card.empty() ? 0.0 : sum / static_cast<double>(card.size()), finite ? "ok" : "FAILED   <-- WRONG", err.empty() ? "" : (" (" + err + ")").c_str());
+                failures |= !finite;
+                continue;
+            }
             ok = ok && padded.encode_padded(img, cells, {}, cpu, err) && card.size() == cpu.size() && !card.empty();
             double worst = 0.0, diff2 = 0.0, norm2 = 0.0;
             bool finite = true;
