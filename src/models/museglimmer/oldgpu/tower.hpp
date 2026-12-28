@@ -108,6 +108,11 @@ private:
     basalt::oldgpu::Dense::Room dense_room_;
     std::unique_ptr<basalt::oldgpu::Dense> dense_;   ///< while a region is in use
     cudaStream_t stream_ = nullptr;
+    /// A layer's weights go to the card while the layer before runs: a stream of their own into the other of two places,
+    /// `ready_` when a place holds its slice, `free_` when the layer that read a place is through (as Qwen's tower streams,
+    /// src/vision/encoder_cuda.cu).
+    cudaStream_t copies_ = nullptr;
+    cudaEvent_t ready_[2] = {nullptr, nullptr}, free_[2] = {nullptr, nullptr};
     uint8_t* region_ = nullptr;          ///< lent
     int region_patches_ = 0;
 };

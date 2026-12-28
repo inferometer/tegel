@@ -76,6 +76,9 @@ Tower::Tower() = default;
 Tower::~Tower() {
     done();
     if (stream_ != nullptr) cudaStreamDestroy(stream_);
+    if (copies_ != nullptr) cudaStreamDestroy(copies_);
+    for (cudaEvent_t e : {ready_[0], ready_[1], free_[0], free_[1]})
+        if (e != nullptr) cudaEventDestroy(e);
     if (image_ != nullptr) {
         if (image_pinned_) cudaFreeHost(image_);
         else delete[] image_;
@@ -225,7 +228,10 @@ bool Tower::open(const Geometry& g, const Tensors& file, bool on_card, bool pinn
             }
         }
     });
-    return good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err);
+    for (cudaEvent_t* e : {&ready_[0], &ready_[1], &free_[0], &free_[1]})
+        if (!good(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "an event", err)) return false;
+    return good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) &&
+           good(cudaStreamCreateWithFlags(&copies_, cudaStreamNonBlocking), "a stream", err);
 }
 
 // ---- a frame's plan ------------------------------------------------------------------------------------------------------
@@ -397,7 +403,7 @@ bool Tower::on_host(const Rgb& a, const Rgb* b, int pool, std::vector<float>& ou
 namespace {
 /// The region of a frame of n patches: every buffer's place in it.
 struct Carve {
-    uint64_t slice, patch_w, table, norms, inv, order, at, window, whole, window_blocks, whole_blocks, rgb, x, att, big, h, c, bytes;
+    uint64_t slice, slice2, patch_w, table, norms, inv, order, at, window, whole, window_blocks, whole_blocks, rgb, x, att, big, h, c, bytes;
     size_t big_floats;
 };
 Carve carve(const vision::Geometry& g, uint64_t slice_bytes, int n) {
@@ -410,7 +416,7 @@ Carve carve(const vision::Geometry& g, uint64_t slice_bytes, int n) {
     };
     const uint64_t W = static_cast<uint64_t>(g.width), F = static_cast<uint64_t>(g.ff), P = static_cast<uint64_t>(g.proj_hidden), E = static_cast<uint64_t>(g.text_width);
     const uint64_t N = static_cast<uint64_t>(n), m = N / 4, piece = std::min<uint64_t>(N, kPiece);
-    r.slice = take(slice_bytes + 4096);
+    r.slice = take(slice_bytes + 4096), r.slice2 = take(slice_bytes + 4096);   // two places: the layer that runs, the next one's on its way
     r.patch_w = take(W * kPatchRow * 4);
     r.table = take(static_cast<uint64_t>(g.grid) * g.grid * W * 4);
     r.norms = take(4 * W * 4);
@@ -434,6 +440,7 @@ uint64_t Tower::beside_bytes() const { return dense_room_.bytes() + (4ull << 20)
 
 void Tower::done() {
     if (region_ == nullptr && !dense_) return;
+    if (copies_ != nullptr) cudaStreamSynchronize(copies_);
     if (stream_ != nullptr) cudaStreamSynchronize(stream_);
     dense_.reset();
     region_ = nullptr, region_patches_ = 0;
@@ -495,10 +502,26 @@ bool Tower::on_card(const Rgb& a, const Rgb* b, int pool, uint8_t* base, bool co
     float *x = F32(r.x), *att = F32(r.att), *big = F32(r.big), *h = F32(r.h), *c = F32(r.c);
     const float* norm = F32(r.norms);
     // a slice of the image into the region, and a staged matrix as it lies there
-    const auto fetch = [&](int slice) { return up(r.slice, image_ + static_cast<uint64_t>(slice) * slice_, slice_, "a layer of the tower"); };
+    // Slice i lies in place i % 2. Its copy is queued a slice ahead on the copies' stream, behind the end of the layer that
+    // read that place last; the kernels of slice i wait for it. So a layer's weights cross the bus while the layer before runs.
+    const int slices = g_.layers + 3;
+    uint64_t place = r.slice;   // of the slice at work
+    const auto send = [&](int i) {
+        const int at = i % 2;
+        return (i < 2 || good(cudaStreamWaitEvent(copies_, free_[at], 0), "a layer of the tower", err)) &&
+               good(cudaMemcpyAsync(base + (at ? r.slice2 : r.slice), image_ + static_cast<uint64_t>(i) * slice_, slice_, cudaMemcpyHostToDevice, copies_), "a layer of the tower", err) &&
+               good(cudaEventRecord(ready_[at], copies_), "a layer of the tower", err);
+    };
+    const auto fetch = [&](int i) {   // before the kernels of slice i are queued
+        if (i > 0 && !good(cudaEventRecord(free_[(i - 1) % 2], s), "a layer of the tower", err)) return false;   // slice i - 1 is through
+        if (i == 0 && !send(0)) return false;
+        if (i + 1 < slices && !send(i + 1)) return false;
+        place = i % 2 ? r.slice2 : r.slice;
+        return good(cudaStreamWaitEvent(s, ready_[i % 2], 0), "a layer of the tower", err);
+    };
     const auto here = [&](const Staged& st) {
         Matrix mt = st.m;
-        mt.w = base + r.slice + st.at;
+        mt.w = base + place + st.at;
         dense_->load(mt);
         return mt;
     };
@@ -509,7 +532,7 @@ bool Tower::on_card(const Rgb& a, const Rgb* b, int pool, uint8_t* base, bool co
     for (int l = 0; l < g_.layers; ++l) {
         const Layer& L = layers_[static_cast<size_t>(l)];
         if (!fetch(l)) return false;
-        const float* vec = F32(r.slice + L.vectors);
+        const float* vec = F32(place + L.vectors);
         const float *ln1w = vec, *ln1b = vec + W, *ln2w = vec + 2 * W, *ln2b = vec + 3 * W, *bq = vec + 4 * W, *bk = vec + 5 * W, *bv = vec + 6 * W, *bo = vec + 7 * W,
                     *bup = vec + 8 * W, *bdown = bup + F;
         const Matrix mq = here(L.q), mk = here(L.k), mv = here(L.v), mo = here(L.o), mup = here(L.up), mdown = here(L.down);
