@@ -2,6 +2,7 @@
 // CPU encoder's, with a tower's projector file: oldgpu_pictures_parity MMPROJ.gguf [TOKENS ...] (default 256 and 1024).
 // Prints both times; a row may differ by the rounding of the products' sums.
 #include "basalt/vision/preprocess.hpp"
+#include "basalt/vision/video.hpp"
 #include "oldgpu/pictures.hpp"
 
 #include <cuda_runtime.h>
@@ -51,13 +52,22 @@ int main(int argc, char** argv) {
         return 1;
     }
     int failures = 0;
-    for (const int tokens : sizes) {
+    sizes.push_back(-256);   // a video group of two frames
+    for (const int size : sizes) {
+        const int tokens = std::abs(size);
         const int cells = static_cast<int>(std::lround(std::sqrt(static_cast<double>(tokens))));
         const basalt::vision::Geometry geo;
         const basalt::vision::Size canvas{cells * geo.patch * geo.merge, cells * geo.patch * geo.merge};
         std::vector<float> planar, patches, card, cpu;
-        basalt::vision::normalize_planar(basalt::vision::to_canvas(drawn(700), canvas), planar);
-        basalt::vision::patchify(planar, canvas, geo, patches);
+        if (size > 0) {
+            basalt::vision::normalize_planar(basalt::vision::to_canvas(drawn(700), canvas), planar);
+            basalt::vision::patchify(planar, canvas, geo, patches);
+        } else {
+            std::vector<uint8_t> frames = basalt::vision::to_canvas(drawn(700), canvas).rgb;
+            const std::vector<uint8_t> second = basalt::vision::to_canvas(drawn(500), canvas).rgb;
+            frames.insert(frames.end(), second.begin(), second.end());
+            basalt::vision::patchify_video(frames, 2, canvas, geo, patches);
+        }
         void* region = nullptr;
         const auto room = [&](uint64_t bytes) -> uint8_t* {
             if (region == nullptr && cudaMalloc(&region, bytes) != cudaSuccess) region = nullptr;
@@ -78,7 +88,7 @@ int main(int argc, char** argv) {
         }
         const double rel = norm2 > 0.0 ? std::sqrt(diff2 / norm2) : 1.0;
         ok = ok && finite && rel < 2e-2;
-        std::printf("pictures %d tokens: %zu values, largest difference %.4g, relative %.3g -> %s%s\n", cells * cells, card.size(), worst, rel,
+        std::printf("%s %d tokens: %zu values, largest difference %.4g, relative %.3g -> %s%s\n", size > 0 ? "picture" : "video group", cells * cells, card.size(), worst, rel,
                     ok ? "ok" : "FAILED   <-- WRONG", err.empty() ? "" : (" (" + err + ")").c_str());
         failures |= !ok;
     }
