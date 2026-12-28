@@ -8,6 +8,7 @@ namespace {
 
 // mx::q8_rows' shape: a warp sums two matrix rows, lane l the values 4 l .. 4 l + 3 of every 128, kAhead blocks read while the
 // ones before are summed, and the lanes added 16 apart, then 8, 4, 2 and 1.
+// A row that ends with 32, 64 or 96 values gives them to its first lanes.
 constexpr int kThreads = 128, kWarpRows = 2, kAhead = 4;
 constexpr int kBlockBytes = 4 * 34;   ///< of the 128 values a step takes
 constexpr int kBlockRows = kThreads / 32 * kWarpRows;
@@ -30,7 +31,8 @@ __global__ void window_kernel(const uint8_t* __restrict__ w, int n_out, int n_in
     constexpr int M = kWarpRows;
     const int o = (blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5)) * M, lane = threadIdx.x & 31, blocks = n_in / 128;
     if (o >= n_out) return;
-    const size_t rb = static_cast<size_t>(blocks) * kBlockBytes;
+    const int tail = n_in - blocks * 128;
+    const size_t rb = static_cast<size_t>(n_in / 32) * 34;
     const int first = blockIdx.y * V;
     const uint8_t* row[M];
     const float4* xr[V];
@@ -85,6 +87,11 @@ __global__ void window_kernel(const uint8_t* __restrict__ w, int n_out, int n_in
         Read r;
         read(r, b);
         sum(r, b);
+    }
+    if (4 * lane < tail) {
+        Read r;
+        read(r, blocks);
+        sum(r, blocks);
     }
 #pragma unroll
     for (int m = 0; m < M; ++m)

@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
         cudaDeviceProp p;
         cudaGetDeviceProperties(&p, g);
         std::printf("%s (sm_%d%d)\n", p.name, p.major, p.minor);
-        for (const Shape m : {Shape{18432, 3072}, Shape{4096, 3072}, Shape{3072, 768}, Shape{768, 3072}, Shape{97, 128}}) {
+        for (const Shape m : {Shape{18432, 3072}, Shape{4096, 3072}, Shape{3072, 768}, Shape{768, 3072}, Shape{97, 128}, Shape{2816, 2112}, Shape{66, 96}}) {
             const std::string name = std::to_string(m.n_out) + " x " + std::to_string(m.n_in);
             const size_t bytes = static_cast<size_t>(m.n_out) * (m.n_in / 32) * 34, n_out = static_cast<size_t>(m.n_out), n_in = static_cast<size_t>(m.n_in);
             std::vector<uint8_t> w(bytes);
