@@ -381,7 +381,7 @@ bool Model::advance(const int32_t* tokens, int n, bool prompt) {
     Stage& s = *first_;
     const bool cores = prompt && (rounded_ || n > Stage::kFewRows);
     const int aside = prompt ? std::exchange(aside_next_, -1) : -1;
-    if (!s.embed(tokens, n, err_) || !s.forward(n, pos_, prompt, cores, err_) || (aside >= 0 && !s.set_aside(aside, err_))) return false;
+    if (!s.embed(tokens, n, pos_, err_) || !s.forward(n, pos_, prompt, cores, err_) || (aside >= 0 && !s.set_aside(aside, err_))) return false;
     if (second_) {
         float* across = second_->buffer(err_);
         if (across == nullptr || !s.give_streams(across, n, err_)) return false;
