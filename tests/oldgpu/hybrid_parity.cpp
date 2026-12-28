@@ -308,6 +308,11 @@ void joins() {
     basalt::oldgpu::add_norm(dx.p, du.p, dw.p, rows, n, 1e-6f, out.p, nullptr);
     expect_near(dx.host(), sum, 1e-6, "add_norm, the sum");
     expect_near(out.host(), norm, 1e-6, "add_norm");
+    // a layer whose rows a block drafter reads adds first
+    Dev<float> ax(x), aout(x.size());
+    basalt::oldgpu::add(ax.p, du.p, static_cast<int64_t>(x.size()), nullptr);
+    basalt::oldgpu::add_norm(ax.p, nullptr, dw.p, rows, n, 1e-6f, aout.p, nullptr);
+    expect(ax.host() == dx.host() && aout.host() == out.host(), "add, then add_norm without an update: the bits of add_norm with it");
     Floats l = normal(static_cast<size_t>(rows) * vocab);
     l[4321] = l[1234] = 9.0f, l[vocab + 4999] = 8.0f, l[2 * vocab] = 7.0f;
     Dev<float> dl(l), chance(rows);

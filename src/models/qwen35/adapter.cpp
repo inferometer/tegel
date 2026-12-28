@@ -55,7 +55,7 @@ public:
     // the pack's drafter runs in windows of up to 16 unless --spec says otherwise (0 or 1: plain decode)
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
-        return has_drafter(o.model) ? default_spec() : 0;
+        return has_drafter(o.model) ? default_spec(o.model) : 0;
     }
 
     model::KvFormats kv_formats() const override {
@@ -79,7 +79,7 @@ public:
             basalt::log::error("basalt qwen35", "%s: not on this card's runtime", o.kv_resident != 0 ? "--kv-resident" : "rope scaling");
             return 2;
         }
-        int spec_limit = own() ? oldgpu_window() : 16;
+        int spec_limit = own() ? oldgpu_window(o.model) : 16;
         if (o.spec_given && o.spec > 16 && !moe_) {
             core::ModelFile file;
             std::string err;
@@ -92,7 +92,7 @@ public:
             basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to %d", o.spec, spec_limit);
             return 2;
         }
-        if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec() : 0;
+        if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec(o.model) : 0;
         if (o.spec >= 2 && !has_drafter(o.model)) {
             basalt::log::warn("basalt qwen35", "--spec %d off: the pack has no drafter layer", o.spec);
             o.spec = 0;
@@ -103,7 +103,7 @@ public:
 private:
     static constexpr int kMaxRunning = 64;
     // a routed-expert layer reads a different expert set for each row of a window, so its best window is shorter
-    int default_spec() const { return own() ? oldgpu_window() : moe_ ? 8 : 16; }
+    int default_spec(const std::string& path) const { return own() ? oldgpu_window(path) : moe_ ? 8 : 16; }
     /// Whether the model runs on the runtime for cards without FP8 tensor cores.
     bool own() const {
 #if defined(BASALT_TEGEL_OLDGPU)
@@ -112,20 +112,25 @@ private:
         return false;
 #endif
     }
-    static constexpr int oldgpu_window() {
+    /// The longest window of that runtime: the block drafter's where the pack has the one it runs, else the one-layer drafter's.
+    static int oldgpu_window(const std::string& path) {
 #if defined(BASALT_TEGEL_OLDGPU)
-        return oldgpu::Stage::kWindow;
+        return has_tensor(path, {"dflash.fc.weight"}) ? oldgpu::Stage::kWindow : oldgpu::Stage::kLayerWindow;
 #else
+        (void) path;
         return 0;
 #endif
     }
-    static bool has_drafter(const std::string& path) {
+    /// Whether the pack at `path` has one of the tensors.
+    static bool has_tensor(const std::string& path, std::initializer_list<const char*> names) {
         core::ModelFile file;
         std::string err;
         if (path.empty() || !file.open(path, err) || !file.load_meta(err)) return false;
         const core::Json* t = file.meta().get("tensors");
-        return t != nullptr && (t->get("mtp.fc.weight") != nullptr || t->get("dflash.fc.0.weight") != nullptr);
+        return t != nullptr && std::any_of(names.begin(), names.end(), [&](const char* name) { return t->get(name) != nullptr; });
     }
+    /// The block drafter's feature projection is one matrix in a pack for this runtime, and a matrix a tap in the others.
+    static bool has_drafter(const std::string& path) { return has_tensor(path, {"mtp.fc.weight", "dflash.fc.0.weight", "dflash.fc.weight"}); }
     bool moe_;
 };
 
