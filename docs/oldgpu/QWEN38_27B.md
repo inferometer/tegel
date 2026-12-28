@@ -34,7 +34,7 @@ measured.
 - **Two cards:** `--gpu 0,1 --gpu-mode split`. The first card holds the first layers and the second the rest with the output head and
   the drafter. The cut leaves both cards about the same free memory. `--gpu-share` sets it by hand; leave it out unless you have measured
   a better one. While the second card reads one chunk of a prompt, the first already works on the next.
-- **One card that is too small:** the MLPs that do not fit stay in page-locked RAM. While tokens are generated the CPU
+- **One card that is too small:** the MLPs that do not fit stay in RAM, page-locked as far as the driver allows. While tokens are generated the CPU
   computes some of them and the card the others, which are copied to it ahead of the layers, so that the CPU and the link work at once; for a
   prompt all are copied to the card chunk by chunk (2,048 tokens instead of 512). An MLP in BF16 cannot stay there.
 - The log line `card N: layers A to B, M of their MLPs in host memory` says what was chosen. No flag is needed.
@@ -62,8 +62,19 @@ of the speed of IQ4_XS ([tensor types](TENSOR_TYPES.md)).
 The arithmetic goes by how many prompt tokens are read in one go, which is what a request adds after the cached beginning of its
 conversation; the server also stops at its checkpoints, so the last few tokens of a long prompt are often read by themselves.
 
-- Up to 64 tokens, and every generated token, are computed in FP32. Their bits are the same on every card, wherever the layers are cut,
-  however many MLPs are in host memory, and with or without drafting.
+- Up to 64 tokens, and every generated token, have one of two arithmetics, fixed when the model loads. With every MLP on RTX 20 or
+  RTX 30 cards, the matrices of the types IQ1 to IQ3 meet activations of 8 bits, a scale every 32 values, and add up in integers
+  ([40](TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)); all other products are FP32. With MLPs in host memory
+  or a GeForce 10 or 16 card in the run, every product is FP32. Within either, the bits are the same on every card, wherever the
+  layers are cut, and with or without drafting.
+  UD-IQ3_XXS wholly on one RTX A4000 (140 W), context 16,896, FP16 keys and values, greedy, prompt read cold and ended where a reply
+  starts, 128 tokens written, old new new old (75e4bce9df64 of 87c428d19 against 2c77c83bf262 with the switch): after 2,048 tokens
+  55.67 and 56.00 ms a token before, 43.79 and 43.83 with it (-22 %); after 8,192 tokens 56.80 and 56.99 before, 44.75 and 44.78 with
+  it (-21 %). Reading unchanged (711 to 739 tok/s). The price, on 72 conversations of 1,000 to 32,765 tokens, 9,216 rows, KL
+  divergence to the BF16 model against the FP32 rows: 0.05632 against 0.05624, one-sided bound of the difference +0.00018 (limit
+  +0.002); first choice right 91.07 and 91.06 %, bound -0.09 points (limit -0.3); the 5 conversations of 16,000 tokens and more:
+  +0.00049 and 0.00. The BF16 reference was made layer by layer with the release's own code (transformers 5.27.1, its sha256
+  4afa81d7b148e83f); the conversations' replies are Muse Glimmer's words, not this model's, the same for both sides.
 - More than 64 tokens round the activations to 8 bits for the integer products, and use FP16 tensor cores for attention and for BF16 and
   MXFP8 matrices. This holds for all of them, whatever the chunk size and wherever an MLP sits. When a GTX 10 or GTX 16 card takes part, no
   card uses the FP16 cores.

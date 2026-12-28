@@ -177,7 +177,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                               "prompt_tokens": len(ids), "started": time.time()}
         try:
             turn = contextlib.ExitStack()
-            if not (yield from self._wait_turn(cancel, wait_key, turn)):    # cancelled while queued
+            if not (yield from self._wait_turn(cancel, wait_key, turn, ids, session)):    # cancelled while queued
                 yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
                                "reasoning_tokens": 0}
                 return

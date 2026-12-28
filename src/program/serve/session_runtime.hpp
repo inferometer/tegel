@@ -268,6 +268,8 @@ public:
     void relax_note_forced(int) {}
     int accept_drafts(int T);
     int tree_acc_ = -1;
+    int copied_n_ = 0;     // the tokens of the lookup proposal a held copy's window was cut from; 0: no such window
+    int kept_rows_ = 0;    // the window's rows the session kept
     bool grammar_mutated_ = false;
     bool resample_row(int row, int64_t, const uint32_t* allow_mask, size_t, const float* bias, int32_t& tok, std::string& e);
     bool copy_logits(int row, float* out) { return rt_.session().copy_logits(row, out).ok(); }

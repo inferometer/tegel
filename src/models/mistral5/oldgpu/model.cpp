@@ -11,6 +11,7 @@
 #include "basalt/platform/system.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/oldgpu/attend_part.hpp"
+#include "models/mistral5/vision.hpp"
 #include "oldgpu/cells.hpp"
 #include "oldgpu/fit.hpp"
 #include "oldgpu/window.hpp"
@@ -40,6 +41,7 @@ constexpr int kLeastChunk = 512;      // a card too small for this many rows of 
 // faster than the split and wrote 7 to 11 % faster, and a cold 12,000-token prompt 26 % slower; with 4,096 rows at 131,072 and
 // with 2,048 rows at 175,000 it was faster in all three (RTX 3070 + RTX 2070 SUPER, c9582208d and this commit's parent).
 constexpr int kHelperChunk = 1024;
+constexpr int64_t kContextStep = 1024;   // a context named in a message is a multiple of it
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 
 /// Every (MoE layer, expert), the profile's order first. The profile counts the drafter's layer, which this runtime lacks.
@@ -113,14 +115,17 @@ bool fit_chunk(const std::vector<Stage::Setup*>& stages, int chunk, int least, s
     return read;
 }
 
+/// Whether `context` fits with prompt chunks of `rows`.
+bool holds_context(std::vector<Stage::Setup> stages, int64_t context, int rows) {
+    std::string why, err;
+    std::vector<Stage::Setup*> v;
+    for (Stage::Setup& s : stages) s.context = context, v.push_back(&s);
+    return fit_chunk(v, rows, kLeastChunk, why, err) && why.empty() && v.front()->chunk == rows;
+}
+
 /// The longest context up to `most` that fits with prompt chunks of `rows`, 0 for none.
-int64_t longest_context(std::vector<Stage::Setup> stages, int64_t most, int rows) {
-    return basalt::oldgpu::largest_to_fit(1024, most, [&](int64_t context) {
-        std::string why, err;
-        std::vector<Stage::Setup*> v;
-        for (Stage::Setup& s : stages) s.context = context, v.push_back(&s);
-        return fit_chunk(v, rows, kLeastChunk, why, err) && why.empty() && v.front()->chunk == rows;
-    });
+int64_t longest_context(const std::vector<Stage::Setup>& stages, int64_t most, int rows) {
+    return basalt::oldgpu::largest_to_fit(kContextStep, most, [&](int64_t context) { return holds_context(stages, context, rows); });
 }
 
 /// The first block of the second card: the MoE layers divide as the shares do.
@@ -209,7 +214,6 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     if (req.paths.empty()) return fail("no model path");
     if (req.sessions > 1) return {model::Status::Refused, "mistral5: one slot only on this card"};
-    if (req.vision) return {model::Status::NotImplemented, "mistral5: this card's runtime reads no images"};
     if (!open_pack(req.paths.front(), pack_, err_) || !check_experts(pack_, err_)) return fail(err_);
     const Geometry& g = pack_.geo;
     desc_.arch = kArch;
@@ -230,6 +234,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.device = req.gpus.cards.empty() ? 0 : req.gpus.cards.front().device;
     s.last = static_cast<int>(g.blocks.size());
     s.context = context_;
+    s.fp8_kv = req.kv == "fp8";
     s.window = window_ = std::clamp(req.spec, 1, kWindow);
     // every chunk brings up most of the experts off the card, so a long prompt goes in fewer; a short context keeps the room
     const int chunk = static_cast<int>(std::min<int64_t>(context_ > kLongChunk ? kLongChunk : kChunk, context_));
@@ -239,6 +244,14 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.keep_free = static_cast<uint64_t>(std::max(0, reserve)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, pack_, s.ranked, err_)) return fail(err_);
+    if (req.vision) {
+        // the tower waits in RAM; the first card's last expert places are what a picture borrows
+        const core::OnDevice on(s.device);
+        std::string why;
+        if (!pictures_.open(pack_.file.range("vision/mmproj"), g.n_embd, static_cast<int>(std::max(1u, std::thread::hardware_concurrency() / 2)), why))
+            return fail("--vision: " + why);
+        basalt::log::warn("basalt mistral5", "pictures: untested, no picture was read with this model on an old-GPU build yet; its answers about pictures may be wrong");
+    }
     const bool two = req.gpus.cards.size() > 1;
     std::vector<int> devices{s.device};
     for (const model::GpuCards::Card& c : req.gpus.cards) devices.push_back(c.device);
@@ -253,7 +266,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         if (!fit_chunk({&s}, chunk, req.gpus.mode == program::GpuMode::Peer ? kLeastChunk : kHelperChunk, why, err_)) return fail(err_);
         if (!why.empty() && req.gpus.mode == program::GpuMode::Peer) return fail("--gpu-mode peer: " + why + "; use --gpu-mode split or a smaller --max-context");
         helper = why.empty();
-        if (req.gpus.mode == program::GpuMode::Auto) basalt::log::info("basalt mistral5", "gpu-mode auto: %s", helper ? "peer" : ("split, " + why).c_str());
+        if (req.gpus.mode == program::GpuMode::Auto) {
+            const int64_t shorter = helper ? 0 : basalt::oldgpu::shorter_context(kContextStep, context_, [&](int64_t c) { return holds_context({s}, c, kChunk); });
+            const std::string hint = shorter > 0 ? "; --max-context " + std::to_string(shorter) + " or less leaves room for the second card as a helper, which reads follow-up turns faster" : "";
+            basalt::log::info("basalt mistral5", "gpu-mode auto: %s%s", helper ? "peer" : ("split, " + why).c_str(), hint.c_str());
+        }
         if (helper && s.chunk <= kHelperChunk)
             basalt::log::warn("basalt mistral5", "a context of %lld tokens leaves the main card VRAM for %d tokens of a prompt at a time, not %d: a long new prompt is read "
                               "in short chunks and takes longer; --gpu-mode split reads it faster, and reads short turns and writes slower",
@@ -302,6 +319,12 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         const core::OnDevice on(s.device);
         req.hold_checkpoints(static_cast<uint64_t>(g.gdp_layers()) * state_layout(g.gdp).block() * sizeof(float), context_);
     }
+    if (pictures_.opened()) {
+        const int side = pictures_.image_size();
+        s.picture_bytes = pictures_.region_bytes(plan_image(side, side, side));
+        basalt::log::info("basalt mistral5", "pictures: the vision tower waits in RAM (%.2f GiB); a picture borrows up to %.0f MiB of card %d from the experts",
+                          static_cast<double>(pictures_.host_bytes()) / kGiB, static_cast<double>(s.picture_bytes) / 1048576.0, s.device);
+    }
     first_ = std::make_unique<Stage>();
     if (!first_->open(s, err_)) return fail(err_);
     stages_ = {first_.get()};
@@ -311,9 +334,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         stages_.push_back(&second_->stage);
     }
     for (const Stage* t : stages_)
-        basalt::log::info("basalt mistral5", "card %d: %d blocks, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, fp16 KV %.2f GiB, %lld of the experts' places lent to prompt chunks over %d tokens",
+        basalt::log::info("basalt mistral5", "card %d: %d blocks, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, %s KV %.2f of %.2f GiB, %lld of the experts' places lent to prompt chunks over %d tokens",
                           t->device(), t->blocks(), static_cast<long long>(t->experts().slots()), static_cast<long long>(t->experts().total()),
-                          static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_), static_cast<double>(t->kv_bytes()) / kGiB,
+                          static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_), t->fp8_kv() ? "fp8" : "fp16",
+                          static_cast<double>(t->kv_bytes()) / kGiB, static_cast<double>(t->most_kv_bytes()) / kGiB,
                           static_cast<long long>(t->experts().lendable()), Stage::kPiece);
     if (helper)
         for (const auto& side : first_->experts().sides())
@@ -324,20 +348,83 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
 
 model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (stages_.empty()) return {model::Status::Error, "mistral5: the model is not planned"};
-    sessions.push_back(model::make_conversation_session(*this, "fp16"));
+    sessions.push_back(model::make_conversation_session(*this, first_->fp8_kv() ? "fp8" : "fp16"));
     return {};
 }
 
 bool Model::reset() {
     std::string dropped;   // a failed prompt's state goes with it
     if (second_) (void) second_->settle(dropped);
-    pos_ = last_rows_ = decoded_ = 0;
+    if (!end_pictures()) return false;
+    pos_ = read_to_ = last_rows_ = decoded_ = 0;
     for (Stage* s : stages_)
         if (!s->reset(err_)) return false;
     return true;
 }
 
+bool Model::hold_kv(int64_t positions, bool give_back) {
+    refused_ = false;
+    for (Stage* s : stages_) {
+        if (!s->moves_kv(positions, give_back)) continue;
+        if (!settle() || !s->hold_kv(positions, give_back, refused_, err_)) return false;   // a card before it may keep the cells it has grown
+    }
+    return true;
+}
+
+bool Model::encode_picture(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+    namespace vision = basalt::vision;
+    const size_t E = static_cast<size_t>(pack_.geo.n_embd);
+    vision::Image img;
+    std::vector<uint8_t> alpha;
+    if (!vision::decode_image(data, bytes, img, err_, vision::kMaxImagePixels, &alpha)) return false;
+    vision::over_white(img, alpha);
+    const ImagePlan p = plan_image(img.w, img.h, pictures_.image_size());
+    std::vector<float> planar, cells, line(E), last(E);
+    preprocess(img, p, planar);
+    // [IMG_BREAK]'s row as the projector has it, the release's own (llama.cpp reads it there), else the pack's token row as [IMG_END]'s
+    if (pictures_.img_break().size() == E) line = pictures_.img_break();
+    else if (!first_->token_row(pack_.geo.img_break, line.data(), err_)) return false;
+    if (!first_->token_row(pack_.geo.img_end, last.data(), err_) || !settle()) return false;
+    const core::OnDevice on(first_->device());
+    const auto room = [this](uint64_t want) {
+        std::string why;
+        picture_loan_ = true;
+        uint8_t* at = first_->lend_pictures(want, why);
+        if (at == nullptr && !why.empty()) basalt::log::warn("basalt mistral5", "pictures: the experts' places were not lent (%s)", why.c_str());
+        return at;
+    };
+    std::string why;
+    if (!pictures_.encode(planar, p, room, cells, why)) {
+        (void) end_pictures();
+        return err_ = why, false;
+    }
+    if (cells.size() != static_cast<size_t>(p.rows) * static_cast<size_t>(p.cols) * E) return err_ = "the vision tower's rows are not the model's width", false;
+    // the block: a line of cells, then the break's row, the end's after the last line
+    n_rows = p.block_rows();
+    rows.resize(static_cast<size_t>(n_rows) * E);
+    float* o = rows.data();
+    for (int y = 0; y < p.rows; ++y) {
+        o = std::copy_n(cells.data() + static_cast<size_t>(y) * static_cast<size_t>(p.cols) * E, static_cast<size_t>(p.cols) * E, o);
+        o = std::copy_n(y + 1 == p.rows ? last.data() : line.data(), E, o);
+    }
+    grid = {};
+    return true;
+}
+
+bool Model::end_pictures() {
+    if (!picture_loan_) return true;
+    picture_loan_ = false;
+    const core::OnDevice on(first_->device());
+    pictures_.done();
+    return first_->end_pictures(err_);
+}
+
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
+    if (!end_pictures()) return false;
+    if (!prompt) read_to_ = 0;
+    written_ = prompt ? 0 : written_ + n;
+    refused_ = false;
+    if (n > 0 && pos_ + n <= context_ && !hold_kv(std::min(std::max(pos_ + n, read_to_), context_), written_ >= kLongAnswer)) return aside_next_ = -1, false;
     last_rows_ = decoded_ = 0;
     if (!advance(tokens, n, prompt)) {
         aside_next_ = -1;
@@ -358,7 +445,7 @@ bool Model::advance(const int32_t* tokens, int n, bool prompt) {
     Stage& s = *first_;
     const bool cores = prompt && (rounded_ || n > Stage::kFewRows);
     const int aside = prompt ? std::exchange(aside_next_, -1) : -1;
-    if (!s.embed(tokens, n, err_) || !s.forward(n, pos_, prompt, cores, err_) || (aside >= 0 && !s.set_aside(aside, err_))) return false;
+    if (!s.embed(tokens, n, pos_, err_) || !s.forward(n, pos_, prompt, cores, err_) || (aside >= 0 && !s.set_aside(aside, err_))) return false;
     if (second_) {
         float* across = second_->buffer(err_);
         if (across == nullptr || !s.give_streams(across, n, err_)) return false;
@@ -418,7 +505,7 @@ std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
     for (const Stage* s : stages_)
         for (int l = 0; l < s->n_caches(); ++l) {
             const Cache c = s->cache(l);
-            all.push_back(basalt::oldgpu::cells_of(s->device(), positions, 2, kSdsaHeadDim, {{c.kv, kKvRowBytes}, {c.idx, kIdxRowBytes}}));
+            all.push_back(basalt::oldgpu::cells_of(s->device(), positions, 2, kSdsaHeadDim, {{c.kv, kv_row_bytes(c.fp8)}, {c.idx, kIdxRowBytes}}, c.fp8 ? 2 : 0));
         }
     return all;
 }

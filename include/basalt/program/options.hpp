@@ -63,6 +63,9 @@ struct CommonOptions {
     basalt::model::RopeFlags rope;
     /// --route-tail-skip, --route-prior: taken by the mixture-of-experts models (basalt/model/route_flags.hpp)
     basalt::model::RouteFlags route;
+    /// --head-shortlist [MARGIN]: the old-card models with a Q6_K output matrix score only the tokens whose estimate lies within
+    /// MARGIN of the likeliest ones (src/oldgpu/head_shortlist.hpp). 0: every token
+    float head_shortlist = 0.0f;
     /// --kv-resident N: K/V streaming, N cells of each attention layer in VRAM and the rest in page-locked RAM (0: all in
     /// VRAM), for the models that take it
     int64_t kv_resident = model::flag_default::kv_resident;
@@ -180,6 +183,8 @@ struct CommonOptions {
     /// model file's `vision/mmproj` section in place; its weights stay in pinned host memory; each ENC command borrows
     /// expert-cache slots, encodes in them and refills them.
     bool vision_in_engine = false;
+    /// --image-full-size: no picture is scaled down to what the card encodes.
+    bool image_full_size = false;
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole prompt
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.

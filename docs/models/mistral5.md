@@ -13,7 +13,7 @@ needs: 64 GB of RAM is the size to have. It has run on an RTX 2080 Ti alone and 
 a GTX 10 card.
 
 - **Cards:** one, or two in `gpu-mode` `peer`, `split` or `auto`. `peer` is faster and ran contexts up to 196,608 on two 8 GB cards, with
-  shorter prompt chunks the longer the context; 262,144 needs `split`. `auto` picks between them ([GPUs](../configuration/gpus.md#modes)).
+  shorter prompt chunks the longer the context; 262,144 needs `split` or `--kv fp8`. `auto` picks between them ([GPUs](../configuration/gpus.md#modes)).
   One 8 GB card alone starts up to a context of about 165,000, but reads long prompts in full chunks only up to about 51,000
   ([MEMORY.md](../oldgpu/MEMORY.md)).
 - **Helper or split on two 8 GB cards** (RTX 3070 with RTX 2070 SUPER, 300 tokens written after each prompt, a kept chat with the prompt
@@ -23,8 +23,22 @@ a GTX 10 card.
   turns, the split for the full 262,144 or for long prompts read cold. The split reads a cold 60,000 tokens in 36.0 s and 12,000 in
   10.0 s (e5f195c68). It divides the layers as the cards' free memory does, which is best for writing; `--gpu-share 18,10` gives the
   faster card more of them and reads the 60,000 tokens in 29.2 s, while a turn of 285 new tokens then takes 3.5 to 6.6 % longer.
-- **`kv`:** `fp16` alone, its default there. `fp8` and `int8` stop the start.
-- **One request at a time,** text only, and no drafter: the pack holds none. The server verifies up to 4 tokens a pass where a
+- **`kv`:** `fp16`, its default there, or `fp8`: the release's own format (`fp8_kv_cache`), E4M3 rows with a scale per 128
+  values, which newer cards hold by default. 5,280 instead of 9,248 bytes a token, the indexer's rows included. An RTX 3070 with an RTX 2070 SUPER as helper
+  then starts at a context of 262,144 and reads in chunks of 4,096 tokens, where `fp16` does not start. `int8` stops the start.
+  Follow-up turns are then read faster than on `fp16`'s split at the same context. Two turns of 500 and two of 4,000 new tokens at a depth of 40,000,
+  128 written after each: 15.8 and 15.9 s in all, against 20.5 and 20.5 s; 40,000 tokens read cold take 21.7 against 20.3 s (6d9ecf0d0). The gain is the
+  helper's: `fp16` at a context of 151,552, where the helper fits too, takes 15.9 s for the same turns, and on the split `fp8` is no faster.
+  `fp8` changes the output. The loss on the next token stayed within the limit set for it up to 60,000 tokens, but the KLD against `fp16` was over its
+  limit at 60,000 (0.00602 against 0.00504), so `fp16` is the default. 120,000 tokens were seen on two texts only, longer ones on none ([figures](../precision/mistral5.md#old-gpu-build---kv-fp8-against-fp16)).
+- **Pictures** (the release reads images, no video): written and compiled, **not yet run with the model**. A pack made from the GGUF
+  holds no image tower; the public projector (`mmproj-BF16.gguf` of Unsloth's page, 3.4 GB) is attached as it is with
+  `tools/convert/convert.py --mmproj mmproj-BF16.gguf --into PACK --undo-dir DIR`, and the start takes `--vision dynamic`. The tower
+  (3.1 GiB) then waits in RAM; a picture is encoded on the first card in the last places of its experts (0.3 GiB for a picture of
+  448 x 336 pixels, 0.9 GiB for the largest, 1,540 x 1,540; calculated), which keep a copy in RAM, or on the CPU when the places
+  are too few. No cuBLAS: the products are the engine's own, FP16 inputs on tensor cores and FP32 without, the attention FP32. The
+  encoder's kernels agree with plain loops on a small made-up tower (RTX 3070); nothing was compared on the release's weights yet.
+- **One request at a time** and no drafter: the pack holds none. The server verifies up to 4 tokens a pass where a
   reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain
   decoding. `--spec N` sets the window (2 to 8), `--spec 0` or `--suffix-draft 0` turns it off.
 - **First read after a start:** a little slower than later ones, once: the CPU's part of the experts goes by measured times, and the first

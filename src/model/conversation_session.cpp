@@ -43,8 +43,14 @@ public:
     }
 
     Result read_chunk(const PrefillRequest& r, const std::function<bool()>& stop) {
-        if (r.n_images > 0) return {Status::NotImplemented, "this runtime takes no images"};
+        if (r.n_images > 0 && !c_.takes_pictures()) return {Status::NotImplemented, "this runtime takes no images"};
         if (Result s = seek(r.pos, r.n_tokens); !s.ok()) return s;
+        // the read's pictures, until it returns whichever way
+        struct Named {
+            Conversation& c;
+            ~Named() { c.pictures({}); }
+        } named{c_};
+        if (r.n_images > 0) c_.pictures({r.images, static_cast<size_t>(r.n_images)});
         const auto hand_aside = [&] {   // the states set aside go to their checkpoints, the earlier first
             bool taken = true;
             for (const int i : aside_at_[0] <= aside_at_[1] ? std::array<int, 2>{0, 1} : std::array<int, 2>{1, 0}) {
@@ -103,6 +109,33 @@ public:
         return ends % 2 == 1;
     }
 
+    Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) override {
+        if (!c_.takes_pictures()) return {Status::NotImplemented, "this runtime takes no images"};
+        return c_.encode_picture(data, bytes, rows, n_rows, grid) ? Result{} : Result{Status::Error, c_.error()};
+    }
+    bool reads_patches() const override { return c_.takes_pictures() && c_.reads_patches(); }
+    Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override {
+        if (!reads_patches()) return {Status::NotImplemented, "this model reads no video"};
+        return c_.encode_patches(patches, w, h, rows) ? Result{} : Result{Status::Error, c_.error()};
+    }
+    void images_done() override { c_.pictures_done(); }
+    /// A picture's rows alone: a read of its positions, which hold the picture's token.
+    Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid, const PrefillCallbacks& calls) override {
+        if (!c_.takes_pictures()) return {Status::NotImplemented, "this runtime takes no images"};
+        const std::vector<int32_t> pads(static_cast<size_t>(std::max(n_rows, 0)), c_.picture_token());
+        const PrefillImageSpan span{pos, rows, n_rows, grid};
+        PrefillRequest r;
+        static_cast<PrefillCallbacks&>(r) = calls;
+        r.tokens = pads.data();
+        r.n_tokens = n_rows;
+        r.pos = pos;
+        r.total_tokens = n_rows;
+        r.more = true;
+        r.images = &span;
+        r.n_images = 1;
+        return prefill_chunk(r);
+    }
+
     bool checkpoints_in_read() const override { return true; }
     uint64_t weights_in_file() const override { return c_.weights_in_file(); }
     bool prefill_row_logits() const override { return true; }
@@ -114,7 +147,8 @@ public:
         as_kept_ = std::min(as_kept_, r.pos);
         if (!c_.feed(r.tokens, r.n_tokens, false)) return {Status::Error, c_.error()};
         window_from_ = r.pos;
-        rows_.resize(static_cast<size_t>(r.n_tokens));
+        again_ = -1;
+        rows_.assign(static_cast<size_t>(r.n_tokens), {});
         params_ = r.sampling != nullptr ? *r.sampling : greedy();
         history_.clear();
         history_len_ = r.history != nullptr ? r.history_len : 0;
@@ -125,7 +159,27 @@ public:
             if (r.next_token != nullptr) *r.next_token = token;
             if (r.row_tokens != nullptr) r.row_tokens[row] = token;
         }
-        return r.logits != nullptr ? copy_logits(r.n_tokens - 1, r.logits) : Result{};
+        if (c_.lookup_held() && r.n_tokens > c_.window_rows() && r.row_tokens != nullptr)
+            if (Result s = end_of_copy(r); !s.ok()) return s;
+        return r.logits != nullptr ? copy_logits(static_cast<int>(rows_.size()) - 1, r.logits) : Result{};
+    }
+
+    /// A window read as a prompt verifies copies; the token behind the last copy that holds is none. Its row is computed
+    /// again as a single row and the pick drawn again from it, with the draw it had.
+    Result end_of_copy(const DecodeRequest& r) {
+        int held = 0;
+        while (held < r.n_tokens - 1 && r.tokens[held + 1] == r.row_tokens[held]) ++held;
+        if (held == r.n_tokens - 1 && r.copy_next >= 0 && r.row_tokens[held] == r.copy_next) return {};
+        for (int row = 0; r.rows_wanted && row < held; ++row)
+            if (row_logits(row) == nullptr) return {Status::Error, c_.error()};
+        if (!c_.keep_exact(r.pos + held + 1)) return {Status::Error, c_.error()};
+        rows_.resize(static_cast<size_t>(held) + 1);
+        rows_.back().clear();
+        again_ = held;
+        if (r.rows_kept != nullptr) *r.rows_kept = held + 1;
+        Result drawn = draw(held, nullptr, bias_.empty() ? nullptr : bias_.data(), r.row_tokens[held]);
+        if (r.next_token != nullptr) *r.next_token = r.row_tokens[held];
+        return drawn;
     }
 
     std::string sampling_refusal(const kernels::SamplerParams& p) const override {
@@ -512,12 +566,16 @@ private:
         if (layers.empty()) return {Status::NotImplemented, "this runtime's conversations cannot be parked"};
         return c_.settle() ? Result{} : Result{Status::Error, c_.error()};
     }
-    bool has_row(int row) const { return row >= 0 && row < static_cast<int>(rows_.size()); }
+    /// The rows before a copy's end have only the logits fetched before it was computed again.
+    bool has_row(int row) const {
+        return row >= 0 && row < static_cast<int>(rows_.size()) && (again_ < 0 || row == again_ || !rows_[static_cast<size_t>(row)].empty());
+    }
 
     /// A row's logits, fetched when first asked for; null on an error.
     const std::vector<float>* row_logits(int row) {
         std::vector<float>& l = rows_[static_cast<size_t>(row)];
-        return !l.empty() || c_.logits(row, l) ? &l : nullptr;
+        if (!l.empty()) return &l;
+        return c_.logits(again_ >= 0 ? 0 : row, l) ? &l : nullptr;
     }
 
     Result seek(int64_t pos, int64_t n) {
@@ -544,8 +602,11 @@ private:
         kernels::SamplerParams p = params_;
         p.counter = (p.counter + static_cast<uint64_t>(row)) ^ apart;
         std::string err;
-        if (!draw_short(c_, row, p, d, token, err)) return {Status::Error, err};
-        if (token >= 0) return {};
+        token = -1;
+        if (again_ < 0 || row == again_) {   // the rows before a copy's end have their logits here, if any
+            if (!draw_short(c_, again_ >= 0 ? 0 : row, p, d, token, err)) return {Status::Error, err};
+            if (token >= 0) return {};
+        }
         const std::vector<float>* l = row_logits(row);
         if (l == nullptr) return {Status::Error, c_.error()};
         if (!sample_host(l->data(), static_cast<int>(c_.vocab()), p, d, token, err)) return {Status::Error, err};
@@ -559,6 +620,7 @@ private:
     std::vector<int32_t> lowered_;           // the ids bias_ lowers,
     bool only_lowers_ = false;               // if it raises none
     std::vector<std::vector<float>> rows_;   // the last window's logits, each empty until asked for
+    int again_ = -1;                         // the row of a copy window that was computed again alone, the conversation's row 0
     int64_t window_from_ = 0;                // where the last window starts
     static constexpr const char* kLost = "the state was lost when a read was stopped, and no checkpoint has been restored";
     bool lost_ = false;                      // a read was stopped inside a chunk: its position says nothing about the state

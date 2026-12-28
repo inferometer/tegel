@@ -21,7 +21,7 @@ FILES = {"/web/app.css": "text/css; charset=utf-8", "/web/setup.css": "text/css;
          "/web/favicon.svg": "image/svg+xml", "/web/mark.svg": "image/svg+xml", "/fonts/geist-latin-wght.woff2": "font/woff2",
          "/fonts/geist-mono-latin-wght.woff2": "font/woff2"}
 ACTIONS = {"check": {}, "begin": {"model": str}, "retry": {}, "cancel": {}, "back": {}, "look": {"link": str}, "delete": {},
-           "answer": {"use": str, "drafts": bool}, "save": {"preset": str, "changes": dict, "existing": (str, type(None)), "chats": (dict, type(None))}, "start": {}}
+           "answer": {"use": str, "drafts": bool, "pictures": bool}, "save": {"preset": str, "changes": dict, "existing": (str, type(None)), "chats": (dict, type(None))}, "start": {}}
 POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; " \
          "form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
 BODY_MAX = 16 << 10

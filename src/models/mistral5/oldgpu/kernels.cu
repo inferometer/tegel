@@ -2,6 +2,7 @@
 #include "models/mistral5/oldgpu/kernels.hpp"
 
 #include "models/mistral5/oldgpu/attend_part.hpp"
+#include "models/mistral5/oldgpu/kv_rows.cuh"
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -69,10 +70,20 @@ __global__ void embed_coded_kernel(const uint8_t* __restrict__ coded, bool q8, i
     }
 }
 
+__global__ void embed_rows_kernel(const float* __restrict__ x, int width, float* __restrict__ streams) {
+    const size_t r = blockIdx.x;
+    float* out = streams + r * kStreams * width;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+        const float v = x[r * width + i];
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) out[static_cast<size_t>(s) * width + i] = v;
+    }
+}
+
 // ---- cache rows -------------------------------------------------------------------------------------------------------
 
-__global__ void kv_store_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
-                                uint16_t* __restrict__ kv) {
+__global__ void kv_store_fp16_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
+                                     uint16_t* __restrict__ kv) {
     const int t = threadIdx.x;
     const size_t r = blockIdx.x;
     const __half a = __float2half_rn(k[r * ld + t]), b = __float2half_rn(v[r * ld + t]);
@@ -89,11 +100,7 @@ __device__ __forceinline__ uint8_t to_e4m3(float x) {
 }
 /// Four E4M3 codes as floats.
 __device__ __forceinline__ float4 e4m3x4(uint32_t c) {
-    const uint32_t lo = (c & 0xffu) | ((c & 0xff00u) << 8), hi = ((c >> 16) & 0xffu) | ((c >> 8) & 0xff0000u);
-    const uint32_t a = ((lo & 0x00800080u) << 8) | ((lo & 0x007f007fu) << 7);
-    const uint32_t b = ((hi & 0x00800080u) << 8) | ((hi & 0x007f007fu) << 7);
-    const float2 x = __half22float2(*reinterpret_cast<const __half2*>(&a));
-    const float2 y = __half22float2(*reinterpret_cast<const __half2*>(&b));
+    const float2 x = floats_of(e4m3_halves(c)), y = floats_of(e4m3_halves(c >> 16));
     return make_float4(x.x * 256.0f, x.y * 256.0f, y.x * 256.0f, y.y * 256.0f);
 }
 
@@ -108,6 +115,18 @@ __device__ __forceinline__ uint32_t fp8_round(const float (&v)[4], float& scale)
 #pragma unroll
     for (int i = 0; i < 4; ++i) c |= static_cast<uint32_t>(to_e4m3(v[i] * inv)) << (8 * i);
     return c;
+}
+
+/// Block per row, a warp each half of the key and of the value.
+__global__ void kv_store_fp8_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld, uint8_t* __restrict__ kv) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const size_t r = blockIdx.x;
+    const float4 x = reinterpret_cast<const float4*>((warp < 2 ? k : v) + r * ld + (warp & 1) * (kSdsaHeadDim / 2))[lane];
+    const float four[4] = {x.x, x.y, x.z, x.w};
+    uint32_t* row = reinterpret_cast<uint32_t*>(kv + r * kv_row_bytes(true));
+    float scale;
+    row[warp * 32 + lane] = fp8_round(four, scale);
+    if (lane == 0) reinterpret_cast<float*>(row)[kSdsaHeadDim / 2 + warp] = scale;
 }
 
 /// Block per row: warp 0 the key's layernorm and codes, warps 1.. a query head each. Lane l holds values 4l..4l+3.
@@ -188,8 +207,9 @@ __global__ void idx_scores_kernel(const float* __restrict__ qf, const float* __r
 
 __device__ __forceinline__ int64_t key_at(const int32_t* sel, int64_t i) { return sel ? sel[i] : i; }
 
+template <bool kFp8>
 __global__ void attend_kernel(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
-                              const int32_t* __restrict__ sel, int top_k, float scale, const uint16_t* __restrict__ kv,
+                              const int32_t* __restrict__ sel, int top_k, float scale, const uint8_t* __restrict__ kv,
                               int chunks, AttendPart* __restrict__ parts) {
     __shared__ float4 sq[kHeads][kSdsaHeadDim / 4];
     __shared__ __align__(16) float p[kChunk][kHeads];
@@ -211,9 +231,9 @@ __global__ void attend_kernel(const float* __restrict__ q, int64_t ld_q, const i
 
     // scores: a warp a key, lane l the key's values 8l..8l+7
     for (int i = warp; i < n; i += kWarps) {
-        const uint4 raw = reinterpret_cast<const uint4*>(kv + static_cast<size_t>(at[i]) * 2 * kSdsaHeadDim)[lane];
-        const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
-        const float2 a = __half22float2(h2[0]), b = __half22float2(h2[1]), c = __half22float2(h2[2]), d = __half22float2(h2[3]);
+        float2 k[4];
+        KvRow<kFp8>(kv, at[i]).floats(0, 8 * lane, k);
+        const float2 a = k[0], b = k[1], c = k[2], d = k[3];
         float s[kHeads];
 #pragma unroll
         for (int h = 0; h < kHeads; ++h) {
@@ -260,7 +280,7 @@ __global__ void attend_kernel(const float* __restrict__ q, int64_t ld_q, const i
 #pragma unroll
     for (int h = 0; h < kHeads; ++h) o[h] = 0.0f;
     for (int i = 0; i < n; ++i) {
-        const float v = __half2float(__ushort_as_half(kv[(static_cast<size_t>(at[i]) * 2 + 1) * kSdsaHeadDim + t]));
+        const float v = KvRow<kFp8>(kv, at[i]).one(1, t);
 #pragma unroll
         for (int g = 0; g < kHeads / 4; ++g) {
             const float4 w = reinterpret_cast<const float4*>(p[i])[g];
@@ -358,9 +378,17 @@ void embed_coded(const uint8_t* coded, bool q8, int rows, int width, float* stre
     check("embed_coded");
 }
 
+void embed_rows(const float* x, int rows, int width, float* streams, void* stream) {
+    if (rows <= 0) return;
+    embed_rows_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(x, width, streams);
+    check("embed_rows");
+}
+
 void kv_store(const float* k, const float* v, int64_t ld, int64_t pos0, int rows, const Cache& c, void* stream) {
     if (rows <= 0) return;
-    kv_store_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(k, v, ld, c.kv + static_cast<size_t>(pos0) * 2 * kSdsaHeadDim);
+    uint8_t* const to = c.kv + static_cast<size_t>(pos0) * kv_row_bytes(c.fp8);
+    if (c.fp8) kv_store_fp8_kernel<<<rows, 128, 0, (cudaStream_t) stream>>>(k, v, ld, to);
+    else kv_store_fp16_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(k, v, ld, reinterpret_cast<uint16_t*>(to));
     check("kv_store");
 }
 
@@ -391,8 +419,9 @@ void attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel
     const cudaStream_t s = (cudaStream_t) stream;
     const int chunks = chunks_of(std::min<int64_t>(keys, top_k));
     AttendPart* parts = static_cast<AttendPart*>(scratch);
-    if (prompt && has_prompt_attend()) prompt_attend_parts(q, ld_q, pos, sel, rows, top_k, scale, c.kv, chunks, parts, stream);
-    else attend_kernel<<<dim3(chunks, rows), kThreads, 0, s>>>(q, ld_q, pos, sel, top_k, scale, c.kv, chunks, parts);
+    if (prompt && has_prompt_attend()) prompt_attend_parts(q, ld_q, pos, sel, rows, top_k, scale, c, chunks, parts, stream);
+    else if (c.fp8) attend_kernel<true><<<dim3(chunks, rows), kThreads, 0, s>>>(q, ld_q, pos, sel, top_k, scale, c.kv, chunks, parts);
+    else attend_kernel<false><<<dim3(chunks, rows), kThreads, 0, s>>>(q, ld_q, pos, sel, top_k, scale, c.kv, chunks, parts);
     merge_kernel<<<dim3(kHeads, rows), kThreads, 0, s>>>(pos, top_k, chunks, parts, out);
     check("attend");
 }

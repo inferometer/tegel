@@ -139,8 +139,10 @@ decoder.
 | NVFP4 | fast | fast | refused | yes, short texts |
 | MXFP8 | fast in generation; prompts over 64 tokens on the FP16 tensor cores, and slow in FP32 rows when a card of the run is a GTX 10 or GTX 16 | fast | refused | yes, 1,000 tokens |
 
-- "Refused" means that the program stops at the start and names the type. So it does for a layer whose gate and up rows differ in
-  type. Every type that loads runs with messages of any length: the kernel tests compute each expert type on the card and
+- "Refused" means that the program stops at the start and names the type.
+- The gate, up and down rows of a layer's experts may each have a type of their own (Unsloth's UD-IQ1_S has gate rows in IQ1_S
+  and up rows in IQ2_XS). NVFP4 goes only with itself. MXFP8 for one of gate and up reads long prompts in FP32 rows, which is slow.
+- Every type that loads runs with messages of any length: the kernel tests compute each expert type on the card and
   compare it with the CPU.
 - Dense matrices in Q3_K, Q4_0, Q4_1, Q5_0 and Q5_1: the kernels are tested, but no model that has them has been started.
   Flash-Next GSQ-RCO-Q2_0 is such a file, with Q3_K and a little Q4_0 and Q5_0.
@@ -240,13 +242,32 @@ and repacks it to Q8_0 on GTX 10.
 ## Choosing a pack
 
 - Qwen4 and Flash-Next: experts in IQ2, IQ3, IQ4, Q4_K or Q2_0. The smaller the experts, the more of them fit on the card.
-- UD-IQ1_S of Flash-Next does not load on old cards: in one of its layers the gate rows are in IQ2_S and the up rows in IQ2_XXS.
+- UD-IQ1_S of Flash-Next has one layer whose gate rows are in IQ2_S and up rows in IQ2_XXS. These cards read that, but nobody has run the file on them.
+- The UD-IQ1_S of Qwen4 that unsloth published on 28 December 2026 has gate rows in IQ1_S or IQ1_M and up rows in IQ2_XS in 20 of its 40 layers.
+  It has run on an RTX 3070, on an RTX 2070 SUPER and on both together, with the same logits, and answered five prompts of up to 8,192 tokens on
+  an RTX A4000. `tegel setup` downloads this one (22.6 GB). The speeds and the comparison with llama.cpp for UD-IQ1_S on this
+  page, and its figures on the others, are of the file before it, at revision `3260a77d6` (22.0 GB).
+- UD-IQ3_XXS and UD-Q4_K_XL of Qwen4 (29.5 and 37.2 GB) from the same day have started and answered, the first on an RTX 3070 and on an
+  RTX 2070 SUPER with a prompt of 2,595 tokens, the second on an RTX A4000 with prompts of up to 8,192.
+- How far four sizes of Qwen4 are from the unrounded model (BF16), on the same 17,408 answer tokens of 136 conversations of 800 to 32,000
+  tokens, one RTX A4000, K/V in fp16, ± one standard error over the conversations:
+
+  | Pack | Size | Mean KLD | Loss a token (BF16: 0.150) | Same most likely token | Commit |
+  |---|---|---|---|---|---|
+  | UD-Q4_K_XL (v3.5) | 37.2 GB | 0.0349 ± 0.0039 | 0.165 | 95.7 % ± 0.4 | ebbd340a8 |
+  | UD-IQ4_XS | 32.6 GB | 0.0484 ± 0.0052 | 0.180 | 94.8 % ± 0.4 | fe9596796 |
+  | UD-IQ3_XXS (v3.5) | 29.5 GB | 0.0636 ± 0.0064 | 0.197 | 93.9 % ± 0.5 | ebbd340a8 |
+  | UD-IQ1_S (v3.5) | 22.6 GB | 0.293 ± 0.024 | 0.455 | 85.9 % ± 0.9 | ebbd340a8 |
+
+  UD-IQ1_S is clearly the least accurate. llama.cpp read UD-IQ3_XXS with nearly the same result on five of the conversations (640 tokens: the
+  same first choice in 98.3 %, the loss here 0.006 ± 0.004 higher). This UD-IQ1_S has not been compared with another program; in the
+  20 layers with two types only this engine's reading is known.
 - UD-Q6_K and Q8_0 of Qwen4 (51 and 60 GB) have run on an RTX 3070 with an RTX 2070 SUPER, split, in a PC with 60 GB of RAM and with prompts up to 8,046
   tokens (v0.10.0-tegel.1). They have not been run on one card or on GTX 10 and GTX 16.
-- UD-IQ1_S of Qwen4 is meant for small cards: an RTX 3070 holds 72 % of its experts. As the smallest of unsloth's files it is the
-  less accurate one; by how much has not been measured. On a card of 6 GB take UD-IQ4_XS when the RAM is there (32 GB), since the
-  small file gains little speed. With 16 GB take UD-IQ1_S, which fits in that RAM: UD-IQ4_XS runs there too, but
-  [reads experts from the SSD](MEMORY.md#qwen4-35b-a3b-on-a-pc-with-16-gb-of-ram). GTX 1660 SUPER, context 17,000,
+- UD-IQ1_S of Qwen4, the smallest of unsloth's files, is clearly less accurate than the larger ones: take it only where nothing larger
+  starts. On a card of 6 GB take UD-IQ4_XS when the RAM is there (32 GB), since the small file gains little speed. With 16 GB take
+  UD-IQ3_XXS: what does not fit in RAM and VRAM is
+  [read from the SSD](MEMORY.md#qwen4-35b-a3b-on-a-pc-with-16-gb-of-ram), less than with UD-IQ4_XS. GTX 1660 SUPER, context 17,000,
   prompts of 2,047 and 15,999 tokens, 128 written, two runs each (b1aa53c65):
 
   | Pack | Size | Experts on the card | Experts in RAM | Reading, tok/s | Writing, tok/s |

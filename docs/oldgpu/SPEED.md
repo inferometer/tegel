@@ -31,12 +31,12 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | the same | the same | 15,999 | 1,383 | 50.8 | 6ee00e193 |
 | Two RTX 3060 12 GB (120 W, PCIe 3.0 x16 each) | the same | 2,047 | 1,427 | 73.4 | 6ee00e193 |
 | the same | the same | 15,999 | 2,166 | 72.5 | 6ee00e193 |
-| RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8), Ryzen 5 3600XT | Qwen4-35B-A3B UD-IQ4_XS | 8,191 | 2,836 | 68.6 | fe9596796 |
-| the same | the same | 16,383 | 2,723 | 69.9 | fe9596796 |
-| RTX 3070 8 GB (220 W, PCIe 4.0 x8), the same PC | the same | 8,191 | 4,014 | 76.4 | fe9596796 |
-| the same | the same | 16,383 | 3,867 | 77.9 | fe9596796 |
-| RTX 3070 with the RTX 2070 SUPER, layers split | the same | 8,191 | 4,646 | 92.1 | fe9596796 |
-| the same | the same | 16,383 | 5,019 | 91.9 | fe9596796 |
+| RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8), Ryzen 5 3600XT | Qwen4-35B-A3B UD-IQ4_XS | 8,191 | 2,672 | 67.7 | e3696ee09 |
+| the same | the same | 16,383 | 2,632 | 71.4 | e3696ee09 |
+| RTX 3070 8 GB (220 W, PCIe 4.0 x8), the same PC | the same | 8,191 | 3,851 | 74.7 | e3696ee09 |
+| the same | the same | 16,383 | 3,573 | 78.0 | e3696ee09 |
+| RTX 3070 with the RTX 2070 SUPER, layers split | the same | 8,191 | 4,557 | 91.4 | e3696ee09 |
+| the same | the same | 16,383 | 4,810 | 89.3 | e3696ee09 |
 | RTX 3070 8 GB (220 W, PCIe 4.0 x8), Ryzen 5 3600XT | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | 1,999 | 497 | 33.2 | b99933a3a |
 | RTX 3070 with an RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8) | the same | 1,999 | 451 | 39.4 | b99933a3a |
 | RTX 3070 8 GB (220 W, PCIe 4.0 x8), Ryzen 5 3600XT | Nemotron Cascade 3 Q4_0, experts Q8_0 | 2,048 | 2,103 | 59.6 | 214b5977c |
@@ -60,7 +60,9 @@ the GTX 1080 Ti read such a text at 587 tok/s with 2,047 tokens, 580 with 15,999
 in the table are for texts whose parts were in RAM.
 
 The row with 1,911 prompt tokens: through the server with a context of 32,768, 600 tokens written, the mean of four runs. The rows of
-fe9596796: context 36,864, no drafting, a run of one prompt each after one that warmed up the PC; the commit before it (a4937b85d) read the
-same prompts at 2,439 and 2,324 (RTX 2070 SUPER), 3,379 and 3,377 (RTX 3070) and 3,882 and 4,173 tok/s (both).
+e3696ee09: context 36,864, no drafting, 128 tokens written, the mean of two runs after one that warmed up the PC, in turns with two older
+versions. v0.10.0-tegel.1 read the same prompts at 1,736 and 1,678 tok/s (RTX 2070 SUPER), 2,336 and 2,323 (RTX 3070) and 2,804 and 2,969
+(both). fe9596796 rounded the attention once and read them 0 to 8 % faster, but missed the accuracy limits at 60,000 tokens
+([techniques](TECHNIQUES.md)).
 
 The single RTX 3060 read the 2,047 tokens at 1,104 and at 1,364 tok/s. The runs on the RTX 3060 used 20 threads of the Xeons.
