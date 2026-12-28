@@ -139,8 +139,10 @@ decoder.
 | NVFP4 | fast | fast | refused | yes, short texts |
 | MXFP8 | fast in generation; prompts over 64 tokens on the FP16 tensor cores, and slow in FP32 rows when a card of the run is a GTX 10 or GTX 16 | fast | refused | yes, 1,000 tokens |
 
-- "Refused" means that the program stops at the start and names the type. So it does for a layer whose gate and up rows differ in
-  type. Every type that loads runs with messages of any length: the kernel tests compute each expert type on the card and
+- "Refused" means that the program stops at the start and names the type.
+- The gate, up and down rows of a layer's experts may each have a type of their own (Unsloth's UD-IQ1_S has gate rows in IQ1_S
+  and up rows in IQ2_XS). NVFP4 goes only with itself. MXFP8 for one of gate and up reads long prompts in FP32 rows, which is slow.
+- Every type that loads runs with messages of any length: the kernel tests compute each expert type on the card and
   compare it with the CPU.
 - Dense matrices in Q3_K, Q4_0, Q4_1, Q5_0 and Q5_1: the kernels are tested, but no model that has them has been started.
   Flash-Next GSQ-RCO-Q2_0 is such a file, with Q3_K and a little Q4_0 and Q5_0.
@@ -240,7 +242,14 @@ and repacks it to Q8_0 on GTX 10.
 ## Choosing a pack
 
 - Qwen4 and Flash-Next: experts in IQ2, IQ3, IQ4, Q4_K or Q2_0. The smaller the experts, the more of them fit on the card.
-- UD-IQ1_S of Flash-Next does not load on old cards: in one of its layers the gate rows are in IQ2_S and the up rows in IQ2_XXS.
+- UD-IQ1_S of Flash-Next has one layer whose gate rows are in IQ2_S and up rows in IQ2_XXS. These cards read that, but nobody has run the file on them.
+- The UD-IQ1_S of Qwen4 that unsloth published on 28 December 2026 has gate rows in IQ1_S or IQ1_M and up rows in IQ2_XS in 20 of its 40 layers.
+  It has run on an RTX 3070, on an RTX 2070 SUPER and on both together, with the same logits, and answered five prompts of up to 8,192 tokens on
+  an RTX A4000. `tegel setup` downloads this one (22.6 GB). How accurate it is has not been measured yet. The figures for UD-IQ1_S on this
+  page and the others are of the file before it, at revision `3260a77d6` (22.0 GB).
+- UD-IQ3_XXS and UD-Q4_K_XL of Qwen4 (29.5 and 37.2 GB) from the same day have started and answered, the first on an RTX 3070 and on an
+  RTX 2070 SUPER with a prompt of 2,595 tokens, the second on an RTX A4000 with prompts of up to 8,192. How accurate they are has not been
+  measured yet either.
 - UD-Q6_K and Q8_0 of Qwen4 (51 and 60 GB) have run on an RTX 3070 with an RTX 2070 SUPER, split, in a PC with 60 GB of RAM and with prompts up to 8,046
   tokens (v0.10.0-tegel.1). They have not been run on one card or on GTX 10 and GTX 16.
 - UD-IQ1_S of Qwen4 is meant for small cards: an RTX 3070 holds 72 % of its experts. As the smallest of unsloth's files it is the

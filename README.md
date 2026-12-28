@@ -26,7 +26,7 @@ computes with them. A second card can take part of the work.
 | [Qwen3.8-27B](docs/oldgpu/QWEN38_27B.md) | GTX 10, RTX 20 and RTX 30 | Not a mixture of experts, so it should fit in VRAM: two 8 GB cards wrote 21 tok/s, 34 with drafting; one wrote 5 to 8 |
 | [Muse Glimmer 1.5](docs/models/museglimmer.md#cards-without-fp4-tensor-cores) | GTX 10, RTX 20 and RTX 30 | The same: two 8 GB cards wrote 21 tok/s, 37 with drafting on code; one wrote 4 to 8 |
 
-**Not yet**: the other models, images and video. GTX 16 cards have run Qwen4 and small Qwen3.5 models only.
+Qwen4-35B-A3B also reads [pictures](docs/oldgpu/PICTURES.md). **Not yet**: the other models, pictures with the other models above, and video. GTX 16 cards have run Qwen4 and small Qwen3.5 models only.
 
 Which quantization types to use for each: [tensor types on old GPUs](docs/oldgpu/TENSOR_TYPES.md). Volta (sm_70, sm_72) compiles but
 has never run on a card.
@@ -39,7 +39,7 @@ has never run on a card.
   16, RTX 20 and RTX 30, 535 or newer for GTX 10. Windows is experimental: the program is built for it, but nobody has run a model with
   it on a card yet. WSL2 has not been tried.
 - 32 GB of RAM for the size of Qwen4 that setup recommends on most PCs. With 16 GB setup takes a smaller
-  one, UD-IQ1_S, which is less accurate.
+  one: UD-IQ1_S, which is less accurate, or UD-IQ3_XXS where the card has 12 GB.
   [What the RAM does](docs/oldgpu/MEMORY.md).
 - 70 GB of free disk for that model: 32 GB of downloads and Tegel's own file made from them. The downloads can go afterwards.
 
@@ -200,6 +200,8 @@ and most of the engine are theirs. For an RTX 50 card, use Basalt. The program i
 - **Basalt-Ada:** [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (MIT), Basalt for RTX 40 cards, whose ZHA attention is ported here.
   The idea to use ZHA ([arXiv 2610.42112](https://arxiv.org/abs/2610.42112)) came from CrownedSilverFox's index for Inkling 2 in
   PolyStrata ([#336](https://github.com/simplexai-labs/PolyStrata/pull/336)).
+- **strata-relic:** [KyokoTanaami/strata-relic](https://github.com/KyokoTanaami/strata-relic) (MIT), a Strata fork for one RTX 3060, whose wide
+  windows for copied text gave the idea of `--copy-window`. No code of it is used.
 - **Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), where Basalt started; [Infernix](https://github.com/Wallawalla47/Infernix)
   (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
   (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert

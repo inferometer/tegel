@@ -472,7 +472,7 @@ double HeldCopy::cost_ms(int rows) const {
 
 int HeldCopy::width(int regular, int widest) const {
     if (widest <= regular || streak_ < 2 * regular || ms_ <= 0.0) return regular;
-    if (n_ <= 0.0) return 4 * streak_ >= widest ? std::min(widest, streak_) : regular;
+    if (n_ <= 0.0) return (4 * streak_) >> std::min(tried_, 8) >= widest ? std::min(widest, streak_) : regular;
     const double s = streak_;
     double best = 1.03 * tok_ / ms_;
     int best_w = regular;
@@ -487,10 +487,12 @@ int HeldCopy::width(int regular, int widest) const {
 
 void HeldCopy::observe(bool copied, int regular, int t, int accepted, double round_ms) {
     constexpr double kDecay = 0.9;
-    if (!copied || accepted < t - 1) {
+    if (accepted < t - 1 || (!copied && t < 2)) {
+        if (copied && t > regular && n_ <= 0.0) ++tried_;
         streak_ = 0;
         return;
     }
+    if (!copied) return;
     streak_ += t;
     if (round_ms <= 0.0) return;
     if (t <= regular) {

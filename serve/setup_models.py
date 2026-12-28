@@ -45,6 +45,8 @@ def _entry(model: dict, size: dict) -> dict:
     source = _source(model | size)
     if "files" in (drafter := out.get("drafter", {})):
         out["drafter"] = {**drafter, "source": _source(drafter), "on": {"mtp": drafter["pack"]}, "off": {}}
+    if pictures := out.get("pictures"):
+        out["pictures"] = {**pictures, "source": _source(model | pictures)}
     return {"pack": pack_name(source["files"][0]["path"]), **out, "id": f"{model['id']}/{size['quant']}", "model": model["id"], "source": source}
 
 
@@ -55,6 +57,17 @@ def _source(entry: dict) -> dict:
 def pack_name(path: str) -> str:
     """The pack's name after the first GGUF file it is made from."""
     return re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", path.rsplit("/", 1)[-1]) + ".basalt"
+
+
+def asks(model: dict) -> bool:
+    """Whether there is something to ask about the model before it is downloaded."""
+    return "drafter" in model or "pictures" in model
+
+
+def with_pictures(model: dict) -> dict:
+    """The entry with the part for pictures in it, which waits in RAM."""
+    held = model["memory"]
+    return {**model, "memory": {**held, "table": held["table"] + download_bytes(model["pictures"])}}
 
 
 def bits(quant: str) -> int:
@@ -81,10 +94,8 @@ def runs(model: dict, report: dict) -> bool:
 def experts_refused(types: list[list[str]], groups: list[list[str]]) -> str:
     """What the program does not read of the experts, by doctor's `expert_types`; empty when it reads all."""
     for gate, up, down in types:
-        if gate != up:
-            return f"one of its layers has the experts' gate rows in {gate} and their up rows in {up}, and Tegel reads only layers where both are the same"
-        if not any(up in g and down in g for g in groups):
-            return f"Tegel does not read experts in {up}" + (f" with {down}" if down != up else "")
+        if not any({gate, up, down} <= set(g) for g in groups):
+            return "Tegel does not read experts in " + " with ".join(dict.fromkeys((gate, up, down)))
     return ""
 
 

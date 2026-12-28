@@ -4,6 +4,7 @@
 // would wait behind the experts on the link.  An item's output has the bits prompt_experts_op gives it.
 #pragma once
 
+#include "backend/common/cpu_expert_quant.hpp"
 #include "backend/common/cpu_expert_run.hpp"
 #include "basalt/backend/result.hpp"
 #include "basalt/models/qwen4exp/backend_ext.hpp"
@@ -69,7 +70,7 @@ public:
                         int32_t* d_rows, const std::vector<Expert>& experts, float* out, int threads, Took& took) {
         namespace host = basalt::oldgpu::prompt_host;
         namespace cuda = backend_ext::cuda;
-        const int64_t N = plan.n_embd, F = plan.n_ff;
+        const int64_t N = plan.n_embd, F = plan.n_ff, gate_bytes = plan.mixed() ? F * backend::common::cpu_detail::format_row_bytes(plan.gate(), N) : 0;
         backend::Result r;
         const auto step = [&](const backend::Result& queued) {   // the card's, and the wait for it
             const auto t0 = std::chrono::steady_clock::now();
@@ -96,7 +97,12 @@ public:
                             to[r] = down ? h_out_ + item * N : static_cast<float*>(h_gate_up_) + item * 2 * F;
                         }
                         if (down) (void) host::products(plan.down_fmt, x.blob + gate_up_bytes, N, F, rows, stride, count, to);
-                        else (void) host::products(plan.gate_up_fmt, x.blob, 2 * F, N, rows, stride, count, to);
+                        else if (!plan.mixed()) (void) host::products(plan.gate_up_fmt, x.blob, 2 * F, N, rows, stride, count, to);
+                        else {
+                            (void) host::products(plan.gate(), x.blob, F, N, rows, stride, count, to);
+                            for (int r = 0; r < count; ++r) to[r] += F;
+                            (void) host::products(plan.gate_up_fmt, x.blob + gate_bytes, F, N, rows, stride, count, to);
+                        }
                     }
                 });
                 took.cpu_us += micros(t0);

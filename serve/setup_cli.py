@@ -187,21 +187,26 @@ def agreed(text: str) -> bool:
 
 
 def answer_use(setup, view: dict) -> None:
-    """What the model is for, whether it uses its drafter, and the yes to what is still to be downloaded."""
-    uses, drafter = view["uses"], view["drafter"]
+    """What the model is for, whether it uses its drafter and reads pictures, and the yes to what is still to be downloaded."""
+    use, drafts, pictures = "mix", False, False
     head(view["heading"])
-    say(drafter["text"] + "\n")
-    for i, u in enumerate(uses, 1):
-        item(i, (u["title"], "label"), ("  " + u["text"], "secondary"))
-    print()
-    use = uses[number("For", len(uses), len(uses) - 1)]
-    drafts = yes(f"{drafter['title']}?", use["drafts"])
-    text = drafter["downloads"][drafts]
+    if drafter := view.get("drafter"):
+        uses = view["uses"]
+        say(drafter["text"] + "\n")
+        for i, u in enumerate(uses, 1):
+            item(i, (u["title"], "label"), ("  " + u["text"], "secondary"))
+        print()
+        chosen = uses[number("For", len(uses), len(uses) - 1)]
+        use, drafts = chosen["id"], yes(f"{drafter['title']}?", chosen["drafts"])
+    if part := view.get("pictures"):
+        say(("\n" if drafter else "") + part["text"] + "\n")
+        pictures = yes(f"{part['title']}?", False)
+    text = view["downloads"][drafts][pictures]
     if text and not agreed(text):
         setup.back()
         return
     print()
-    setup.answer(use["id"], drafts)
+    setup.answer(use, drafts, pictures)
 
 
 def get_model(setup, view: dict) -> dict:
@@ -240,7 +245,7 @@ def get_model(setup, view: dict) -> dict:
                         looked = True
                 elif m["ask"] and not taken(m["ask"]):
                     pass
-                elif m["installed"] or m["estimate"] or m["drafter"] or agreed(m["download_text"]):     # else the yes is asked for later
+                elif m["installed"] or m["estimate"] or m["asks"] or agreed(m["download_text"]):     # else the yes is asked for later
                     print()
                     setup.begin(m["id"])
         except SetupError as e:

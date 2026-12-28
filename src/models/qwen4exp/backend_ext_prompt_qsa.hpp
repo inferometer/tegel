@@ -11,7 +11,8 @@ inline constexpr int kPromptQsaRows = 8;   ///< adjacent rows of a call that wal
 
 /// Whether prompt_qsa serves this shape: any with 256-wide heads, so every model this runtime runs (Qwen4-35B-A3B and
 /// Flash-Next).  A change of its arithmetic changes the long-prompt bits of each of them and is checked on each, at depth
-/// too: Flash-Next passed short conversations with one rounding and lost best tokens at 32,000.
+/// too: with one rounding Flash-Next passed short conversations and lost best tokens at 32,000, Qwen4 passed to 32,000
+/// and failed at 60,000.
 bool prompt_qsa_covers(const QsaShape& s);
 uint64_t prompt_qsa_scratch_bytes(int64_t rows, int64_t cap);
 

@@ -63,9 +63,10 @@ public:
     bool open(const Setup& s, std::string& err);
 
     /// The rows' residual and their first layer's input: the tokens' embeddings, normed, or as the stage before left both
-    /// (`from` in host memory, once `after` has happened): one kernel makes a layer's input wherever the cards' cut is.
+    /// (`from` in host memory, once `after` has happened, the first of `given` rows): one kernel makes a layer's input
+    /// wherever the cards' cut is.
     bool embed(const int32_t* tokens, int rows, std::string& err);
-    bool take(const float* from, int rows, cudaEvent_t after, std::string& err);
+    bool take(const float* from, int rows, int given, cudaEvent_t after, std::string& err);
     /// The residual and the next layer's input to host memory, 2 * rows * n_embd values; `done` marks their end.
     bool give(float* to, int rows, cudaEvent_t done, std::string& err);
     /// The layers over `rows` rows from position pos0; `cores`: in the prompt arithmetic.

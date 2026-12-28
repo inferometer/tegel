@@ -85,6 +85,22 @@ as fast as through MMQ.
   row can round differently from a card with another count. On one card, a row's bits do not depend on its window. FP16
   and FP8 caches take at most 64 slices on every card.
 
+### INT8 in chats, on older cards
+
+On an RTX A4000 (sm_86, the IQ4_NL pack, commit 1bd090a43, `src/oldgpu` kernels) `--kv int8` was nearer to `--kv fp16` in chats than on plain
+texts. Chats: grown turn by turn, the first 48 tokens of each reply after 4,000 tokens; texts: the last 512 rows of a cold read, the mean
+over 16,000, 32,000 and 60,000 tokens. The +- is the standard error over the replies or the texts.
+
+| Read | Rows | Mean KLD, INT8 from FP16 | Same top token | NLL change |
+| --- | ---: | ---: | ---: | ---: |
+| Coding agent, 34,911 tokens | 1,248 | 0.0009 ± 0.0003 | 99.28% | +0.0001 ± 0.0019 |
+| Coding agent, 38,243 tokens | 892 | 0.0012 ± 0.0003 | 99.44% | -0.0032 ± 0.0020 |
+| Two people over many days, 23,303 tokens | 1,302 | 0.0008 ± 0.0001 | 98.62% | +0.0012 ± 0.0011 |
+| Four plain texts | 6,144 | 0.0037 ± 0.0006 | 98.41% | +0.0002 ± 0.0013 |
+
+These are distances from FP16, not from exact arithmetic, for three chats whose replies another model or people wrote. They do not change the
+default: [against exact arithmetic](../oldgpu/INKLING2.md#kv) INT8 was measured on plain texts only.
+
 ### Cost of the tensor-core INT8 reader
 
 The tensor-core reader (full-attention rows of an INT8 cache at 32,768 keys and more) rounds the query and the softmax probabilities to fp16 where the scalar reader keeps fp32, so it is a distinct rounding and costs a little quality. It acts only under `--kv int8`; `--kv fp16` and `--kv fp8` keep their own tensor-core reader and shallower INT8 rows the scalar reader, unchanged.

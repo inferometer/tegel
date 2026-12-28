@@ -189,6 +189,19 @@ def test_what_the_program_does_not_run_is_not_offered():
     assert not table.runs(by_id("nemochonk/UD-Q4_K_XL"), {**rep, "expert_types": [["Q8_0"], ["NVFP4"]]})
 
 
+def test_a_replaced_file_of_a_size_gets_a_pack_and_a_place_of_its_own():
+    new, old = by_id("qwen4/UD-Q6_K"), "Qwen4-35B-A3B-UD-Q6_K.basalt"
+    assert new["pack"] != old == table.pack_name(new["source"]["files"][0]["path"]) and all(f["to"] != f["path"] for f in new["source"]["files"])
+    assert old not in {m["pack"] for m in table.load()}
+
+
+def test_the_part_for_pictures_goes_with_every_size():
+    sizes = [m for m in table.load() if m["model"] == "qwen4"]
+    assert {m["pictures"]["source"]["revision"] for m in sizes} == {by_id("qwen4/UD-IQ4_XS")["source"]["revision"]}
+    more = table.with_pictures(sizes[0])["memory"]
+    assert more["table"] - sizes[0]["memory"]["table"] == 902822144 and more["card"] == sizes[0]["memory"]["card"]
+
+
 def test_the_size_to_recommend():
     def pick(rep, name="qwen4", disk=10**12):
         sizes = [(m, table.fit(m, rep, 2 * table.download_bytes(m), disk)) for m in table.load() if m["model"] == name]
@@ -196,6 +209,7 @@ def test_the_size_to_recommend():
         return (entry or {}).get("quant"), recommended
     assert pick(report(R3070)) == pick(report(R3070, ram=128, free=120)) == pick(report(R3070, ram=31, free=28)) == ("UD-IQ4_XS", True)     # never a larger one
     assert pick(report(R3070, ram=15.5, free=13)) == pick(report(R3070), disk=50 * 10**9) == ("UD-IQ1_S", True)
+    assert pick(report(R3070 | {"vram_mib": 12288}, ram=15.5, free=13)) == ("UD-IQ3_XXS", True)
     assert pick(report(R3070, ram=7, free=5)) == ("UD-IQ1_S", False) and pick(report(R3070), disk=10**9) == (None, False)
     assert [table.bits(q) for q in ("UD-IQ1_S", "Q4_0, experts Q8_0", "GSQ-RCO-IQ3_XXS", "MXFP4", "Q8_0", "BF16", "model")] == [1, 4, 3, 4, 8, 99, 99]
     good, slow = {"fit": table.GOOD}, {"fit": table.SLOW}
@@ -395,7 +409,7 @@ def pc(hub, tmp_path, monkeypatch):
     monkeypatch.setattr(guided, "CONVERTER", tmp_path / "convert.py")
     model = {**by_id("qwen4/UD-IQ4_XS"), "pack": "p.basalt", "pack-bytes": 1000, "convert": [],
              "source": {"repo": "a/b", "revision": "r", "files": [file_of(0), {**file_of(1), "role": "drafter"}]}}
-    del model["drafter"], model["disk"]         # `drafts` and `offered` put them back
+    del model["drafter"], model["disk"], model["pictures"]      # the tests that need them put them back
     monkeypatch.setattr(table, "load", lambda: [model])
     monkeypatch.setattr(guided, "SPARE", 0)
     s = guided.Setup(str(engine), tmp_path / "models", tmp_path / "basalt_config.json")
@@ -457,9 +471,9 @@ def test_a_drafter_is_downloaded_and_set_where_it_is_wanted(drafts, tmp_path):
     assert view["state"] == "use" and not folder.exists() and [u["drafts"] for u in view["uses"]] == [True, True, False, True]
     assert view["uses"][0]["text"] == "With the drafter 10 to 20 % faster, measured on a card"
     assert view["drafter"]["text"].endswith("a/d on Hugging Face. Licence: mit") and "Hugging Face" not in words.drafter(None)["text"]
-    without, with_it = view["drafter"]["downloads"]
+    (without, _), (with_it, _) = view["downloads"]
     assert without.startswith("Downloads 1 MB and makes a file of") and with_it.startswith("Downloads 3 MB and makes files of")
-    for bad in (("poems", True), ("", False)):
+    for bad in (("poems", True), ("", False), ("code", True, True)):
         with pytest.raises(guided.SetupError):
             pc.answer(*bad)
     pc.answer("stories", False)
@@ -469,7 +483,7 @@ def test_a_drafter_is_downloaded_and_set_where_it_is_wanted(drafts, tmp_path):
         pc.answer("code", True)                                             # the question is answered: only a new choice asks it again
     pc.back()
     pc.begin("qwen4/UD-IQ4_XS")                                              # the model is there now: only its drafter is still to come
-    assert pc.view()["drafter"]["downloads"][0] == "" and "1 MB" in pc.view()["drafter"]["downloads"][1]
+    assert pc.view()["downloads"][0][0] == "" and "1 MB" in pc.view()["downloads"][1][0]
     pc.answer("code", True)
     assert [line.split(" ")[0] for line in arrive(pc, "settings")["can_delete"]] == ["D/0", "D/1"]
     assert (folder / "d.basalt").read_bytes() == DATA[0]

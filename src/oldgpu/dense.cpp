@@ -24,7 +24,7 @@ namespace mmq = prefill::mmq;
 
 namespace {
 
-/// The types whose few rows meet 8-bit activations: those Muse's gate admitted (docs/oldgpu/TECHNIQUES.md, 39). q8_rows.hpp has
+/// The types whose few rows meet 8-bit activations: those Muse's gate admitted (docs/oldgpu/TECHNIQUES.md, 40). q8_rows.hpp has
 /// more, and they stay FP32 here: with them the rows of long conversations missed the limits.
 bool few_type(int type) {
     using enum backend::QuantFormat;

@@ -222,12 +222,12 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
            good(cudaEventRecord(emb_ev_[i], stream_), "the embeddings", err);
 }
 
-bool Stage::take(const float* from, int rows, cudaEvent_t after, std::string& err) {
+bool Stage::take(const float* from, int rows, int given, cudaEvent_t after, std::string& err) {
     const core::OnDevice on(s_.device);
     const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(g_.n_embd);
     return good(cudaStreamWaitEvent(stream_, after, 0), "the residual", err) &&
            good(cudaMemcpyAsync(x_, from, n * 4, cudaMemcpyHostToDevice, stream_), "the residual", err) &&
-           good(cudaMemcpyAsync(xn_, from + n, n * 4, cudaMemcpyHostToDevice, stream_), "the residual", err);
+           good(cudaMemcpyAsync(xn_, from + static_cast<size_t>(given) * static_cast<size_t>(g_.n_embd), n * 4, cudaMemcpyHostToDevice, stream_), "the residual", err);
 }
 bool Stage::give(float* to, int rows, cudaEvent_t done, std::string& err) {
     const core::OnDevice on(s_.device);
@@ -259,7 +259,7 @@ bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int6
             Attend part = a;
             part.q += static_cast<size_t>(r) * width, part.gate += static_cast<size_t>(r) * width, part.out += static_cast<size_t>(r) * width;
             part.pos0 += r;
-            attend_rows(part, std::min(most, rows - r), scratch_, stream_);
+            (cores ? attend_prompt : attend_rows)(part, std::min(most, rows - r), scratch_, stream_);
         }
     }
     return dense_.run(stream_, l.o, gate_, out, rows, cores, err);

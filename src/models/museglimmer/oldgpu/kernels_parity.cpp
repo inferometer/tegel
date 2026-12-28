@@ -210,7 +210,32 @@ void attention(const Case& c, int64_t positions, int rows) {
     for (const int n : {1, 2, 4, 8, seen})
         if (n <= seen) std::printf(" %d rows %.3f ms", n, time([&] { oldgpu::attend_rows(a, n, scratch.p, nullptr); }));
     std::printf("\n");
-    if (c.block || !oldgpu::attend_cores()) return;
+    if (c.block) return;
+    oldgpu::attend_prompt(a, seen, scratch.p, nullptr);
+    const auto tiled = out.host();
+    e = row_error(tiled.data(), want, D);
+    expect(e < 5e-6, std::string(c.name) + ": attend_prompt " + num(e));
+    same = true;
+    for (const int r : {0, 3, seen - 1}) {
+        oldgpu::Attend b = a;
+        const size_t at = static_cast<size_t>(r) * heads * D;
+        b.q += at, b.pos0 += r, b.out = one.p;
+        if (b.gate) b.gate += at;
+        oldgpu::attend_prompt(b, 1, scratch.p, nullptr);
+        same = same && std::memcmp(one.host().data(), tiled.data() + at, heads * D * 4) == 0;
+    }
+    expect(same, std::string(c.name) + ": attend_prompt, a row alone has the bits it has among others");
+    std::printf("       attend_prompt of %d rows: %.3f ms\n", seen, time([&] { oldgpu::attend_prompt(a, seen, scratch.p, nullptr); }));
+    // a whole chunk against the rows' own kernel
+    Dev<uint8_t> more(oldgpu::attend_scratch_bytes(rows, positions + rows, c.sh.n_kv));
+    oldgpu::attend_rows(a, rows, more.p, nullptr);
+    const auto by_rows = out.host();
+    oldgpu::attend_prompt(a, rows, more.p, nullptr);
+    const auto chunk = out.host();
+    double most = 0;
+    for (size_t h = 0; h < R * heads; ++h) most = std::max(most, row_error(chunk.data() + h * D, std::vector<double>(by_rows.begin() + static_cast<std::ptrdiff_t>(h * D), by_rows.begin() + static_cast<std::ptrdiff_t>((h + 1) * D)), D));
+    expect(most < 1e-5, std::string(c.name) + ": attend_prompt of " + std::to_string(rows) + " rows against attend_rows, a head " + num(most));
+    if (!oldgpu::attend_cores()) return;
     oldgpu::attend_chunk(a, rows, nullptr);
     const auto whole = out.host();
     e = row_error(whole.data(), want, D);

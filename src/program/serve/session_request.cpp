@@ -53,6 +53,7 @@ int64_t SessionRequest::most_rows() const {
 // expects more tokens per ms from it
 void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     unused_copy_.clear();
+    copied_n_ = 0;
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
     const int64_t room = most_rows();
     const int neural = (int) std::min<int64_t>(max_window(), room), widest = rt_.session().policy_window();
@@ -96,6 +97,7 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     if (!rt_.session().lookup_held() || constrained || available <= T) return;
     const int held = rt_.sfx->propose((int) std::min<int64_t>(max_lookup_window(), available) - 1, sbuf_.data());
     T = std::max(T, rt_.held.width(T, held + 1));
+    copied_n_ = held;
 }
 
 void SessionRequest::fill_drafts(int T, bool from_sfx) {
@@ -161,6 +163,12 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     req_sp.counter = window_counter(draws_, e0);
     tree_acc_ = -1;
     if (T > 1 && e0 == 0 && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
+    kept_rows_ = T;
+    if (!own_drafts_ && copied_n_ > 0 && T > max_window()) {   // read as a prompt: the token behind the copy comes from an exact row
+        d.copy_next = copied_n_ >= T ? sbuf_[(size_t) T - 1] : -1;
+        d.rows_wanted = req_logprobs >= 0 || script_guard.on;
+        d.rows_kept = &kept_rows_;
+    }
     const basalt::model::Result r = rt_.session().decode_window(d);
     if (r.ok() && tree_acc_ >= 0)
         for (int i = 1; i <= tree_acc_; ++i) window[(size_t) i] = outv[(size_t) i - 1];
@@ -173,7 +181,7 @@ bool SessionRequest::run_window(int T, int e0, int&) {
 int SessionRequest::accept_drafts(int T) {
     if (tree_acc_ >= 0) return tree_acc_;
     int a = 0;
-    while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+    while (a < std::min(T, kept_rows_) - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
     return a;
 }
 
