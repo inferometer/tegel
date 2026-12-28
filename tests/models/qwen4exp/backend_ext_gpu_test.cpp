@@ -591,6 +591,14 @@ void test_shared() {
         compare(column ? "shared (gate_vec column)" : "shared (gate_vec row)", got, want, 5e-5);
         for (int r = 0; r < rows; ++r) call(r, 1);
         same("shared", fetch(dy, want.size()), got);
+        // the gate left to the rows' first sum, which here has no outputs to add
+        ext::SharedExpertGatedArgs later;
+        later.x = dx, later.out = dy, later.gate = dev_zero<float>(static_cast<size_t>(rows)), later.rows = rows, later.scratch = {scr, sb}, later.stream = bstream();
+        run(ops->shared_expert_gated(*device, p, later), "shared_expert_gated without its gate");
+        std::vector<int32_t> every(static_cast<size_t>(rows));
+        std::iota(every.begin(), every.end(), 0);
+        run(ops->routed_add(*device, {dx, dev(every), dev(std::vector<int32_t>(static_cast<size_t>(rows) + 1, 0)), dev(every), dev(std::vector<float>(1, 0.0f)), dy, rows, N, later.gate, bstream()}), "routed_add with the gate");
+        same("shared, its gate in the sum", fetch(dy, want.size()), got);
         free_all();
     }
 }
@@ -1133,7 +1141,7 @@ void test_routed_experts() {
                     bounds.push_back(static_cast<int32_t>(from.size()));
                 }
                 if (at_rows.empty()) continue;
-                run(ops->routed_add(*device, {host_slots, dev(at_rows), dev(bounds), dev(from), dev(w), acc, static_cast<int>(at_rows.size()), sh.N, bstream()}),
+                run(ops->routed_add(*device, {host_slots, dev(at_rows), dev(bounds), dev(from), dev(w), acc, static_cast<int>(at_rows.size()), sh.N, nullptr, bstream()}),
                     "routed_add");
             }
             std::vector<float> added(x);

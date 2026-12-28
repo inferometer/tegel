@@ -676,6 +676,7 @@ struct SharedExpertGatedPlan {
 struct SharedExpertGatedArgs {
     const float* x = nullptr;    ///< device [rows][n_embd] FP32
     float* out = nullptr;        ///< device [rows][n_embd] FP32
+    float* gate = nullptr;       ///< device [rows], optional: takes the gates' logits, and `out` stays ungated for RoutedAddArgs::gate
     int rows = 0;
     backend::Scratch scratch;
     backend::Stream stream;
@@ -777,6 +778,7 @@ struct RoutedAddArgs {
     float* acc = nullptr;             ///< device [..][n_embd]
     int n_rows = 0;
     int n_embd = 0;
+    const float* gate = nullptr;      ///< device [..], optional: acc[r] is first multiplied by sigmoid(gate[r])
     backend::Stream stream;
 };
 

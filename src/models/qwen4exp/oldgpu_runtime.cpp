@@ -733,7 +733,7 @@ private:
     // the expert tier, which take experts again when a short chunk follows.  The borrowed places hold what the stages take
     // by the piece too, for longer pieces; the own ones of those are allocated one by one (own_).
     struct ChunkBuffers {
-        float *R = nullptr, *mixed = nullptr, *block_out = nullptr, *card_slots = nullptr, *inject = nullptr, *inject2 = nullptr, *router_logits = nullptr;
+        float *R = nullptr, *mixed = nullptr, *block_out = nullptr, *card_slots = nullptr, *inject = nullptr, *inject2 = nullptr, *router_logits = nullptr, *shared_gate = nullptr;
         uint8_t *rounded = nullptr, *stream = nullptr;
         int parts = 0;
         // what the stages take by the piece
@@ -787,6 +787,7 @@ private:
     const float* pending_inject_ = nullptr;   // the injection of a layer's last write, left to the next layer's read
     float* d_head_mixed_ = nullptr;
     float* d_router_logits_ = nullptr;
+    float* d_shared_gate_ = nullptr;   // of a long chunk's rows: its first sum applies the shared expert's gate
     uint8_t* d_rounded_ = nullptr;   // d_mixed_ as the experts' first products take it
     float* d_logits_ = nullptr;
     backend_ext::RowBest *d_best_ = nullptr, *h_best_ = nullptr;
@@ -2371,6 +2372,7 @@ OldGpuQwen4Runtime::ChunkBuffers OldGpuQwen4Runtime::chunk_buffers(uint8_t* at, 
     floats(b.inject, rows * gm_.hc);
     floats(b.inject2, rows * gm_.hc);
     floats(b.router_logits, rows * gm_.n_expert + routes_floats(rows));   // behind the logits what the host takes of a routed chunk
+    floats(b.shared_gate, rows);
     part(b.rounded, static_cast<int64_t>(prefill::mmq::q8_bytes(rows, gm_.n_embd)));
     b.parts = parts;
     part(b.stream, static_cast<int64_t>(static_cast<uint64_t>(parts * kStreamBlobs) * stream_blob_ + core::ExpertCache::kReadPast));
@@ -2422,7 +2424,7 @@ uint64_t OldGpuQwen4Runtime::piece_scratch(int64_t piece, int64_t& select_rows) 
 
 void OldGpuQwen4Runtime::use_buffers(const ChunkBuffers& b) {
     d_R_ = b.R, d_mixed_ = b.mixed, d_block_out_ = b.block_out, d_card_slots_ = b.card_slots;
-    d_hc_inject_ = b.inject, d_hc_inject2_ = b.inject2, d_router_logits_ = b.router_logits, d_rounded_ = b.rounded;
+    d_hc_inject_ = b.inject, d_hc_inject2_ = b.inject2, d_router_logits_ = b.router_logits, d_shared_gate_ = b.shared_gate, d_rounded_ = b.rounded;
     d_stream_buf_ = b.stream, stream_parts_ = b.parts;
     piece_now_ = b.piece, select_rows_ = b.select_rows;
     d_ple_emb_ = b.ple_emb, d_hc_lo_ = b.hc_lo, d_hc_rs_ = b.hc_rs;
@@ -2533,8 +2535,8 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     d_item_rows_ = alloc_dev<int32_t>(R * K, "expert item rows");
     d_bounds_ = alloc_dev<int32_t>(2 * max_spans_, "expert bounds");
     d_matrices_ = alloc_dev<const void*>((mixed_ ? 3 : 2) * max_spans_, "expert matrices");
-    d_sum_rows_ = alloc_dev<int32_t>(R * K, "rows with expert outputs");
-    d_sum_bounds_ = alloc_dev<int32_t>(R * K + max_spans_, "outputs of each row");
+    d_sum_rows_ = alloc_dev<int32_t>(R * (K + 1), "rows with expert outputs");
+    d_sum_bounds_ = alloc_dev<int32_t>(R * (K + 1) + max_spans_, "outputs of each row");
     if (!d_sum_rows_ || !d_sum_bounds_ || !d_item_rows_ || !d_bounds_ || !d_matrices_) return false;
     if (chunk_rows_ > kCpuRows && ext_.prompt_products != nullptr) {
         backend_ext::PromptProductsArgs pa;
@@ -2668,8 +2670,8 @@ bool OldGpuQwen4Runtime::allocate_host_tables() {
     h_item_rows_ = alloc_host<int32_t>(R * K, "pinned expert item rows");
     h_bounds_ = alloc_host<int32_t>(2 * max_spans_, "pinned expert bounds");
     h_matrices_ = alloc_host<const void*>((mixed_ ? 3 : 2) * max_spans_, "pinned expert matrices");
-    h_sum_rows_ = alloc_host<int32_t>(R * K, "pinned rows with expert outputs");
-    h_sum_bounds_ = alloc_host<int32_t>(R * K + max_spans_, "pinned outputs of each row");
+    h_sum_rows_ = alloc_host<int32_t>(R * (K + 1), "pinned rows with expert outputs");
+    h_sum_bounds_ = alloc_host<int32_t>(R * (K + 1) + max_spans_, "pinned outputs of each row");
     if (!h_item_rows_ || !h_bounds_ || !h_matrices_ || !h_sum_rows_ || !h_sum_bounds_) return false;
     if (max_parts_ > 0 && (h_parts_ = alloc_host<backend::mx::Part>(2 * max_parts_, "pinned expert parts")) == nullptr) return false;
     if (lo_ > 0) {
@@ -4684,7 +4686,7 @@ void OldGpuQwen4Runtime::fill_sums(const float* weights, int rows, int top_k, Ca
         int at = m.from;
         for (int r = 0; r < rows; ++r) {
             const int n = row_end[static_cast<size_t>(r)];
-            if (n == 0) continue;
+            if (n == 0 && k > 0) continue;   // the first sum has every row: it applies the shared expert's gate
             h_sum_rows_[c.n_sums] = r;
             h_sum_bounds_[c.n_sums++ + static_cast<int>(k)] = at;   // a sum has one bound more than rows
             row_end[static_cast<size_t>(r)] = at;
@@ -4765,6 +4767,7 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems
         aa.items = d_route_src_;
         aa.weights = d_route_w_;
         aa.acc = d_block_out_;
+        if (sum == 0) aa.gate = d_shared_gate_;
         aa.n_rows = c.sums[sum].n_rows;
         aa.n_embd = static_cast<int>(gm_.n_embd);
         aa.stream = stream;
@@ -4926,6 +4929,7 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
         backend_ext::SharedExpertGatedArgs sa;
         sa.x = d_mixed_ + r0 * N;
         sa.out = shared + r0 * N;
+        if (!cpu_rows) sa.gate = d_shared_gate_ + r0;
         sa.rows = static_cast<int>(std::min(piece_now_, rows - r0));
         sa.scratch = scratch;
         sa.stream = stream;

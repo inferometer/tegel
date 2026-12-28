@@ -779,7 +779,7 @@ Result shared_expert_gated_op(backend::Device&, const SharedExpertGatedPlan& pla
     cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
     float* h = static_cast<float*>(args.scratch.data);
     float* u = h + rows * F;
-    float* g = u + rows * F;
+    float* g = args.gate != nullptr ? args.gate : u + rows * F;
     unsigned act_blocks = 0, out_blocks = 0;
     if (!grid_blocks(rows * F, kThreads, act_blocks, e, "shared_expert_gated")) return e;
     if (!grid_blocks(rows * N, kThreads, out_blocks, e, "shared_expert_gated")) return e;
@@ -788,7 +788,7 @@ Result shared_expert_gated_op(backend::Device&, const SharedExpertGatedPlan& pla
     if (Result r = cuda::gemm(stream, gv, args.x, g, rows, "shared gate_vec"); !r.ok()) return r;
     swiglu_kernel<<<act_blocks, kThreads, 0, stream>>>(h, u, rows * F);
     if (Result r = cuda::gemm(stream, down, h, args.out, rows, "shared down"); !r.ok()) return r;
-    row_gate_kernel<<<out_blocks, kThreads, 0, stream>>>(args.out, g, N, rows * N);
+    if (args.gate == nullptr) row_gate_kernel<<<out_blocks, kThreads, 0, stream>>>(args.out, g, N, rows * N);
     return launch_check("shared_expert_gated");
 }
 
@@ -983,6 +983,10 @@ __global__ void routed_add_kernel(RoutedAddArgs a, int32_t total) {
     float4* acc = reinterpret_cast<float4*>(a.acc) + static_cast<int64_t>(a.rows[j]) * width + d;
     const float4* const v = reinterpret_cast<const float4*>(a.v) + d;
     float4 sum = *acc;
+    if (a.gate != nullptr) {
+        const float g = math::sigmoid(a.gate[a.rows[j]]);
+        sum = make_float4(sum.x * g, sum.y * g, sum.z * g, sum.w * g);
+    }
     const int32_t end = a.bounds[j + 1];
     for (int32_t k = a.bounds[j]; k < end; ++k) {
         const float w = a.weights[k];
