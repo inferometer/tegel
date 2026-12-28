@@ -20,7 +20,8 @@ with 48 GB of free RAM. Start it as the README starts Qwen4, with this pack as `
 
 - **Cards:** one, or two with `"gpu": "0,1"` and `"gpu-mode": "split"`. `peer` is refused.
 - **`kv`:** `fp16` (default) or `int8`. The others are refused. `kv-resident` is [untested](../oldgpu/LONG_CONTEXT.md) with this model.
-- **One request at a time** (`max-running` 1), and text only: `vision` is refused.
+- **One request at a time** (`max-running` 1). [Pictures and video](../oldgpu/PICTURES.md) with `"vision": "dynamic"`, once the
+  projector is added to the pack.
 - **No draft layer.** None has been run with this model on these cards, and a pack that carries a drafter, as Basalt's own
   do, is refused. A server drafts by lookup in the conversation instead ([Qwen4's page](qwen4-35b-a3b.md#drafting) describes
   it): on by default on two cards, where it was measured, and on one card only with `--suffix-draft 3` or `--spec 4`, since
