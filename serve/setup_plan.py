@@ -8,7 +8,7 @@ from pathlib import Path
 
 from serve import setup_models as table
 
-ASKED = ("gpu", "gpu-mode", "max-context", "vram-reserve-mib", "mtp", "spec")     # the settings that the plan depends on
+ASKED = ("gpu", "gpu-mode", "max-context", "kv-resident", "vram-reserve-mib", "mtp", "spec")     # the settings that the plan depends on
 WAIT_S = 60
 
 

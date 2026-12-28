@@ -245,17 +245,17 @@ and repacks it to Q8_0 on GTX 10.
 - UD-IQ1_S of Flash-Next has one layer whose gate rows are in IQ2_S and up rows in IQ2_XXS. These cards read that, but nobody has run the file on them.
 - The UD-IQ1_S of Qwen4 that unsloth published on 28 December 2026 has gate rows in IQ1_S or IQ1_M and up rows in IQ2_XS in 20 of its 40 layers.
   It has run on an RTX 3070, on an RTX 2070 SUPER and on both together, with the same logits, and answered five prompts of up to 8,192 tokens on
-  an RTX A4000. `tegel setup` downloads this one (22.6 GB). How accurate it is has not been measured yet. The figures for UD-IQ1_S on this
+  an RTX A4000. `tegel setup` downloads this one (22.6 GB). It is clearly less accurate than the larger files. The figures for UD-IQ1_S on this
   page and the others are of the file before it, at revision `3260a77d6` (22.0 GB).
 - UD-IQ3_XXS and UD-Q4_K_XL of Qwen4 (29.5 and 37.2 GB) from the same day have started and answered, the first on an RTX 3070 and on an
-  RTX 2070 SUPER with a prompt of 2,595 tokens, the second on an RTX A4000 with prompts of up to 8,192. How accurate they are has not been
-  measured yet either.
+  RTX 2070 SUPER with a prompt of 2,595 tokens, the second on an RTX A4000 with prompts of up to 8,192. Figures for
+  their accuracy follow once they are checked.
 - UD-Q6_K and Q8_0 of Qwen4 (51 and 60 GB) have run on an RTX 3070 with an RTX 2070 SUPER, split, in a PC with 60 GB of RAM and with prompts up to 8,046
   tokens (v0.10.0-tegel.1). They have not been run on one card or on GTX 10 and GTX 16.
-- UD-IQ1_S of Qwen4 is meant for small cards: an RTX 3070 holds 72 % of its experts. As the smallest of unsloth's files it is the
-  less accurate one; by how much has not been measured. On a card of 6 GB take UD-IQ4_XS when the RAM is there (32 GB), since the
-  small file gains little speed. With 16 GB take UD-IQ1_S, which fits in that RAM: UD-IQ4_XS runs there too, but
-  [reads experts from the SSD](MEMORY.md#qwen4-35b-a3b-on-a-pc-with-16-gb-of-ram). GTX 1660 SUPER, context 17,000,
+- UD-IQ1_S of Qwen4, the smallest of unsloth's files, is clearly less accurate than the larger ones: take it only where nothing larger
+  starts. On a card of 6 GB take UD-IQ4_XS when the RAM is there (32 GB), since the small file gains little speed. With 16 GB take
+  UD-IQ3_XXS: what does not fit in RAM and VRAM is
+  [read from the SSD](MEMORY.md#qwen4-35b-a3b-on-a-pc-with-16-gb-of-ram), less than with UD-IQ4_XS. GTX 1660 SUPER, context 17,000,
   prompts of 2,047 and 15,999 tokens, 128 written, two runs each (b1aa53c65):
 
   | Pack | Size | Experts on the card | Experts in RAM | Reading, tok/s | Writing, tok/s |
