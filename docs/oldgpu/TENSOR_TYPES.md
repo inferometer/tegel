@@ -245,11 +245,23 @@ and repacks it to Q8_0 on GTX 10.
 - UD-IQ1_S of Flash-Next has one layer whose gate rows are in IQ2_S and up rows in IQ2_XXS. These cards read that, but nobody has run the file on them.
 - The UD-IQ1_S of Qwen4 that unsloth published on 28 December 2026 has gate rows in IQ1_S or IQ1_M and up rows in IQ2_XS in 20 of its 40 layers.
   It has run on an RTX 3070, on an RTX 2070 SUPER and on both together, with the same logits, and answered five prompts of up to 8,192 tokens on
-  an RTX A4000. `tegel setup` downloads this one (22.6 GB). It is clearly less accurate than the larger files. The figures for UD-IQ1_S on this
-  page and the others are of the file before it, at revision `3260a77d6` (22.0 GB).
+  an RTX A4000. `tegel setup` downloads this one (22.6 GB). The speeds and the comparison with llama.cpp for UD-IQ1_S on this
+  page, and its figures on the others, are of the file before it, at revision `3260a77d6` (22.0 GB).
 - UD-IQ3_XXS and UD-Q4_K_XL of Qwen4 (29.5 and 37.2 GB) from the same day have started and answered, the first on an RTX 3070 and on an
-  RTX 2070 SUPER with a prompt of 2,595 tokens, the second on an RTX A4000 with prompts of up to 8,192. Figures for
-  their accuracy follow once they are checked.
+  RTX 2070 SUPER with a prompt of 2,595 tokens, the second on an RTX A4000 with prompts of up to 8,192.
+- How far four sizes of Qwen4 are from the unrounded model (BF16), on the same 17,408 answer tokens of 136 conversations of 800 to 32,000
+  tokens, one RTX A4000, K/V in fp16, ± one standard error over the conversations:
+
+  | Pack | Size | Mean KLD | Loss a token (BF16: 0.150) | Same most likely token | Commit |
+  |---|---|---|---|---|---|
+  | UD-Q4_K_XL (v3.5) | 37.2 GB | 0.0349 ± 0.0039 | 0.165 | 95.7 % ± 0.4 | ebbd340a8 |
+  | UD-IQ4_XS | 32.6 GB | 0.0484 ± 0.0052 | 0.180 | 94.8 % ± 0.4 | fe9596796 |
+  | UD-IQ3_XXS (v3.5) | 29.5 GB | 0.0636 ± 0.0064 | 0.197 | 93.9 % ± 0.5 | ebbd340a8 |
+  | UD-IQ1_S (v3.5) | 22.6 GB | 0.293 ± 0.024 | 0.455 | 85.9 % ± 0.9 | ebbd340a8 |
+
+  UD-IQ1_S is clearly the least accurate. llama.cpp read UD-IQ3_XXS with nearly the same result on five of the conversations (640 tokens: the
+  same first choice in 98.3 %, the loss here 0.006 ± 0.004 higher). This UD-IQ1_S has not been compared with another program; in the
+  20 layers with two types only this engine's reading is known.
 - UD-Q6_K and Q8_0 of Qwen4 (51 and 60 GB) have run on an RTX 3070 with an RTX 2070 SUPER, split, in a PC with 60 GB of RAM and with prompts up to 8,046
   tokens (v0.10.0-tegel.1). They have not been run on one card or on GTX 10 and GTX 16.
 - UD-IQ1_S of Qwen4, the smallest of unsloth's files, is clearly less accurate than the larger ones: take it only where nothing larger

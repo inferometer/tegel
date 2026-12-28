@@ -217,7 +217,7 @@ Setup names each file by its version on Hugging Face and its checksum. When the 
 is shown first under its own name with "On this PC", and works as before. Setup neither replaces nor deletes it. The newer one gets a name of its own.
 
 On 28 December 2026 Unsloth replaced eleven sizes of Qwen4-35B-A3B with files made by "Unsloth Dynamic v3.5". Of the six sizes that setup
-offers this changed four. How accurate the new files are has not been measured yet:
+offers this changed four. [How accurate they are](oldgpu/TENSOR_TYPES.md) has been measured for all but UD-Q6_K:
 
 - UD-IQ1_S is the new file, `...-UD-IQ1_S-v3.5.basalt`. It is 0.6 GB larger, and in 20 of its 40 layers the experts' gate rows are in another
   type than their up rows.
