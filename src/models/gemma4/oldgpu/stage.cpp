@@ -452,9 +452,8 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
         // The router and the dense MLP read the same x. The routes go to the host first, and the MLP's three products are
         // queued behind them: the card computes them while the host divides the experts and the CPU and the link start on
         // those the card lacks.
-        if (l.moe >= 0 && !s_.mlp_first && !route(l, rows, cores, err)) return false;
+        if (l.moe >= 0 && !route(l, rows, cores, err)) return false;
         if (!mlp(l, rows, cores, err)) return false;
-        if (l.moe >= 0 && s_.mlp_first && !route(l, rows, cores, err)) return false;
         if (l.moe >= 0 && !run_experts(l, rows, how, err)) return false;
         FfnEnd f;
         f.x = x_, f.mlp = y_, f.n_post = l.post_ffw, f.scalar = l.scalar, f.eps = g_.rms_eps;

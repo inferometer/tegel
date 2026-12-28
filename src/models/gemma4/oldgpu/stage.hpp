@@ -65,7 +65,6 @@ public:
         double cpu_share = -1.0;           ///< RoutedExperts::Setup::cpu_share
         bool half_cores = false;           ///< every card of the run has FP16 tensor cores
         int least_cc = 0;                  ///< the lowest compute capability of the run's cards: it decides a long prompt's products
-        bool mlp_first = false;            ///< --mlp-before-router: the dense MLP before the router (diagnostic; the same bits)
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (layer, expert), most used first
     };
     Stage() = default;

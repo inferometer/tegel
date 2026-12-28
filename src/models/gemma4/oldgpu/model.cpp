@@ -51,7 +51,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     desc_.n_embd = g.n_embd, desc_.n_vocab = g.n_vocab;
     desc_.n_expert = g.n_expert, desc_.n_expert_used = g.n_used, desc_.n_ff_exp = g.n_ff_exp;
     desc_.context_length = g.context_length;
-    context_ = req.max_context > 0 ? req.max_context : kContext;
+    context_ = req.max_context > 0 ? req.max_context : g.context_length > 0 ? std::min(kContext, g.context_length) : kContext;
     if (g.context_length > 0 && context_ > g.context_length)
         return fail("--max-context " + std::to_string(context_) + " is over the model's " + std::to_string(g.context_length));
     auto map = platform::MappedFile::open_ro(req.paths.front(), &err_);
