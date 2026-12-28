@@ -344,7 +344,7 @@ bool Model::open_pictures(const std::string& path) {
     if (!file.open(path, why)) return err_ = "--vision: " + path + " is no pack with a vision tower (" + why + "); attach one with tools/convert/convert.py --mmproj FILE --into PACK", false;
     const core::OnDevice on(stages_.front()->device());
     const unsigned cores = std::thread::hardware_concurrency();
-    if (!pictures_.open(file.range("vision/mmproj"), "qwen3vl_merger", pack_.geo.n_embd, core::device_tensor_cores(), static_cast<int>(std::max(1u, cores / 2)), why))
+    if (!pictures_.open(file.range("vision/mmproj"), "qwen3vl_merger", pack_.geo.n_embd, true, static_cast<int>(std::max(1u, cores / 2)), why))
         return err_ = "--vision: " + why, false;
     vision_ = true;
     basalt::log::info("basalt qwen35", "pictures: the vision tower waits in RAM (%s page-locked); a picture's encoder takes free memory of card %d or the end of its KV cache",
