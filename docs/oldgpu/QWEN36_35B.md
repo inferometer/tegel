@@ -102,8 +102,7 @@ layer of width 256, 8 or 64 experts, 2 used a row, random Q8_0 weights). On an R
   and does no harm, not that it predicts.
 
 `oldgpu_routing_parity` checks the gated sum against a double-precision definition and the card against the host, bit for bit, and
-`oldgpu_hybrid_parity` that K/V heads reserved apart give the bits of heads end to end; the first passed on an RTX 3070 and an
-RTX 2070 SUPER, the second on an RTX 3070.
+`oldgpu_hybrid_parity` that K/V heads reserved apart give the bits of heads end to end; both passed on an RTX 3070 and an RTX 2070 SUPER.
 The converter's test (`tools/convert/test_convert_qwen35moe.py`) compares every byte of a pack with its synthetic GGUF.
 
 Not checked: the real model in any way; a GTX 10 card (the sm_61 build compiles, no test of this page ran on one); two cards in either mode;
