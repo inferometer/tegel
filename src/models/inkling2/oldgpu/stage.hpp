@@ -286,6 +286,7 @@ private:
     };
     Projected of_rows_, of_row_;         ///< of a piece; of a single row, one after the other as the matrices lie
     float *heads_ = nullptr, *mixed_ = nullptr, *attend_work_ = nullptr;
+    size_t msg_at_ = 0;         ///< the float at which the piece under way has its messages: a layer's mix reads what its attention left
     std::vector<Conv> tails_;   ///< of the layer under way: the attention's convolutions that its mix runs
     float* logits_ = nullptr;
     // host memory the card reads or writes

@@ -572,7 +572,7 @@ Mix Stage::messages(const Layer& w, int first, int n, size_t at) const {
     Mix m;
     for (int i = 0; i < t_->n_bank; ++i) m.state[m.n_state++] = stream_at(t_->bank[i]) + at;
     m.query = w.messages + static_cast<size_t>(first) * g_.n_embd, m.n_query = n;
-    for (int j = 0; j < n; ++j) m.out[j] = msg_[first + j];
+    for (int j = 0; j < n; ++j) m.out[j] = msg_[first + j] + msg_at_;
     return m;
 }
 
@@ -581,7 +581,7 @@ void Stage::control(const Layer& w, int first, int n, const float* const* cur, c
     Norm to[kStreams];
     for (int j = 0; j < n; ++j) {
         const int s = first + j;
-        c[j] = {cur[j], msg_[s], w.down[s], w.gain[s], w.forget[s], ctl_[s]};
+        c[j] = {cur[j], msg_[s] + msg_at_, w.down[s], w.gain[s], w.forget[s], ctl_[s]};
         to[j] = {ctl_[s], norm[j], out[j], copy};
     }
     control_rows(c, n, rows, g_.n_embd, g_.gate_rank, kDepthEps, control_work_, stream_);
@@ -669,6 +669,7 @@ bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, bool core
         m = pieces.empty() ? std::min(kPiece, rows - r) : pieces[piece].rows;
         const Conv tail = pieces.empty() ? tails[0] : tails[piece];
         const size_t at = static_cast<size_t>(r) * E;
+        msg_at_ = pieces.empty() ? 0 : at;
         float *const to = ffn_in_ + at, *const copy = off_card ? x_h_ + at : nullptr;
         Mix d[2] = {states(*t_, w.ffn_mix, 1, base_ + at)};
         d[0].conv = tail;
@@ -679,6 +680,7 @@ bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, bool core
         mix_rows(d, ask ? 2 : 1, m, g_.n_embd, kDepthEps, g_.rms_eps, stream_);
         if (v.pass > 0) control(w, kFfn, 1, &to, &w.ffn_norm, &to, m, copy);
     }
+    msg_at_ = 0;
     f32_rows(w.router, ffn_in_, logit_, g_.n_embd, g_.n_expert, rows, stream_);
     basalt::oldgpu::route(logit_, w.router_bias, rows, g_.n_expert, g_.n_used, g_.expert_scale, ids_h_, weights_, stream_);
     cudaError_t e;
@@ -773,6 +775,7 @@ bool Stage::forward(int rows, int64_t pos0, const Rows& how, std::string& err) t
         for (size_t p = 0, r = 0; p < how.pieces.size(); r += static_cast<size_t>(how.pieces[p++].rows)) {
             const Piece& piece = how.pieces[p];
             select(piece.chat);
+            msg_at_ = r * g_.n_embd;
             if (!attention(w, v, stream_at(to), piece.rows, piece.pos, r * g_.n_embd, false, &tails_[p], mixed_ + r * g_.n_embd, err)) return false;
         }
         t.wrote(to, s_.part);
