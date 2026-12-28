@@ -3,6 +3,9 @@
 
 #include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/weight_memory.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
 #include "oldgpu/row_product.hpp"
 
 #include <algorithm>
@@ -50,7 +53,10 @@ HostMlps::~HostMlps() {
         if (p.used != nullptr) cudaEventDestroy(p.used);
     }
     if (link_ != nullptr) cudaStreamDestroy(link_);
-    for (const Held& h : mlps_) cudaFreeHost(h.host);
+    for (const Held& h : mlps_) {
+        if (h.locked) cudaFreeHost(h.host);
+        else platform::free_aligned(h.host);
+    }
 }
 
 void share_with_cpu(Mlp& m) {
@@ -67,14 +73,27 @@ uint64_t HostMlps::held() const {
     return n;
 }
 
-bool HostMlps::add(const Mlp& m, std::string& err) {
+/// Memory for an MLP: page-locked, or where the driver locks no more of it (half of the RAM under Windows) and the RAM has room,
+/// ordinary memory, from which a copy to the card goes through the driver's own.
+bool HostMlps::take(Held& h, bool lock, std::string& err) {
+    const cudaError_t e = lock ? cudaHostAlloc(reinterpret_cast<void**>(&h.host), h.bytes, cudaHostAllocDefault) : cudaErrorMemoryAllocation;
+    if (e == cudaSuccess) return true;
+    const bool refused = e == cudaErrorMemoryAllocation || e == cudaErrorOperatingSystem || e == cudaErrorNotSupported;
+    if (refused && platform::available_memory() > h.bytes + platform::ram_reserve())
+        h.host = static_cast<uint8_t*>(platform::alloc_aligned(h.bytes, platform::system_page_size()));
+    else h.host = nullptr;
+    h.locked = false;
+    return h.host != nullptr || good(e, err);
+}
+
+bool HostMlps::add(const Mlp& m, std::string& err, bool lock) {
     for (const Matrix* x : {&m.gate, &m.up, &m.down})
         if (!x->on_cpu)
             return err = "an MLP with a matrix of type " + std::to_string(x->type) + " cannot stay in host memory: the card has no rows with the CPU's bits", false;
     for (const Matrix* x : {&m.gate, &m.up, &m.down}) backend::common::cpu_rows_fast(static_cast<backend::QuantFormat>(x->type), x->n_in);
     Held h;
     h.m = m, h.bytes = bytes(m);
-    if (!good(cudaHostAlloc(reinterpret_cast<void**>(&h.host), h.bytes, cudaHostAllocDefault), err)) return false;
+    if (!take(h, lock, err)) return false;
     mlps_.push_back(h);
     std::memset(h.host, 0, h.bytes);
     lay_out(mlps_.back().m, [&](Matrix& x, size_t at, size_t n) {
@@ -87,6 +106,11 @@ bool HostMlps::add(const Mlp& m, std::string& err) {
 
 bool HostMlps::open(const Dense& dense, size_t place_bytes, std::string& err) {
     if (mlps_.empty()) return true;
+    uint64_t loose = 0;
+    for (const Held& h : mlps_) loose += h.locked ? 0 : h.bytes;
+    if (loose > 0)
+        log::warn("basalt", "the model will run slower: the driver refused to lock %.1f of the %.1f GiB that it keeps in RAM", static_cast<double>(loose) / 0x1p30,
+                  static_cast<double>(held()) / 0x1p30);
     if (!good(cudaStreamCreateWithFlags(&link_, cudaStreamNonBlocking), err)) return false;
     for (Place& p : places_)
         if (!good(backend::WeightMemory::instance().alloc(reinterpret_cast<void**>(&p.p), place_bytes), err) ||

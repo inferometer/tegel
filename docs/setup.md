@@ -81,18 +81,19 @@ those that did not. For Qwen4-35B-A3B it is a file of its own. Setup names its r
 from it and sets it as `mtp`. It takes about 0.2 GB of the card. Muse Glimmer and Qwen3.8-27B have theirs in the model's file, and `spec` turns it on or off.
 
 For Qwen4-35B-A3B these are the figures behind it, in tokens written a second without / with the drafter. Both have lookup on, which repeats
-text from the chat and is on by default. One PC, two starts each, 256 tokens written (400 with tools), `max-context` 131072 on one card and
-262144 on two:
+text from the chat and is on by default. The RTX cards are in one PC, the GTX 1080 in another. Two starts each, 256 tokens written (400 with
+tools), `max-context` 131072 on one card and 262144 on two:
 
-| Text | RTX 3070 | RTX 2070 SUPER | both |
-|---|---|---|---|
-| A question on code, 4,151 new tokens in a chat of 17,492 | 84 / 111 | 76 / 94 | 99 / 126 |
-| A coding assistant with tools explains a file, 1,913 new tokens | not measured | not measured | 103 / 130 |
-| A coding assistant with tools writes a file, 2,937 new tokens | not measured | not measured | 108 / 129 |
-| A chat question, about 340 new tokens in the same chat | 83 / 99 | 78 / 84 | 96 / 108 |
-| A story, about 320 new tokens in the same chat | 86 / 92 | 80 / 82 | 97 / 98 |
+| Text | GTX 1080 | RTX 2070 SUPER | RTX 3070 | both RTX |
+|---|---|---|---|---|
+| A question on code, 4,151 new tokens in a chat of 17,492 | 47 / 54 | 76 / 94 | 84 / 111 | 99 / 126 |
+| A coding assistant with tools explains a file, 1,913 new tokens | not measured | not measured | not measured | 103 / 130 |
+| A coding assistant with tools writes a file, 2,937 new tokens | not measured | not measured | not measured | 108 / 129 |
+| A chat question, about 340 new tokens in the same chat | 45 / 49 | 78 / 84 | 83 / 99 | 96 / 108 |
+| A story, about 320 new tokens in the same chat | 47 / 46 | 80 / 82 | 86 / 92 | 97 / 98 |
 
-This is UD-IQ4_XS with K/V in fp16, 28 December 2026, commit 6ef65dda2.
+This is UD-IQ4_XS with K/V in fp16, 28 December 2026, commit 6ef65dda2, on the GTX 1080 commit 42d5c6c1b. There the drafter costs a story
+2 %, so setup leaves it off for stories on a GTX 10 card.
 
 ## Tune
 

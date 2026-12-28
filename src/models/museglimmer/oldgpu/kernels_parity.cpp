@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -192,6 +193,23 @@ void attention(const Case& c, int64_t positions, int rows) {
         same = same && std::memcmp(one.host().data(), got.data() + at, heads * D * 4) == 0;
     }
     expect(same, std::string(c.name) + ": a row alone has the bits it has among others");
+    const auto time = [&](auto&& f) {
+        cudaEvent_t t0, t1;
+        cudaEventCreate(&t0), cudaEventCreate(&t1);
+        float ms = 0;
+        cudaDeviceSynchronize();
+        cudaEventRecord(t0);
+        for (int i = 0; i < 20; ++i) f();
+        cudaEventRecord(t1), cudaEventSynchronize(t1), cudaEventElapsedTime(&ms, t0, t1);
+        cudaEventDestroy(t0), cudaEventDestroy(t1);
+        return ms / 20;
+    };
+    uint32_t bits = 2166136261u;   // equal in two builds: the same arithmetic
+    for (size_t i = 0; i < static_cast<size_t>(seen) * heads * D; ++i) bits = (bits ^ std::bit_cast<uint32_t>(got[i])) * 16777619u;
+    std::printf("       attend_rows at %lld, bits %08x:", static_cast<long long>(positions), bits);
+    for (const int n : {1, 2, 4, 8, seen})
+        if (n <= seen) std::printf(" %d rows %.3f ms", n, time([&] { oldgpu::attend_rows(a, n, scratch.p, nullptr); }));
+    std::printf("\n");
     if (c.block || !oldgpu::attend_cores()) return;
     oldgpu::attend_chunk(a, rows, nullptr);
     const auto whole = out.host();
@@ -205,18 +223,7 @@ void attention(const Case& c, int64_t positions, int rows) {
         oldgpu::attend_chunk(a, m, nullptr), oldgpu::attend_chunk(b, rows - m, nullptr);
         expect(out.host() == whole, std::string(c.name) + ": a prompt's rows have the same bits in two calls");
     }
-    cudaDeviceSynchronize();
-    cudaEvent_t t0, t1;
-    cudaEventCreate(&t0), cudaEventCreate(&t1);
-    const auto time = [&](auto&& f) {
-        float ms = 0;
-        cudaEventRecord(t0);
-        for (int i = 0; i < 4; ++i) f();
-        cudaEventRecord(t1), cudaEventSynchronize(t1), cudaEventElapsedTime(&ms, t0, t1);
-        return ms / 4;
-    };
-    const float chunk = time([&] { oldgpu::attend_chunk(a, rows, nullptr); }), few = time([&] { oldgpu::attend_rows(a, seen, scratch.p, nullptr); });
-    std::printf("       %d rows at %lld: attend_chunk %.3f ms; attend_rows of %d %.3f ms\n", rows, static_cast<long long>(positions), chunk, seen, few);
+    std::printf("       attend_chunk of %d: %.3f ms\n", rows, time([&] { oldgpu::attend_chunk(a, rows, nullptr); }));
 }
 
 void picks() {

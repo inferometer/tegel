@@ -216,6 +216,10 @@ What has run with the whole model, a pack of 15.1 GB with the older drafter file
   memory, asked to write a file of 2,742 tokens again with a change, 900 tokens of reply, two runs each, the same text: the
   request took 56.5 s before and 47.3 s after. 624 of its 915 tokens came in whole copied windows.
 - **Not tested:** a GeForce 10 card together with an RTX card, longer contexts, conversations of many turns.
+- **Idea for cards of 12 GB and more:** Meta's own INT4 file (asymmetric, a scale and an offset per 32 weights). Calculated from the sizes in its
+  headers, not run: a token reads 13.7 GB of it against 10.7 GB of GSQ-RCO-IQ3_S, but simpler codes, so two 8 GB cards would write 10 to 15 % faster
+  without the drafter and nothing with it, as 3 to 6 MLPs no longer fit; one 8 GB card would be slower. No type here holds it without
+  rounding its offsets, so it needs one of its own in the converter, the kernels and the CPU's rows.
 
 ## Chat
 
