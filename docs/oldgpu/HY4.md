@@ -81,15 +81,19 @@ The sparse layers' rows start small and grow into the places of experts as the c
 - **Images.** `--vision` is refused.
 - **More than one conversation at a time.**
 - **`--ple-io ram`, `--route-prior`.** Refused with a sentence. `--route-tail-skip` skips experts and is refused for good.
-- **Tensor-core forms of the attention.** The latent attention, the products per head and the indexer run in FP32 in prompts of
-  any length; only the matrices of `oldgpu::Dense` and the experts use the integer cores in a long prompt.
+- **Tensor-core forms of the products per head and of the indexer.** They run in FP32 in prompts of any length. The matrices
+  of `oldgpu::Dense`, the experts and, on cards with FP16 tensor cores (RTX 20 and later), the latent attention itself take
+  the cores in a long prompt: the attention's query as two FP16 halves, its weights rounded to FP16 once
+  (`mla::attend_cores`; written and compiled, its parity test has not run on a card, and it is not tuned). GTX 10 cards and
+  sparse layers with `--kv fp8` keep the FP32 attention.
 - **One 8 GB card at 128K.** It would need block 0's FFN and the Engram projections on the CPU.
 
 ## Tests
 
 `hy4flash_oldgpu_parity`, `oldgpu_mla_parity`, `oldgpu_heads_product_parity` and `oldgpu_pooled_index_parity` hold each new
 kernel against a double-precision host reference with a tolerance, and check on the card that a row alone and the same row in a
-batch give the same bits. `tools/convert/test_convert_hy4flash_small.py` converts a tiny file with Q1_0 experts and an IQ4_NL or
+batch give the same bits. `oldgpu_table_row_test` holds the rows of the embedding and the Engram table (Q8_0, BF16, IQ4_NL,
+E4M3) against the formats' definitions on the host. `tools/convert/test_convert_hy4flash_small.py` converts a tiny file with Q1_0 experts and an IQ4_NL or
 BF16 Engram table and verifies the pack against its source.
 
 ## Sources

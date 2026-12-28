@@ -3,8 +3,8 @@
 //
 //   scores   a warp takes 16 heads of a row against 8 of its cells: 72 steps of 8 values. A query value goes in as two
 //            FP16 halves (the rounded value, then what the rounding left), both products into the same FP32 sums; the
-//            cells' rows are FP16 as they are cached. One rounding of the query was not enough for Qwen4's prompt
-//            attention at 60,000 tokens (docs/oldgpu/TECHNIQUES.md), so this form never had it.
+//            cells' rows are FP16 as they are cached. One rounding of the query failed for Qwen4's prompt attention at
+//            60,000 tokens (oldgpu/main e3696ee09, which is newer than this file's base), so this form starts with two.
 //   weights  FP32, as attend(): exp(score - largest), their sum with the sink.
 //   sums     a warp takes 16 heads against 8 latent values over all the row's cells, 8 a step; a weight is rounded to
 //            FP16 once (it is at most 1, and the rows it weighs are FP16 themselves).
@@ -12,7 +12,7 @@
 // The products are m16n8k8 (FP16 in, FP32 sums), the form sm_75 has, so sm_75 and sm_86 run the same steps; the fragments
 // are read from global memory directly. Nothing here is tuned: no staging in shared memory, no ldmatrix. The idea of
 // tensor-core attention with a running FP32 softmax is attend_cores.cu's (NemoChonk); the two halves are Basalt's way for
-// the indexer's scores (docs/precision/hy4-flash.md) and Tegel's for Qwen4's prompt attention.
+// this model's indexer scores (docs/precision/hy4-flash.md, "Indexer pooled keys") and Tegel's for Qwen4's prompt attention.
 #include "oldgpu/latent.cuh"
 #include "oldgpu/mla.hpp"
 #include "oldgpu/mla_cells.cuh"
