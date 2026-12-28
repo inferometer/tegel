@@ -88,26 +88,26 @@ its own experts, which take places in the tier by their use like the others.
 ## Checked
 
 `qwen35_oldgpu_moe_test` runs the runtime on three synthetic packs (`tools/convert/make_tiny_qwen35moe_packs.py`: a GDN layer and an attention
-layer of width 256, 2 experts used a row, random Q8_0 weights). On an RTX 3070 (sm_86), with 8 experts a layer:
+layer of width 256, 8 or 64 experts, 2 used a row, random Q8_0 weights). On an RTX 3070 (sm_86):
 
-- A pack whose experts are all one MLP, with a shared expert that adds next to nothing, gives the logits of the dense model with that MLP,
-  which the dense runtime computes: 40 prompt rows and 8 written tokens within 1e-5 of the logits' size, and written tokens up to
+- A pack whose 8 experts are all one MLP, with a shared expert that adds next to nothing, gives the logits of the dense model with that
+  MLP, which the dense runtime computes: 40 prompt rows and 8 written tokens within 1e-5 of the logits' size, and written tokens up to
   position 2,140, past the first step of the growing K/V, within 2.4e-6.
-- With different experts: a prompt of 40 tokens has the same bits read at once, read in parts of 7 and 33, and written token by token. A
-  prompt of 2,100 tokens with 4 tokens written behind it has the same bits in two reads. A prompt of 6,200 tokens is read.
-- Windows of the drafter's own drafts, of right tokens and of wrong ones write the 41 tokens that plain decoding writes; 30 draft rows
-  were kept.
-- **Experts off the card were not tested.** The card kept as full as the runtime allows still held all 16 experts, so the comparison
-  of the two placements compared a placement with itself. The pack now has 64 experts a layer to force it; that version of the test
-  was built for all three card families and had not had its turn on a card when this page was written. The test prints a `skip` line
-  when a card still holds every expert.
+- With 64 different experts: a prompt of 40 tokens has the same bits read at once, read in parts of 7 and 33, and written token by token.
+  A prompt of 2,100 tokens with 4 tokens written behind it has the same bits in two reads.
+- With the card kept as full as the runtime allows, 79 % of the experts had no place on it after a prompt of 6,200 tokens. That prompt,
+  the tokens written behind it and a short prompt afterwards had the same bits as with every expert on the card.
+- Windows of the drafter's own drafts, of right tokens and of wrong ones write the 41 tokens that plain decoding writes. The 30 draft
+  rows that were kept were the right tokens the test fed: a drafter of random weights guessed none, so this shows that drafting runs
+  and does no harm, not that it predicts.
 
 `oldgpu_routing_parity` checks the gated sum against a double-precision definition and the card against the host, bit for bit, and
-`oldgpu_hybrid_parity` that K/V heads reserved apart give the bits of heads end to end; the first passed on an RTX 3070 and an RTX 2070 SUPER, the second on an RTX 3070.
+`oldgpu_hybrid_parity` that K/V heads reserved apart give the bits of heads end to end; the first passed on an RTX 3070 and an
+RTX 2070 SUPER, the second on an RTX 3070.
 The converter's test (`tools/convert/test_convert_qwen35moe.py`) compares every byte of a pack with its synthetic GGUF.
 
 Not checked: the real model in any way; a GTX 10 card (the sm_61 build compiles, no test of this page ran on one); two cards in either mode;
-expert types other than Q8_0 in this model's layers (the tier's own tests cover the types); conversations longer than 6,200 tokens; the server.
+expert types other than Q8_0 in this model's layers (the tier's own tests cover the types); an RTX 20 card with this test; conversations longer than 6,200 tokens; the server.
 
 **Owed before any speed figure:** the same output hashes on a GTX 1080, an RTX 2070 SUPER and an RTX 3070 for a short prompt and written
 tokens; KL divergence against llama.cpp on the same GGUF, FP32 path and long-prompt path; the same text with `--spec 0` and `--spec 8`.
