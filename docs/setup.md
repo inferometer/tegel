@@ -68,7 +68,7 @@ This is setup's sum, from the files' sizes. When the pack is made, setup asks th
 asked about too. If they fit only once other programs give back the cards' memory, setup says how much. So far only Nemotron Cascade 3 has
 such an answer on cards before RTX 40; for the other models setup's sum stands.
 
-Qwen4-35B-A3B also has an n-gram table that stays in the file: 11 GB in the two smaller sizes, 20 GB in the others. A token waits for its
+Qwen4-35B-A3B also has an n-gram table that stays in the file: 11 GB in the sizes up to UD-Q4_K_XL, 20 GB in UD-Q6_K and Q8_0. A token waits for its
 rows unless RAM has kept them, so RAM beyond the shown number still helps.
 
 [What each model needs](oldgpu/MEMORY.md) has more on this.
@@ -187,10 +187,15 @@ To turn it off again, take `conversation-cache-disk-mib` out of the settings fil
 Setup names each file by its version on Hugging Face and its checksum. When the list moves to a newer version, the pack you have stays as it is,
 is shown first under its own name with "On this PC", and works as before. Setup neither replaces nor deletes it. The newer one gets a name of its own.
 
-On 28 December 2026 Unsloth replaced eleven sizes of Qwen4-35B-A3B with files made by "Unsloth Dynamic v3.5". Of the five sizes that setup
-offers this changed three. UD-IQ3_XXS is the new file; setup did not offer the one before. UD-Q6_K is the new file, `...-UD-Q6_K-v3.5.basalt`, with the same tensor types and the same size as before. UD-IQ1_S stays
-the file from before: in 20 of the new one's 40 layers the experts' gate rows are in another type than their up rows. Tegel reads that now, but how
-accurate the new file is has not been measured. UD-IQ4_XS and Q8_0 are the same files as before.
+On 28 December 2026 Unsloth replaced eleven sizes of Qwen4-35B-A3B with files made by "Unsloth Dynamic v3.5". Of the six sizes that setup
+offers this changed four. How accurate the new files are has not been measured yet:
+
+- UD-IQ1_S is the new file, `...-UD-IQ1_S-v3.5.basalt`. It is 0.6 GB larger, and in 20 of its 40 layers the experts' gate rows are in another
+  type than their up rows.
+- UD-IQ3_XXS and UD-Q4_K_XL are the new files. Setup did not offer the ones before.
+- UD-Q6_K is the new file, `...-UD-Q6_K-v3.5.basalt`, with the same tensor types and the same size as before.
+
+UD-IQ4_XS and Q8_0 are the same files as before.
 
 ## Another model from Hugging Face
 
