@@ -272,7 +272,16 @@ bool Stage::buffers(std::string& err) {
             return false;
     if (counting_) counted_.add(dense_room_.bytes());
     state_at_ = state_layout(d);
-    if (!take(gdp_state_, static_cast<size_t>(n_gdp_) * state_at_.block(), "the recurrent state", err) || !caches(err)) return false;
+    const size_t state = static_cast<size_t>(n_gdp_) * state_at_.block();
+    if (!take(gdp_state_, state, "the recurrent state", err) || !caches(kv_, caches_, true, err)) return false;
+    chats_.resize(static_cast<size_t>(s_.chats > 1 ? s_.chats : 0));
+    for (size_t i = 1; i < chats_.size(); ++i) {
+        chats_[i] = std::make_unique<Chat>();
+        Chat& chat = *chats_[i];
+        if (!take(chat.state, state, "a further conversation's state", err) || !caches(chat.kv, chat.caches, false, err) ||
+            (!counting_ && !good(cudaMemsetAsync(chat.state, 0, state * sizeof(float), stream_), "clearing a further conversation's state", err)))
+            return false;
+    }
     if (s_.window > 1) {
         const size_t records = static_cast<size_t>(n_gdp_) * s_.window;
         if (!(take(before_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float), "a window's state", err) && take(rec_in_, records * cc, "a window's state", err) &&
@@ -318,32 +327,52 @@ bool Stage::buffers(std::string& err) {
     return true;
 }
 
-bool Stage::caches(std::string& err) {
+bool Stage::caches(core::PooledKv& kv, std::vector<Cache>& list, bool first, std::string& err) {
     const uint64_t rows[] = {kv_row_bytes(s_.fp8_kv), kIdxRowBytes};
+    const int64_t at_start = std::min(basalt::oldgpu::kKvStep, kv_positions());
     if (counting_) {
         constexpr uint64_t kPage = backend::WeightMemory::kPage;   // each cache ends on a page of its own
-        for (const uint64_t row : rows) counted_.add(static_cast<uint64_t>(n_sdsa_) * ((static_cast<uint64_t>(kv_positions()) * row + kPage - 1) / kPage * kPage));
+        const auto positions = static_cast<uint64_t>(first ? kv_positions() : at_start);
+        for (const uint64_t row : rows) counted_.add(static_cast<uint64_t>(n_sdsa_) * ((positions * row + kPage - 1) / kPage * kPage));
         return true;
     }
     for (int l = 0; l < n_sdsa_; ++l) {
         void* at[2] = {};
         for (int i = 0; i < 2; ++i)
-            if ((at[i] = kv_.add(rows[i], kv_positions(), err)) == nullptr) return false;
-        caches_.push_back({static_cast<uint8_t*>(at[0]), static_cast<uint8_t*>(at[1]), s_.fp8_kv});
+            if ((at[i] = kv.add(rows[i], kv_positions(), err)) == nullptr) return false;
+        list.push_back({static_cast<uint8_t*>(at[0]), static_cast<uint8_t*>(at[1]), s_.fp8_kv});
     }
-    if (kv_.empty()) return true;
-    kv_pool_.pool.set_budget(UINT64_MAX);
-    std::string none;
+    if (kv.empty()) return true;
     bool refused = false;
-    (void) kv_pool_.open_reservoir(none);   // without virtual memory the caches are whole from the start
-    return kv_.back(std::min(basalt::oldgpu::kKvStep, kv_positions()), kv_pool_, stream_, refused, err);
+    if (first) {
+        kv_pool_.pool.set_budget(UINT64_MAX);
+        std::string none;
+        (void) kv_pool_.open_reservoir(none);   // without virtual memory the caches are whole from the start
+    }
+    return kv.back(at_start, kv_pool_, stream_, refused, err);
 }
 
-bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err) {
+uint64_t Stage::kv_bytes() const {
+    uint64_t n = kv_.backing();
+    for (size_t i = 1; i < chats_.size(); ++i) n += chats_[i]->kv.backing();
+    return n;
+}
+
+void Stage::select(int chat) {
+    if (chat == chat_ || chats_.empty()) return;
+    if (!chats_[static_cast<size_t>(chat_)]) chats_[static_cast<size_t>(chat_)] = std::make_unique<Chat>();
+    Chat &from = *chats_[static_cast<size_t>(chat_)], &to = *chats_[static_cast<size_t>(chat)];
+    from.state = gdp_state_, from.caches.swap(caches_);
+    gdp_state_ = to.state, caches_.swap(to.caches);
+    chat_ = chat;
+    decoded_ = 0;   // the window's records are the other conversation's
+}
+
+bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, bool left) {
     const core::OnDevice on(s_.device);
     refused = false;
     if (!drain(err)) return false;
-    if (experts_.hold_kv(positions, give_back, refused, err)) return true;
+    if (experts_.hold_kv(positions, give_back, refused, err, &kv_now(), left)) return true;
     if (refused) err = "the K/V could not grow to " + std::to_string(positions) + " tokens on card " + std::to_string(s_.device) + ": " + err;
     return false;
 }
@@ -360,13 +389,16 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.log = "basalt mistral5";
     e.half_life = kUseHalfLife;
     e.max_rows = s_.chunk;
-    e.later_bytes = static_cast<uint64_t>(n_gdp_) * state_at_.block() * sizeof(float);   // the server's own copy of the state, which a checkpoint leaves by
+    // the server's own copy of each conversation's state, which a checkpoint leaves by
+    e.later_bytes = static_cast<uint64_t>(n_gdp_) * state_at_.block() * sizeof(float) * static_cast<uint64_t>(std::max(1, s_.chats));
     if (s_.lends) e.own_rows = kPiece, e.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
     e.helper = s_.helper;
     e.stream = expert_stream_;
     if (!kv_.empty()) e.kv = &kv_, e.kv_pool = &kv_pool_, e.kv_positions = kv_positions();
+    for (size_t i = 1; i < chats_.size(); ++i)
+        if (!chats_[i]->kv.empty()) e.more_kv.push_back(&chats_[i]->kv);
     e.cpu_share = s_.cpu_share;
     e.picture_bytes = s_.picture_bytes;
     for (const auto& [layer, expert] : s_.ranked)

@@ -213,7 +213,8 @@ void SecondStage::work() {
 model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     if (req.paths.empty()) return fail("no model path");
-    if (req.sessions > 1) return {model::Status::Refused, "mistral5: one slot only on this card"};
+    if (req.sessions > kMostChats) return {model::Status::Refused, "mistral5: at most " + std::to_string(kMostChats) + " slots on these cards"};
+    if (req.vision && req.sessions > 1) return {model::Status::Refused, "mistral5: pictures are read with one conversation: --max-running 1, or without --vision"};
     if (!open_pack(req.paths.front(), pack_, err_) || !check_experts(pack_, err_)) return fail(err_);
     const Geometry& g = pack_.geo;
     desc_.arch = kArch;
@@ -235,7 +236,9 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.last = static_cast<int>(g.blocks.size());
     s.context = context_;
     s.fp8_kv = req.kv == "fp8";
-    s.window = window_ = std::clamp(req.spec, 1, kWindow);
+    s.chats = std::max(1, req.sessions);
+    // a window's rows and the state before it are one conversation's: several write a token at a time
+    s.window = window_ = s.chats > 1 ? 1 : std::clamp(req.spec, 1, kWindow);
     // every chunk brings up most of the experts off the card, so a long prompt goes in fewer; a short context keeps the room
     const int chunk = static_cast<int>(std::min<int64_t>(context_ > kLongChunk ? kLongChunk : kChunk, context_));
     const int reserve = req.vram_reserve_given ? req.vram_reserve_mib : models::old_gpu_reserve_mib(models::kMistral5Reserve.mib, platform::gpu_memory_pages());
@@ -346,10 +349,39 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     return {};
 }
 
-model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+model::Result Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (stages_.empty()) return {model::Status::Error, "mistral5: the model is not planned"};
-    sessions.push_back(model::make_conversation_session(*this, first_->fp8_kv() ? "fp8" : "fp16"));
+    const char* kv = first_->fp8_kv() ? "fp8" : "fp16";
+    if (req.sessions <= 1) {   // one conversation: the model itself, and nothing ever selects
+        sessions.push_back(model::make_conversation_session(*this, kv));
+        return {};
+    }
+    chats_.assign(static_cast<size_t>(req.sessions), Chat{});
+    for (int i = 0; i < req.sessions; ++i) {
+        slots_.push_back(model::conversation_slot(*this, *this, i));
+        sessions.push_back(model::make_slot_session(*slots_.back(), *this, i, kv));
+    }
     return {};
+}
+
+bool Model::select(int slot) {
+    if (slot == chat_) return true;
+    if (slot < 0 || slot >= static_cast<int>(chats_.size())) return err_ = "no such conversation", false;
+    if (!settle()) return false;   // a second card runs a chunk behind
+    chats_[static_cast<size_t>(chat_)] = {pos_, read_to_, written_, reading_, rounded_};
+    for (Stage* s : stages_) s->select(slot);
+    const Chat& c = chats_[static_cast<size_t>(slot)];
+    pos_ = c.pos, read_to_ = c.read_to, written_ = c.written, reading_ = c.reading, rounded_ = c.rounded;
+    chat_ = slot;
+    last_rows_ = decoded_ = 0;   // the chunk's buffers hold another conversation's rows by now
+    aside_next_ = -1;
+    return true;
+}
+
+void Model::trim(int64_t positions) {
+    // one conversation keeps its room until a shorter one has written kLongAnswer tokens (feed): nobody else wants it.
+    // With several, what this one has past `positions` is another's room at once; one that left the cards keeps its first step.
+    if (!chats_.empty()) (void) hold_kv(std::max<int64_t>(positions, 1), true, true);
 }
 
 bool Model::reset() {
@@ -362,11 +394,11 @@ bool Model::reset() {
     return true;
 }
 
-bool Model::hold_kv(int64_t positions, bool give_back) {
+bool Model::hold_kv(int64_t positions, bool give_back, bool left) {
     refused_ = false;
     for (Stage* s : stages_) {
-        if (!s->moves_kv(positions, give_back)) continue;
-        if (!settle() || !s->hold_kv(positions, give_back, refused_, err_)) return false;   // a card before it may keep the cells it has grown
+        if (!s->moves_kv(positions, give_back, left)) continue;
+        if (!settle() || !s->hold_kv(positions, give_back, refused_, err_, left)) return false;   // a card before it may keep the cells it has grown
     }
     return true;
 }

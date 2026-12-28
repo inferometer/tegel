@@ -51,6 +51,7 @@ public:
         bool fp8_kv = false;               ///< the K/V in the release's FP8 rows, else FP16
         int chunk = 0;                     ///< rows a prompt chunk has at most
         int window = 1;                    ///< rows a decoded forward has at most; keep() drops all but the first
+        int chats = 1;                     ///< conversations side by side: a recurrent state each, and caches that grow each for itself
         uint64_t keep_free = 0;
         double cpu_share = -1.0;           ///< RoutedExperts::Setup's
         uint64_t picture_bytes = 0;        ///< RoutedExperts::Setup's: what a picture encoder may borrow of this card
@@ -111,12 +112,15 @@ public:
     int device() const { return s_.device; }
     int blocks() const { return s_.last - s_.first; }
     /// What the K/V has on the card now, and at the full context.
-    uint64_t kv_bytes() const { return kv_.backing(); }
+    uint64_t kv_bytes() const;
     uint64_t most_kv_bytes() const { return kv_.backing() + kv_.growth(kv_positions()); }
-    /// Room in the K/V for the first `positions` positions (RoutedExperts::hold_kv), with nothing of the stage under way;
-    /// moves_kv(): whether anything has to move for it.
-    bool moves_kv(int64_t positions, bool give_back) const { return experts_.moves_kv(positions, give_back); }
-    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err);
+    /// Room in the K/V of the conversation the stage works on for its first `positions` positions (RoutedExperts::hold_kv),
+    /// with nothing of the stage under way; moves_kv(): whether anything has to move for it. `left`: the conversation left
+    /// the card, and what it has past them is another one's at once.
+    bool moves_kv(int64_t positions, bool give_back, bool left = false) const { return experts_.moves_kv(positions, give_back, &kv_now(), left); }
+    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, bool left = false);
+    /// The stage works on conversation `chat` from here on: its recurrent state and its caches. Nothing is copied.
+    void select(int chat);
     bool fp8_kv() const { return s_.fp8_kv; }
     /// A sparse-attention layer's cache, 0 to n_caches() - 1.
     Cache cache(int layer) const { return caches_[static_cast<size_t>(layer)]; }
@@ -206,8 +210,9 @@ private:
     /// Copies the recurrent state to `before_`, or back.
     bool copy_state(bool back, std::string& err);
     int64_t kv_positions() const { return s_.context + basalt::oldgpu::kKvPast; }
-    /// The caches, with room for the first positions; a count takes that of the whole context.
-    bool caches(std::string& err);
+    /// A conversation's caches in `kv`, with room for the first positions; a count takes that of the whole context for the
+    /// first conversation, which all of them share on the card, and the first positions for a further one.
+    bool caches(core::PooledKv& kv, std::vector<Cache>& list, bool first, std::string& err);
     bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
     bool route_rows(const Block& b, int rows, bool cores, std::string& err);
     bool experts_done(const Block& b, int rows, bool prompt, bool cores, std::string& err);
@@ -239,7 +244,16 @@ private:
     std::vector<Cache> caches_;          ///< by layer
     RoutedExperts experts_;
 
-    // the conversation
+    // the conversation the stage works on, and the others where it holds several
+    struct Chat {
+        core::PooledKv kv;
+        float* state = nullptr;
+        std::vector<Cache> caches;
+    };
+    std::vector<std::unique_ptr<Chat>> chats_;   ///< by conversation; the first one's caches stay kv_
+    int chat_ = 0;
+    core::PooledKv& kv_now() { return chat_ == 0 ? kv_ : chats_[static_cast<size_t>(chat_)]->kv; }
+    const core::PooledKv& kv_now() const { return chat_ == 0 ? kv_ : chats_[static_cast<size_t>(chat_)]->kv; }
     float* gdp_state_ = nullptr;
     StateLayout state_at_;
     // a decoded window: the state before it and, by mixer, the window's rows of what its recurrence read (keep)
