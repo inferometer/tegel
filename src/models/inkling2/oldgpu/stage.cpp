@@ -275,6 +275,17 @@ bool Stage::ready(int rows, std::string& err) {
     return true;
 }
 
+uint8_t* Stage::lend_pictures(uint64_t bytes, std::string& err) {
+    const core::OnDevice on(s_.device);
+    if (!good(cudaStreamSynchronize(stream_), "the stage's work", err)) return nullptr;
+    return experts_.lend_pictures(bytes, err);
+}
+
+bool Stage::end_pictures(std::string& err) {
+    const core::OnDevice on(s_.device);
+    return good(cudaStreamSynchronize(stream_), "the stage's work", err) && experts_.ready(chunk_rows_, err);
+}
+
 bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     basalt::oldgpu::ExpertShape shape;
     shape.n_in = g_.n_embd, shape.n_ff = g_.n_ff_exp, shape.n_expert = g_.n_expert, shape.n_used = g_.n_used, shape.gated = true;
@@ -319,6 +330,7 @@ bool Stage::open(const Setup& s, std::string& err) {
             if (m->w != nullptr) dense_.load(*m);
     RoutedExperts::Setup e;
     e.later_bytes = state_bytes_;   // the server's own copy of the state, which a checkpoint leaves by
+    e.picture_bytes = s.picture_bytes;
     if (!experts_setup(e, err)) return false;
     if (!kv_.empty()) e.kv = &kv_, e.kv_pool = &kv_pool_, e.kv_positions = kv_positions_;
     // Beside the K/V of the whole context the stage needs rows of its own for a piece, a long chunk's in places the experts
@@ -428,7 +440,13 @@ int Stage::most_across(const Geometry& g, int cut) {
     return most;
 }
 
-bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
+const float* Stage::picture_row(int64_t cell) const {
+    for (const model::PrefillImageSpan& sp : spans_)
+        if (cell >= sp.pos && cell < sp.pos + sp.n_rows && sp.rows != nullptr) return sp.rows + (cell - sp.pos) * g_.n_embd;
+    return nullptr;
+}
+
+bool Stage::embed(const int32_t* tokens, int rows, int64_t pos0, std::string& err) {
     const TensorRef* t = s_.pack->find("token_embd.weight");
     const int E = g_.n_embd;
     const uint64_t row = t != nullptr ? basalt::oldgpu::matrix_bytes(t->type, 1, E) : 0;
@@ -438,7 +456,9 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
         if (tokens[r] < 0 || tokens[r] >= g_.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
         const uint8_t* from = s_.file + t->offset + static_cast<uint64_t>(tokens[r]) * row;
         float* to = emb_h_ + static_cast<size_t>(r) * E;
-        if (t->type == basalt::oldgpu::kQ8)
+        if (const float* seen = picture_row(pos0 + r))
+            std::memcpy(to, seen, static_cast<size_t>(E) * sizeof(float));
+        else if (t->type == basalt::oldgpu::kQ8)
             for (int i = 0; i < E; i += 32, from += 34) dequantize_q8_0(from, to + i);
         else
             for (int i = 0; i < E; ++i, from += 2) to[i] = bf16_to_fp32(read_u16(from));
@@ -446,6 +466,14 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
     if (!good(cudaMemcpyAsync(ffn_in_, emb_h_, static_cast<size_t>(rows) * E * 4, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;
     const Norm n{ffn_in_, embed_norm_, cur()};
     norm_rows(&n, 1, rows, E, g_.rms_eps, stream_);
+    // a picture's rows as they came, over what the norm made of them
+    for (int r = 0, end = 0; r < rows; r = end) {
+        end = r + 1;
+        if (picture_row(pos0 + r) == nullptr) continue;
+        while (end < rows && picture_row(pos0 + end) != nullptr) ++end;
+        const size_t at = static_cast<size_t>(r) * E;
+        if (!good(cudaMemcpyAsync(cur() + at, ffn_in_ + at, static_cast<size_t>(end - r) * E * 4, cudaMemcpyDeviceToDevice, stream_), "a picture's rows", err)) return false;
+    }
     return true;
 }
 
@@ -615,7 +643,7 @@ bool Stage::forward(int rows, int64_t pos0, const Rows& how, std::string& err) t
     if (from == 0) {
         t = {};
         t.cur = t.fresh();
-        if (!embed(how.tokens, rows, err)) return false;
+        if (!embed(how.tokens, rows, pos0, err)) return false;
         t.wrote(t.cur, s_.part);
     } else if (!land(rows, err)) {
         return false;
