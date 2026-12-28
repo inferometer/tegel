@@ -68,15 +68,26 @@ __global__ void gate_kernel(const float* __restrict__ g, float* __restrict__ x, 
     if (i < count) x[i] *= 1.0f / (1.0f + expf(-g[i]));
 }
 
-// A block per row; a thread an output, and those 256 further.
-__global__ void __launch_bounds__(kThreads) f32_kernel(const float* __restrict__ w, int n_out, int n_in, float scale, const float* __restrict__ x,
+// A block per kF32Rows rows; a thread an output, and those 256 further: a weight row is read once for the block's rows, and
+// each row's sum keeps its own order.
+constexpr int kF32Rows = 4;
+__global__ void __launch_bounds__(kThreads) f32_kernel(const float* __restrict__ w, int n_out, int n_in, float scale, const float* __restrict__ x, int rows,
                                                        float* __restrict__ y, int64_t ld_y) {
-    const float* xr = x + static_cast<size_t>(blockIdx.x) * n_in;
+    const int r0 = blockIdx.x * kF32Rows, n = min(kF32Rows, rows - r0);
+    const float* xr[kF32Rows];
+#pragma unroll
+    for (int r = 0; r < kF32Rows; ++r) xr[r] = x + static_cast<size_t>(r0 + min(r, n - 1)) * n_in;   // a row past the last reads the last again
     for (int o = threadIdx.x; o < n_out; o += kThreads) {
         const float* wr = w + static_cast<size_t>(o) * n_in;
-        float acc = 0.0f;
-        for (int c = 0; c < n_in; ++c) acc = fmaf(wr[c], xr[c], acc);
-        y[static_cast<size_t>(blockIdx.x) * ld_y + o] = acc * scale;
+        float acc[kF32Rows];
+#pragma unroll
+        for (int r = 0; r < kF32Rows; ++r) acc[r] = 0.0f;
+        for (int c = 0; c < n_in; ++c) {
+            const float wv = wr[c];
+#pragma unroll
+            for (int r = 0; r < kF32Rows; ++r) acc[r] = fmaf(wv, xr[r][c], acc[r]);
+        }
+        for (int r = 0; r < n; ++r) y[static_cast<size_t>(r0 + r) * ld_y + o] = acc[r] * scale;
     }
 }
 
@@ -98,7 +109,7 @@ void gate_sigmoid(const float* g, float* x, int64_t count, void* stream) {
 
 void f32_rows(const float* w, int n_out, int n_in, float scale, const float* x, int rows, float* y, int64_t ld_y, void* stream) {
     if (rows <= 0 || n_out <= 0) return;
-    f32_kernel<<<rows, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(w, n_out, n_in, scale, x, y, ld_y > 0 ? ld_y : n_out);
+    f32_kernel<<<(rows + kF32Rows - 1) / kF32Rows, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(w, n_out, n_in, scale, x, rows, y, ld_y > 0 ? ld_y : n_out);
     check("f32_rows");
 }
 

@@ -427,19 +427,29 @@ bool Stage::embed(const int32_t* tokens, int rows, int64_t pos0, std::string& er
     return false;
 }
 
+/// The first `rows` rows of every Engram layer between two buffers laid as engram_floats() says: a decoded row moves its own
+/// floats, not a chunk's.
+void Stage::copy_engram(float* to, const float* from, int rows) const {
+    const size_t cols = static_cast<size_t>(engram_cols(*s_.pack)), block = static_cast<size_t>(s_.chunk) * (cols + 1), R = static_cast<size_t>(rows);
+    for (size_t e = 0; e < s_.pack->engram.layers.size(); ++e) {
+        std::memcpy(to + e * block, from + e * block, R * cols * sizeof(float));
+        std::memcpy(to + e * block + static_cast<size_t>(s_.chunk) * cols, from + e * block + static_cast<size_t>(s_.chunk) * cols, R * sizeof(float));
+    }
+}
+
 bool Stage::take_rows(const float* host, int rows, std::string& err) {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > s_.chunk) return err = "rows outside the stage's chunk", false;
     if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !ready(rows, err)) return false;
     const size_t streams = static_cast<size_t>(s_.chunk) * hyper::kStreams * g_.n_embd;
-    if (eng_h_ != nullptr) std::memcpy(eng_h_, host + streams, engram_floats(*s_.pack, s_.chunk) * sizeof(float));
+    if (eng_h_ != nullptr) copy_engram(eng_h_, host + streams, rows);
     return good(cudaMemcpyAsync(c_.x, host, static_cast<size_t>(rows) * hyper::kStreams * g_.n_embd * 4, cudaMemcpyHostToDevice, stream_), "the streams", err);
 }
 
 bool Stage::give_rows(float* host, int rows, std::string& err) {
     const core::OnDevice on(s_.device);
     const size_t streams = static_cast<size_t>(s_.chunk) * hyper::kStreams * g_.n_embd;
-    if (eng_h_ != nullptr) std::memcpy(host + streams, eng_h_, engram_floats(*s_.pack, s_.chunk) * sizeof(float));
+    if (eng_h_ != nullptr) copy_engram(host + streams, eng_h_, rows);
     return good(cudaMemcpyAsync(host, c_.x, static_cast<size_t>(rows) * hyper::kStreams * g_.n_embd * 4, cudaMemcpyDeviceToHost, stream_), "the streams", err) && drain(err);
 }
 

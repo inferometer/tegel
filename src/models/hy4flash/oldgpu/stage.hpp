@@ -165,6 +165,7 @@ private:
     basalt::oldgpu::mla::Shape mla_shape(const Layer& l) const;
     basalt::oldgpu::index::Shape index_shape() const;
 
+    void copy_engram(float* to, const float* from, int rows) const;
     bool engram(const Layer& l, int rows, bool cores, std::string& err);
     /// A piece of at most kAttend rows from row `r0` of the chunk: x the normed input, out the sublayer's output.
     bool attention(const Layer& l, int r0, int rows, int64_t pos0, bool cores, std::string& err);
