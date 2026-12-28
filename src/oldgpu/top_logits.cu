@@ -85,12 +85,17 @@ __global__ void collect_kernel(const float* x, int cols, int room, float tempera
 
 }  // namespace
 
-cudaError_t top_logits(const float* x, int rows, int cols, int n, float temperature, TopLogit* list, float* scratch, cudaStream_t stream) {
+cudaError_t top_cut(const float* x, int rows, int cols, int n, TopLogit* list, float* scratch, cudaStream_t stream) {
     if (rows < 1 || cols < 1 || cols > kTopCols || n < 1 || n > kMostTop) return cudaErrorInvalidValue;
-    const int blocks = blocks_of(cols), room = top_room(n);
+    const int blocks = blocks_of(cols);
     group_max_kernel<<<rows * blocks, kThreads, 0, stream>>>(x, cols, scratch);
-    threshold_kernel<<<rows, kThreads, 0, stream>>>(scratch, blocks * kGroups, n, room, list);
-    collect_kernel<<<rows * blocks, kThreads, 0, stream>>>(x, cols, room, temperature, list);
+    threshold_kernel<<<rows, kThreads, 0, stream>>>(scratch, blocks * kGroups, n, top_room(n), list);
+    return cudaGetLastError();
+}
+
+cudaError_t top_logits(const float* x, int rows, int cols, int n, float temperature, TopLogit* list, float* scratch, cudaStream_t stream) {
+    if (const cudaError_t e = top_cut(x, rows, cols, n, list, scratch, stream); e != cudaSuccess) return e;
+    collect_kernel<<<rows * blocks_of(cols), kThreads, 0, stream>>>(x, cols, top_room(n), temperature, list);
     return cudaGetLastError();
 }
 

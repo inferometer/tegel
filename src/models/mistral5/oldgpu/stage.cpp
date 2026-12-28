@@ -1,6 +1,7 @@
 // src/models/mistral5/oldgpu/stage.cpp - see stage.hpp.
 #include "models/mistral5/oldgpu/stage.hpp"
 
+#include "basalt/artifact/dequant.hpp"
 #include "basalt/backend/types.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
@@ -367,6 +368,7 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.stream = expert_stream_;
     if (!kv_.empty()) e.kv = &kv_, e.kv_pool = &kv_pool_, e.kv_positions = kv_positions();
     e.cpu_share = s_.cpu_share;
+    e.picture_bytes = s_.picture_bytes;
     for (const auto& [layer, expert] : s_.ranked)
         if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);
     return e;
@@ -430,7 +432,35 @@ void Stage::running_state(std::vector<core::DeviceRegion>& r) const {
 
 // ---- the forward ------------------------------------------------------------------------------------------------------
 
-bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
+uint8_t* Stage::lend_pictures(uint64_t bytes, std::string& err) {
+    const core::OnDevice on(s_.device);
+    for (cudaStream_t s : {stream_, beside_, expert_stream_})
+        if (!good(cudaStreamSynchronize(s), "the stage's work", err)) return nullptr;
+    return experts_.lend_pictures(bytes, err);
+}
+
+bool Stage::end_pictures(std::string& err) {
+    const core::OnDevice on(s_.device);
+    for (cudaStream_t s : {stream_, beside_, expert_stream_})
+        if (!good(cudaStreamSynchronize(s), "the stage's work", err)) return false;
+    return experts_.ready(rows_, err);
+}
+
+bool Stage::token_row(int32_t id, float* out, std::string& err) const {
+    const TensorRef* t = s_.pack->find("token_embd");
+    const int E = g_.n_embd;
+    const uint64_t row = t != nullptr ? matrix_bytes(t->type, 1, E) : 0;
+    if (t == nullptr || (t->type != kQ8 && t->type != kBf16) || t->bytes != row * static_cast<uint64_t>(g_.n_vocab) || id < 0 || id >= g_.n_vocab)
+        return err = "no token row " + std::to_string(id) + " in the pack's token_embd (Q8_0 or BF16 [n_vocab][n_embd])", false;
+    const uint8_t* from = s_.file + t->offset + static_cast<uint64_t>(id) * row;
+    if (t->type == kQ8)   // the values embed_coded gives
+        for (int i = 0; i < E; i += 32, from += 34) basalt::dequantize_q8_0(from, out + i);
+    else
+        for (int i = 0; i < E; ++i, from += 2) out[i] = basalt::bf16_to_fp32(basalt::read_u16(from));
+    return true;
+}
+
+bool Stage::embed(const int32_t* tokens, int rows, int64_t pos0, std::string& err) {
     const core::OnDevice on(s_.device);
     const TensorRef* t = s_.pack->find("token_embd");
     const int E = g_.n_embd;
@@ -445,6 +475,14 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
     // no block has written its update yet
     if (!good(cudaMemcpyAsync(upd_, emb_h_, static_cast<size_t>(rows) * row, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;
     embed_coded(reinterpret_cast<const uint8_t*>(upd_), t->type == kQ8, rows, E, streams_, stream_);
+    // a picture's rows over the token rows of its cells, through a buffer no block has written yet
+    for (const model::PrefillImageSpan& sp : spans_) {
+        const int64_t from = std::max<int64_t>(sp.pos, pos0), to = std::min<int64_t>(sp.pos + sp.n_rows, pos0 + rows);
+        if (sp.rows == nullptr || from >= to) continue;
+        const size_t at = static_cast<size_t>(from - pos0), n = static_cast<size_t>(to - from);
+        if (!good(cudaMemcpyAsync(xr_ + at * E, sp.rows + static_cast<size_t>(from - sp.pos) * E, n * E * 4, cudaMemcpyHostToDevice, stream_), "a picture's rows", err)) return false;
+        embed_rows(xr_ + at * E, static_cast<int>(n), E, streams_ + at * kStreams * E, stream_);
+    }
     return true;
 }
 

@@ -35,6 +35,8 @@ inline constexpr int most_top(int cols) {
 /// not hold them.  The entry after it is a double: with a `temperature` above 0 the row's sum of exp((value - lowest) /
 /// temperature).  x, `list` and `scratch` are on the card.
 cudaError_t top_logits(const float* x, int rows, int cols, int n, float temperature, TopLogit* list, float* scratch, cudaStream_t stream);
+/// Of these lists only the lowest value, one as high as the row's `n`-th highest or a little lower.
+cudaError_t top_cut(const float* x, int rows, int cols, int n, TopLogit* list, float* scratch, cudaStream_t stream);
 
 /// The buffers of one row's list on its way from a card, for up to kMostTop.
 struct RowList {

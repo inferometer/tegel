@@ -72,7 +72,7 @@ public:
     program::GpuModes gpu_modes() const override { return {2, 2, 0, true, false, true}; }   // peer: the second card holds and computes experts; split: it runs the later layers; auto: by the cards' rates
     void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "inkling2: no dry run for this card's runtime"; }
     int max_slots() const override { return 1; }
-    model::KvFormats kv_formats() const override { return {{"fp16"}, {"int8"}}; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"int8"}, {"zha", true}}; }
 #else
     // peer: the second card holds and computes experts the main card cannot (model.hpp peer_held); split: it runs the later layers (card_of)
     int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window

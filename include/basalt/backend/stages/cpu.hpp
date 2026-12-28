@@ -27,7 +27,8 @@ struct CpuExpertPlan {
     int n_embd = 0;
     int n_ff = 0;
     int n_expert = 0;
-    QuantFormat gate_up_fmt = QuantFormat::Unknown;
+    QuantFormat gate_up_fmt = QuantFormat::Unknown;   ///< of the up rows, and of the gate rows unless gate_fmt is set
+    QuantFormat gate_fmt = QuantFormat::Unknown;
     QuantFormat down_fmt = QuantFormat::Unknown;
     const void* gate_up_weights = nullptr;
     const void* down_weights = nullptr;
@@ -54,6 +55,7 @@ struct CpuExpertPlan {
     /// clamp(up, -up_limit, up_limit) with both limits above 0, or gelu_tanh(gate) * up. Either stands in for `flags`' activation.
     float gate_max = 0.0f, up_limit = 0.0f;
     bool gelu_tanh = false;
+    QuantFormat gate() const { return gate_fmt == QuantFormat::Unknown ? gate_up_fmt : gate_fmt; }
 };
 
 struct CpuExpertArgs {

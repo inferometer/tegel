@@ -534,7 +534,8 @@ if(BASALT_TEGEL_OLDGPU)   # the model on cards without FP8 tensor cores
   target_include_directories(inkling2_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(inkling2_oldgpu PUBLIC ${_gpu_runtime_target})
   set_target_properties(inkling2_oldgpu PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
-  target_sources(model_inkling2 PRIVATE src/models/inkling2/oldgpu/model.cpp src/models/inkling2/oldgpu/stage.cpp)
+  target_sources(model_inkling2 PRIVATE src/models/inkling2/oldgpu/model.cpp src/models/inkling2/oldgpu/stage.cpp
+    src/models/inkling2/oldgpu/zha_refs.cpp)
   target_link_libraries(model_inkling2 PUBLIC inkling2_oldgpu tegel_oldgpu)
   if(BUILD_TESTING)
     add_executable(inkling2_oldgpu_parity src/models/inkling2/oldgpu/kernels_parity.cpp)

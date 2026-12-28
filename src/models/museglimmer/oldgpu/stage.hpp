@@ -53,6 +53,7 @@ public:
         int hosted = 0;                    ///< of its layers, spread over them, keep their MLP in host memory
         int threads = 0;                   ///< for those (0: as many as the CPU has cores)
         bool half_cores = false;           ///< every card of the model has FP16 tensor cores: the prompt arithmetic uses them
+        bool few_codes = false;            ///< the other rows meet weights of the types IQ1 to IQ3 in 8 bits (Dense::Room::few), on every card
     };
     ~Stage();
     /// Device bytes open() takes, and the server for its copy of the rings.
@@ -62,9 +63,10 @@ public:
     bool open(const Setup& s, std::string& err);
 
     /// The rows' residual and their first layer's input: the tokens' embeddings, normed, or as the stage before left both
-    /// (`from` in host memory, once `after` has happened): one kernel makes a layer's input wherever the cards' cut is.
+    /// (`from` in host memory, once `after` has happened, the first of `given` rows): one kernel makes a layer's input
+    /// wherever the cards' cut is.
     bool embed(const int32_t* tokens, int rows, std::string& err);
-    bool take(const float* from, int rows, cudaEvent_t after, std::string& err);
+    bool take(const float* from, int rows, int given, cudaEvent_t after, std::string& err);
     /// The residual and the next layer's input to host memory, 2 * rows * n_embd values; `done` marks their end.
     bool give(float* to, int rows, cudaEvent_t done, std::string& err);
     /// The layers over `rows` rows from position pos0; `cores`: in the prompt arithmetic.

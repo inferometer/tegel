@@ -640,6 +640,16 @@ void token_rows() {
             for (size_t s = 0; s < static_cast<size_t>(kStreams); ++s) equal &= same(got, (r * kStreams + s) * width, want, r * width, width);
         expect(equal, std::string("token rows in ") + (q8 ? "Q8_0" : "BF16") + " have the host's bits in every stream");
     }
+    // a picture's rows
+    const std::vector<float> want = normal(static_cast<size_t>(rows) * width, 2.0f);
+    Dev<float> d(want);
+    Dev<float> out(want.size() * kStreams);
+    oldgpu::embed_rows(d.p, rows, width, out.p, nullptr);
+    const std::vector<float> got = out.host();
+    bool equal = true;
+    for (size_t r = 0; r < static_cast<size_t>(rows); ++r)
+        for (size_t s = 0; s < static_cast<size_t>(kStreams); ++s) equal &= same(got, (r * kStreams + s) * width, want, r * width, width);
+    expect(equal, "rows given in FP32 are the same bits in every stream");
 }
 
 void layernorm_rows() {

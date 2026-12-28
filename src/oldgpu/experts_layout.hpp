@@ -27,9 +27,9 @@ bool read_experts_layout(const std::string& text, const LayoutAsk& ask, ExpertSh
 
 /// One layer more for `shape`, whose widths and `gated` are set: for a model whose own pack reader has parsed the section
 /// (Inkling, Gemma 4), and what read_experts_layout() does a line. The layer's experts are `blob_bytes` each from
-/// `file_at` of the section on, [gate | up | down] rows of `up_type`, `up_type` and `down_type`. False with a sentence in
-/// `err`, which names the layer by `number` (the model's): types the tier has no product for, rows that are not whole
-/// blocks of their types, an expert whose bytes are not those of its matrices and its tail of scales.
-bool add_expert_layer(ExpertShape& shape, int number, int up_type, int down_type, uint64_t file_at, uint64_t blob_bytes, std::string& err);
+/// `file_at` of the section on, [gate | up | down] rows of `gate_type` (-1: as the up rows), `up_type` and `down_type`. False
+/// with a sentence in `err`, which names the layer by `number` (the model's): types the tier has no product for, rows that
+/// are not whole blocks of their types, an expert whose bytes are not those of its matrices and its tail of scales.
+bool add_expert_layer(ExpertShape& shape, int number, int up_type, int down_type, uint64_t file_at, uint64_t blob_bytes, std::string& err, int gate_type = -1);
 
 }  // namespace basalt::oldgpu

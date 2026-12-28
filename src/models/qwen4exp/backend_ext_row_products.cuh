@@ -39,7 +39,29 @@ __device__ __forceinline__ void product_dot(const RowProduct& p, const float* co
     }
 }
 
-/// The same for the types of QWEN4_RARE_DENSE_FORMATS.
+/// The products of several weight rows, on one read of the activations.
+template <bool Rare, int M, int V>
+__device__ __forceinline__ void product_tile(const RowProduct& p, const float* const (&x)[V], const uint8_t* const (&w)[M], float (&s)[M][V]) {
+#define Q4_FORMAT_CASE(F) \
+    case QuantFormat::F: return row::dot_tile<QuantFormat::F, M, V>(w, x, p.cols, s);
+    if constexpr (Rare) {
+        switch (p.fmt) {
+            QWEN4_RARE_DENSE_FORMATS(Q4_FORMAT_CASE)
+            default: return;
+        }
+    } else {
+        if (p.as_bf16)
+            return p.fmt == QuantFormat::Q8_0 ? row::dot_tile<QuantFormat::Q8_0, M, V, true>(w, x, p.cols, s)
+                                              : row::dot_tile<QuantFormat::Q6_K, M, V, true>(w, x, p.cols, s);
+        switch (p.fmt) {
+            QWEN4_DENSE_FORMATS(Q4_FORMAT_CASE)
+            default: return;
+        }
+    }
+#undef Q4_FORMAT_CASE
+}
+
+/// product_dot for the types of QWEN4_RARE_DENSE_FORMATS.
 template <bool Ahead, int V>
 __device__ __forceinline__ void product_dot_rare(const RowProduct& p, const float* const (&x)[V], int r, float (&s)[V]) {
     const uint8_t* w = static_cast<const uint8_t*>(p.data) + static_cast<int64_t>(r) * p.row_bytes;
@@ -66,7 +88,7 @@ __device__ __forceinline__ void product_dot_lanes(const RowProduct& p, const flo
 
 constexpr QuantFormat kAnyFormat = QuantFormat::Unknown;
 
-/// Block `block` of a product with V tokens: kProductRows consecutive rows.  Posts that join rows give a warp all the
+/// Block `block` of a product with V tokens: kProductRows * weight_rows() consecutive rows.  Posts that join rows give a warp all the
 /// rows they join.  Only: the products' format where the kernel knows it, for one token.
 template <int V, bool Ahead, bool Rare, QuantFormat Only = kAnyFormat>
 __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool lanes) {
@@ -93,57 +115,74 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
         for (int k = 0; k < V; ++k) p.out[k * p.out_stride + r] = p.post == RowPost::ScaledSilu ? math::silu(s[k] * p.scale) : s[k];
         return;
     }
-    const int i = block * kProductRows + tid / row::kRowThreads;
-    int r = i;
-    if (p.post == RowPost::HcMix) r = i / 4 + (i & 3) * (p.rows / 4);
-    const bool live = i < p.rows;
-    if constexpr (Only != kAnyFormat) {
+    constexpr int M = weight_rows(V, Ahead, row::kBeforeSm70);
+    const int j = block * kProductRows + tid / row::kRowThreads, lane = tid & 31;
+    const bool mix = p.post == RowPost::HcMix, first = (tid & (row::kRowThreads - 1)) == 0;
+    const int most = mix ? p.rows / 4 : p.rows;
+    int rm[M];   // HcMix: a warp's four groups have the four streams of a value
+    bool live[M];
+    float sums[M][V];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const int at = (mix ? j / 4 : j) * M + m;
+        live[m] = at < most, rm[m] = mix ? at + (j & 3) * most : at;
+    }
+    if constexpr (M > 1) {
+        const uint8_t* w[M];
+#pragma unroll
+        for (int m = 0; m < M; ++m) w[m] = static_cast<const uint8_t*>(p.data) + (live[m] ? rm[m] : 0) * p.row_bytes;
+        product_tile<Rare>(p, x, w, sums);
+    } else if constexpr (Only != kAnyFormat) {
         // With few registers in use the compiler puts dot_spans' loads of the activations just before their use, each to be waited for.
-        const uint8_t* const w[1] = {static_cast<const uint8_t*>(p.data) + (live ? r : 0) * p.row_bytes};
-        row::dot_tile<Only, 1, V, false>(w, x, p.cols, reinterpret_cast<float (&)[1][V]>(s));
-    } else if constexpr (Rare) product_dot_rare<Ahead>(p, x, live ? r : 0, s);
-    else product_dot<Ahead>(p, x, live ? r : 0, s);
-    const int lane = tid & 31;
-    const bool lead = live && (tid & (row::kRowThreads - 1)) == 0;
-    if (p.post == RowPost::GdnConv) {
-        if (!lead) return;
-        const float* w = p.aux + r * kConvTaps;
-        const float* h = p.state + r * (kConvTaps - 1);
-        float h0 = h[0], h1 = h[1], h2 = h[2];
+        const uint8_t* const w[1] = {static_cast<const uint8_t*>(p.data) + (live[0] ? rm[0] : 0) * p.row_bytes};
+        row::dot_tile<Only, 1, V, false>(w, x, p.cols, sums);
+    } else if constexpr (Rare) product_dot_rare<Ahead>(p, x, live[0] ? rm[0] : 0, sums[0]);
+    else product_dot<Ahead>(p, x, live[0] ? rm[0] : 0, sums[0]);
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const int r = rm[m];
+        const bool lead = live[m] && first;
+        const float (&of)[V] = sums[m];
+        if (p.post == RowPost::GdnConv) {
+            if (!lead) continue;
+            const float* w = p.aux + r * kConvTaps;
+            const float* h = p.state + r * (kConvTaps - 1);
+            float h0 = h[0], h1 = h[1], h2 = h[2];
+#pragma unroll
+            for (int k = 0; k < V; ++k) {
+                float sum = fmaf(h0, w[0], 0.0f);
+                sum = fmaf(h1, w[1], sum);
+                sum = fmaf(h2, w[2], sum);
+                sum = fmaf(of[k], w[3], sum);
+                h0 = h1, h1 = h2, h2 = of[k];
+                p.out[k * p.out_stride + r] = math::silu(sum);
+                if (p.raw != nullptr) p.raw[k * p.out_stride + r] = of[k];
+            }
+            float* to = (p.state_out != nullptr ? p.state_out : p.state) + r * (kConvTaps - 1);
+            to[0] = h0, to[1] = h1, to[2] = h2;
+            continue;
+        }
 #pragma unroll
         for (int k = 0; k < V; ++k) {
-            float sum = fmaf(h0, w[0], 0.0f);
-            sum = fmaf(h1, w[1], sum);
-            sum = fmaf(h2, w[2], sum);
-            sum = fmaf(s[k], w[3], sum);
-            h0 = h1, h1 = h2, h2 = s[k];
-            p.out[k * p.out_stride + r] = math::silu(sum);
-            if (p.raw != nullptr) p.raw[k * p.out_stride + r] = s[k];
-        }
-        float* to = (p.state_out != nullptr ? p.state_out : p.state) + r * (kConvTaps - 1);
-        to[0] = h0, to[1] = h1, to[2] = h2;
-        return;
-    }
+            float* out = p.out + k * p.out_stride;
+            switch (p.post) {
+                case RowPost::Plain:
+                    if (lead) out[r] = of[k];
+                    break;
+                case RowPost::ScaledSilu:
+                    if (lead) out[r] = math::silu(of[k] * p.scale);
+                    break;
+                case RowPost::HcMix: {
+                    const float v = lead ? p.aux[k * p.aux_stride + r] : 0.0f, g = math::sigmoid(of[k]);
+                    float sum = 0.0f;
 #pragma unroll
-    for (int k = 0; k < V; ++k) {
-        float* out = p.out + k * p.out_stride;
-        switch (p.post) {
-            case RowPost::Plain:
-                if (lead) out[r] = s[k];
-                break;
-            case RowPost::ScaledSilu:
-                if (lead) out[r] = math::silu(s[k] * p.scale);
-                break;
-            case RowPost::HcMix: {
-                const float v = lead ? p.aux[k * p.aux_stride + r] : 0.0f, g = math::sigmoid(s[k]);
-                float sum = 0.0f;
-#pragma unroll
-                for (int c = 0; c < 4; ++c)
-                    sum = fmaf(__shfl_down_sync(0xFFFFFFFFu, v, 8 * c), __shfl_down_sync(0xFFFFFFFFu, g, 8 * c), sum);
-                if (live && lane == 0) out[r] = sum * p.scale;
-                break;
+                    for (int c = 0; c < 4; ++c)
+                        sum = fmaf(__shfl_down_sync(0xFFFFFFFFu, v, 8 * c), __shfl_down_sync(0xFFFFFFFFu, g, 8 * c), sum);
+                    if (live[m] && lane == 0) out[r] = sum * p.scale;
+                    break;
+                }
+                default: break;
             }
-            default: break;
         }
     }
 }
