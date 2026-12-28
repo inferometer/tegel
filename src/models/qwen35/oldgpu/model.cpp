@@ -109,17 +109,29 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     for (const TensorInfo& t : pack_.file->tensors()) pack_.tensors[t.name] = &t;
     pack_.geo = geometry(*pack_.file, err_);
     if (!err_.empty()) return fail(err_);
+    if (const std::string why = Stage::refusal(pack_.geo); !why.empty()) return {model::Status::NotImplemented, "qwen35: " + why};
     desc_ = describe_meta(*pack_.file);
+    const bool moe = pack_.moe();
+    if (moe) {
+        desc_.n_expert = pack_.geo.moe_experts, desc_.n_expert_used = pack_.geo.moe_used, desc_.n_ff_exp = pack_.geo.moe_ff, desc_.n_expert_shared = 1;
+        if (!open_experts(req.paths.front())) return fail(err_);
+    }
     const int64_t longest = pack_.geo.context_length;
     context_ = req.max_context > 0 ? req.max_context : longest > 0 ? std::min(kContext, longest) : kContext;
     if (longest > 0 && context_ > longest) return fail("--max-context " + std::to_string(context_) + " is over the model's " + std::to_string(longest));
-    if (req.draft && req.spec > 1 && pack_.find("mtp.fc.weight") != nullptr) window_ = std::min(req.spec, Stage::kWindow);
+    // the drafter's layer of the routed-expert variant has experts of its own: without them in the pack it does not draft
+    if (req.draft && req.spec > 1 && pack_.find("mtp.fc.weight") != nullptr && (!moe || pack_.drafter_experts()))
+        window_ = std::min(req.spec, moe ? Stage::kWindow : Stage::kDenseWindow);
 
     std::vector<Stage::Setup> setups;
-    if (!place(req, setups)) return fail(err_);
-    if (chunk_ < kLongChunk && std::any_of(setups.begin(), setups.end(), [](const Stage::Setup& s) { return s.hosted > 0; })) {
-        chunk_ = kLongChunk, setups.clear();
+    if (moe) {
+        if (!lay_experts(req, setups)) return fail(err_);
+    } else {
         if (!place(req, setups)) return fail(err_);
+        if (chunk_ < kLongChunk && std::any_of(setups.begin(), setups.end(), [](const Stage::Setup& s) { return s.hosted > 0; })) {
+            chunk_ = kLongChunk, setups.clear();
+            if (!place(req, setups)) return fail(err_);
+        }
     }
     const size_t row = static_cast<size_t>(pack_.geo.n_embd);
     if (const cudaError_t e = cudaHostAlloc(reinterpret_cast<void**>(&rows_h_), static_cast<size_t>(chunk_) * row * 4 * (window_ > 1 ? 2 : 1), cudaHostAllocPortable); e != cudaSuccess)
@@ -127,6 +139,14 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     for (const Stage::Setup& s : setups) {
         stages_.push_back(std::make_unique<Stage>());
         if (!stages_.back()->open(s, err_)) return fail(err_);
+        if (moe) {
+            const Stage& t = *stages_.back();
+            basalt::log::info("basalt qwen35", "card %d: layers %d to %d, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, fp16 KV %s at the full context%s%s",
+                              s.device, s.first, s.last - 1, static_cast<long long>(t.experts().slots()), static_cast<long long>(t.experts().total()),
+                              static_cast<double>(t.experts().bytes()) / kGiB, static_cast<double>(t.experts().held_bytes()) / kGiB, static_cast<long long>(context_),
+                              gib(t.kv_bytes()).c_str(), s.helper >= 0 ? ", a helper card for experts" : "", s.window > 1 && s.last == pack_.geo.n_layers ? ", the drafter" : "");
+            continue;
+        }
         basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, fp16 KV %s%s", s.device, s.first, s.last - 1, s.hosted,
                           static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.window > 1 && s.last == pack_.geo.n_layers ? ", the drafter" : "");
     }
@@ -147,7 +167,7 @@ bool Model::reset() {
     std::string dropped;   // a failed prompt's state goes with it
     if (split()) (void) behind_.settle(dropped);
     err_.clear();
-    pos_ = 0, fed_rows_ = 0;
+    pos_ = 0, fed_rows_ = 0, read_to_ = written_ = 0;
     for (const auto& s : stages_)
         if (!s->reset(err_)) return false;
     return true;
@@ -201,6 +221,10 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     err_.clear();
     if (n < 1 || n > (prompt ? chunk_ : window_) || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     if (!prompt && !settle()) return false;
+    // room for the whole read before its first chunk: nothing of a feed may run beside cells on their way
+    if (!prompt) read_to_ = 0;
+    written_ = prompt ? 0 : written_ + n;
+    if (!hold_kv(std::min(std::max(pos_ + n, read_to_), context_), written_ >= kLongAnswer)) return false;
     const size_t E = static_cast<size_t>(pack_.geo.n_embd), values = static_cast<size_t>(n) * E;
     const bool drafting = window_ > 1;
     // a prompt's later chunks leave one cell open, which read() fills
@@ -262,6 +286,7 @@ bool Model::draft(int32_t anchor, int n, const std::function<bool(int, int)>& ne
     Stage& s = last();
     n = static_cast<int>(std::min<int64_t>(n, context_ - pos_ - 1));
     if (window_ < 2 || pos_ == 0 || n < 1 || s.followed() >= pos_) return true;
+    if (!hold_kv(std::min(pos_ + n, context_), false)) return false;   // the drafter's cells of the tokens it proposes
     if (!catch_up(anchor)) return false;
     for (;;) {
         if (!s.drafted(ids[made], chance[made], err_)) return false;
@@ -272,7 +297,7 @@ bool Model::draft(int32_t anchor, int n, const std::function<bool(int, int)>& ne
 }
 
 void Model::restored(int64_t position) {
-    pos_ = position, fed_rows_ = 0;
+    pos_ = position, fed_rows_ = 0, read_to_ = 0;
     for (const auto& s : stages_) s->restored(position);
 }
 
@@ -302,7 +327,11 @@ bool Model::copy_cells(int device, void* to, const void* from, size_t bytes, boo
 
 model::WeightPlaces Model::weight_places() const {
     model::WeightPlaces w;
-    for (const auto& s : stages_) w.trunk_host += s->hosted_bytes();
+    for (const auto& s : stages_) {
+        const basalt::oldgpu::ExpertTally t = s->tally();
+        w.experts_vram += t.vram, w.experts_ram += t.ram, w.experts_file += t.file;
+        w.trunk_host += s->hosted_bytes();
+    }
     if (const TensorInfo* t = pack_.find("token_embd.weight")) w.trunk_host += tensor_payload_bytes(*t);
     return w;
 }

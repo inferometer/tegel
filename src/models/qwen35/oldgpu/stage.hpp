@@ -3,16 +3,26 @@
 // the drafter. Stages hand each other the residual rows.
 //
 // A window keeps the recurrent state before it, so that keep() can drop its last rows.
+//
+// The routed-expert variant (qwen35moe, Qwen3.6-35B-A3B) has the same mixers and, where the dense model has an MLP, a
+// router, the layer's experts in the shared tier (oldgpu/experts.hpp) and a gated shared expert (stage_experts.cpp). Its K/V
+// grows with the conversation into the experts' last places.
 #pragma once
 
+#include "backend/common/weight_memory.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/model_file.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
 #include "oldgpu/attend.hpp"
 #include "oldgpu/dense.hpp"
+#include "oldgpu/experts.hpp"
 #include "oldgpu/gdn.hpp"
 #include "oldgpu/host_mlp.hpp"
 #include "oldgpu/read_stop.hpp"
+#include "oldgpu/row_experts.hpp"
+#include "oldgpu/staged.hpp"
 
 #include <cuda_runtime.h>
 
@@ -20,6 +30,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::qwen35::oldgpu {
@@ -30,6 +41,13 @@ struct Pack {
     std::unique_ptr<GgufFile> file;
     std::unordered_map<std::string, const TensorInfo*> tensors;
     dense::Geometry geo;
+    // the routed-expert variant: the pack's `experts` section and how each layer's experts lie in it, the model's layers and
+    // behind them the drafter's layer, if the pack has its experts
+    core::FileRange experts_range;
+    basalt::oldgpu::ExpertShape experts;
+    bool moe() const { return geo.moe_experts > 0; }
+    /// Whether layer `tier` of the section is the drafter's.
+    bool drafter_experts() const { return static_cast<int>(experts.layers.size()) > geo.n_layers; }
     const TensorInfo* find(const std::string& name) const {
         const auto it = tensors.find(name);
         return it == tensors.end() ? nullptr : it->second;
@@ -38,9 +56,12 @@ struct Pack {
 
 class Stage {
 public:
-    static constexpr int kWindow = 4;        ///< rows of a decoded window at most
+    static constexpr int kWindow = 8;        ///< rows of a decoded window at most
+    static constexpr int kDenseWindow = 4;   ///< of the dense model's, whose MLPs may lie in host memory
+    static constexpr int kFewRows = basalt::oldgpu::attention::kFewRows;   ///< a prompt of at most this many has the bits of single rows
     struct Setup {
         const Pack* pack = nullptr;
+        const uint8_t* file = nullptr;       ///< the pack in host memory, for the routed experts
         int device = 0;
         int first = 0, last = 0;             ///< layers [first, last)
         int64_t context = 0;
@@ -49,7 +70,15 @@ public:
         int hosted = 0;                      ///< of its layers, spread over them, keep their MLP in host memory
         int threads = 0;                     ///< for those (0: as many as the CPU has cores)
         bool half_cores = false;             ///< every card of the run has FP16 tensor cores, for a long prompt
+        // the routed experts' (RoutedExperts::Setup)
+        int helper = -1;                     ///< a card that holds and computes experts beside this one
+        uint64_t keep_free = 0;              ///< device bytes the resident experts leave free
+        double cpu_share = -1.0;
+        int least_cc = 0;                    ///< the lowest compute capability of the run's cards, which decides a long prompt's products
+        std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (layer of the tier, expert), most used first
     };
+    /// What the runtime lacks for this model; empty when it runs.
+    static std::string refusal(const dense::Geometry& g);
     Stage() = default;
     ~Stage();
     Stage(const Stage&) = delete;
@@ -59,6 +88,17 @@ public:
     bool open(const Setup& s, std::string& err);
     /// Device bytes open() takes; 0 with `err`.
     static uint64_t need(const Setup& s, std::string& err);
+    /// The same in parts, for a model with routed experts: without the resident experts, which take what is left.
+    struct Need {
+        uint64_t main = 0, helper = 0;       ///< on the stage's card (the K/V of the whole context included) and on its helper
+        uint64_t kv = 0;                     ///< of main, the K/V
+        uint64_t later = 0;                  ///< what the server takes on the stage's card afterwards
+        int64_t experts = 0;                 ///< of the stage's layers
+        uint64_t expert_bytes = 0;           ///< theirs in the pack
+    };
+    static bool need(const Setup& s, Need& n, std::string& err);
+    /// The experts fill() finds room for in `left` bytes of the stage's card, and their bytes there.
+    static bool residents(const Setup& s, uint64_t left, int64_t& n, uint64_t& bytes, std::string& err);
     bool reset(std::string& err);
 
     /// The rows' residuals from host memory, and to it (which waits for the work queued).
@@ -98,6 +138,13 @@ public:
     uint64_t kv_bytes() const { return kv_bytes_; }
     /// Of the MLPs in host memory.
     uint64_t hosted_bytes() const { return host_.held(); }
+    /// The routed experts' places and counts; empty for the dense model.
+    basalt::oldgpu::ExpertTally tally() const;
+    const basalt::oldgpu::RoutedExperts& experts() const { return experts_; }
+    /// Room in the K/V for the first `positions` positions (RoutedExperts::hold_kv), with nothing of the stage under way;
+    /// moves_kv(): whether anything has to move for it. The dense model's K/V is whole from the start.
+    bool moves_kv(int64_t positions, bool give_back) const { return grows_ && experts_.moves_kv(positions, give_back); }
+    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err);
 
 private:
     static constexpr int kPiece = Dense::kPiece;   ///< rows a layer takes at once
@@ -115,6 +162,9 @@ private:
         // attention
         Matrix q, k, v, o;
         const float *q_norm = nullptr, *k_norm = nullptr;
+        // routed experts: `mlp` is the shared expert
+        Matrix router;                       ///< BF16 [n_expert + 1][n_embd]: the router's rows, then the shared expert's gate
+        int tier = -1;                       ///< its layer in this stage's tier
     };
 
     template <class T>
@@ -127,6 +177,16 @@ private:
     bool matrix(std::initializer_list<std::string> names, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, bool card = true);
     bool attention_weights(const std::string& p, Layer& l, std::string& err);
     bool mlp_weights(const std::string& p, Layer& l, bool card, std::string& err);
+    /// A layer's router and shared expert (stage_experts.cpp).
+    bool routed_weights(const std::string& p, Layer& l, std::string& err);
+    bool router_matrix(const std::string& p, Matrix& out, std::string& err);
+    bool caches_room(std::string& err);
+    bool routed_buffers(std::string& err);
+    basalt::oldgpu::RoutedExperts::Setup experts_setup();
+    /// The FFN of a layer with routed experts over the chunk's rows in h_: router, experts, the gated shared expert; their sum to `out`.
+    bool routed(const Layer& l, float* out, int rows, Rows how, std::string& err);
+    /// The cache of the stage's `i`-th attention layer, the drafter's last.
+    basalt::oldgpu::attention::Cache cache(int i) const;
     bool load(std::string& err);
     bool buffers(std::string& err);
     size_t arena_need() const;
@@ -141,6 +201,9 @@ private:
     float* state(const Layer& l, int which) const { return gdn_state_[which] + static_cast<size_t>(l.state) * gdn_.state_floats(); }
     float* history(const Layer& l, int which) const { return gdn_history_[which] + static_cast<size_t>(l.state) * gdn_.history_floats(); }
     bool windows() const { return s_.window > 1; }
+    bool moe() const { return s_.pack->moe(); }
+    /// Whether the last stage's tier has the drafter's experts as its last layer.
+    bool drafter_tier() const { return moe() && last() && windows() && s_.pack->drafter_experts(); }
     bool last() const { return s_.last == s_.pack->geo.n_layers; }
 
     Setup s_;
@@ -148,6 +211,7 @@ private:
     uint8_t* arena_ = nullptr;               ///< every weight and buffer room() gives
     size_t arena_bytes_ = 0, used_ = 0;
     uint64_t beside_ = 0;                    ///< device bytes the parts below take themselves
+    uint64_t later_ = 0;                     ///< with routed experts: what the server takes afterwards, which they leave free
     basalt::oldgpu::ReadStop stop_;
     cudaStream_t stream_ = nullptr;
     std::vector<void*> owned_host_;
@@ -173,6 +237,22 @@ private:
     int now_ = 0;                            ///< which pair holds the state
     uint16_t *kv_k_ = nullptr, *kv_v_ = nullptr;
     uint64_t kv_bytes_ = 0;
+    // the routed-expert variant's K/V: a range a head, backed as the conversation grows
+    bool grows_ = false;
+    std::vector<uint16_t*> head_k_, head_v_;   ///< [attention layer][key/value head]
+    uint64_t kv_pages_ = 0;                  ///< device bytes of the whole context's, which the arena does not hold
+    core::SharedKvPool kv_pool_;
+    core::PooledKv kv_;
+    // routed experts
+    std::unique_ptr<basalt::oldgpu::RowExperts> model_;
+    basalt::oldgpu::RoutedExperts experts_;
+    cudaEvent_t routed_ev_ = nullptr;
+    float *h_ = nullptr;                     ///< a chunk's rows through the FFN's norm
+    float *rlog_ = nullptr, *weights_ = nullptr, *pairs_ = nullptr;   ///< [rows][n_expert + 1], [rows][n_used], [rows * n_used][n_embd]
+    int32_t* ids_ = nullptr;
+    float *h_h_ = nullptr, *pairs_h_ = nullptr;   ///< page-locked: the rows whose experts the CPU or the helper computes
+    int32_t* ids_h_ = nullptr;
+    uint8_t* off_h_ = nullptr;
     float* carried_ = nullptr;               ///< the hidden row of the last position, for the drafter
 
     // rows
@@ -192,5 +272,27 @@ private:
     float *logits_h_ = nullptr, *log_chance_h_ = nullptr;
     int32_t* best_h_ = nullptr;
 };
+
+template <class T>
+bool Stage::room(T*& p, size_t count, const char* what, std::string& err) {
+    constexpr size_t kAlign = backend::WeightMemory::kAlign;
+    const size_t at = used_;
+    used_ += (count * sizeof(T) + kAlign - 1) / kAlign * kAlign;
+    if (counting_) return true;
+    if (used_ > arena_bytes_) return err = std::string(what) + ": past the memory planned for the stage", false;
+    p = reinterpret_cast<T*>(arena_ + at);
+    return true;
+}
+
+template <class T>
+bool Stage::host_room(T*& p, size_t count, std::string& err) {
+    if (counting_) return true;
+    void* v = nullptr;
+    if (const cudaError_t e = cudaHostAlloc(&v, count * sizeof(T), cudaHostAllocMapped | cudaHostAllocPortable); e != cudaSuccess)
+        return err = std::string("page-locked memory: ") + cudaGetErrorString(e), false;
+    owned_host_.push_back(v);
+    p = static_cast<T*>(v);
+    return true;
+}
 
 }  // namespace basalt::models::qwen35::oldgpu

@@ -17,9 +17,10 @@ public:
 
     std::unique_ptr<model::LoadedModel> make_model() const override {
 #if defined(BASALT_TEGEL_OLDGPU)
-        if (!moe_) return std::make_unique<oldgpu::Model>();
-#endif
+        return std::make_unique<oldgpu::Model>();   // both variants: the dense model and the one with routed experts
+#else
         return std::make_unique<Loaded>();
+#endif
     }
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override {
         if (own()) out.reason = "qwen35: no dry run for this card's runtime";
@@ -45,11 +46,13 @@ public:
     // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return !own() && o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
     bool before_sm80() const override { return own(); }
-    std::vector<model::Flag> unread_flags() const override {   // one conversation at a time, and no experts
+    std::vector<model::Flag> unread_flags() const override {   // one conversation at a time; the dense model has no experts
+        if (own() && moe_) return {model::Flag::max_running, model::Flag::resident_budget_gib};
         return {model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::expert_profile};
     }
-    // peer: one prompt stage; split: up to 8 cards
-    program::GpuModes gpu_modes() const override { return own() ? program::GpuModes{0, 2, 0} : program::GpuModes{2, 8, 0}; }
+    // peer: one prompt stage (on this card's runtime with routed experts: a helper card for experts); split: up to 8 cards
+    // (this card's runtime: two)
+    program::GpuModes gpu_modes() const override { return own() ? oldgpu_modes() : program::GpuModes{2, 8, 0}; }
 
 
     // the pack's drafter runs in windows of up to 16 unless --spec says otherwise (0 or 1: plain decode)
@@ -79,7 +82,7 @@ public:
             basalt::log::error("basalt qwen35", "%s: not on this card's runtime", o.kv_resident != 0 ? "--kv-resident" : "rope scaling");
             return 2;
         }
-        int spec_limit = own() ? oldgpu_window() : 16;
+        int spec_limit = own() ? oldgpu_window(moe_) : 16;
         if (o.spec_given && o.spec > 16 && !moe_) {
             core::ModelFile file;
             std::string err;
@@ -103,20 +106,22 @@ public:
 private:
     static constexpr int kMaxRunning = 64;
     // a routed-expert layer reads a different expert set for each row of a window, so its best window is shorter
-    int default_spec() const { return own() ? oldgpu_window() : moe_ ? 8 : 16; }
+    // this card's runtime: the dense model's window of 4 was measured; the routed variant's default is the same until its own
+    // is (docs/oldgpu/QWEN36_35B.md), with --spec up to 8
+    int default_spec() const { return own() ? oldgpu_window(false) : moe_ ? 8 : 16; }
     /// Whether the model runs on the runtime for cards without FP8 tensor cores.
     bool own() const {
 #if defined(BASALT_TEGEL_OLDGPU)
-        return !moe_;
+        return true;
 #else
         return false;
 #endif
     }
-    static constexpr int oldgpu_window() {
+    static constexpr int oldgpu_window(bool moe) {
 #if defined(BASALT_TEGEL_OLDGPU)
-        return oldgpu::Stage::kWindow;
+        return moe ? oldgpu::Stage::kWindow : oldgpu::Stage::kDenseWindow;
 #else
-        return 0;
+        return (void) moe, 0;
 #endif
     }
     static bool has_drafter(const std::string& path) {
@@ -125,6 +130,11 @@ private:
         if (path.empty() || !file.open(path, err) || !file.load_meta(err)) return false;
         const core::Json* t = file.meta().get("tensors");
         return t != nullptr && (t->get("mtp.fc.weight") != nullptr || t->get("dflash.fc.0.weight") != nullptr);
+    }
+    /// This card's runtime: a split over two cards, and with routed experts a helper card.
+    program::GpuModes oldgpu_modes() const {
+        if (moe_) return {2, 2, 0, true, false, true};   // peer: the second card holds and computes experts; auto: by what fits
+        return {0, 2, 0};
     }
     bool moe_;
 };
