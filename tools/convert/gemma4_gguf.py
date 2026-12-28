@@ -179,6 +179,13 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     src_kv = shards[0].metadata
     if src_kv.get("general.architecture") != ARCH:
         die(f"{paths[0].name}: expected architecture gemma4, got {src_kv.get('general.architecture')!r}")
+    # What llama.cpp's graph of this architecture does and this runtime does not (as checkpoint_gemma4.py refuses
+    # hidden_size_per_layer_input and num_kv_shared_layers): a file with either would load and answer wrongly.
+    for key, what in (("embedding_length_per_layer_input", "token inputs of its own for every layer"),
+                      ("attention.shared_kv_layers", "layers that read an earlier layer's keys and values")):
+        if int(src_kv.get(f"{ARCH}.{key}", 0)) != 0:
+            die(f"{paths[0].name}: {ARCH}.{key} = {int(src_kv[f'{ARCH}.{key}'])}: the model has {what}, which the "
+                f"old-card runtime does not compute")
     name = a.name or src_kv.get("general.name") or paths[0].stem
     n_layers, h = int(src_kv[ARCH + ".block_count"]), int(src_kv[ARCH + ".embedding_length"])
     n_expert = int(src_kv.get(ARCH + ".expert_count", 0))
@@ -202,6 +209,8 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                 freqs = at
             else:
                 plain.append(at)
+    if fused := sorted(n for n in names if n.endswith(".attn_qkv.weight")):
+        die(f"{fused[0]}: query, key and value rows in one matrix; the old-card runtime reads attn_q, attn_k and attn_v")
     swa = [bool(x) for x in src_kv[ARCH + ".attention.sliding_window_pattern"]]
     with_v = {l: f"blk.{l}.attn_v.weight" in names for l in range(n_layers)}
     if any(not with_v[l] for l in range(n_layers) if swa[l]):

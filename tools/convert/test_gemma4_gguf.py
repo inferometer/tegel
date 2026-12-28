@@ -32,7 +32,8 @@ def _blocks(rng, type_name: str, n_values: int) -> bytes:
     return rng.randint(0, 256, size=(n_values // elems, size)).astype(np.uint8).tobytes()
 
 
-def write_gguf(path: pathlib.Path, moe: bool = True, freqs=None, router_scale: bool = True) -> dict:
+def write_gguf(path: pathlib.Path, moe: bool = True, freqs=None, router_scale: bool = True, more_kv=None,
+               fused_qkv: bool = False) -> dict:
     """A tiny Gemma-4-shaped GGUF: a window layer, then a full layer whose keys are its values. Returns what the test
     compares against."""
     rng = np.random.RandomState(7)
@@ -50,6 +51,9 @@ def write_gguf(path: pathlib.Path, moe: bool = True, freqs=None, router_scale: b
     for k, v in (("rope.freq_base", 1e6), ("rope.freq_base_swa", 1e4), ("attention.layer_norm_rms_epsilon", 1e-6),
                  ("final_logit_softcapping", 30.0)):
         gw.add(A + k, v, "f32")
+    # llama.cpp writes both keys into every Gemma 4 file; the 26B and the 31B have 0
+    for k, v in {"embedding_length_per_layer_input": 0, "attention.shared_kv_layers": 0, **(more_kv or {})}.items():
+        gw.add(A + k, v, "u32")
     if moe:
         for k, v in (("expert_count", N_EXPERT), ("expert_used_count", 2), ("expert_feed_forward_length", INTER)):
             gw.add(A + k, v, "u32")
@@ -79,6 +83,8 @@ def write_gguf(path: pathlib.Path, moe: bool = True, freqs=None, router_scale: b
     for l in range(N_LAYERS):
         b = f"blk.{l}."
         hd, kv = (256, 2) if l == 0 else (512, 1)
+        if fused_qkv and l == 0:
+            q(b + "attn_qkv.weight", [H, 2 * hd + 2 * kv * hd])
         q(b + "attn_q.weight", [H, 2 * hd])
         q(b + "attn_k.weight", [H, kv * hd])
         if l == 0:
@@ -185,6 +191,25 @@ class Gemma4Gguf(unittest.TestCase):
             r = self.convert(src, out)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("ffn_gate_inp.scale", r.stdout + r.stderr)
+            self.assertFalse(out.exists())
+
+    def test_what_the_runtime_does_not_compute_is_refused(self):
+        """A file with per-layer token inputs, with layers that share another layer's K/V, or with q, k and v in one
+        matrix would convert and load (the stage reads only the tensors it names) and answer wrongly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = pathlib.Path(tmp) / "g.gguf", pathlib.Path(tmp) / "g.basalt"
+            for more, word in (({"embedding_length_per_layer_input": 256}, "embedding_length_per_layer_input = 256"),
+                               ({"attention.shared_kv_layers": 1}, "attention.shared_kv_layers = 1")):
+                write_gguf(src, more_kv=more)
+                r = self.convert(src, out)
+                self.assertNotEqual(r.returncode, 0, more)
+                self.assertIn(word, r.stdout + r.stderr)
+                self.assertIn("does not compute", r.stdout + r.stderr)
+                self.assertFalse(out.exists())
+            write_gguf(src, fused_qkv=True)
+            r = self.convert(src, out)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("blk.0.attn_qkv.weight", r.stdout + r.stderr)
             self.assertFalse(out.exists())
 
     def test_rotating_share(self):
