@@ -1,13 +1,16 @@
 // tests/models/museglimmer/oldgpu_tower_parity.cpp - the vision tower of oldgpu/tower.hpp on the card against the same steps
 // on the CPU, with a small synthetic tower in Q8_0: a picture that spans several windows and more rows than a product takes
 // at once, and a video group of two frames with its 2 x 2 pool. FP32 products must agree to rounding; the rounded products
-// of a long prompt must stay close. 77: no card. With --file GGUF it reads the release's projector file instead (CPU only).
+// of a long prompt must stay close. 77: no card. With --file GGUF it reads the release's projector file instead (CPU only),
+// and with --raw too it writes a picture's rows for a comparison with llama.cpp's.
 #include "basalt/artifact/gguf_reader.hpp"
 #include "models/museglimmer/oldgpu/tower.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -94,7 +97,7 @@ void compare(const char* what, const std::vector<float>& ref, const std::vector<
 
 // --file GGUF: the release's projector file itself, read as the runtime reads it, and one small picture through the CPU steps:
 // the names, types and sizes fit, and the rows come out finite with a mean square of 1. No card.
-int real_file(const char* path) {
+int real_file(const char* path, int w, int h, const char* raw, const char* out) {
     std::unique_ptr<basalt::GgufFile> f;
     try {
         f = std::make_unique<basalt::GgufFile>(path);
@@ -115,7 +118,21 @@ int real_file(const char* path) {
     std::string err;
     if (!Tower::geometry(all, number, 6656, 1e-5f, g, err)) return std::printf("FAILED geometry: %s\n", err.c_str()), 1;
     Tower tower;
-    if (!tower.open(g, all, false, false, false, 2, err)) return std::printf("FAILED open: %s\n", err.c_str()), 1;
+    if (!tower.open(g, all, false, false, false, w > 0 ? 8 : 2, err)) return std::printf("FAILED open: %s\n", err.c_str()), 1;
+    if (w > 0) {   // a raw RGB picture of whole cells
+        Tower::Rgb a;
+        a.w = w, a.h = h, a.px.resize(static_cast<size_t>(w) * h * 3);
+        std::FILE* in = std::fopen(raw, "rb");
+        if (in == nullptr || std::fread(a.px.data(), 1, a.px.size(), in) != a.px.size()) return std::printf("FAILED to read %s\n", raw), 1;
+        std::fclose(in);
+        std::vector<float> rows;
+        if (!tower.on_host(a, nullptr, 1, rows, err)) return std::printf("FAILED on the CPU: %s\n", err.c_str()), 1;
+        const int32_t head[2] = {static_cast<int32_t>(rows.size() / 6656), 6656};
+        std::FILE* o = std::fopen(out, "wb");
+        if (o == nullptr) return std::printf("FAILED to write %s\n", out), 1;
+        std::fwrite(head, sizeof head, 1, o), std::fwrite(rows.data(), 4, rows.size(), o), std::fclose(o);
+        return std::printf("wrote %d rows\n", head[0]), 0;
+    }
     const Tower::Rgb a = frame(56, 84);
     std::vector<float> rows;
     if (!tower.on_host(a, nullptr, 1, rows, err)) return std::printf("FAILED on the CPU: %s\n", err.c_str()), 1;
@@ -129,7 +146,11 @@ int real_file(const char* path) {
 }
 
 int main(int argc, char** argv) {
-    if (argc == 3 && std::string(argv[1]) == "--file") return real_file(argv[2]);
+    if (argc == 3 && std::string(argv[1]) == "--file") return real_file(argv[2], 0, 0, nullptr, nullptr);
+    // --file GGUF --raw W H IN.rgb OUT.bin: a raw picture through the CPU steps, its rows written as two int32 and FP32, to
+    // compare the layout with llama.cpp's encoder for the same file (its clip_image_encode on the same values)
+    if (argc == 8 && std::string(argv[1]) == "--file" && std::string(argv[3]) == "--raw")
+        return real_file(argv[2], std::atoi(argv[4]), std::atoi(argv[5]), argv[6], argv[7]);
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards < 1) return std::printf("no card\n"), 77;
     Tower::Geometry g;

@@ -116,15 +116,15 @@ __global__ void turn_k(const float* g, const float* bq, const float* bk, const f
     const float* x = g + static_cast<size_t>(t) * 3 * W;
     for (int j = threadIdx.x; j < 2 * heads * 48; j += blockDim.x) {
         const int part = j / (heads * 48), rem = j % (heads * 48), h = rem / 48, p = rem % 48;
-        const int at = h * kHead + p;
+        const int at = h * kHead + 2 * p;   // the file's pairs lie side by side (tower_kernels.hpp)
         const float* bias = part == 0 ? bq : bk;
-        const float a = x[part * W + at] + bias[at], bb = x[part * W + at + 48] + bias[at + 48];
+        const float a = x[part * W + at] + bias[at], bb = x[part * W + at + 1] + bias[at + 1];
         const float ang = static_cast<float>(p < 24 ? pcol + 1 : prow + 1) * inv_freq[p % 24];
         float sn, cs;
         sincosf(ang, &sn, &cs);
-        float* dst = (part == 0 ? q : k) + static_cast<size_t>(i) * W + h * kHead;
-        dst[p] = a * cs - bb * sn;
-        dst[p + 48] = bb * cs + a * sn;
+        float* dst = (part == 0 ? q : k) + static_cast<size_t>(i) * W + at;
+        dst[0] = a * cs - bb * sn;
+        dst[1] = bb * cs + a * sn;
     }
     for (int j = threadIdx.x; j < W; j += blockDim.x) v[static_cast<size_t>(i) * W + j] = x[2 * W + j] + bv[j];
 }

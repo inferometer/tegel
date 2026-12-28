@@ -27,7 +27,10 @@ void embed(const float* e, const int32_t* order, const float* table, int grid, c
 /// y[r] = LayerNorm(x[r]) for `rows` rows of W; ld: from one row of y to the next.
 void layer_norm(const float* x, const float* w, const float* b, float* y, int rows, int W, int ld, float eps, cudaStream_t s);
 /// g [rows][3W] (the products q, k, v of rows r0 .. r0 + rows) plus their biases, q and k turned by the 2D rotary positions
-/// of their patches: pair p with p + 48 of each head, p < 24 by (column + 1) inv[p], else by (row + 1) inv[p - 24].
+/// of their patches. A head's 48 pairs are the values 2 p and 2 p + 1: p < 24 turns by (column + 1) inv[p], else by
+/// (row + 1) inv[p - 24]. That is the projector GGUF's layout: llama.cpp's converter moves the release's pair (p, p + 48),
+/// which Basalt's encoder turns in its own pack, to (2 p, 2 p + 1) in the rows of q and k and in their biases
+/// (conversion/muse_glimmer.py, _unpermute_for_rope), and its graph turns them so (clip.cpp, build_rope_2d).
 void turn(const float* g, const float* bq, const float* bk, const float* bv, const int32_t* order, const float* inv, int gw, int r0, int rows, int heads, float* q,
           float* k, float* v, cudaStream_t s);
 /// out[i] = the heads' softmax(q[i] k[j] / sqrt(96)) v[j] over the rows j of [range[2 i], range[2 i + 1]).

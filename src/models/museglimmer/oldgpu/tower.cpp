@@ -306,11 +306,11 @@ bool Tower::on_host(const Rgb& a, const Rgb* b, int pool, std::vector<float>& ou
                 const float* const bias = part == 0 ? bq : bk;
                 for (int hd = 0; hd < H; ++hd)
                     for (int j = 0; j < 48; ++j) {
-                        const int at = hd * kHead + j;
-                        const float aa = d[at] + bias[at], bb = d[at + 48] + bias[at + 48];
+                        const int at = hd * kHead + 2 * j;   // the file's pairs lie side by side (tower_kernels.hpp)
+                        const float aa = d[at] + bias[at], bb = d[at + 1] + bias[at + 1];
                         const float ang = static_cast<float>(j < 24 ? pcol + 1 : prow + 1) * inv_freq_[j % 24];
                         const float sn = std::sin(ang), cs = std::cos(ang);
-                        d[at] = aa * cs - bb * sn, d[at + 48] = bb * cs + aa * sn;
+                        d[at] = aa * cs - bb * sn, d[at + 1] = bb * cs + aa * sn;
                     }
             }
         });
