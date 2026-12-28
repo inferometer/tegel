@@ -295,7 +295,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             oldgpu::PlanOptions popts;
             popts.kv = o.kv.empty() ? "fp16" : o.kv;
             popts.split = o.gpus.mode == basalt::program::GpuMode::Split;
-            popts.vision_requested = o.vision;
             popts.drafter_requested = !o.drafter.empty() && o.drafter != "none";
             // the runtime captures no graphs and allocates everything before its expert tier, so the least reserve is enough
             const int default_reserve = basalt::models::old_gpu_reserve_mib(basalt::models::kQwen4expSmallCardReserveMib, basalt::platform::gpu_memory_pages());

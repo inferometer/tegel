@@ -927,7 +927,66 @@ static void refused_memory() {
 }
 #endif
 
+/// Reads pictures: an encoded picture is two rows of its first byte, and a feed notes which of its positions had a row.
+class Seeing : public Counting {
+public:
+    bool takes_pictures() const override { return true; }
+    int32_t picture_token() const override { return 99; }
+    bool encode_picture(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) override {
+        if (bytes == 0) return false;
+        rows.assign(2, (float) data[0]), n_rows = 2, grid = {2, 1};
+        return true;
+    }
+    void pictures_done() override { ++done; }
+    void pictures(std::span<const basalt::model::PrefillImageSpan> spans) override { spans_ = spans, ++named; }
+    bool feed(const int32_t* t, int n, bool prompt) override {
+        for (int i = 0; i < n; ++i)
+            for (const auto& sp : spans_)
+                if (position() + i >= sp.pos && position() + i < sp.pos + sp.n_rows) seen.push_back({position() + i, t[i], sp.rows[position() + i - sp.pos]});
+        return Counting::feed(t, n, prompt);
+    }
+    struct Row { int64_t at; int32_t token; float value; };
+    std::vector<Row> seen;
+    int done = 0, named = 0;
+
+private:
+    std::span<const basalt::model::PrefillImageSpan> spans_;
+};
+
+static void pictures() {
+    Counting blind;
+    const auto none = make_conversation_session(blind, "none");
+    std::vector<float> rows;
+    int n = 0;
+    basalt::model::ImageGrid grid;
+    const uint8_t file[1] = {7};
+    check(none->encode_image(file, 1, rows, n, grid).status == Status::NotImplemented, "a runtime without pictures refuses one");
+    check(none->prefill_embeddings(rows.data(), 0, 0, grid).status == Status::NotImplemented && !none->reads_patches(), "and its rows, and video");
+
+    Seeing c;
+    const auto s = make_conversation_session(c, "none");
+    check(s->encode_image(file, 1, rows, n, grid).ok() && n == 2 && grid.nx == 2 && rows[1] == 7.0f, "a picture is encoded by the runtime");
+    check(s->encode_image(file, 0, rows, n, grid).message == "counting", "and its failure carries the runtime's reason");
+    s->images_done();
+    check(c.done == 1, "the runtime hears that the pictures are encoded");
+    // a mixed read: text, the picture at 4 and 5 across two feeds of three, text
+    const std::vector<int32_t> tokens = {10, 11, 12, 13, 99, 99, 16, 17};
+    const float two[2] = {7.0f, 8.0f};
+    const basalt::model::PrefillImageSpan span{4, two, 2, {2, 1}};
+    PrefillRequest r;
+    r.tokens = tokens.data(), r.n_tokens = 8, r.images = &span, r.n_images = 1;
+    check(s->prefill_chunk(r).ok() && c.position() == 8, "a read with a picture in it runs");
+    check(c.seen.size() == 2 && c.seen[0].at == 4 && c.seen[0].value == 7.0f && c.seen[1].at == 5 && c.seen[1].value == 8.0f && c.seen[1].token == 99,
+          "each of the picture's positions finds its row");
+    check(c.named == 2, "the pictures are named for the read and no longer after it");
+    // the rows alone, at the position after: the runtime's own token stands at them
+    c.seen.clear();
+    check(s->prefill_embeddings(two, 2, 8, {2, 1}).ok() && c.position() == 10, "a picture's rows are read by themselves");
+    check(c.seen.size() == 2 && c.seen[0].at == 8 && c.seen[0].token == 99 && c.seen[1].value == 8.0f, "with the runtime's picture token at them");
+}
+
 int main() {
+    pictures();
     refusals();
     stopped_reads();
     short_lists();
