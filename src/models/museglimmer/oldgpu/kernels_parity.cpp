@@ -194,8 +194,17 @@ void attention(const Case& c, int64_t positions, int rows) {
     expect(same, std::string(c.name) + ": a row alone has the bits it has among others");
     if (c.block || !oldgpu::attend_cores()) return;
     oldgpu::attend_chunk(a, rows, nullptr);
-    e = row_error(out.host().data(), want, D);
+    const auto whole = out.host();
+    e = row_error(whole.data(), want, D);
     expect(e < 3e-3, std::string(c.name) + ": attend_chunk " + num(e));
+    if (const int m = rows / 2 | 1; m < rows) {
+        oldgpu::Attend b = a;
+        const size_t at = static_cast<size_t>(m) * heads * D;
+        b.q += at, b.pos0 += m, b.out += at;
+        if (b.gate) b.gate += at;
+        oldgpu::attend_chunk(a, m, nullptr), oldgpu::attend_chunk(b, rows - m, nullptr);
+        expect(out.host() == whole, std::string(c.name) + ": a prompt's rows have the same bits in two calls");
+    }
     cudaDeviceSynchronize();
     cudaEvent_t t0, t1;
     cudaEventCreate(&t0), cudaEventCreate(&t1);

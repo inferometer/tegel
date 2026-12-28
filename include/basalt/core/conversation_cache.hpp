@@ -4,7 +4,9 @@
 
 #include "basalt/core/conversation_buffer.hpp"
 #include "basalt/core/conversation_budget.hpp"
+#include "basalt/core/conversation_drop.hpp"
 #include "basalt/core/conversation_ids.hpp"
+#include "basalt/core/pages_ahead.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -153,23 +155,24 @@ struct PooledAlloc {
     // checkpoint in ~31 ms on the N1X) instead of as one memmove (~4.4 ms); without, allocator_traits constructs from
     // arguments by placement new itself.
     /// Allocates `count` blocks of `bytes` now, their pages written, for checkpoints to take.  False when they cannot
-    /// be allocated (none is kept then).  With `pin`, each block is page-locked before its pages are written; one the
+    /// be allocated (none is kept then).  With `pin`, each block is page-locked before its bytes are written; one the
     /// driver refuses stays ordinary memory.
     static bool reserve(size_t bytes, size_t count, const HostPin* pin = nullptr) {
         if (bytes < kMinBytes || count == 0) return true;
         std::vector<std::pair<void*, bool>> got;
         for (size_t i = 0; i < count; ++i) {
-            void* b = ::operator new(bytes, std::align_val_t(kAlign), std::nothrow);
-            if (b == nullptr) {
-                for (auto& x : got) {
-                    if (x.second) pin->unpin(x.first);
-                    ::operator delete(x.first, std::align_val_t(kAlign));
-                }
-                return false;
-            }
-            const bool locked = pin != nullptr && pin->pin(b, bytes);
-            std::memset(b, 0, bytes);
-            got.emplace_back(b, locked);
+            got.emplace_back(::operator new(bytes, std::align_val_t(kAlign), std::nothrow), false);
+            if (got.back().first != nullptr) continue;
+            for (auto& x : got) ::operator delete(x.first, std::align_val_t(kAlign));
+            return false;
+        }
+        std::vector<PagesAhead::Range> fresh;
+        if (pin != nullptr)
+            for (const auto& x : got) fresh.emplace_back(x.first, bytes);
+        const PagesAhead pages(fresh);
+        for (auto& x : got) {
+            x.second = pin != nullptr && pin->pin(x.first, bytes);
+            std::memset(x.first, 0, bytes);
         }
         Pool& p = pool();
         std::lock_guard<std::mutex> lk(p.mu);
@@ -324,6 +327,29 @@ struct ConversationKv {
     }
 };
 
+/// What several conversations begin with alike, a system prompt with its tools, stored once: the cells below the root
+/// checkpoint of the conversation it was made from, in whole rows. The K/V buffers of those that continue it have its buffers
+/// as their heads (ConversationBuffer). Nobody writes it, and it goes with its last holder; the cache holds the last used one
+/// itself, so that a new conversation finds it when no other is left.
+struct ConversationStart {
+    ConversationCheckpoint root;
+    std::vector<ConversationKv> kv;     // whole rows below the root
+    std::vector<ConversationKv> tail;   // the rows the root ends in, which those that go on from it write
+    int64_t tokens() const { return (int64_t) root.ids.size(); }
+    /// What a conversation that shares it need not store.
+    size_t cell_bytes() const {
+        size_t n = 0;
+        for (const auto& l : kv) n += l.k.size() + l.v.size() + l.k_scale.size() + l.v_scale.size() + l.pooled.size();
+        return n;
+    }
+    size_t bytes() const {
+        size_t n = root.bytes() + (kv.capacity() + tail.capacity()) * sizeof(ConversationKv);
+        for (const auto& layer : kv) n += layer.bytes();
+        for (const auto& layer : tail) n += layer.bytes();
+        return n;
+    }
+};
+
 struct ConversationKvReuse {
     std::vector<ConversationKv> kv;
     // Original image extent for validation, and the earliest subsequent rewrite.
@@ -402,6 +428,7 @@ struct SavedConversation {
     ConversationCheckpoint live;
     std::vector<ConversationCheckpoint> checkpoints;
     std::vector<ConversationKv> kv; // main layers followed by the draft layer
+    std::shared_ptr<const ConversationStart> start;   // what the buffers of `kv` begin with (null: they hold all of it)
     bool cvec = true;
     /// an idle batch slot's conversation moved out of VRAM (ConversationCache::put_slot): counted against the global
     /// budget like every other park, but kept past the budgeted-park count limit while the budget has room
@@ -413,6 +440,7 @@ struct SavedConversation {
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
 
+    /// What it alone holds: a shared start is not part of it.
     size_t bytes() const {
         size_t n = live.bytes() + checkpoints.capacity() * sizeof(ConversationCheckpoint) +
                    kv.capacity() * sizeof(ConversationKv);
@@ -421,7 +449,32 @@ struct SavedConversation {
         for (const auto& k : kv) n += k.bytes();
         return n;
     }
+    /// With the cells of its start, as a file holds it.
+    size_t whole_bytes() const { return bytes() + (start ? start->cell_bytes() : 0); }
 };
+
+/// A conversation that is `start` and nothing more, as if it had been parked at its root.
+inline SavedConversation conversation_of(const std::shared_ptr<const ConversationStart>& start) {
+    SavedConversation c;
+    c.live = start->root;
+    c.checkpoints.push_back(start->root);
+    c.start = start;
+    const auto join = [&](const ConversationBuffer& head, const ConversationBuffer& tail) {
+        ConversationBuffer b(std::shared_ptr<const ConversationBuffer>(start, &head));
+        b.resize_for_overwrite(head.size() + tail.size());
+        (void) b.visit(head.size(), tail.size(), [&](uint8_t* p, size_t n, size_t at) { return tail.read(p, at - head.size(), n); });
+        return b;
+    };
+    for (size_t i = 0; i < start->kv.size(); ++i) {
+        const ConversationKv &a = start->kv[i], &z = start->tail[i];
+        ConversationKv& to = c.kv.emplace_back();
+        to.format = z.format, to.cells = z.cells, to.heads = z.heads, to.head_dim = z.head_dim, to.page_size = z.page_size;
+        to.pooled_rows = z.pooled_rows, to.idx_dim = z.idx_dim, to.held_from = z.held_from;
+        to.k = join(a.k, z.k), to.v = join(a.v, z.v), to.k_scale = join(a.k_scale, z.k_scale);
+        to.v_scale = join(a.v_scale, z.v_scale), to.pooled = join(a.pooled, z.pooled);
+    }
+    return c;
+}
 
 template<class Token>
 int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
@@ -463,12 +516,13 @@ public:
         size_t index = 0;
         int64_t tokens = 0;
         bool live = false;
+        std::shared_ptr<const ConversationStart> start{};   ///< not an entry's: a start's own root
     };
 
     ConversationCache(size_t budget, size_t slots, bool value_eviction = false)
         : budget_(budget), slots_(slots), value_eviction_(value_eviction) {}
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
-    size_t bytes() const { return bytes_ + reuse_.bytes(); }
+    size_t bytes() const { return accounted_bytes(); }
     std::shared_ptr<std::atomic<size_t>> prefault_counter() {
         if (!prefault_reserved_) prefault_reserved_ = std::make_shared<std::atomic<size_t>>(0);
         return prefault_reserved_;
@@ -486,11 +540,34 @@ public:
     size_t slot_bytes() const { return slot_bytes_; }
     /// First-tier reclaimable bytes: every parked conversation's, idle slots' included - a global accounting lets
     /// the caller shed either kind.  Retained K/V is excluded (the RAM-shed contract).
-    size_t evictable_bytes() const { return bytes_; }
+    size_t evictable_bytes() const {
+        size_t n = bytes_;
+        for (const auto& s : starts_)
+            if (s != origin_) n += s->bytes();
+        return n;
+    }
     size_t evictions() const { return evictions_; }
+    /// Called with each park destroyed for room, before its memory goes; one handed to the disk tier is not dropped.
+    void on_drop(std::function<void(const SavedConversation&, ConversationDrop)> note) { drop_note_ = std::move(note); }
     /// Accounted bytes of destroyed parks and retained buffers since the last call, excluding recycled segments
     /// and images moved to the disk tier. A nonzero figure tells the serve path to release its free heap.
-    size_t take_freed() { const size_t f = freed_; freed_ = 0; return f; }
+    size_t take_freed() { prune_starts(); return std::exchange(freed_, 0); }
+
+    /// The start whose cells the session holds as they were stored: the conversation in it shares that start when it parks.
+    const std::shared_ptr<const ConversationStart>& origin() const { return origin_; }
+    void set_origin(std::shared_ptr<const ConversationStart> start) {
+        if (start) add_start(start), last_start_ = start;
+        origin_ = std::move(start);
+        prune_starts();
+    }
+    /// The start kept for the next new conversation goes, unless another one has it.
+    void drop_last_start() { last_start_.reset(); prune_starts(); }
+    size_t starts() const { return starts_.size(); }
+    size_t starts_bytes() const {
+        size_t n = 0;
+        for (const auto& s : starts_) n += s->bytes();
+        return n;
+    }
     ConversationSegmentPool& segment_pool() { return segment_pool_; }
     const ConversationSegmentPool& segment_pool() const { return segment_pool_; }
     bool has_recyclable_slot() const {
@@ -568,15 +645,21 @@ public:
         ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}};
         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}});
         // Retained buffers are admitted into what remains after every park, including idle slots.
-        if (enabled() && bytes_ <= budget_ && prefault_bytes() <= budget_ - bytes_ &&
-            candidate.bytes() <= budget_ - bytes_ - prefault_bytes()) reuse_ = std::move(candidate);
+        const size_t parked = bytes_ + starts_bytes();
+        if (enabled() && parked <= budget_ && prefault_bytes() <= budget_ - parked &&
+            candidate.bytes() <= budget_ - parked - prefault_bytes()) reuse_ = std::move(candidate);
         else freed_ += candidate.bytes();
     }
+    /// The session's cells from `first_dirty` on are written anew: what was retained of them ends there, and a start that
+    /// reaches further is no longer the session's.
     void limit_reuse(int64_t first_dirty) {
+        if (origin_ && first_dirty < origin_->tokens()) set_origin(nullptr);
         reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
         for (auto& s : reuse_.stages) s.unchanged_tokens = std::min(s.unchanged_tokens, first_dirty);
         if (reuse_.unchanged_tokens <= 0) drop_reuse();
     }
+    // The retained buffers' RAM is needed; the session's cells stay as they are.
+    void drop_retained() { drop_reuse(); }
     // Buffers retained for another session are dropped, never passed to this session's capture.
     void drop_reuse_unless(const void* owner) {
         if (owner != reuse_owner_) drop_reuse();
@@ -605,11 +688,13 @@ public:
             if (e.cvec != cvec) continue;
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
                 const int64_t n = conversation_prefix(c, prompt, images);
-                if (n > best.tokens) best = {i, n, live};
+                if (n > best.tokens) best = {i, n, live, nullptr};
             };
             consider(e.live, true);
             for (const auto& c : e.checkpoints) consider(c, false);
         }
+        for (const auto& s : starts_)
+            if (const int64_t n = cvec ? conversation_prefix(s->root, prompt, images) : 0; n > best.tokens) best = {entries_.size(), n, false, s};
         return best;
     }
 
@@ -651,6 +736,9 @@ public:
             if (e.cvec == cvec && e.live.imgs.empty() && !e.live.ids.empty()) f(e.live.ids);
     }
 
+    template <class F>
+    void each_start_ids(F&& f) const { for (const auto& s : starts_) f(s->root.ids); }
+
     /// Each checkpoint without pictures of the conversations with the control-vector state `cvec`, for a prompt that leaves
     /// one before its live end; the references hold as long. A merged chain is not ordered by depth, so all are given.
     template <class F>
@@ -672,6 +760,8 @@ public:
         return false;
     }
 
+    /// The conversation best() found; a start stays where it is.
+    SavedConversation take(const Match& m) { return m.start ? conversation_of(m.start) : take(m.index); }
     SavedConversation take(size_t index) {
         SavedConversation out = std::move(entries_.at(index));
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
@@ -683,6 +773,7 @@ public:
     bool drop_untiered_park(size_t recycle_limit = 0) {
         if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
         SavedConversation gone = take(0);
+        drop_note_(gone, ConversationDrop::Replaced);
         drop_image(gone, recycle_limit, /*replace_pool=*/false);
         ++evictions_;
         return true;
@@ -708,16 +799,20 @@ public:
     bool make_room(size_t incoming, size_t held = 0, size_t warm_credit = 0) {
         held = budget_room_held(held, warm_credit, prefault_bytes());   // saturates; the budget test below refuses the overflow
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
+        if (origin_ && origin_->bytes() > budget_ - held - incoming) return false;   // it stays: no eviction would help
         // Retained K/V is optional active storage: dropped FIRST, before any parked conversation is evicted (the
         // RAM-shed contract). Eviction then runs on the same currency admission uses - accounted_bytes(), retained
         // K/V included - so a slot whose K/V was accounted at admission is counted when making room.
+        prune_starts();
         if (accounted_bytes() > budget_ - held - incoming) drop_reuse();
         while (entries_.size() - slot_count_ >= slots_ || accounted_bytes() > budget_ - held - incoming) {
-            if (evict_oldest(false)) continue;
-            if (evict_oldest(true)) continue;
+            const auto cause = accounted_bytes() > budget_ - held - incoming ? ConversationDrop::Budget : ConversationDrop::Count;
+            if (evict_oldest(false, cause)) continue;
+            if (evict_oldest(true, cause)) continue;
             break;
         }
-        return true;
+        if (accounted_bytes() > budget_ - held - incoming) drop_last_start();
+        return accounted_bytes() <= budget_ - held - incoming;   // the start of the conversation in the session may be left
     }
 
     /// One park's lock figures, independent of locked pages evicted from other images.
@@ -749,7 +844,7 @@ public:
         }
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, recycle_limit);
         if (limit == 0) {   // the slot tier is not kept: the idle slots' own conversations leave, the incoming one with them
-            while (slot_count_ > 0 && evict_oldest(true, recycle_limit)) {}
+            while (slot_count_ > 0 && evict_oldest(true, ConversationDrop::Count, recycle_limit)) {}
             if (spill_) spilled_.push_back(std::move(image));
             return {};
         }
@@ -758,15 +853,15 @@ public:
         // Admission and eviction speak the same currency (accounted_bytes(), retained K/V included): the retained
         // buffers are dropped - never spilled - to make room, and a single image larger than the budget is refused
         // rather than inserted over it, so the budget stays a true bound (both reviewers' cases).
-        while (slot_count_ >= limit && evict_oldest(true, recycle_limit)) {}
+        while (slot_count_ >= limit && evict_oldest(true, ConversationDrop::Count, recycle_limit)) {}
         // Retained K/V is optional active storage: dropped FIRST, before any parked conversation (the RAM-shed
         // contract). Eviction then runs on accounted_bytes() - the same currency admission uses - so a slot whose
         // K/V was accounted at admission is counted when making room for this park.
         const size_t room = enabled() ? budget_ - n - prefault_bytes() : 0;
         if (enabled() && accounted_bytes() > room) drop_reuse();
         while (enabled() && accounted_bytes() > room) {
-            if (evict_oldest(false, recycle_limit)) continue;
-            if (evict_oldest(true, recycle_limit)) continue;
+            if (evict_oldest(false, ConversationDrop::Budget, recycle_limit)) continue;
+            if (evict_oldest(true, ConversationDrop::Budget, recycle_limit)) continue;
             break;
         }
         image.parked_at = image.last_hit = conversation_monotonic_ns();
@@ -795,7 +890,7 @@ public:
     size_t evict_until_fits(Fits fits, Drain drain) {
         size_t n = 0;
         while (!fits()) {
-            if (!evict_oldest(false) && !evict_oldest(true)) break;
+            if (!evict_oldest(false, ConversationDrop::HostRam) && !evict_oldest(true, ConversationDrop::HostRam)) break;
             ++n;
             if (spill_) drain();
         }
@@ -847,6 +942,8 @@ public:
     // spilling on, the conversations wait in take_spilled() for the tier below, as make_room's evictions do.
     size_t clear() {
         const size_t freed = bytes();
+        origin_.reset();
+        last_start_.reset();
         for (const auto& e : entries_) lock_image(e, false);   // a spilled one lives on in spilled_, unlocked
         if (spill_) for (auto& e : entries_) spilled_.push_back(std::move(e));
         else freed_ += bytes_;
@@ -858,12 +955,16 @@ public:
         slot_count_ = 0;
         drop_reuse();
         reuse_owner_ = nullptr;
+        prune_starts();
         return freed;
     }
 
     bool put(SavedConversation&& image, size_t held = 0) {
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
+        const size_t stays = (image.start ? image.start->bytes() : 0) + (origin_ && origin_ != image.start ? origin_->bytes() : 0);
+        if (stays > budget_ - held - n) return false;
+        if (image.start) add_start(image.start);
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
         if (!make_room(n, held)) return false;
         image.from_slot = false;
@@ -876,50 +977,71 @@ public:
 
 private:
     /// All budgeted and idle-slot parks, plus retained K/V admitted into the remaining space.
-    size_t accounted_bytes() const { return bytes_ + reuse_.bytes(); }
+    size_t accounted_bytes() const { return bytes_ + reuse_.bytes() + starts_bytes(); }
+    void add_start(const std::shared_ptr<const ConversationStart>& start) {
+        if (std::find(starts_.begin(), starts_.end(), start) != starts_.end()) return;
+        starts_.push_back(start);
+        lock_kv(start->kv, true);
+    }
+    /// Starts that nobody but this list holds go. Who holds one is never counted here: a conversation that ends anywhere, a
+    /// cancelled request's or one the disk writer had, lets go of it by itself, and the next look finds that.
+    void prune_starts() {
+        for (size_t i = starts_.size(); i-- > 0;) {
+            if (starts_[i].use_count() > 1) continue;
+            lock_kv(starts_[i]->kv, false);
+            freed_ += starts_[i]->bytes();
+            starts_.erase(starts_.begin() + (std::ptrdiff_t) i);
+        }
+    }
     std::shared_ptr<std::atomic<size_t>> prefault_reserved_;
-    /// Every K/V range of an image, segment by segment: the buffers a restore copies back into the device.
+    /// Every range `kv` holds itself, segment by segment.
     template <class Fn>
-    static void each_kv_range(const SavedConversation& e, Fn fn) {
-        auto layers = [&fn](const std::vector<ConversationKv>& kv) {
-            auto one = [&fn](const ConversationBuffer& b) {
-                if (b.empty()) return;
-                b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t) { fn(p, n); return true; });
-            };
-            for (const auto& l : kv) { one(l.k); one(l.v); one(l.k_scale); one(l.v_scale); one(l.pooled); }
+    static void each_kv_range(const std::vector<ConversationKv>& kv, Fn fn) {
+        auto one = [&fn](const ConversationBuffer& b) {
+            b.visit_own([&](const uint8_t* p, size_t n, size_t) { fn(p, n); return true; });
         };
-        layers(e.kv);
-        for (const auto& stage : e.stage_images) layers(stage.kv);
+        for (const auto& l : kv) { one(l.k); one(l.v); one(l.k_scale); one(l.v_scale); one(l.pooled); }
     }
     /// Page-locks an image's K/V, up to `lock_cap_` in total across the parked set, or releases exactly the bytes
     /// that image had locked.  What the OS refuses, or what the cap leaves no room for, stays ordinary memory: the
     /// image is parked the same either way, only slower to bring back - and releasing it asks for no unlock at all.
     /// The return is that image's own lock; releasing one locks nothing, so it comes back empty.
     LockFigures lock_image(const SavedConversation& e, bool on) {
+        LockFigures img = lock_kv(e.kv, on);
+        for (const auto& stage : e.stage_images) {
+            const LockFigures part = lock_kv(stage.kv, on);
+            img.locked += part.locked, img.skipped += part.skipped;
+        }
+        return img;
+    }
+    LockFigures lock_kv(const std::vector<ConversationKv>& kv, bool on) {
         LockFigures img;
         if (range_lock_ == nullptr) return img;
         if (on) {
             const size_t cap = cap_of_ ? cap_of_() : 0;   // what the tier may hold locked, as the machine stands
             bool refused = false;
-            each_kv_range(e, [&](const void* p, size_t n) {
+            each_kv_range(kv, [&](const void* p, size_t n) {
                 if (refused || locked_ >= cap) { skipped_ += n; img.skipped += n; return; }
                 const size_t ask = std::min(n, cap - locked_);
-                const size_t bytes = range_lock_->lock(p, ask);
+                size_t bytes = range_lock_->lock(p, ask);
+                if (bytes != 0) {
+                    try {
+                        locked_ranges_[p] = bytes;
+                    } catch (const std::bad_alloc&) {
+                        range_lock_->unlock(p, bytes);
+                        bytes = 0;
+                    }
+                }
                 skipped_ += n - bytes;
                 img.skipped += n - bytes;
                 img.locked += bytes;
-                if (bytes == 0) {
-                    // The OS refused to lock any bytes; stop asking for the rest of this park so a refusal
-                    // does not repeat the failing syscall for every chunk.
-                    refused = true;
-                    return;
-                }
-                locked_ranges_[p] = bytes;
                 locked_ += bytes;
+                // A refusal leaves this range and the remaining ranges of this park pageable.
+                refused = bytes == 0;
             });
             return img;
         }
-        each_kv_range(e, [&](const void* p, size_t) {
+        each_kv_range(kv, [&](const void* p, size_t) {
             const auto it = locked_ranges_.find(p);
             if (it == locked_ranges_.end()) return;
             range_lock_->unlock(p, it->second);
@@ -929,10 +1051,12 @@ private:
         return img;
     }
     // A retained set destroyed instead of handed back to a session.
-    void drop_reuse() { freed_ += reuse_.bytes(); reuse_ = {}; }
+    void drop_reuse() { freed_ += reuse_.bytes(); reuse_ = {}; prune_starts(); }
     void drop_image(SavedConversation& gone, size_t recycle_limit, bool replace_pool = true) {
         recycle_slot(std::move(gone), recycle_limit, replace_pool);
         freed_ += gone.bytes();
+        gone = {};
+        prune_starts();   // its start too, if nobody else holds it
     }
     // Remove an entry's accounting and unlock its ranges on any kind of departure.
     void forget(const SavedConversation& e) {
@@ -942,7 +1066,7 @@ private:
         if (e.from_slot) { slot_bytes_ -= n; --slot_count_; }
     }
     // Evict the oldest (LRU) or lowest-value entry of the requested kind; false if none exists.
-    bool evict_oldest(bool from_slot, size_t recycle_limit = 0) {
+    bool evict_oldest(bool from_slot, ConversationDrop cause, size_t recycle_limit = 0) {
         size_t pick = entries_.size();
         double best = 0;
         if (value_eviction_) {
@@ -963,7 +1087,7 @@ private:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) pick);
         forget(gone);
         if (spill_) spilled_.push_back(std::move(gone));
-        else drop_image(gone, recycle_limit);
+        else drop_note_(gone, cause), drop_image(gone, recycle_limit);
         ++evictions_;
         return true;
     }
@@ -982,11 +1106,14 @@ private:
     size_t skipped_ = 0;
     std::map<const void*, size_t> locked_ranges_;   // what is locked now, by range start: what to hand back
     bool value_eviction_ = false;
+    std::function<void(const SavedConversation&, ConversationDrop)> drop_note_ = [](const auto&, auto) {};
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
     bool spill_ = false;
     std::vector<SavedConversation> spilled_;
     ConversationSegmentPool segment_pool_;
     ConversationKvReuse reuse_;
+    std::vector<std::shared_ptr<const ConversationStart>> starts_;   // those anybody holds, each counted once
+    std::shared_ptr<const ConversationStart> origin_, last_start_;
     const void* reuse_owner_ = nullptr;
 };
 

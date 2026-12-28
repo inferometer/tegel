@@ -286,7 +286,7 @@ void Runtime::start_guard() {
     // what a stop's error compares against, to tell the engine's own growth from other programs'
     basalt::platform::HostMemory ready_hm;
     if (basalt::platform::host_available_memory(ready_hm)) {
-        ready_avail = ready_hm.shared_room(false);
+        ready_avail = ready_hm.physical().shared_room(false);
         ready_cgroup_avail = ready_hm.cgroup_available != ~uint64_t{0} ? ready_hm.cgroup_available : ready_avail;
     } else {
         ready_avail = basalt::platform::available_memory();
@@ -322,7 +322,7 @@ void Runtime::clear_conversation_cache() {
 }
 
 void Runtime::shed_if_low() {
-    if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok) {
+    if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok && !basalt::platform::ram_guard_commit_low()) {
         park_shed_drop_.reset();
         return;
     }
@@ -336,17 +336,29 @@ void Runtime::shed_if_low() {
     if (drop == shed_drop) return;
     shed_drop = drop;
     if (conversations) {
-        const size_t parked = conversations->size();
-        const size_t freed = conversations->clear();
-        (void) conversations->take_freed();   // the guard reclaims the heap below
+        // the longest parked first, and no more of them than bring the RAM back above the floor a park leaves
+        const size_t held = conversations->bytes();
+        conversations->drop_retained();
         size_t to_disk = 0;
-        for (auto& sc : conversations->take_spilled())
-            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
-                disk.put(std::move(sc), disk_queue_cap()))
-                ++to_disk;
+        const size_t left = conversations->evict_until_fits(
+            [&] {
+                (void) conversations->take_freed();
+                (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
+                basalt::platform::release_free_heap();
+                const auto now = basalt::core::conversation_memory_reading(untiered_park_floor());
+                return now && now->available >= now->floor;
+            },
+            [&] {
+                for (auto& sc : conversations->take_spilled())
+                    if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+                        disk.put(std::move(sc), disk_queue_cap()))
+                        ++to_disk;
+            });
+        if (conversations->size() == 0) conversations->set_origin(nullptr), conversations->drop_last_start();
+        const size_t freed = held - std::min(held, conversations->bytes());
         if (freed > 0)
             basalt::log::info("basalt serve", "RAM guard: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
-                              "to disk", parked, freed >> 20, to_disk);
+                              "to disk; %zu stay", left, freed >> 20, to_disk, conversations->size());
         if (to_disk > 0) report_conversations();   // as above: nothing else carries the disk tier's figures out
     }
     if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
@@ -689,8 +701,10 @@ int Runtime::run_requests() {
             // A failed host allocation (Windows refuses one when the commit limit is reached while RAM still looks
             // free) ends the engine here, with its cause in the log and on the protocol, not as an unhandled C++
             // exception that the process reports as a crash.
+            basalt::platform::HostMemory hm;
+            (void) basalt::platform::host_available_memory(hm);
             basalt::log::error("basalt serve", "out of memory: the host refused an allocation (%llu MiB free of RAM%s); "
-                               "the engine stops", (unsigned long long) (basalt::platform::available_memory() >> 20),
+                               "the engine stops", (unsigned long long) (hm.physical().available >> 20),
                                basalt::platform::commit_headroom_note().c_str());
             std::printf("ERR out of memory: the host refused an allocation\n");
             std::fflush(stdout);

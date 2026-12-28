@@ -131,6 +131,21 @@ void rows_from_the_host() {
     check(equal, "1, 5 and 1000 rows from host memory in their places");
 }
 
+void a_table_from_the_host() {
+    bool equal = true;
+    for (const int words : {1, 255, 256, 70001}) {
+        int32_t* host = nullptr;
+        cudaHostAlloc(reinterpret_cast<void**>(&host), static_cast<size_t>(words) * 4, cudaHostAllocMapped);
+        for (int i = 0; i < words; ++i) host[i] = static_cast<int32_t>(rng());
+        Dev<int32_t> out(std::vector<int32_t>(static_cast<size_t>(words) + 1, 7));   // one word more, which stays
+        fetch(host, out.p, static_cast<size_t>(words) * 4, nullptr);
+        const std::vector<int32_t> got = out.host();
+        equal &= std::memcmp(got.data(), host, static_cast<size_t>(words) * 4) == 0 && got.back() == 7;
+        cudaFreeHost(host);
+    }
+    check(equal, "tables of 1 to 70,001 words from host memory, and nothing behind them");
+}
+
 /// Rows of random codes with scales of about 0.01: hidden values reach thousands, and a sum of 32 is beyond FP16.
 void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
     const int bytes = backend::lowbit::block_bytes(f);
@@ -245,6 +260,58 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act,
     check(same && std::isfinite(size) && size > 0 && std::sqrt(off / size) < 0.05 && err.empty(), name + ": the CPU's bits; " + rounded + " " + err);
 }
 
+/// A layer whose every launch has one expert, with 1, 5 or 9 pairs: the launches that leave the most bytes of their tables unused.
+/// The tables are counted for exactly these pairs.
+void one_expert_a_launch(QuantFormat type) {
+    ExpertShape s;
+    s.n_in = 768, s.n_ff = 512, s.n_expert = 24, s.n_used = 1, s.gated = true;
+    const auto matrix = [&](int rows, int n) { return static_cast<size_t>(rows) * (n / backend::lowbit::block_elems(type)) * backend::lowbit::block_bytes(type); };
+    ExpertLayer l;
+    l.up_type = l.down_type = static_cast<int>(type);
+    const size_t one = matrix(s.n_ff, s.n_in), scales = scale_tail(l.up_type, l.down_type), matrices = 2 * one + matrix(s.n_in, s.n_ff);
+    l.up_at = one, l.down_at = 2 * one, l.bytes = matrices + scales;
+    l.tail = prefill::mmq::read_past_bytes(l.down_type, s.n_ff);
+    s.layers = {l};
+    const size_t stride = (l.bytes + l.tail + 255) / 256 * 256;
+    std::vector<uint8_t> w(stride * s.n_expert);
+    std::vector<std::vector<int32_t>> of(s.n_expert);
+    std::vector<int32_t> ids;
+    for (int e = 0; e < s.n_expert; ++e) {
+        random_rows(type, &w[e * stride], 2 * s.n_ff, s.n_in), random_rows(type, &w[e * stride + l.down_at], s.n_in, s.n_ff);
+        const float k[4] = {0.011f + 0.001f * static_cast<float>(e), 0.013f, 0.017f, 0.0f};
+        if (scales != 0) std::memcpy(&w[e * stride + matrices], k, sizeof k);
+        for (int i = 0; i < 1 + 4 * (e % 3); ++i) of[e].push_back(static_cast<int32_t>(ids.size())), ids.push_back(e);
+    }
+    const int pairs = static_cast<int>(ids.size());
+    const std::vector<float> x = normal(static_cast<size_t>(pairs) * s.n_in, 1.5f);
+    std::vector<float> host(x.size());
+    const RowExperts model(s, {4.0f, 25.0f}, "test", core::device_tensor_cores());
+    const std::string name = std::string("one ") + backend::quant_format_name(type) + " expert a launch, 1, 5 and 9 pairs";
+    std::string err;
+    std::vector<const uint8_t*> blobs;
+    for (int e = 0; e < s.n_expert; ++e) blobs.push_back(&w[e * stride]);
+    ExpertModel::Host h;
+    h.blobs = blobs.data(), h.ids = ids.data(), h.x = x.data(), h.out = host.data(), h.rows = pairs;
+    const bool ran = model.on_cpu(h, err);
+    const auto product = model.make(pairs, pairs, true, nullptr, err);
+    if (!ran || !product || !model.rounds()) return check(ran && product, name + ": " + (err.empty() ? "no rounded products" : err));
+    Dev<uint8_t> dw(w);
+    Dev<float> dx(x), out(host.size());
+    product->begin();
+    bool launched = true;
+    for (int e = 0; e < s.n_expert && launched; ++e) {
+        const std::vector<ExpertProduct::Work> work = {{dw.p + e * stride, &of[e]}};
+        ExpertProduct::Launch run;
+        run.work = &work, run.x = dx.p, run.out = out.p;
+        launched = product->rounded(nullptr, run, err);
+    }
+    if (!launched) return check(false, name + ": " + err);
+    const std::vector<float> got = out.host();
+    double size = 0, off = 0;
+    for (size_t i = 0; i < got.size(); ++i) size += static_cast<double>(host[i]) * host[i], off += std::pow(static_cast<double>(got[i]) - host[i], 2);
+    check(size > 0 && std::sqrt(off / size) < 0.05, name + ": the rounded products' error " + std::to_string(std::sqrt(off / size)));
+}
+
 /// What has no product is refused when the tier opens, not in a run.
 void refused(const char* what, QuantFormat up, QuantFormat down, int n_in, int n_ff, bool gated, ExpertActivation act) {
     ExpertShape s;
@@ -273,12 +340,14 @@ int main() {
         router(512, 10), router(128, 6);
         pairs_sum();
         rows_from_the_host();
+    a_table_from_the_host();
         for (const QuantFormat f : kTypes) {
             experts(f, f, true, {});
             if (f != QuantFormat::NVFP4) experts(f, QuantFormat::Q8_0, false, {});
         }
         experts(QuantFormat::NVFP4, QuantFormat::NVFP4, true, {4.0f, 25.0f}), experts(QuantFormat::MXFP8, QuantFormat::Q8_0, true, {4.0f, 25.0f});
         experts(QuantFormat::MXFP8, QuantFormat::MXFP8, true, {4.0f, 25.0f}, 200);
+        one_expert_a_launch(QuantFormat::MXFP8), one_expert_a_launch(QuantFormat::Q8_0);
         experts(QuantFormat::IQ4_NL, QuantFormat::IQ3_S, true, {4.0f, 25.0f});
         experts(QuantFormat::IQ3_S, QuantFormat::IQ4_NL, false, {0.0f, 16.0f}), experts(QuantFormat::Q4_K, QuantFormat::Q4_K, false, {0.0f, 16.0f});
         refused("one cap of two", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, true, {4.0f, 0.0f});

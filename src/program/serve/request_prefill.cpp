@@ -3,6 +3,9 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
+#include <algorithm>
+#include <array>
+
 namespace basalt::program::serve {
 
 Flow Request::read_prompt() {
@@ -65,10 +68,27 @@ Flow Request::read_prompt() {
     // the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.  Only
     // for a system prompt of --prompt-cache-root tokens or more: a small one is cheaper to read again than the
     // extra part costs.
-    root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0)
+    const bool whole = read_from == 0 || resumed_from0;
+    const int64_t system_end = runtime_.o.prompt_cache > 0
                   ? root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root,
                                   runtime_.o.system_role_token)
                   : -1;
+    int64_t common = 0;   // tokens of the system prompt that a kept chat begins with too
+    if (system_end > read_from && runtime_.req_imgs.empty()) {
+        const auto compare = [&](const std::vector<int32_t>& kept) {
+            const auto end = kept.begin() + (std::ptrdiff_t) std::min(kept.size(), (size_t) system_end);
+            common = std::max<int64_t>(common, std::mismatch(kept.begin(), end, ids.begin()).first - kept.begin());
+        };
+        runtime_.conversations->each_live_ids(runtime_.cvec_cached, compare);
+        runtime_.conversations->each_start_ids(compare);
+        basalt::log::info("basalt serve", "chat: a system prompt of %lld tokens, the first %lld of them as in a chat or start kept in RAM",
+                          (long long) system_end, (long long) common);
+    }
+    const int64_t block = prompt_block_rows(), fixed = runtime_.o.prompt_cache > 0 ? runtime_.o.prompt_cache_root_at : 0;
+    root_at = start_boundary(system_end, fixed, common, turn_at, runtime_.o.prompt_cache_root, block);
+    pieces = {system_end > 0 ? system_end - system_end % block : -1, turn_at, n - 1, read_from, fixed - fixed % block, prompt_exact_tokens()};
+    // a read that goes on from a kept checkpoint has its root behind it, unless it parts from what is kept before that root
+    if (!whole && (root_at <= read_from || root_at != common - common % block)) root_at = -1;
     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question
     // about the same pictures (a new chat, or the turn asked again) then finds them read, in a checkpoint that
     // ends where the question begins.
@@ -99,7 +119,9 @@ Flow Request::read_prompt() {
             explicit SfxSyncGuard(Request& r) : self(r) { self.prompt_sfx_begin(); }
             ~SfxSyncGuard() { self.prompt_sfx_end(); }
         } sfx_guard{*this};
-        for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, n - 1}) {
+        std::array stops{root_at, runtime_.req_imgs.empty() ? pieces.seam(read_from) : -1, media_prefix_at, media_at, turn_at, n - 1};
+        std::sort(stops.begin(), stops.end());
+        for (const int64_t to : stops) {
             if (to <= at) continue;
             const bool time_media = first_token_timing && !runtime_.req_imgs.empty();
             const auto start = time_media ? Clock::now() : Clock::time_point{};
@@ -118,6 +140,8 @@ Flow Request::read_prompt() {
         if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     }
     mark_first_phase(FirstTokenTiming::PromptEnd);
+    // A fully reused prefix skips read_to, including its cancellation checks.
+    if (!cancelled && runtime_.halted()) cancelled = true;
     const auto t_end = Clock::now();
     prompt_ms = std::chrono::duration<double, std::milli>(t_end - r0).count();
     read_ms = std::chrono::duration<double, std::milli>(t_end - read_t0).count();   // the net read: RESUME to here

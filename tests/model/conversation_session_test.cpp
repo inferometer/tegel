@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <memory>
 #include <vector>
 
 #if defined(__linux__)
@@ -33,7 +35,7 @@ public:
     int feed_rows() const override { return rows; }
     int checkpoint_rows() const override { return apart; }
     int rows = 3, apart = 1;
-    void reading(int64_t tokens) override { left_ = tokens; }
+    void reading(int64_t tokens, bool) override { left_ = tokens; }
     int64_t unread() const { return left_; }
     void coming(std::span<const int32_t> tokens) override { coming_ = tokens; }
     std::span<const int32_t> coming_;
@@ -83,6 +85,249 @@ private:
     std::string error_ = "counting";
 };
 
+/// Cells in RAM that stand for a card's: two layers of pages of 4 positions and pooled rows of 8, a byte a position and part.
+class Celled : public Counting {
+public:
+    std::vector<ConversationCells> cells(int64_t positions) const override {
+        std::vector<ConversationCells> all;
+        for (int l = 0; l < 2; ++l) {
+            ConversationCells& c = all.emplace_back();
+            c.shape.cells = (positions + 3) / 4 * 4, c.shape.page_size = 4, c.shape.heads = 1, c.shape.head_dim = 1;
+            c.shape.pooled_rows = positions / 8 + 1, c.shape.idx_dim = 2;
+            c.parts[0] = {const_cast<uint8_t*>(kv[l]), (size_t) c.shape.cells};
+            c.parts[1] = {const_cast<uint8_t*>(kv[l]) + 100, (size_t) c.shape.cells};
+            c.parts[4] = {const_cast<uint8_t*>(kv[l]) + 200, (size_t) c.shape.pooled_rows * 2};
+        }
+        return all;
+    }
+    int64_t pooled_cells() const override { return 8; }
+    bool copy_cells(int, void* to, const void* from, size_t bytes, bool) override { return copied += bytes, std::memcpy(to, from, bytes), true; }
+    void write(int64_t from, int64_t to, uint8_t salt) {
+        for (auto& l : kv)
+            for (int64_t p = from; p < to; ++p) l[p] = (uint8_t) (p + salt), l[100 + p] = (uint8_t) (2 * p + salt), l[200 + p / 8 * 2] = (uint8_t) (p + salt);
+    }
+    uint8_t kv[2][240] = {};
+    size_t copied = 0;
+};
+
+/// A conversation leaves for RAM and returns; the next time it leaves only what was written since is copied.
+static void parked_cells() {
+    using namespace basalt::core;
+    Celled c;
+    const auto s = make_conversation_session(c, "none");
+    c.write(0, 30, 3);
+    std::vector<ConversationKv> first, plain, again;
+    check(s->save_cells(first, 30).ok() && c.copied == s->cells_bytes(30), "all cells leave the first time");
+    size_t full = 7, sum = 0;
+    for (const size_t n : s->park_prefault_sizes(30)) sum += n;
+    check(s->park_cells_bytes(30, full) == s->cells_bytes(30) && full == 0 && sum == s->cells_bytes(30), "the sizes of its buffers");
+    Celled other;
+    const auto t = make_conversation_session(other, "none");
+    check(t->restore_cells(first, 30).ok() && std::memcmp(other.kv, c.kv, sizeof c.kv) == 0, "and return");
+
+    ConversationKvReuse reuse{std::move(first), 30, 21, {}};   // read again from position 21 on
+    other.write(21, 37, 90);
+    check(t->reuses_restored_cells() && t->cells_capture_bytes(37, &reuse) >= t->cells_bytes(37), "the retained buffers count");
+    check(t->save_cells(plain, 37).ok(), "a full copy");
+    other.copied = 0;
+    size_t reused = 0;
+    check(t->save_reusing_cells(again, 37, reuse, &reused).ok() && reused == 2 * (20 + 20 + 2 * 2) && other.copied + reused == t->cells_bytes(37),
+          "only pages and rows from the first new token on are copied");
+    bool same = again.size() == plain.size();
+    for (size_t l = 0; same && l < plain.size(); ++l)
+        same = again[l].k == plain[l].k && again[l].v == plain[l].v && again[l].pooled == plain[l].pooled && again[l].cells == plain[l].cells &&
+               again[l].pooled_rows == plain[l].pooled_rows;
+    check(same, "and the image is that of a full copy");
+    ConversationKvReuse wrong{std::move(again), 37, 38, {}};
+    check(t->cells_capture_bytes(37, &wrong) == SIZE_MAX, "buffers that cannot hold what they claim are not used");
+    check(t->save_reusing_cells(first, 37, wrong, &reused).ok() && reused == 0 && first[0].k == plain[0].k, "but copied anew");
+}
+
+static bool same_cells(const std::vector<basalt::core::ConversationKv>& a, const std::vector<basalt::core::ConversationKv>& b) {
+    bool same = a.size() == b.size();
+    for (size_t l = 0; same && l < a.size(); ++l) same = a[l].k == b[l].k && a[l].v == b[l].v && a[l].pooled == b[l].pooled;
+    return same;
+}
+
+/// Conversations that begin alike store that start once. It is never written, and it goes with its last holder.
+static void shared_start() {
+    using namespace basalt::core;
+    static std::map<const void*, size_t> locked;   // a lock taken twice or given back twice would show here
+    static const HostRangeLock lock{[](const void* p, size_t n) { return locked.emplace(p, n).second ? n : 0; },
+                                    [](const void* p, size_t) { check(locked.erase(p) == 1, "a range is unlocked once"); }};
+    ConversationCheckpoint root;   // 13 tokens: 3 whole pages of 4 and 1 pooled row of 8 are shared
+    root.source = ConversationCheckpoint::kRoot;
+    root.ids.assign(13, 7);
+    root.state_a.assign(50, 9);
+    const size_t shared = 2 * (12 + 12 + 2);
+    Celled c;
+    const auto s = make_conversation_session(c, "none");
+    ConversationCache cache((size_t) 1 << 26, 8);
+    cache.set_lock(&lock, (size_t) 1 << 26);
+    // parks the session's cells as the server does; `with_root`: the conversation has a root checkpoint
+    const auto park = [&](int positions, int32_t name, bool with_root, bool put) {
+        SavedConversation image;
+        std::vector<ConversationKv> plain;
+        check(s->save_cells(plain, positions).ok(), "a full copy to compare with");
+        image.live.ids.assign((size_t) positions, name);
+        image.start = cache.origin();
+        ConversationKvReuse reuse = cache.take_reuse();
+        const bool had = image.start != nullptr;
+        size_t reused = 0;
+        c.copied = 0;
+        check(s->save_sharing_cells(image.kv, positions, reuse, &reused, with_root ? &root : nullptr, image.start).ok(), "it parks");
+        check(same_cells(image.kv, plain), "the image reads as a full copy");
+        const size_t ends = !had && image.start ? 2 * (4 + 4 + 2) : 0;   // a new start also has the page and the pooled row its root ends in
+        check(c.copied + reused == s->cells_bytes(positions) + ends && (!had || reused >= shared), "what is shared or retained is not copied");
+        cache.set_origin(image.start);
+        if (put) check(cache.put(std::move(image)), "it is kept");
+    };
+    c.write(0, 30, 3);
+    std::vector<ConversationKv> as_parked;
+    check(s->save_cells(as_parked, 30).ok(), "the first one's cells");
+    park(30, 1, true, true);
+    check(cache.starts() == 1 && cache.origin()->tokens() == 13 && cache.origin()->cell_bytes() == shared, "the first one makes the start");
+    const size_t start = cache.starts_bytes(), one = cache.bytes();
+    c.write(13, 40, 90);   // a second conversation goes on from the root
+    cache.limit_reuse(13);
+    park(40, 2, true, true);
+    check(cache.starts() == 1 && cache.starts_bytes() == start && cache.size() == 2, "the second one shares it");
+    check(cache.origin()->root.ids == root.ids && locked.size() > 0 && cache.locked_bytes() <= cache.bytes(), "one start, locked once");
+
+    // the second comes back from RAM; its next park copies only what is new
+    SavedConversation back = cache.take(1);
+    Celled second;
+    const auto t = make_conversation_session(second, "none");
+    check(t->restore_cells(back.kv, 40).ok() && std::memcmp(second.kv[0], c.kv[0], 40) == 0, "it comes back whole");
+    const auto held = back.start;
+    cache.limit_reuse(0);
+    cache.set_origin(back.start);
+    cache.retain(std::move(back.kv), 40);
+    back = {};
+    // its system prompt is edited at token 5: the retained buffers begin with the shared cells and must not be written
+    std::vector<ConversationKv> before = held->kv;
+    c.write(5, 40, 17);
+    cache.limit_reuse(5);
+    check(cache.origin() == nullptr, "an edit inside the start ends the sharing");
+    check(s->cells_capture_bytes(40, cache.peek_reuse(nullptr)) >= s->cells_bytes(40), "the park asks for the cells it can no longer share");
+    park(40, 2, true, true);
+    check(same_cells(before, held->kv), "the shared cells are as they were");
+    check(cache.starts() == 1, "retained cells are parked whole");
+
+    // the first one's image still reads right, then everything goes, oldest first
+    SavedConversation first = cache.take(0);
+    check(same_cells(first.kv, as_parked), "the first one is as it was parked");
+    check(cache.put(std::move(first)), "it goes back");
+    before.clear();
+    const_cast<std::shared_ptr<const ConversationStart>&>(held).reset();
+    cache.evict_until_fits([&] { return cache.size() == 0; }, [] {});
+    check(cache.starts() == 1 && cache.bytes() == cache.starts_bytes(), "the start stays for the next one");
+    cache.drop_last_start();
+    check(cache.bytes() == 0 && cache.starts() == 0 && cache.locked_bytes() == 0 && locked.empty(), "nothing is left, and nothing is locked");
+    check(cache.take_freed() > 0 && one > start, "and it counts as freed");
+
+    // a request that reads another conversation from its first token, and nobody told the cache: the start is not taken for its cells
+    {
+        Celled own;
+        const auto u = make_conversation_session(own, "none");
+        std::vector<ConversationKv> kv, plain;
+        ConversationKvReuse none;
+        std::shared_ptr<const ConversationStart> origin;
+        const std::vector<int32_t> ids(40, 6);
+        const auto read = [&](int64_t from, uint8_t salt) {
+            PrefillRequest r;
+            r.tokens = ids.data(), r.n_tokens = (int) (40 - from), r.pos = from;
+            check(u->running_restored(from, nullptr).ok() && u->prefill_chunk(r).ok(), "it reads");
+            own.write(from, 40, salt);
+        };
+        const auto parks = [&](bool shared, const char* what) {
+            check(u->save_cells(plain, 40).ok() && u->save_sharing_cells(kv, 40, none, nullptr, &root, origin).ok() && same_cells(kv, plain), what);
+            check((kv[0].k.shared_size() > 0) == shared, what);
+        };
+        read(0, 3), parks(true, "the first conversation makes a start");
+        const auto made = origin;
+        read(13, 50), parks(true, "one that goes on from it shares it");
+        check(origin == made, "the same one");
+        read(0, 71);
+        check(u->save_sharing_cells(kv, 40, none, nullptr, nullptr, origin).ok() && u->save_cells(plain, 40).ok() && same_cells(kv, plain) && origin == nullptr,
+              "one read from its first token has its own cells");
+    }
+
+    // the start outlives the one that made it while another holds it
+    c.write(0, 30, 3);
+    park(30, 1, true, true);
+    c.write(13, 40, 90);
+    cache.limit_reuse(13);
+    park(40, 2, true, true);
+    cache.set_origin(nullptr);
+    { const SavedConversation gone = cache.take(0); }
+    check(cache.starts() == 1 && cache.size() == 1, "the second one keeps it");
+    { const SavedConversation gone = cache.take(0); }
+    check(cache.starts() == 1 && cache.size() == 0, "and the cache after that");
+
+    // a new conversation finds it with nobody else left, and goes on from its root
+    std::vector<int32_t> prompt(40, 5);
+    std::copy(root.ids.begin(), root.ids.end(), prompt.begin());
+    ConversationCache::Match found = cache.best(prompt, {}, true);
+    check(found.start != nullptr && found.tokens == 13 && !found.live && !cache.shares_start_only(found), "it is found");
+    check(cache.best(std::vector<int32_t>(40, 5), {}, true).tokens == 0 && cache.best(prompt, {}, false).tokens == 0, "but not for another prompt");
+    {
+        const SavedConversation image = cache.take(found);
+        found.start.reset();
+        Celled fresh;
+        const auto n = make_conversation_session(fresh, "none");
+        check(image.live.ids == root.ids && image.live.state_a == root.state_a && image.checkpoints.size() == 1, "with its state");
+        check(n->restore_cells(image.kv, 13).ok(), "its cells return");
+        check(std::memcmp(fresh.kv[1], c.kv[1], 13) == 0 && std::memcmp(fresh.kv[1] + 100, c.kv[1] + 100, 13) == 0 &&
+                  std::memcmp(fresh.kv[1] + 200, c.kv[1] + 200, 2) == 0, "up to its last token, in the middle of a page");
+        check(cache.starts() == 1, "and it stays");
+    }
+    cache.drop_last_start();
+    check(cache.starts() == 0 && cache.bytes() == 0 && locked.empty(), "until its RAM is needed");
+
+    // a park that ends before the image is kept, and a restore whose request is cancelled
+    park(40, 3, true, false);
+    check(cache.starts() == 1 && cache.size() == 0, "only the session holds it");
+    cache.set_origin(nullptr);
+    cache.drop_last_start();
+    check(cache.starts() == 0 && cache.bytes() == 0 && locked.empty(), "a cancelled park leaves nothing");
+    park(40, 3, true, true);
+    { SavedConversation incoming = cache.take(0); check(cache.put(std::move(incoming)), "a cancelled restore puts it back"); }
+    check(cache.starts() == 1 && cache.size() == 1, "with its start");
+
+    // the budget holds: a start and its conversation count together
+    {
+        ConversationCache small(cache.bytes() - 1, 8), enough(cache.bytes(), 8);
+        SavedConversation image = cache.take(0);
+        check(!small.put(std::move(image)) && small.size() == 0 && !image.kv.empty(), "over the budget by a byte it is refused, and still there");
+        check(enough.put(std::move(image)) && enough.size() == 1, "with that byte it is kept");
+        check(cache.put(enough.take(0)), "it goes back");
+    }
+    {   // one that cannot fit with its start, or beside the start of the chat in the session, moves no other chat out
+        SavedConversation image = cache.take(0);
+        const auto began = image.start;
+        const size_t own = image.bytes();
+        const auto others = [&](ConversationCache& to) {
+            for (int32_t name = 1; name <= 2; ++name) {
+                SavedConversation other;
+                other.live.ids.assign(4, name);
+                check(to.put(std::move(other)), "another chat is parked");
+            }
+        };
+        ConversationCache with_start(own + began->bytes() - 1, 8), beside(own + began->bytes() - 1, 8);
+        others(with_start);
+        check(!with_start.put(std::move(image)) && with_start.size() == 2, "with its start");
+        others(beside);
+        beside.set_origin(began);
+        check(!beside.make_room(own) && beside.size() == 2, "beside the session's start");
+        check(cache.put(std::move(image)), "it goes back");
+    }
+    cache.clear();
+    check(cache.bytes() == 0 && cache.starts() == 0 && locked.empty(), "clearing leaves nothing");
+    park(30, 4, false, true);
+    check(cache.starts() == 0, "without a root there is no start");
+}
+
 /// A window's rows, dropping some of them, and drafts.
 static void windows() {
     Counting c;
@@ -126,6 +371,39 @@ static void windows() {
     check(s->draft_begin(7, 3, 3).status == basalt::model::Status::NotImplemented && c.position() == 6,
           "no drafter: the window's rows stay until the engine says which it keeps");
     check(s->decode_kept(nullptr, &kept, 1).ok() && c.position() == 4, "the refused proposals are dropped");
+}
+
+/// Three tokens of 40, 35 and 25 %.
+class Loaded final : public Counting {
+public:
+    int64_t vocab() const override { return 3; }
+    bool logits(int, std::vector<float>& out) override { return out = {std::log(0.40f), std::log(0.35f), std::log(0.25f)}, true; }
+};
+
+/// A pick the grammar or a bias refuses says nothing about the pick that takes its place: what is left keeps its shares.
+static void redraws() {
+    Loaded c;
+    const auto s = make_conversation_session(c, "none");
+    basalt::kernels::SamplerParams p;
+    p.top_k = 0;
+    const int32_t fed = 0;
+    int32_t pick = -1, again = -1;
+    DecodeRequest d;
+    d.tokens = &fed, d.n_tokens = 1, d.next_token = &pick, d.sampling = &p;
+    const uint32_t mask = 0b110;
+    const float ban[3] = {-INFINITY, 0.0f, 0.0f};
+    int refused = 0, second[2] = {};
+    for (p.counter = 0; p.counter < 20000; ++p.counter) {
+        s->running_restored(0, nullptr);
+        if (!s->decode_window(d).ok()) return check(false, "a row to refuse");
+        if (pick != 0) continue;
+        ++refused;
+        for (const bool masked : {true, false}) {
+            check(s->resample_row(0, masked ? &mask : nullptr, masked ? nullptr : ban, again).ok() && again > 0, "the refused token does not come again");
+            second[masked] += again == 1;
+        }
+    }
+    for (const int n : second) check(std::abs((double) n / refused - 0.35 / 0.60) < 0.03, "the tokens left keep their shares");
 }
 
 /// A setting the session cannot draw with is named before the window, and the next request draws.
@@ -384,6 +662,8 @@ static void parking() {
     auto other = kv;
     other[0].head_dim = 2;
     check(!t->restore_cells(other, 5).ok(), "another layout is refused");
+    other = kv, other[0].format = 1;
+    check(!t->restore_cells(other, 5).ok(), "and so are cells of another format");
     other = kv;
     other.pop_back();
     check(!t->restore_cells(other, 5).ok(), "and so is another number of layers");
@@ -440,6 +720,97 @@ private:
     int slot_ = 0;
     int64_t copy_ = -1, ready_ = -1, slots_[2] = {-1, -1};
 };
+
+/// Layers in a chunk, each of which moves its state; it asks between them.
+class Layers final : public Counting {
+public:
+    static constexpr int kLayers = 10;
+    void stop_when(std::function<bool()> stop) override { stop_ = std::move(stop); }
+    bool feed(const int32_t* t, int n, bool prompt) override {
+        for (int l = 0; l < kLayers; ++l) {
+            if (prompt && stop_ && stop_()) return why = faulty ? "the second card" : kReadStopped, false;
+            state += n;
+        }
+        return Counting::feed(t, n, prompt);
+    }
+    bool settle() override { return broken ? (broken = false, why = "the second card", false) : Counting::settle(); }
+    bool reset() override { return state = 0, Counting::reset(); }
+    void restored(int64_t at) override { state = at * kLayers, Counting::restored(at); }
+    const std::string& error() const override { return why; }
+    int64_t state = 0;
+    std::string why;
+    bool broken = false, faulty = false;   // a fault of another card: the next settle() finds it, or a stopped feed() names it
+
+private:
+    std::function<bool()> stop_;
+};
+
+/// A read that is stopped inside a chunk ends as one stopped at its end, and nothing goes on from the state it left.
+static void stopped_reads() {
+    const std::vector<int32_t> tokens(30, 1);
+    for (const int from : {0, 6}) {
+        for (const int after : {0, 1, 7, 15}) {   // questions answered with no
+            Layers c;
+            const auto s = make_conversation_session(c, "none");
+            PrefillRequest r;
+            r.tokens = tokens.data(), r.n_tokens = from;
+            check(from == 0 || s->prefill_chunk(r).ok(), "a read before it");
+            int asked = 0;
+            r.pos = from, r.n_tokens = 24;
+            r.stop = [&] { return asked++ >= after; };
+            check(s->prefill_chunk(r).ok(), "a stopped read is no fault");
+            const bool inside = after != 0;   // the first question comes before the chunk; at the second no layer has run, which the session cannot know
+            check((c.state != c.position() * Layers::kLayers) == (after > 1), "it ended between two layers, or before its first chunk");
+            r.stop = nullptr;
+            r.n_tokens = 6;
+            if (inside && from > 0) {
+                const auto why = s->prefill_chunk(r);
+                check(why.status == Status::Error && why.message.find("no checkpoint") != std::string::npos, "nothing goes on from there");
+                basalt::core::RunningState st;
+                check(!s->running_state(c.position(), true, st).ok() && s->running_state(c.position(), false, st).ok(), "and nothing is kept of it");
+                check(s->running_restored(from, nullptr).ok(), "its checkpoint comes back");
+            }
+            check(s->prefill_chunk(r).ok() && c.position() == from + 6 && c.state == c.position() * Layers::kLayers, "and the next read has the right state");
+        }
+    }
+    {
+        Layers two;
+        two.broken = true;
+        const auto t = make_conversation_session(two, "none");
+        int asked = 0;
+        PrefillRequest q;
+        q.tokens = tokens.data(), q.n_tokens = 24;
+        q.stop = [&] { return asked++ >= 7; };
+        const auto read = t->prefill_chunk(q);
+        check(read.status == Status::Error && read.message == "the second card", "a fault found while a read stops stays one");
+        two.faulty = true;   // the feed itself says so
+        q.stop = [&] { return asked++ >= 17; };   // inside the second chunk
+        asked = 0;
+        const auto again = t->prefill_chunk(q);
+        q.pos = two.position(), q.stop = nullptr, two.faulty = false;
+        check(again.message == "the second card" && q.pos == 3 && !t->prefill_chunk(q).ok(), "and the state is lost then, too");
+    }
+    {
+        Layers once;
+        const auto t = make_conversation_session(once, "none");
+        int asked = 0;
+        PrefillRequest q;
+        q.tokens = tokens.data(), q.n_tokens = 24;
+        q.stop = [&] { return ++asked == 17; };   // yes inside the second chunk, and never again
+        check(t->prefill_chunk(q).ok() && once.position() == 3 && asked == 17, "a yes that is taken back has still ended the read");
+        q.pos = 3, q.stop = nullptr;
+        check(t->prefill_chunk(q).message.find("no checkpoint") != std::string::npos, "with its state lost");
+    }
+    Layers c;
+    const auto s = make_conversation_session(c, "none");
+    PrefillRequest r;
+    r.tokens = tokens.data(), r.n_tokens = 6;
+    c.why = kReadStopped;   // of an earlier read
+    r.kept = [](int64_t) { return false; };
+    r.keep = {3};
+    r.stop = [] { return false; };
+    check(!s->prefill_chunk(r).ok(), "a fault of a read nobody stopped stays one");
+}
 
 /// Checkpoints inside a prompt read: at the ends of the chunks that reach their positions, in order, with the state there.
 static void checkpoints() {
@@ -558,6 +929,7 @@ static void refused_memory() {
 
 int main() {
     refusals();
+    stopped_reads();
     short_lists();
     Counting c;
     const auto s = make_conversation_session(c, "none");
@@ -594,7 +966,10 @@ int main() {
     r.progress = [&](int n) { fed = n; };
     r.stop = [&] { return fed > 0; };
     check(s->prefill_chunk(r).ok() && fed == 3 && c.coming_.empty(), "a read that is stopped has no tokens to come");
+    parked_cells();
+    shared_start();
     windows();
+    redraws();
     parking();
     checkpoints();
 #if defined(__linux__)

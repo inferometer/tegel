@@ -3,6 +3,8 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
+#include <utility>
+
 namespace basalt::program::serve {
 
 // the VRAM share of the experts looked up while decoding; experts a bus copy or another GPU served are in neither
@@ -92,7 +94,7 @@ Flow Request::complete() {
     std::string ram_msg;
     {
         std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
-        ram_msg = runtime_.ram_stop_reason;
+        ram_msg = std::exchange(runtime_.ram_stop_reason, {});   // its own: another slot's read that goes on after it is not stopped
     }
     ram_out = !ram_msg.empty() || !kv_stop.empty();
     if (!kv_stop.empty()) {

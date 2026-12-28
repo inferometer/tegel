@@ -17,6 +17,14 @@ void add(float* x, const float* update, int64_t count, cudaStream_t st);
 void scale_rows(float* x, int rows, int n, int64_t ld, float by, const float* of_each, cudaStream_t st);
 /// up *= silu(gate).
 void swiglu(const float* gate, float* up, int64_t count, cudaStream_t st);
+/// out [rows][n] = silu(gate) * up of rows that hold n gates and behind them n ups.
+void swiglu_rows(const float* gate_up, int rows, int n, float* out, cudaStream_t st);
+/// Of `parts` parts of `rows` rows each: ids[part * rows + r] = part * part_step + r * row_step, bounds[part] = part * rows,
+/// one more bound than parts.
+void part_rows(int32_t* ids, int32_t* bounds, int parts, int rows, int part_step, int row_step, cudaStream_t st);
+/// out [rows][n] = the sum of x [parts][rows][n], each part times its scale.
+constexpr int kMostParts = 8;
+void sum_parts(const float* x, const float* scales, int parts, int rows, int n, float* out, cudaStream_t st);
 /// Per row of n logits the place of the largest, the lowest among equals, and the logarithm of its softmax value.
 void likeliest(const float* logits, int rows, int n, int32_t* best, float* log_chance, cudaStream_t st);
 

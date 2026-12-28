@@ -421,4 +421,10 @@ Q4_HD inline float mat_elem(const uint8_t* data, QuantFormat fmt, int64_t row_by
     return load_elem(row, fmt, c);
 }
 
+#if defined(__CUDACC__)
+/// A router's exponential on the card: of a logit less the row's highest, in FP64.  The kernel test holds it to two ulp of the
+/// host library's, which the routes' margins rest on.
+__device__ __forceinline__ double route_exp(float logit, float top) { return exp(static_cast<double>(logit) - static_cast<double>(top)); }
+#endif
+
 }  // namespace basalt::models::qwen4exp::backend_ext::math

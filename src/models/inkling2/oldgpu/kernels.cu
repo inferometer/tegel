@@ -1,6 +1,7 @@
 // src/models/inkling2/oldgpu/kernels.cu - see kernels.hpp.
 // The depth mix, the controller and the convolution's arithmetic are adapted from PolyStrata
 // src/poly/kernels_inkling.cu (MIT; see THIRD_PARTY_LICENSES).
+#include "models/inkling2/oldgpu/cells.cuh"
 #include "models/inkling2/oldgpu/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -18,6 +19,11 @@ constexpr int WARP = 32;
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
     for (int o = WARP / 2; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o, WARP);
+    return x;
+}
+__device__ __forceinline__ float warp_max(float x) {
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o, WARP));
     return x;
 }
 __device__ __forceinline__ float4 ld4(const float* p, size_t i) { return *reinterpret_cast<const float4*>(p + i); }
@@ -138,7 +144,8 @@ void conv_state(const float* x, float* state, int rows, int n, cudaStream_t st) 
 
 struct KvArgs {
     KvStore s;
-    uint16_t* cache[2];
+    uint8_t* cache[2];
+    Kv kv;
     long long pos;
     int kv_heads, ring, rows;
     Clip clip[2];
@@ -146,7 +153,7 @@ struct KvArgs {
 constexpr int CLIP_HEADS = kHeadDim / WARP;   // of a block
 // A block a key/value head of a row (y), first the keys', then the values', a thread a value; behind them the clips'.
 __global__ void __launch_bounds__(kHeadDim) kv_kernel(KvArgs a) {
-    __shared__ float part[kHeadDim / WARP];
+    __shared__ float part[kHeadDim / WARP], most[kHeadDim / WARP];
     const int g = blockIdx.x % a.kv_heads, which = blockIdx.x / a.kv_heads, row = blockIdx.y, d = threadIdx.x, lane = d % WARP;
     if (which > 1) {
         int head = (blockIdx.x - 2 * a.kv_heads) * CLIP_HEADS + d / WARP, k = 0;
@@ -169,8 +176,22 @@ __global__ void __launch_bounds__(kHeadDim) kv_kernel(KvArgs a) {
     const float ss = part[0] + part[1] + part[2] + part[3];
     const float val = which ? y * (1.0f / sqrtf(ss / (float) kHeadDim + a.s.eps)) : y * fminf(a.s.limit / (sqrtf(ss) + 1e-6f), 1.0f);
     const long long p = a.pos + row;
-    const size_t at = (size_t) (a.ring > 0 ? p % a.ring : p) * n + c;
-    reinterpret_cast<half*>(a.cache[which])[at] = __float2half(val);
+    const size_t cell = a.ring > 0 ? p % a.ring : p;
+    if (a.kv == Kv::Fp16) {
+        reinterpret_cast<half*>(a.cache[which])[cell * n + c] = __float2half(val);
+        return;
+    }
+    const float mine = warp_max(fabsf(val));
+    if (lane == 0) most[d / WARP] = mine;
+    __syncthreads();
+    float top = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kKvGroup / WARP; ++w) top = fmaxf(top, most[d / kKvGroup * (kKvGroup / WARP) + w]);
+    const half scale = __float2half(top / 127.0f);
+    const float s = __half2float(scale);
+    uint8_t* to = const_cast<uint8_t*>(Int8Cells::head(a.cache[which], cell, a.kv_heads, g));
+    reinterpret_cast<int8_t*>(to)[d] = (int8_t) (s > 0.0f ? max(-127, min(127, __float2int_rn(val / s))) : 0);
+    if (d % kKvGroup == 0) Int8Cells::scales(to)[d / kKvGroup] = scale;
 }
 
 // ---- the depth mix ---------------------------------------------------------------------------------------------------
@@ -486,7 +507,7 @@ void norm_rows(const Norm* c, int count, int rows, int n, float eps, cudaStream_
 void store_kv(const KvStore& s, const Attend& to, const Clip (&clips)[2], int64_t pos, int rows, cudaStream_t st) {
     KvArgs a{};
     a.s = s, a.pos = pos, a.kv_heads = to.kv_heads, a.ring = to.ring, a.rows = rows;
-    a.cache[0] = const_cast<uint16_t*>(to.k), a.cache[1] = const_cast<uint16_t*>(to.v);
+    a.cache[0] = const_cast<uint8_t*>(to.k), a.cache[1] = const_cast<uint8_t*>(to.v), a.kv = to.kv;
     unsigned heads = 2 * static_cast<unsigned>(to.kv_heads);
     for (int k = 0; k < 2; ++k) {
         if (clips[k].dim > kHeadDim) throw std::runtime_error("inkling2 clip: a wider head than a key's");

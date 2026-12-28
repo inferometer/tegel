@@ -69,6 +69,31 @@ __global__ void swiglu_kernel(const float* __restrict__ gate, float* __restrict_
     if (i < count) up[i] = backend::expert_math::silu(gate[i]) * up[i];
 }
 
+/// A block has kThreads values of a row, as in the two after it.
+__global__ void swiglu_rows_kernel(const float* __restrict__ gate_up, int n, float* __restrict__ out) {
+    const int i = static_cast<int>(blockIdx.x) * kThreads + threadIdx.x;
+    if (i >= n) return;
+    const float* row = gate_up + static_cast<int64_t>(blockIdx.y) * 2 * n;
+    out[static_cast<int64_t>(blockIdx.y) * n + i] = backend::expert_math::silu(row[i]) * row[n + i];
+}
+
+__global__ void part_rows_kernel(int32_t* __restrict__ ids, int32_t* __restrict__ bounds, int parts, int rows, int part_step, int row_step) {
+    const int i = static_cast<int>(blockIdx.x) * kThreads + threadIdx.x;
+    if (i < parts * rows) ids[i] = i / rows * part_step + i % rows * row_step;
+    if (i <= parts) bounds[i] = i * rows;
+}
+
+struct Scales {
+    float of[kMostParts];
+};
+__global__ void sum_parts_kernel(const float* __restrict__ x, Scales by, int parts, int rows, int n, float* __restrict__ out) {
+    const int i = static_cast<int>(blockIdx.x) * kThreads + threadIdx.x;
+    if (i >= n) return;
+    float sum = 0.0f;
+    for (int p = 0; p < parts; ++p) sum = fmaf(x[(static_cast<int64_t>(p) * rows + blockIdx.y) * n + i], by.of[p], sum);
+    out[static_cast<int64_t>(blockIdx.y) * n + i] = sum;
+}
+
 __global__ void likeliest_kernel(const float* __restrict__ logits, int n, int32_t* __restrict__ best, float* __restrict__ log_chance) {
     const float* row = logits + static_cast<size_t>(blockIdx.x) * n;
     float top = -INFINITY, sum = 0.0f;
@@ -110,6 +135,27 @@ void swiglu(const float* gate, float* up, int64_t count, cudaStream_t st) {
     if (count <= 0) return;
     swiglu_kernel<<<blocks(count), kThreads, 0, st>>>(gate, up, count);
     check("swiglu");
+}
+
+void swiglu_rows(const float* gate_up, int rows, int n, float* out, cudaStream_t st) {
+    if (rows <= 0 || n <= 0) return;
+    swiglu_rows_kernel<<<dim3(blocks(n), static_cast<unsigned>(rows)), kThreads, 0, st>>>(gate_up, n, out);
+    check("swiglu_rows");
+}
+
+void part_rows(int32_t* ids, int32_t* bounds, int parts, int rows, int part_step, int row_step, cudaStream_t st) {
+    if (parts <= 0 || rows <= 0) return;
+    part_rows_kernel<<<blocks(static_cast<int64_t>(parts) * rows + 1), kThreads, 0, st>>>(ids, bounds, parts, rows, part_step, row_step);
+    check("part_rows");
+}
+
+void sum_parts(const float* x, const float* scales, int parts, int rows, int n, float* out, cudaStream_t st) {
+    if (parts <= 0 || rows <= 0 || n <= 0) return;
+    if (parts > kMostParts) throw std::runtime_error("sum_parts: too many parts");
+    Scales by{};
+    for (int p = 0; p < parts; ++p) by.of[p] = scales[p];
+    sum_parts_kernel<<<dim3(blocks(n), static_cast<unsigned>(rows)), kThreads, 0, st>>>(x, by, parts, rows, n, out);
+    check("sum_parts");
 }
 
 void likeliest(const float* logits, int rows, int n, int32_t* best, float* log_chance, cudaStream_t st) {

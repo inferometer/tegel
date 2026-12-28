@@ -1,6 +1,7 @@
 // src/models/mistral5/oldgpu/model.cpp - see model.hpp.
 #include "models/mistral5/oldgpu/model.hpp"
 
+#include "backend/common/cpu_expert_run.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -17,6 +18,16 @@
 #include <algorithm>
 #include <cstdio>
 #include <utility>
+
+namespace basalt::models::mistral5 {
+
+// --draft-vocab, as Basalt's model.cpp has it: that file is left out here (cmake/oldgpu_kept.cmake), and nothing reads the list yet
+std::string& draft_vocab_file() {
+    static std::string path;
+    return path;
+}
+
+}  // namespace basalt::models::mistral5
 
 namespace basalt::models::mistral5::oldgpu {
 
@@ -185,7 +196,8 @@ void SecondStage::work() {
         const bool skip = !failed_.empty();
         lock.unlock();
         std::string err;
-        const bool ok = skip || (stage.take_streams(in, j.rows, err) && stage.forward(j.rows, j.pos, true, j.cores, err) && (j.aside < 0 || stage.set_aside(j.aside, err)) && stage.drain(err));
+        // the first card's thread takes a copy set aside without asking how its chunk ended: a stopped read does not cut that one short
+        const bool ok = skip || (stage.take_streams(in, j.rows, err) && stage.forward(j.rows, j.pos, true, j.cores, err, j.aside < 0) && (j.aside < 0 || stage.set_aside(j.aside, err)) && stage.drain(err));
         lock.lock();
         if (!ok) failed_ = err;
         ++done_;
@@ -223,6 +235,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     const int chunk = static_cast<int>(std::min<int64_t>(context_ > kLongChunk ? kLongChunk : kChunk, context_));
     const int reserve = req.vram_reserve_given ? req.vram_reserve_mib : models::old_gpu_reserve_mib(models::kMistral5Reserve.mib, platform::gpu_memory_pages());
     s.cpu_share = req.prefill_cpu_share;
+    backend::common::set_cpu_threads(req.pool_workers);
     s.keep_free = static_cast<uint64_t>(std::max(0, reserve)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, pack_, s.ranked, err_)) return fail(err_);
@@ -283,6 +296,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         }
     }
     chunk_ = s.chunk;
+    if (split) two_cards_ = "split:" + std::to_string(g.blocks[static_cast<size_t>(s.last)].moe) + "/" + std::to_string(g.n_moe);
+    else if (helper) two_cards_ = "peer";
     if (req.hold_checkpoints) {
         const core::OnDevice on(s.device);
         req.hold_checkpoints(static_cast<uint64_t>(g.gdp_layers()) * state_layout(g.gdp).block() * sizeof(float), context_);
@@ -328,7 +343,7 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
         aside_next_ = -1;
         // the second card may still be at an earlier chunk, and a checkpoint that comes back next must not meet its writes
         std::string dropped;
-        if (second_) (void) second_->settle(dropped);
+        if (second_ && !second_->settle(dropped) && err_ == model::kReadStopped) err_ = dropped;   // a fault there outweighs the stop here
         return false;
     }
     pos_ += n;
@@ -341,7 +356,7 @@ bool Model::advance(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     if (!prompt && n > window_) return err_ = "this runtime decodes up to " + std::to_string(window_) + " tokens at a time", false;
     Stage& s = *first_;
-    const bool cores = prompt && std::max<int64_t>(n, reading_) > Stage::kFewRows;
+    const bool cores = prompt && (rounded_ || n > Stage::kFewRows);
     const int aside = prompt ? std::exchange(aside_next_, -1) : -1;
     if (!s.embed(tokens, n, err_) || !s.forward(n, pos_, prompt, cores, err_) || (aside >= 0 && !s.set_aside(aside, err_))) return false;
     if (second_) {

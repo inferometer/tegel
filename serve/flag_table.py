@@ -12,7 +12,7 @@ from pathlib import Path
 from serve import ROOT
 
 PATH = ROOT / "data" / "flags.toml"
-SECTIONS = ("engine", "server", "bench", "measure", "launcher")   # the programs, in the table's order; measure: `tegel bench`
+SECTIONS = ("engine", "server", "bench", "measure", "setup", "tune", "launcher")   # the programs, in the table's order; measure: `tegel bench`
 
 
 @functools.cache

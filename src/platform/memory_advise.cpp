@@ -450,6 +450,16 @@ void advise_no_hugepages(void* p, uint64_t bytes) {
 #endif
 }
 
+bool fault_in(void* p, uint64_t bytes) {
+#if defined(MADV_POPULATE_WRITE)
+    return madvise(p, (size_t) bytes, MADV_POPULATE_WRITE) == 0;
+#else
+    (void) p;
+    (void) bytes;
+    return false;
+#endif
+}
+
 bool drop_mapped_view(const void* base, uint64_t view_bytes, uint64_t off, uint64_t bytes) {
     if (base == nullptr || bytes == 0) return true;
 #if defined(_WIN32)

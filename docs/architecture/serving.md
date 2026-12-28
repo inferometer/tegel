@@ -33,6 +33,12 @@ Each launch gets an `EngineRun` with its own pipes, write lock, reply queues and
 Readers and outstanding solo requests stay attached to that run through shutdown. If a pipe
 is still blocked when shutdown stops waiting, the last reader closes the streams when it exits.
 
+When `SessionRequest` reports a fatal model read, KV admission or checkpoint error directly,
+`ERR engine_exit: <message>` tells the server to retire the run before waking the caller and
+any batch slots. The server does not replay the failed request. The next request waits for
+teardown before starting a fresh child. A prompt refused for lack of room still gets an
+ordinary request error and leaves the engine available.
+
 A prompt with multiple media blocks also checkpoints immediately before the final block, alongside the existing
 checkpoint after it. Changing that block can resume from the earlier boundary; changing only the following question
 can resume from the later one. Image keys include both content and token position. The checkpoint uses the model's
@@ -62,6 +68,13 @@ best-effort when a slot waits for KV room. Only single-GPU Inkling reads opt in;
 existing prompt scheduling.
 
 ## Restored conversation buffers
+
+When a single slot switches to a different text conversation, it can transfer its
+checkpoint buffers to the outgoing image, for the RAM tier or the disk tier's writer. The save finishes first. The image takes the buffers only
+after capture succeeds and returns them if the RAM cache refuses it. The cache charges the same bytes as
+for a copy. The free RAM check adds the new checkpoint entries to the capture cost and excludes the buffers
+already in RAM.
+A request resuming part of the live chain keeps that chain in the session.
 
 Qwen4's outgoing conversation capture can retain host K/V buffers physically restored into the same session.
 Capture reuses complete pages and index rows before the first rewritten token and copies the moving tail and draft.

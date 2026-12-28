@@ -52,6 +52,8 @@ def serves_basalt(host: str, port: int) -> bool:
 
 
 def sync_fix(root: Path = ROOT) -> str:
+    if Path(sys.prefix) == root / "python":     # the archive's own Python: something of it is missing
+        return "unpack Tegel's archive again, into a new folder"
     return f"run `uv sync` in {root} (uv: {UV_URL})"
 
 
@@ -226,7 +228,8 @@ def json_report(machine: dict, argv: list[str], models_dir: str | None) -> dict:
     checks = [dict(c) for c in machine.get("checks", [])] + checks
     return {"schema": 1, "ok": all(c["status"] != "fail" for c in checks),
             "python": {"version": ".".join(str(v) for v in sys.version_info[:3]), "executable": sys.executable},
-            "driver": machine.get("driver"), "gpus": machine.get("gpus"), "cuda": machine.get("cuda"),
+            "driver": machine.get("driver"), "gpus": machine.get("gpus"), "usable_gpus": machine.get("usable_gpus"),
+            "models": machine.get("models"), "expert_types": machine.get("expert_types"), "kv": machine.get("kv"), "cpu": machine.get("cpu"), "cuda": machine.get("cuda"),
             "ram": machine.get("ram"), "disk": disk, "checks": checks}
 
 

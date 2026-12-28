@@ -31,6 +31,14 @@ struct ConversationCells {
     int device = -1;
 };
 
+/// A run of cells and its place in RAM. `device` below 0: the cells lie in RAM too.
+struct CellPiece {
+    int device = -1;
+    uint8_t* card = nullptr;
+    uint8_t* host = nullptr;
+    size_t bytes = 0;
+};
+
 /// Where a loaded model's weights are, in bytes of its file.
 struct WeightPlaces {
     uint64_t experts_vram = 0;
@@ -38,6 +46,9 @@ struct WeightPlaces {
     uint64_t experts_file = 0;   ///< read from the mapped file
     uint64_t trunk_host = 0;     ///< of the other weights, what no card holds; a lookup table is not among them
 };
+
+/// The error of a read that stop_when()'s question ended.
+inline constexpr const char* kReadStopped = "the read was stopped";
 
 /// Every call makes the devices it uses current itself. A call that returns false leaves its reason in error().
 class Conversation {
@@ -55,12 +66,21 @@ public:
     /// Checkpoints inside a read are taken at multiples of so many tokens from where it began. A runtime whose feed_rows() follows
     /// the room on its cards names a multiple of all it may have: how much an edited chat reads again then follows the prompt alone.
     virtual int checkpoint_rows() const { return 1; }
+    /// Where a prompt may be divided without a change of its bits: at multiples of so many tokens. More than 1 for a runtime with
+    /// kernels that compute neighbouring rows together; it takes the number from those kernels.
+    virtual int block_rows() const { return 1; }
+    /// A piece of a prompt of at most so many tokens has the bits of single rows; a longer one may round its sums.
+    static constexpr int kExactRows = 64;
     /// The next feed()s read `tokens` prompt tokens together: what a runtime chooses by a prompt's length goes by this, so
-    /// that the output does not depend on feed_rows().
-    virtual void reading(int64_t tokens) { (void) tokens; }
+    /// that the output does not depend on feed_rows(). `rounded`: they belong to a piece of more than kExactRows tokens and take
+    /// its arithmetic, all of them, also where few are left of it.
+    virtual void reading(int64_t tokens, bool rounded) { (void) tokens; (void) rounded; }
     /// Those tokens, for a runtime that fetches what a feed() needs before it comes. They stay where they are until the next
     /// call, which names none when the read has ended, also early.
     virtual void coming(std::span<const int32_t> tokens) { (void) tokens; }
+    /// Until the next call, which names none: a prompt's feed() may ask `stop` between its layers, from any of its threads. When
+    /// that says yes, feed() or the settle() after it fails with the error kReadStopped, and the state is somewhere inside the chunk.
+    virtual void stop_when(std::function<bool()> stop) { (void) stop; }
     /// Runs `n` tokens from position() on, which moves past them. `prompt`: they are read, not decoded.
     virtual bool feed(const int32_t* tokens, int n, bool prompt) = 0;
     /// Waits for prompt tokens still being read behind feed().
@@ -123,6 +143,12 @@ public:
         (void) device; (void) to; (void) from; (void) bytes; (void) to_host;
         return false;
     }
+    /// The same for many pieces at once: a whole conversation on its way to RAM (`to_host`) or back.
+    virtual bool move_cells(std::span<const CellPiece> pieces, bool to_host) {
+        for (const CellPiece& p : pieces)
+            if (!copy_cells(p.device, to_host ? p.host : p.card, to_host ? p.card : p.host, p.bytes, to_host)) return false;
+        return true;
+    }
     /// ModelSession::weights_in_file().
     virtual uint64_t weights_in_file() const { return 0; }
     virtual ModelSession::ExpertCounts expert_counts() const = 0;
@@ -134,6 +160,11 @@ public:
     virtual std::vector<ModelSession::CardKv> card_kv() const = 0;
     virtual WeightPlaces weight_places() const = 0;
     virtual const std::string& error() const = 0;
+    /// What two cards do together: "peer", or "split:A/B", where A of the B parts that --gpu-share counts are the first card's.
+    const std::string& two_cards() const { return two_cards_; }
+
+protected:
+    std::string two_cards_;   ///< set at the load, empty for one card
 };
 
 /// sample_host's pick after token `row` of the last feed() without its logits on the host; -1 where it takes them.

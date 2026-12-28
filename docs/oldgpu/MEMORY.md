@@ -5,7 +5,7 @@ what goes where. A context that does not fit on one card is refused with the lon
 
 | Model and pack | Disk | Free VRAM, context 8,192 / 32,768 | Longest context on 6 / 8 GB | Free RAM for every expert |
 |---|---|---|---|---|
-| Qwen4-35B-A3B, IQ4_XS | 40.8 GiB | 2.7 / 3.2 GiB | 142,336 / 233,472 | 21 GiB |
+| Qwen4-35B-A3B, IQ4_XS | 30.4 GiB | 2.7 / 3.2 GiB | 142,336 / 233,472 | 21 GiB |
 | Qwen3.8-Flash-Next, IQ3_XXS | 72.7 GiB | 4.5 / 5.1 GiB | 48,128 / 124,928 | 45 GiB |
 | Mistral 5 Nano (NemoChonk Nano 95B), UD-Q4_K_XL, dense layers in Q8_0 | 49.7 GiB | 5.6 / 5.8 GiB | does not fit / 165,888 | 50 GiB |
 
@@ -42,7 +42,8 @@ more room for them.
 
 It runs, and how fast depends on the SSD. All 16.3 GiB of experts lie in RAM when about 21 GiB are free at the start; a 16 GB PC has
 about 13. Then a server first sets RAM aside for its conversations, and as many experts as fit in the rest are held. With 11 GB
-for the program, an 8 GB card has 4.3 GiB of the experts, the RAM 8.2, and 3.8 GiB stay on the SSD.
+for the program, an 8 GB card has 4.3 GiB of the experts, the RAM 8.2, and 3.8 GiB stay on the SSD. With 24 GB of RAM (21.5 GiB free) it
+wrote about 12 % slower than with more, with an 8 GB card imitated on a larger one (6ee00e193).
 
 - **A prompt or turn of more than 64 tokens** reads the ones it uses of those on the SSD, a long one nearly all, and again after every
   8,192 tokens of it. All 3.8 GiB take 4 seconds at 1,000 MB/s and 20 at 200 MB/s (calculated).
@@ -113,7 +114,7 @@ The rows of 3 and 15 GiB are from c8273170e. A slower SSD makes the lower rows s
 | "RAM holds ... of the ... GiB of experts" | the line says how much more free RAM would hold all, or end the reads from the SSD |
 | "... GiB come from the SSD for every prompt or turn ..." | less RAM in use elsewhere, a smaller `--max-context`; `--ram-reserve-mib` (default 2048) sets what stays free |
 | "this file system reads the pack through the page cache only" | the pack on a local drive with a file system that allows direct reads |
-| another program needs the RAM | `--resident-budget-gib N`: at most N GiB of experts are page-locked; `--mmap-experts`: none. The page cache holds others while RAM is free |
+| another program needs the RAM | `--ram-reserve-mib N`: N MiB stay free. Qwen4-35B-A3B and Flash-Next also have `--resident-budget-gib N`: at most N GiB of experts are page-locked, and `--mmap-experts`: none. The page cache holds others while RAM is free |
 | "RAM has no room for experts beside the reserve" | close programs first: every prompt would read all experts from the SSD |
 | "page-locking more was refused" | nothing where RAM has room: the experts are read through the page cache, a little slower |
 | the desktop stutters while a model is loaded | `--vram-reserve-mib 700`: 300 MiB stay free without it, 700 on Windows and WSL2 |

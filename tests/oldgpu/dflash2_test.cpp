@@ -1,0 +1,209 @@
+// tests/oldgpu/dflash2_test.cpp - the block drafter's context from small made-up weights: a forward that brings more rows than the
+// drafter projects at once writes nothing behind its buffer for a tap, and leaves the cells of the same rows given piece by piece.
+// With all taps from this card, and with the first ones from another. A down matrix is cut only where one product takes its parts. On every visible card; exit 77 without one.
+#include "basalt/kernels/f16_bits.hpp"
+#include "oldgpu/dflash2.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace basalt::oldgpu {
+/// Gives the drafter another buffer for a tap's rows.
+struct Dflash2Test {
+    static float* swap_tap(Dflash2& d, float* to) { return std::exchange(d.tmp_, to); }
+    static const Dense::Sum& down(const Dflash2& d) { return d.layers_.front().down; }
+};
+}  // namespace basalt::oldgpu
+
+namespace {
+using namespace basalt::oldgpu;
+
+constexpr int kF32 = 0, kQ8_0 = 8, kHalf = 30;   // kHalf: BF16
+constexpr int E = 256, kVocab = 300, kRank = 256, kFf = 512, kTaps = 3, kLayers = 2;
+constexpr int kPiece = 64, kRows = 2 * kPiece, kChunk = 4 * kPiece;
+
+int failures = 0;
+void check(bool ok, const std::string& what) {
+    if (!ok) ++failures;
+    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+}
+void must(bool ok, const std::string& what) {
+    if (ok) return;
+    std::printf("FAIL %s\n", what.c_str());
+    std::exit(1);
+}
+void cu(cudaError_t e, const char* what) { must(e == cudaSuccess, std::string(what) + ": " + cudaGetErrorString(e)); }
+
+std::mt19937 rng(28);
+std::vector<float> normal(size_t n, float spread) {
+    std::normal_distribution<float> bell(0.0f, spread);
+    std::vector<float> v(n);
+    for (float& x : v) x = bell(rng);
+    return v;
+}
+
+struct Weights {
+    struct Tensor { int type; std::vector<uint8_t> bytes; };
+    std::map<std::string, Tensor> all;
+    void add(const std::string& name, int type, size_t n) {
+        const std::vector<float> v = normal(n, 0.06f);
+        Tensor& t = all[name];
+        t.type = type;
+        if (type == kF32) t.bytes.resize(4 * n), std::memcpy(t.bytes.data(), v.data(), 4 * n);
+        for (size_t i = 0; type == kHalf && i < n; ++i) {
+            uint32_t bits;
+            std::memcpy(&bits, &v[i], 4);
+            t.bytes.push_back(static_cast<uint8_t>(bits >> 16)), t.bytes.push_back(static_cast<uint8_t>(bits >> 24));
+        }
+        for (size_t i = 0; type == kQ8_0 && i < n; ++i) {   // blocks of 32: an FP16 step, then the codes
+            const uint16_t step = basalt::kernels::f16_from_f32(0.001f);
+            if (i % 32 == 0) t.bytes.push_back(static_cast<uint8_t>(step)), t.bytes.push_back(static_cast<uint8_t>(step >> 8));
+            t.bytes.push_back(static_cast<uint8_t>(static_cast<int8_t>(std::clamp(v[i] * 1000.0f, -127.0f, 127.0f))));
+        }
+    }
+    explicit Weights(int type, int ff = kFf) {
+        for (int j = 0; j < kTaps; ++j) add("fc." + std::to_string(j) + ".weight", type, E * E);
+        for (const char* n : {"hidden_norm.weight", "norm.weight"}) add(n, kF32, E);
+        add("selector.hidden.weight", kHalf, E * kRank);
+        for (const char* n : {"selector.pred", "selector.succ"}) add(n, kHalf, kRank * kVocab);
+        for (int i = 0; i < kLayers; ++i) {
+            const std::string b = "blk." + std::to_string(i) + ".";
+            add(b + "attn_q.weight", type, E * 512), add(b + "attn_k.weight", type, E * 128), add(b + "attn_v.weight", type, E * 128);
+            add(b + "attn_output.weight", type, 512 * E), add(b + "ffn_down.weight", type, static_cast<size_t>(ff) * E);
+            for (const char* n : {"ffn_gate.weight", "ffn_up.weight"}) add(b + n, type, static_cast<size_t>(ff) * E);
+            for (const char* n : {"attn_conv.weight", "ffn_conv.weight"}) add(b + n, kHalf, E * 64);
+            for (const char* n : {"attn_norm.weight", "post_attention_norm.weight"}) add(b + n, kF32, E);
+            for (const char* n : {"attn_q_norm.weight", "attn_k_norm.weight"}) add(b + n, kF32, 128);
+            for (const char* n : {"attn_conv.base", "ffn_conv.base"}) add(b + n, kF32, 4 * E);
+        }
+    }
+};
+
+Dflash2::Setup setup(const Weights& w, int device, cudaStream_t stream, int crossing) {
+    Dflash2::Setup s;
+    Dflash2Shape& d = s.shape;
+    d.layers = kLayers, d.block = 8, d.n_head = 4, d.n_kv = 1, d.hd = 128, d.n_ff = kFf, d.window = 512, d.conv_group = 16, d.rank = kRank, d.top_k = 16;
+    d.taps = kTaps, d.rope_base = 1e6f, d.width = E, d.vocab = kVocab;
+    s.pack = [&w](const std::string& name, PackTensor& out) {
+        const auto at = w.all.find(name);
+        if (at == w.all.end()) return false;
+        out.type = at->second.type, out.at = at->second.bytes.data(), out.bytes = at->second.bytes.size();
+        return true;
+    };
+    s.context = 2048, s.chunk = kChunk, s.piece = kPiece, s.device = device, s.stream = stream, s.crossing = crossing;
+    s.embed = [](const int32_t*, int rows, float* out, std::string&) { return std::fill_n(out, static_cast<size_t>(rows) * E, 0.5f), true; };
+    return s;
+}
+
+/// The bytes of all cells.
+std::vector<uint8_t> context(const Dflash2& d, cudaStream_t stream) {
+    cu(cudaStreamSynchronize(stream), "the drafter's work");
+    std::vector<basalt::core::DeviceRegion> rings;
+    d.rings(rings);
+    std::vector<uint8_t> all;
+    for (const auto& r : rings) {
+        all.resize(all.size() + r.bytes);
+        cu(cudaMemcpy(all.data() + all.size() - r.bytes, r.dev, r.bytes, cudaMemcpyDeviceToHost), "cells");
+    }
+    return all;
+}
+
+/// Two forwards of kRows rows, the taps `step` rows at a time; the first `crossing` taps by way of host memory.
+std::vector<uint8_t> read(Dflash2& d, const std::vector<float*>& taps, int step, int crossing, float* spare, cudaStream_t stream, cudaStream_t other) {
+    std::string err;
+    for (int f = 0; f < 2; ++f) {
+        const auto give = [&](int j) {
+            for (int r = 0; r < kRows; r += step)
+                must(d.tap(j, taps[static_cast<size_t>(j)] + static_cast<size_t>(f * kRows + r) * E, r, step, false, j < crossing ? other : nullptr, f, err), "tap: " + err);
+        };
+        for (int j = 0; j < crossing; ++j) give(j);
+        cu(cudaStreamSynchronize(other), "the other card's rows");
+        must(d.begin(kRows, false, nullptr, spare, f, err), "begin: " + err);
+        for (int j = crossing; j < kTaps; ++j) give(j);
+        must(d.commit(kRows, f * kRows, false, err), "commit: " + err);
+    }
+    return context(d, stream);
+}
+
+void long_forwards(int device, int type, int crossing) {
+    const std::string name = std::string(type == kHalf ? "BF16" : "Q8_0") + ", " + std::to_string(crossing) + " of " + std::to_string(kTaps) + " taps from another card: ";
+    cudaStream_t stream = nullptr, other = nullptr;
+    cu(cudaStreamCreate(&stream), "stream"), cu(cudaStreamCreate(&other), "stream");
+    constexpr size_t kTap = static_cast<size_t>(kPiece) * E, kAll = 2 * static_cast<size_t>(kRows) * E;
+    constexpr uint8_t kMark = 0xA5;
+    std::vector<float*> taps(kTaps);
+    float *spare = nullptr, *mine = nullptr;
+    for (float*& t : taps) {
+        const std::vector<float> x = normal(kAll, 1.0f);
+        cu(cudaMalloc(reinterpret_cast<void**>(&t), kAll * 4), "rows");
+        cu(cudaMemcpy(t, x.data(), kAll * 4, cudaMemcpyHostToDevice), "rows");
+    }
+    cu(cudaMalloc(reinterpret_cast<void**>(&spare), static_cast<size_t>(kRows) * E * 4), "rows");
+    cu(cudaMalloc(reinterpret_cast<void**>(&mine), 3 * kTap * 4), "a tap's rows");   // a piece, and marks for the rest of a forward and more
+    cu(cudaMemset(mine, kMark, 3 * kTap * 4), "marks");
+    {
+        const Weights w(type);
+        Dflash2 whole, pieces;
+        std::string err;
+        must(whole.open(setup(w, device, stream, crossing), err) && pieces.open(setup(w, device, stream, crossing), err), name + "open: " + err);
+        float* const own = Dflash2Test::swap_tap(whole, mine);
+        const std::vector<uint8_t> got = read(whole, taps, kRows, crossing, spare, stream, other), want = read(pieces, taps, kPiece, crossing, spare, stream, other);
+        Dflash2Test::swap_tap(whole, own);
+        std::vector<uint8_t> marks(3 * kTap * 4);
+        cu(cudaMemcpy(marks.data(), mine, marks.size(), cudaMemcpyDeviceToHost), "marks");
+        const auto behind = marks.begin() + static_cast<std::ptrdiff_t>(kTap * 4);
+        check(std::any_of(marks.begin(), behind, [](uint8_t b) { return b != kMark; }), name + "a piece of a tap's rows went through the buffer");
+        check(std::all_of(behind, marks.end(), [](uint8_t b) { return b == kMark; }), name + "nothing is written behind the buffer");
+        check(std::any_of(want.begin(), want.end(), [](uint8_t b) { return b != 0; }), name + "the context has cells");
+        check(got == want, name + "the context of the rows given piece by piece");
+    }
+    for (float* t : taps) cudaFree(t);
+    cudaFree(spare), cudaFree(mine), cudaStreamDestroy(stream), cudaStreamDestroy(other);
+}
+
+/// A down matrix with room for parts is cut only where the card takes them as one product.
+void down_parts(int device, int type, bool half_cores) {
+    const std::string name = std::string(type == kHalf ? "BF16" : "Q8_0") + (half_cores ? "" : ", a card of the run without FP16 cores") + ": ";
+    constexpr int kWide = 4096;
+    cudaStream_t stream = nullptr;
+    cu(cudaStreamCreate(&stream), "stream");
+    {
+        const Weights w(type, kWide);
+        Dflash2::Setup s = setup(w, device, stream, 0);
+        s.shape.n_ff = kWide, s.half_cores = half_cores;
+        Dflash2 d;
+        std::string err;
+        must(d.open(s, err), name + "open: " + err);
+        const Dense::Sum& down = Dflash2Test::down(d);
+        const bool cut = type != kHalf && half_cores;
+        check(down.parts.size() == (cut ? 2 : 1) && down.one == cut, name + (cut ? "the down matrix goes as one product of two parts" : "the down matrix stays whole"));
+    }
+    cudaStreamDestroy(stream);
+}
+
+}  // namespace
+
+int main() {
+    int cards = 0;
+    if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return std::printf("SKIP: no CUDA device\n"), 77;
+    for (int c = 0; c < cards; ++c) {
+        cu(cudaSetDevice(c), "card");
+        std::printf("card %d\n", c);
+        int major = 0, minor = 0;
+        cu(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, c), "card"), cu(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, c), "card");
+        for (const int type : {kHalf, kQ8_0})
+            for (const int crossing : {0, 2, kTaps}) long_forwards(c, type, crossing);
+        for (const int type : {kHalf, kQ8_0})
+            for (const bool half_cores : {false, true})
+                if (!half_cores || major >= 8 || (major == 7 && minor >= 5)) down_parts(c, type, half_cores);
+    }
+    std::printf("oldgpu dflash2: %s\n", failures == 0 ? "ok" : "FAILED");
+    return failures == 0 ? 0 : 1;
+}

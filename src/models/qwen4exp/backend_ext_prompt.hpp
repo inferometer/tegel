@@ -3,18 +3,25 @@
 // The weights stay quantized and the activations are rounded per 32-value block, so a product is integer dots
 // (basalt/prefill/moe_mmq.hpp): to 8 bits for the routed experts, and for the dense products to 16 bits (two passes) or,
 // where the model's outputs were measured to stay (PromptProductsArgs::dense8), to 8.  The rounding differs from gemm()'s;
-// a row's result still does not depend on the others.
+// a row's result still does not depend on the others.  Two other stages of a chunk do take rows together: kPromptBlockRows.
 #pragma once
 
 #include "basalt/backend/result.hpp"
 #include "basalt/models/qwen4exp/backend_ext.hpp"
+#include "models/qwen4exp/backend_ext_gdn_chunk.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
+#include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
 
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
+#include <numeric>
 
 namespace basalt::models::qwen4exp::backend_ext::cuda {
+
+/// A prompt divided at multiples of so many rows has the bits of the undivided one: the kernels that compute neighbouring
+/// rows together begin their blocks at a call's first row.  A kernel that takes more rows together belongs in here.
+inline constexpr int kPromptBlockRows = std::lcm(kGdnChunk, kPromptQsaRows);
 
 /// Puts the current device's ops into the prompt arithmetic or back out of it: prompt products and prompt attention, or the
 /// bits of single rows.  Off at first.

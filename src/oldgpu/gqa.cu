@@ -68,7 +68,7 @@ __global__ void prepare_kernel(Prepare p) {
     if (item >= queries + 2 * p.sh.n_kv) return;
     const int kind = item < queries ? 0 : item < queries + p.sh.n_kv ? 1 : 2;
     const int head = kind == 0 ? item : (item - queries) % p.sh.n_kv, heads = kind == 0 ? p.sh.n_head : p.sh.n_kv;
-    const float4 got = reinterpret_cast<const float4*>((kind == 0 ? p.q : kind == 1 ? p.k : p.v) + (r * heads + head) * kDim)[lane];
+    const float4 got = reinterpret_cast<const float4*>((kind == 0 ? p.q : kind == 1 ? p.k : p.v) + r * (p.ld > 0 ? static_cast<size_t>(p.ld) : static_cast<size_t>(heads) * kDim) + head * kDim)[lane];
     float x[D] = {got.x, got.y, got.z, got.w};
     const int64_t pos = p.pos0 + static_cast<int64_t>(r);
     if (kind < 2) {

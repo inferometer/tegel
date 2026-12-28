@@ -55,14 +55,23 @@ blocks hold at most one checkpoint per slot, the server warns at startup. The fi
 is evicted last. Together they can fill the pool and leave no room for even the newest turn.
 Use fewer slots, or raise `--checkpoint-pool-mib` if the pool limit is binding and host RAM permits.
 
-With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another
+With one slot and no conversation cache (`--conversation-cache-mib 0`), a request on another
 prefix moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of
 `--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
 
-On cards before Blackwell this works for Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini, NemoChonk and Nemotron Cascade 3. The other
-models there read a chat again from its start when you come back to it after another one. NemoChonk's experts take most of a PC's RAM:
-if too little is left, the server reads the chat again too, and its log says `parking refused`.
+On cards before Blackwell the conversation cache in RAM is on without the flag, for every model: up to 8 chats
+(`--conversation-cache-slots`) share half of the RAM that is left after the load, and at least the room for one chat of the whole
+context where that much is free. The start line `conversations in RAM` names the size. Each chat that leaves the card for RAM still
+leaves `--conversation-cache-min-free-mib` free, and when other programs need RAM, parked chats leave it, the longest unused first,
+until that much is free again. At most half of the RAM that can be spared is page-locked for them; the system may swap out the rest of a
+parked chat before the server acts, and that chat then comes back more slowly. A chat that finds no room is read again from its start at its next turn; the log then says
+`parking refused` or names the evicted ones. A long chat that is read again can go on with slightly other words than one that was resumed: read
+again, its last turn is part of one long read, which rounds its sums; resumed, a turn of up to 64 tokens is computed exactly. What chats begin with alike, a system prompt with its tools, is stored once
+(`--prompt-cache-root`); put what changes, such as the date, at the end of a system prompt. The log line `chat:` says for each request how much was
+reused, and from where. A parked chat keeps fewer of its checkpoints, until they take no more RAM than its K/V: after an edit
+far back in it more is read again. Its first one and its last two stay, so a short chat can still be mostly checkpoints: with Inkling, whose
+checkpoints take 244 MiB, one of 1,500 tokens takes 1 GiB. NemoChonk's and Flash-Next's experts take most of a 64 GB PC, so few chats fit there.
 
 A park the RAM tier has no room for sheds parked conversations first, the ones the eviction policy picks, until its own physical-RAM
 check passes; it is refused only when even an empty tier leaves too little free. The same shed serves an idle slot's conversation
@@ -81,6 +90,11 @@ not be bitwise identical to the outgoing state.
 
 The engine tokenizes every prompt and matches it against what each slot holds, its checkpoints and the parked conversations. A reply
 the client sends back unchanged continues them even when the model wrote it in other pieces than the tokenizer cuts (not with images).
+
+A request that is cancelled while its prompt is read ends between two of the model's layers (Muse Glimmer on two cards: at the end of
+its chunk of 512 tokens). The checkpoints taken on the way stay, so the same prompt sent again goes on from the last of them; a checkpoint
+whose copy was still under way is not kept, which costs that prompt one chunk more. A read that is stopped because the machine runs short
+of RAM ends the same way, also when RAM comes back at that moment.
 
 ### Session affinity
 
@@ -136,6 +150,8 @@ Each request ends with one `done` line:
 ```
 
 - `pp=<prompt tokens>/<cached>c`: the rate counts newly read tokens only.
+  On an error without engine timings, `input` gives the request length and `pp=?/?c` means the server cannot
+  confirm how many tokens the engine processed or reused.
 - `acc` divides `timings.draft_n_accepted` by `timings.draft_n`. Both counts cover every completed pass, including thinking and answering. A reported zero counts. If any pass omits either count, the pair is unavailable. `dl` gives tokens per window across solo and batch runs. With several slots a window serves every busy slot in a fixed number of rows, so `dl` falls toward 1.0 as the slots fill. The log shows both rates only when drafts were offered.
 - `end`: `stop`, `length`, `cancelled`, `disconnect` or `error`.
 - `hit` gives the expert cache hit rate and `pcie` the share of routed experts read over PCIe. The log and request history compute each rate from the totals across passes and omit it if a required count is missing.
@@ -257,12 +273,17 @@ total beside the bytes it parked. Most Linux desktops allow 8 MiB; the server th
 /etc/security/limits.conf raises the limit, for a service `LimitMEMLOCK=infinity`. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
 more; what stops hurting is the switch.
 
+A parked conversation destroyed to make room is logged with its size and what ran short: the tier's conversation count
+(`--conversation-cache-slots`, or the slots' own limit for an idle slot's), its byte budget (`--conversation-cache-mib`) or the host's free RAM. With no tier
+on, the one kept is logged when a newer one replaces it. Its next turn may read the whole prompt again. One handed to the disk tier prints no such line.
+
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder: a loaded one
 after five minutes without a request, any when it has to leave RAM, when the model goes to sleep and at exit. A crash costs one read of the
 turns since the last save. [SSD wear](oldgpu/SSD_WEAR.md) says how much that writes. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
-they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
+they were made with (a server with another `--kv` neither reads nor removes them, except to keep the budget), and checked by hash; a bad file is deleted. They hold the text of your chats, readable by your own user only
+(0600); [where they lie and how to delete them](oldgpu/SSD_WEAR.md#where-they-lie-and-who-can-read-them). The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A chat restored this way can go on with other words than one that was never restarted: what is taken up ends at the last prompt, so the
 last reply is read as part of the next prompt, and its rows are computed a little differently from when they were written.
@@ -384,8 +405,11 @@ runs to its end first (between two batch windows when slots decode): the call wa
 read again by the turn that would have resumed it. What the cache does not hold stays: a slot's own conversation, kept in VRAM for its
 next turn, and the checkpoints of the live conversation. Files of other settings in the same `--conversation-cache-dir` stay too.
 Servers of one model may share the folder: each resumes what the others stored there.
+On cards before Blackwell, chats stored before commit 65d0a12e7 (28 December 2026) are read again once: their files do not say how the K/V is
+laid out, so no server takes them. They count for the budget until newer ones push them out, or until you delete the folder.
 `409` says the model is not loaded or asleep, or has no cache; `503` that the engine cannot be asked and `504` that it did not answer in
-time (it then clears when it reaches the command).
+time. A clear already sent still runs. A retry waits for the earlier reply before sending another clear. If that
+wait uses the timeout, the server returns `504` without sending the retry.
 
 ## Memory floors
 
@@ -409,6 +433,9 @@ Basalt refuses settings that would leave the machine without memory, and never s
   or below the reserve under memory pressure: on Linux, tasks stalling on memory per `/proc/pressure/memory`; on Windows,
   which keeps no such reading, below the reserve for 10 s straight). The stop names what grew since the engine was ready:
   other programs, or the engine's own RAM (then lower `--resident-budget-gib`). `--ram-reserve-mib 0` turns the guard off.
+- While loading, a served start stops when less than 1 GiB of RAM is free, or less than a smaller `--ram-reserve-mib`; `0` turns
+  this check off too, and a load that runs out of RAM can then swap the machine or fail at an allocation. On Windows the
+  same check and the guard watch the commit charge ([platforms](platforms.md#windows-limitations)).
 - Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
 - The disk tier keeps its floor a GiB above the reserve.

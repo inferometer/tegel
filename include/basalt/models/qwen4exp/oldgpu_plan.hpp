@@ -135,6 +135,10 @@ inline constexpr bool dense_rows_8bit(int64_t gdn_value_heads) { return gdn_valu
 /// Whether a long prompt's GDN recurrence takes 16 rows at once on RTX cards: the 35B-A3B, for the same reason. Flash-Next
 /// keeps a row after the other until its own outputs are measured.
 inline constexpr bool gdn_in_chunks(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
+/// Whether a long prompt's attention rounds queries and softmax weights to FP16 once on RTX cards: the 35B-A3B, whose
+/// outputs it left where they were up to 60,000 tokens. Flash-Next keeps two halves: with one rounding it lost best tokens
+/// at 32,000 (docs/oldgpu/TECHNIQUES.md).
+inline constexpr bool attention_rounds_once(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
 /// Whether a long prompt's hyper-connection products run on the FP16 tensor cores of RTX cards: the 35B-A3B, whose
 /// outputs came closer to the reference with them. Flash-Next keeps the integer products until measured.
 inline constexpr bool hc_on_cores(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
@@ -146,8 +150,10 @@ inline constexpr int kOwnParts = 3;           ///< parts of the upload buffer be
 inline constexpr int64_t kHistoryCells = 20480;   ///< of a layer's K/V on the card at least when the history lies in RAM
 inline constexpr int kFileParts = 6;          ///< parts of the page-locked buffer for experts read from the file
 }  // namespace shape
+/// Page-locked bytes of a chunk's row: its embeddings, its routing and its experts' tables.
+uint64_t host_row_bytes(int64_t n_embd, int64_t n_expert, int64_t used, bool ngrams);
 /// Page-locked bytes the run takes beside the experts: a chunk's tables, and with `from_file` the read buffer.
-uint64_t host_bytes(const backend_ext::Geometry& g, int64_t context, bool split, uint64_t expert_bytes, bool from_file);
+uint64_t host_bytes(const backend_ext::Geometry& g, int64_t context, uint64_t expert_bytes, bool from_file);
 
 /// Device bytes of a run beside the weights and the experts.
 struct RunBytes {

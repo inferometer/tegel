@@ -83,6 +83,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
 }  // namespace basalt::core
 bool basalt::platform::drop_mapped_view(const void*, uint64_t, uint64_t, uint64_t bytes) { return given_back += bytes, true; }
 uint64_t basalt::platform::system_page_size() { return 4096; }
+bool basalt::platform::fault_in(void*, uint64_t) { return true; }
 bool basalt::platform::gpu_memory_pages() { return windows; }
 
 int main() {

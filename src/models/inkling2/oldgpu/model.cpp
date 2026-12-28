@@ -1,6 +1,7 @@
 // src/models/inkling2/oldgpu/model.cpp - see model.hpp.
 #include "models/inkling2/oldgpu/model.hpp"
 
+#include "backend/common/cpu_expert_run.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/layer_cut.hpp"
@@ -29,6 +30,8 @@ constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 // the layout before this one had no number (and all convolution inputs before all rings), so its size differs.
 constexpr uint64_t kStateLayout = 2;
 
+const char* kv_name(Kv kv) { return kv == Kv::Int8 ? "int8" : "fp16"; }
+
 /// Every (layer, expert), the profile's order first, then the core's: its layers run several times a token.
 bool rank_experts(const std::string& profile, const Geometry& g, std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
     std::vector<std::pair<int32_t, int32_t>> listed;
@@ -49,9 +52,9 @@ bool rank_experts(const std::string& profile, const Geometry& g, std::vector<std
 }
 
 /// A split's layers for core::layer_cut(): what each keeps on its card (its weights and a conversation's state, with a
-/// context of `context` positions), its experts, how often a token passes it, and the weights a row meets in a pass, which
+/// context of `context` positions in the format `form`), its experts, how often a token passes it, and the weights a row meets in a pass, which
 /// is its work at a card's product rate.
-std::vector<core::CutLayer> cut_layers(const Pack& p, int64_t context, int chunk) {
+std::vector<core::CutLayer> cut_layers(const Pack& p, int64_t context, Kv form, int chunk) {
     const Geometry& g = p.geo;
     const double E = g.n_embd, kv = static_cast<double>(g.n_head_kv) * g.head_dim, qd = static_cast<double>(g.n_head) * g.head_dim;
     const double ring = static_cast<double>(std::min<int64_t>(g.window + std::min(chunk, Stage::kPiece), context));
@@ -63,7 +66,7 @@ std::vector<core::CutLayer> cut_layers(const Pack& p, int64_t context, int chunk
         core::CutLayer& c = layers[static_cast<size_t>(l)];
         const bool full = !g.swa[static_cast<size_t>(l)];
         c.passes = g.looped(l) ? g.loop_passes : 1;
-        c.dense += c.passes * (2.0 * (kv + E) * (kTaps - 1) + (full ? static_cast<double>(context) : ring) * kv) * 4.0;
+        c.dense += c.passes * 2.0 * ((kv + E) * (kTaps - 1) * 4.0 + (full ? static_cast<double>(Stage::kv_array_bytes(g, form, context)) : ring * static_cast<double>(kv_cell_bytes(form, g.n_head_kv))));
         c.experts = static_cast<double>(p.experts[static_cast<size_t>(l)].blob_bytes) * g.n_expert;
         c.work = E * (2.0 * qd + g.n_head * (g.rel + 1.0) + 2.0 * kv + (full ? 2.0 * kTaps * g.n_head_kv : 0.0)) + qd * E + E * g.n_expert +
                  3.0 * g.n_used * E * g.n_ff_exp;
@@ -116,8 +119,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.device = cards.empty() ? 0 : cards.front().device;
     s.last = g.n_layers;
     s.context = context_;
+    s.kv = kv_ = req.kv == "int8" ? Kv::Int8 : Kv::Fp16;
     s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(kChunk, context_));
     s.cpu_share = req.prefill_cpu_share;
+    backend::common::set_cpu_threads(req.pool_workers);
     s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, g, s.ranked, err_)) return fail(err_);
@@ -147,15 +152,18 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         // beside its layers a stage keeps the buffers of a piece's rows; the head is the last card's
         const double beside = 32.0 * Stage::kPiece * g.n_embd * sizeof(float) + static_cast<double>(s.keep_free), head_bytes = head != nullptr ? static_cast<double>(head->bytes) : 0.0;
         const auto room = [&](const model::GpuCards::Card& c, double more) { return std::max(0.0, static_cast<double>(c.free) - beside - more); };
-        const std::vector<core::CutLayer> layers = cut_layers(pack_, context_, chunk_);
+        const std::vector<core::CutLayer> layers = cut_layers(pack_, context_, kv_, chunk_);
         // a chunk of more than a piece has its rows in the last places of each card, whose experts are uploaded with the others
         const double lent = chunk_ > Stage::kPiece ? static_cast<double>(Stage::chunk_bytes(g, chunk_)) : 0.0;
         const core::LayerCut c = core::layer_cut(layers, {room(cards[0], 0.0), here.product / rows, here.link, lent, false},
                                                  {room(cards[1], head_bytes), there.product / rows, there.link, lent, false}, 1, g.n_layers, core::kCutNear);
         cut = c.first, links[0] = here.link, links[1] = there.link;
-        basalt::log::info("basalt inkling2", "the cards' products run at %.0f and %.0f G weights a second, their links at %.1f and %.1f GB/s: with layers below %d on card %d, "
+        basalt::log::info("basalt inkling2", "the cards' products run at %.0f and %.0f G weights a second, their links at %.2f and %.2f GB/s: with layers below %d on card %d, "
                           "%d prompt rows compute in %.0f ms and their experts arrive in %.0f ms", 1e-9 * here.product, 1e-9 * there.product, 1e-9 * here.link, 1e-9 * there.link,
                           cut, cards[0].device, rows, 1e3 * c.computing, 1e3 * c.uploading);
+        if (c.other > 0)
+            basalt::log::info("basalt inkling2", "the cut below layer %d takes %.1f ms and the one below %d %.1f ms, with %.0f and %.0f MiB free", cut, 1e3 * c.pace, c.other, 1e3 * c.other_pace,
+                              static_cast<double>(cards[0].free) / (1 << 20), static_cast<double>(cards[1].free) / (1 << 20));
         if (choose) {
             // No time is estimated for a mode: a usage profile holds ranks, not how often an expert is used, so what a token or a
             // prompt finds on the cards is not known before the load. The rule: one card where it holds every expert (a second
@@ -175,14 +183,16 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         first_ = std::make_unique<Stage>();
         if (!first_->open(first, err_)) return false;
         stages_ = {first_.get()};
+        chunk_ = first_->chunk();
         if (way != Way::Split) return true;
         Stage::Setup later = s;
         later.first = cut, later.part = 1, later.link[0] = links[1];
         later.device = cards[1].device, later.other = cards[0].device;
         second_ = std::make_unique<basalt::oldgpu::SecondStage<Stage>>();
-        const size_t most = static_cast<size_t>(std::max(first_rows(chunk_, true), chunk_ - first_rows(chunk_, true)));
+        const size_t most = static_cast<size_t>(std::max(first_rows(s.chunk, true), s.chunk - first_rows(s.chunk, true)));
         if (!second_->open(later, static_cast<size_t>(Stage::most_across(g, cut)) * most * static_cast<size_t>(g.n_embd), err_)) return false;
         stages_.push_back(&second_->stage);
+        chunk_ = std::min(first_->chunk(), second_->stage.chunk());
         if (first_->runs() != second_->stage.runs()) return err_ = "the cut leaves the cards unequal turns", false;
         return true;
     };
@@ -195,14 +205,25 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         stages_.clear(), second_.reset(), first_.reset();
     }
     const bool split = way == Way::Split;
+    if (split) two_cards_ = "split:" + std::to_string(cut) + "/" + std::to_string(g.n_layers);
+    else if (way == Way::Helper) two_cards_ = "peer";
     if (choose) basalt::log::info("basalt inkling2", "gpu-mode auto: %s%s%s", names[static_cast<int>(way)], why.empty() ? "" : ": ", why.c_str());
     else if (split) basalt::log::info("basalt inkling2", "layers below %d on card %d, the others on card %d%s%s", cut, cards[0].device, cards[1].device, why.empty() ? "" : ": ", why.c_str());
     for (const Stage* t : stages_) {
         const auto& experts = t->experts();
         const std::string layers = split ? std::to_string(t->layers()) + " layers, " : std::string();
-        basalt::log::info("basalt inkling2", "card %d: %sexperts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, fp16 KV %.2f GiB", t->device(), layers.c_str(),
+        basalt::log::info("basalt inkling2", "card %d: %sexperts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, %s KV %.2f GiB", t->device(), layers.c_str(),
                           static_cast<long long>(experts.slots()), static_cast<long long>(experts.total()), static_cast<double>(experts.bytes()) / kGiB,
-                          static_cast<double>(experts.held_bytes()) / kGiB, static_cast<long long>(context_), static_cast<double>(t->kv_bytes()) / kGiB);
+                          static_cast<double>(experts.held_bytes()) / kGiB, static_cast<long long>(context_), kv_name(kv_), static_cast<double>(t->kv_bytes()) / kGiB);
+        if (t->most_kv_bytes() > t->kv_bytes())
+            basalt::log::info("basalt inkling2", "card %d: the K/V grows with the chat, %.2f GiB at %lld tokens, where %lld experts stay", t->device(),
+                              static_cast<double>(t->most_kv_bytes()) / kGiB, static_cast<long long>(context_), static_cast<long long>(experts.steady()));
+        if (t->chunk() < s.chunk)
+            basalt::log::info("basalt inkling2", "card %d: a prompt is read %d tokens at a time, not %d, beside the K/V of %lld tokens", t->device(), t->chunk(), s.chunk,
+                              static_cast<long long>(context_));
+        if (const int ring = experts.sides().front()->ring(), usual = way == Way::Helper ? RoutedExperts::kLongRing : RoutedExperts::kRing; ring < usual && context_ > t->chunk())
+            basalt::log::info("basalt inkling2", "card %d: its upload ring has %d parts, not %d, beside the K/V of %lld tokens: %lld experts have a place", t->device(), ring, usual,
+                              static_cast<long long>(context_), static_cast<long long>(experts.slots()));
     }
     if (way == Way::Helper)
         for (const auto& side : first_->experts().sides())
@@ -213,14 +234,14 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
 
 model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (stages_.empty()) return {model::Status::Error, "inkling2: the model is not planned"};
-    sessions.push_back(model::make_conversation_session(*this, "fp16"));
+    sessions.push_back(model::make_conversation_session(*this, kv_name(kv_)));
     return {};
 }
 
 bool Model::reset() {
     std::string dropped;   // a failed prompt's state goes with it
     if (second_) (void) second_->settle(dropped);
-    pos_ = 0;
+    pos_ = read_to_ = 0;
     for (Stage* s : stages_)
         if (!s->reset(err_)) return false;
     return true;
@@ -231,8 +252,21 @@ int Model::first_rows(int n, bool prompt) const {
     return std::min(n, (n / 2 + Stage::kPiece - 1) / Stage::kPiece * Stage::kPiece);
 }
 
+bool Model::hold_kv(int64_t positions, bool give_back) {
+    refused_ = false;
+    for (Stage* s : stages_) {
+        if (!s->moves_kv(positions, give_back)) continue;
+        if (!settle() || !s->hold_kv(positions, give_back, refused_, err_)) return false;   // a card before it may keep the cells it has grown
+        basalt::log::info("basalt inkling2", "card %d: a K/V for %lld tokens, %lld experts have a place", s->device(), static_cast<long long>(positions), static_cast<long long>(s->experts().slots()));
+    }
+    return true;
+}
+
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
+    if (!prompt) read_to_ = 0;
+    written_ = prompt ? 0 : written_ + n;
+    if (!hold_kv(std::max(pos_ + n, read_to_), written_ >= kLongAnswer)) return false;
     Part parts[kParts];
     parts[0].rows = first_rows(n, prompt), parts[1] = {nullptr, parts[0].rows, n - parts[0].rows};
     const int n_parts = parts[1].rows > 0 ? 2 : 1;
@@ -292,7 +326,7 @@ std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
     std::vector<std::pair<int, model::ConversationCells>> found;
     for (const Stage* t : stages_)
         for (const Stage::Cells& c : t->full_cells())
-            found.emplace_back(c.slot, basalt::oldgpu::cells_of(t->device(), positions, pack_.geo.n_head_kv, pack_.geo.head_dim, {{c.k, t->cell_bytes()}, {c.v, t->cell_bytes()}}));
+            found.emplace_back(c.slot, basalt::oldgpu::cells_of(t->device(), positions, pack_.geo.n_head_kv, pack_.geo.head_dim, {{c.k, t->cell_bytes()}, {c.v, t->cell_bytes()}}, static_cast<int>(kv_)));
     std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     std::vector<model::ConversationCells> all;
     for (auto& f : found) all.push_back(std::move(f.second));

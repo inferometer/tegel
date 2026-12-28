@@ -64,6 +64,30 @@ int main() {
         check(f.problem && has(f.text, "compute capability unknown"), "a card of unknown capability is not taken");
     }
 
+    // TEGEL-BEGIN: a build for 7.5 and 8.0
+#if defined(BASALT_TEGEL_OLDGPU)
+    {
+        const DoctorCard c1080{0, "GTX 1080", 6, 1, 8192}, c2070{1, "RTX 2070", 7, 5, 8192}, c3070{2, "RTX 3070", 8, 6, 8192};
+        check(!check_gpus({c1080, c3070}, true, 0, {75, 80}).problem, "code for 8.0 runs on an 8.6 card");
+        const Finding other = check_gpus({c1080}, true, 0, {75, 80}), ada = check_gpus({b4090}, true, 0, {75, 80});
+        check(other.problem && has(other.text, "GTX 16 and RTX 20, RTX 30 cards, and this PC has: GTX 1080") && has(other.text, "releases"),
+              "a card of the other archive: a problem that says so");
+        check(ada.problem && has(ada.text, "RTX 30 cards only"), "an Ada card is no target, though it could load code for 8.0");
+        MachineReport r;
+        r.cards_known = true;
+        r.kernel_archs = {75, 80};
+        r.cards = {c1080, c2070, c3070, b4090};
+        check(has(machine_json(r), "\"usable_gpus\":[1,2]"), "json: the cards this program runs on");
+        r.models = {"qwen4exp", "mistral5"};
+        r.expert_types = {{"Q8_0", "IQ4_XS"}, {"NVFP4"}};
+        check(has(machine_json(r), "\"models\":[\"qwen4exp\",\"mistral5\"],\"expert_types\":[[\"Q8_0\",\"IQ4_XS\"],[\"NVFP4\"]]"),
+              "json: the models it runs on them, and their experts' types");
+        r.kv = {"int8", "fp16"};
+        check(has(machine_json(r), "\"kv\":{\"qwen4exp\":\"int8\",\"mistral5\":\"fp16\"}"), "json: the format of each model's chats");
+    }
+#endif
+    // TEGEL-END
+
     {
         const Finding f = check_wsl("WSL2");
         check(!f.problem && f.warn && f.id == "wsl" && !f.text.empty(), "WSL2: a warning named wsl");
@@ -85,6 +109,8 @@ int main() {
         r.cublas_path = "C:\\cuda\\cublas64_13.dll";
         r.cublas_version = "13.0.2";
         r.ram_total_mib = 65536;
+        r.cores = 14, r.performance_cores = 6, r.expert_threads = 12;   // TEGEL
+        r.l3_cores = {14};                                              // TEGEL
         r.findings = {check_driver(13030, "610.57.04", 13), check_ram(65536, 1024)};
         r.findings[0].id = "driver";
         r.findings[1].id = "ram";
@@ -94,6 +120,7 @@ int main() {
         check(has(j, "{\"index\":1,\"name\":null,\"arch\":null,\"vram_mib\":null}"), "json: an unknown card is nulls");
         check(has(j, "\"path\":\"C:\\\\cuda\\\\cublas64_13.dll\",\"version\":\"13.0.2\""), "json: cuBLAS with an escaped path");
         check(has(j, "\"ram\":{\"total_mib\":65536,\"available_mib\":null}"), "json: RAM, unknown as null");
+        check(has(j, "\"cpu\":{\"cores\":14,\"performance_cores\":6,\"l3_cores\":[14],\"expert_threads\":12}"), "json: the CPU");   // TEGEL
         check(has(j, "{\"id\":\"driver\",\"status\":\"ok\"") && has(j, "{\"id\":\"ram\",\"status\":\"warn\""), "json: statuses");
         MachineReport none;
         none.queried = false;

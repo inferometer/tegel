@@ -2,9 +2,11 @@
 // the down product, the up product) depend on each other, so the blocks of the launch wait for each other between them, and
 // the weights of a step are read while the step before it runs.  The bits are those of row_hc_open and row_products.
 //
-// No block waits for one that cannot start: __launch_bounds__ keeps the kernel small enough for kPerSm blocks on every SM,
-// all_start checks it, and a launch has no more blocks than that.  Any other work of the card ends by itself.  Two of these
-// launches at once could hold each other's places, so a device has them all on one stream.
+// Launches of several streams may share the card in any mixture of blocks, if at most one stream has its work given out by block
+// number.  The others take it from a counter, in the order of the steps, so that a block waits only for work of an earlier step,
+// which a running block took before.  Such a launch ends whatever the card runs beside it, for up to 1 us more.  By number
+// a block may wait for one that has not started: that one finds a place once all else on the card has ended, as all_start
+// checks that every block of a launch fits on the card at once.
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 
 #include "basalt/backend/device.hpp"
@@ -36,11 +38,10 @@ constexpr int kThreads = 256, kWarps = 8, kStreams = 4;
 constexpr int kPerSm = 2;   ///< blocks on an SM
 constexpr int kAhead = 8;   ///< groups of 32 elements of a down row read at once
 
-__device__ unsigned open_done, down_done;   ///< blocks past a step; 0 between launches
-
 struct HcReadKernelArgs {
     RowHcOpenArgs open;
     RowProduct down, inject, up;   ///< inject.rows may be 0
+    RowHcReadCounts *counts, *next;   ///< of this launch, and of the stream's next one
 };
 
 __device__ __forceinline__ void signal(unsigned* count) {
@@ -54,6 +55,12 @@ __device__ __forceinline__ void wait_for(const unsigned* count, unsigned n) {
         __threadfence();
     }
     __syncthreads();
+}
+
+/// The next part of the work, for lane 0, unless they go by number.  A block asks for it while it is at the one before.
+template <bool ByNumber>
+__device__ __forceinline__ unsigned take(const HcReadKernelArgs& a) {
+    return !ByNumber && threadIdx.x == 0 ? atomicAdd(&a.counts->taken, 1u) : 0u;
 }
 
 /// Keeps the work on v where it is written: the compiler would move it to its use, behind the wait it is meant to fill.
@@ -92,8 +99,8 @@ struct LaneWeights<QuantFormat::BF16, G> {
 
 /// Rows first to first + Rows - 1 of the down matrix, then of inject.  Warp w has elements [w, w + 1) * Cols / kWarps
 /// and goes on with the lane sums of the warp before it: a pair of rows a turn, the pairs one behind the other.
-template <QuantFormat F, int Cols, int Rows>
-__device__ __forceinline__ void down_pass(const HcReadKernelArgs& a, int first, int end, bool wait) {
+template <bool ByNumber, QuantFormat F, int Cols, int Rows>
+__device__ __forceinline__ void down_pass(const HcReadKernelArgs& a, int first, int end, bool wait, unsigned& mine) {
     constexpr int G = Cols / (32 * kWarps), kPairs = Rows / 2, kReads = Rows * G / kAhead;
     __shared__ float carry[Rows][32];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, base = a.down.rows;
@@ -112,7 +119,7 @@ __device__ __forceinline__ void down_pass(const HcReadKernelArgs& a, int first, 
         for (int g = 0; g < kAhead; g += 2) v[n * kAhead / G][(n * kAhead % G + g) / 2] = now.pair(g);
         now = next;
     }
-    if (wait) wait_for(&open_done, kStreams);
+    if (wait) wait_for(&a.counts->opened, kStreams), mine = take<ByNumber>(a);
     float x[G];
 #pragma unroll
     for (int g = 0; g < G; ++g) x[g] = a.down.x[32 * (warp * G + g) + lane];
@@ -145,8 +152,8 @@ __device__ __forceinline__ void down_pass(const HcReadKernelArgs& a, int first, 
 }
 
 /// Elements first to first + kWarps * Rows - 1 of the mix.  The four rows of an element go to the four groups of a warp.
-template <QuantFormat F, int Rank, int Rows>
-__device__ __forceinline__ void up_pass(const HcReadKernelArgs& a, int first, int end, bool wait, unsigned blocks) {
+template <bool ByNumber, QuantFormat F, int Rank, int Rows>
+__device__ __forceinline__ void up_pass(const HcReadKernelArgs& a, int first, int end, bool wait, unsigned sums, unsigned& mine) {
     constexpr int G = Rank / 32;
     using S = std::conditional_t<F == QuantFormat::Q6_K, row::Span<QuantFormat::Q6_K, 8, true>, row::SpanHalf<G, true>>;
     const int warp = threadIdx.x >> 5, t = threadIdx.x & 7, c = (threadIdx.x & 31) >> 3, N = a.up.rows / kStreams;
@@ -163,7 +170,7 @@ __device__ __forceinline__ void up_pass(const HcReadKernelArgs& a, int first, in
             stored[k].at(g, f);
             v[k][g][0] = pack(f[0], f[1]), v[k][g][1] = pack(f[2], f[3]);
         }
-    if (wait) wait_for(&down_done, blocks);
+    if (wait) wait_for(&a.counts->summed, sums), mine = take<ByNumber>(a);
     float4 x[G];
     float aux[Rows];
 #pragma unroll
@@ -195,29 +202,40 @@ __device__ __forceinline__ void up_pass(const HcReadKernelArgs& a, int first, in
     }
 }
 
-/// The first kStreams blocks open a stream each, the others share the rows of the down product, all share the mix.
-/// Block 0 clears a count where every block is past it and none has begun the next.  Rows: what a pass takes, as many as the
-/// registers of kPerSm blocks hold.
-template <QuantFormat Down, QuantFormat Up, int Cols, int Rank, int Rows>
+/// The parts: kStreams streams to open, then blocks - kStreams shares of the rows of the down product, then a share of the mix
+/// for every block.  A block asks for its next part only when the step before is over, or its stream open: by then the others
+/// have started and have a part of this step.  Rows: what a pass takes, as many as the registers of kPerSm blocks hold.
+template <bool ByNumber, QuantFormat Down, QuantFormat Up, int Cols, int Rank, int Rows>
 __global__ void __launch_bounds__(kThreads, kPerSm) hc_read_kernel(HcReadKernelArgs a) {
-    const int b = blockIdx.x, blocks = gridDim.x, sums = blocks - kStreams, rows = a.down.rows + a.inject.rows;
-    int r = 0, r_end = 0;
-    if (b == 0 && threadIdx.x == 0) down_done = 0;
-    if (b < kStreams) {
-        hc_open_stream(a.open, b);
-        signal(&open_done);
-    } else {
-        r = rows * (b - kStreams) / sums, r_end = rows * (b - kStreams + 1) / sums;
+    const int blocks = gridDim.x, sums = blocks - kStreams, rows = a.down.rows + a.inject.rows, N = a.up.rows / kStreams;
+    if (blockIdx.x == 0 && threadIdx.x == 0) *a.next = {};
+    unsigned mine = take<ByNumber>(a);
+    for (int turn = 0;; ++turn) {
+        int part = turn * blocks + static_cast<int>(blockIdx.x);
+        if constexpr (!ByNumber) {
+            __shared__ unsigned taken;
+            __syncthreads();
+            if (threadIdx.x == 0) taken = mine;
+            __syncthreads();
+            part = static_cast<int>(taken);
+        }
+        if (part >= 2 * blocks) return;
+        bool wait = true;
+        if (part < kStreams) {
+            hc_open_stream(a.open, part);
+            signal(&a.counts->opened);
+            mine = take<ByNumber>(a);
+        } else if (const int s = part - kStreams; s < sums) {
+            const int end = rows * (s + 1) / sums;
+            for (int r = rows * s / sums; r < end; r += Rows, wait = false) down_pass<ByNumber, Down, Cols, Rows>(a, r, end, wait, mine);
+            signal(&a.counts->summed);
+            if (wait) mine = take<ByNumber>(a);
+        } else {
+            const int u = s - sums, end = N * (u + 1) / blocks;
+            for (int d = N * u / blocks; d < end; d += kWarps * Rows, wait = false) up_pass<ByNumber, Up, Rank, Rows>(a, d, end, wait, sums, mine);
+            if (wait) mine = take<ByNumber>(a);
+        }
     }
-    bool wait = true;
-    for (; r < r_end; r += Rows, wait = false) down_pass<Down, Cols, Rows>(a, r, r_end, wait);
-    if (wait) wait_for(&open_done, kStreams);
-    signal(&down_done);
-    const int N = a.up.rows / kStreams, d_end = N * (b + 1) / blocks;
-    wait = true;
-    for (int d = N * b / blocks; d < d_end; d += kWarps * Rows, wait = false) up_pass<Up, Rank, Rows>(a, d, d_end, wait, blocks);
-    if (wait) wait_for(&down_done, blocks);
-    if (b == 0 && threadIdx.x == 0) open_done = 0;
 }
 
 using HcReadKernel = void (*)(HcReadKernelArgs);
@@ -234,6 +252,7 @@ bool all_start(HcReadKernel kernel, int card) {
 }
 
 /// The kernel for this read, null when it takes the launches of its steps.
+template <bool ByNumber>
 HcReadKernel read_in_one(const RowHcReadArgs& a) {
     const auto shape = [](const RowProduct& p, QuantFormat f, int cols) {
         return p.fmt == f && p.cols == cols && p.row_bytes == math::row_bytes(f, cols) && reinterpret_cast<uintptr_t>(p.data) % 16 == 0 &&
@@ -244,15 +263,16 @@ HcReadKernel read_in_one(const RowHcReadArgs& a) {
     };
     if (a.tokens != 1 || a.open->hc != kStreams || a.open->xn == nullptr || a.up.rows != a.open->hc * a.open->n_embd) return nullptr;
     if (a.down.as_bf16 && a.up.as_bf16 && fits(QuantFormat::Q8_0, QuantFormat::Q6_K, 8192, 256))
-        return hc_read_kernel<QuantFormat::Q8_0, QuantFormat::Q6_K, 8192, 256, 4>;
-    if (fits(QuantFormat::BF16, QuantFormat::BF16, 10240, 320)) return hc_read_kernel<QuantFormat::BF16, QuantFormat::BF16, 10240, 320, 2>;
+        return hc_read_kernel<ByNumber, QuantFormat::Q8_0, QuantFormat::Q6_K, 8192, 256, 4>;
+    if (fits(QuantFormat::BF16, QuantFormat::BF16, 10240, 320)) return hc_read_kernel<ByNumber, QuantFormat::BF16, QuantFormat::BF16, 10240, 320, 2>;
     return nullptr;
 }
 
 /// read_in_one() where the card can run it.
 HcReadKernel one_launch(const backend::DeviceCaps& card, const RowHcReadArgs& a) {
-    const HcReadKernel kernel = card.cc_major >= 7 && card.sms * kPerSm > kStreams ? read_in_one(a) : nullptr;
-    return kernel != nullptr && all_start(kernel, card.device_index) ? kernel : nullptr;
+    if (a.turns == nullptr || card.cc_major < 7 || card.sms * kPerSm <= kStreams) return nullptr;
+    const HcReadKernel by_number = a.turns->alone ? read_in_one<true>(a) : nullptr;
+    return by_number != nullptr && all_start(by_number, card.device_index) ? by_number : read_in_one<false>(a);
 }
 
 }  // namespace
@@ -264,8 +284,10 @@ Result row_hc_read_op(backend::Device& device, const RowHcReadArgs& a) {
     if (Result r = check_hc_open(*a.open, *a.open); !r.ok()) return r;
     const backend::DeviceCaps& card = device.caps();
     if (const HcReadKernel kernel = one_launch(card, a); kernel != nullptr) {
-        kernel<<<static_cast<unsigned>(card.sms * kPerSm), kThreads, 0, static_cast<cudaStream_t>(a.open->stream.handle)>>>({*a.open, a.down, a.inject, a.up});
+        kernel<<<static_cast<unsigned>(card.sms * kPerSm), kThreads, 0, static_cast<cudaStream_t>(a.open->stream.handle)>>>(
+            {*a.open, a.down, a.inject, a.up, a.turns->card + a.turns->now, a.turns->card + (1 - a.turns->now)});
         const cudaError_t e = cudaGetLastError();
+        if (e == cudaSuccess) a.turns->now = 1 - a.turns->now;
         return e == cudaSuccess ? Result{} : err(std::string("row_hc_read: ") + cudaGetErrorString(e));
     }
     if (Result r = row_hc_open_op(device, a.open, a.tokens); !r.ok()) return r;

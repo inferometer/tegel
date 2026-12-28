@@ -17,7 +17,9 @@
 //      anchor or the latest four; however many are added, no gap grows past twice the average.
 //   6. a pool shared by every chain: sized by its bytes, never past what the chains can hold, and its victim the least
 //      recently used checkpoint across the chains, a chain's root only when nothing else is left.
+#include "basalt/core/conversation_memory.hpp"
 #include "basalt/program/conv_cache.hpp"
+#include "program/serve/park_checkpoints.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -43,6 +45,72 @@ void check(bool ok, const char* what) {
 
 int run_conv_cache_test() {
     std::printf("conv_cache_test\n");
+    {
+        using namespace basalt::core;
+        using basalt::program::serve::can_handoff_checkpoints;
+        using basalt::program::serve::handoff_checkpoints;
+        using basalt::program::serve::park_checkpoint_bytes;
+        using basalt::program::serve::put_ram_image;
+        std::vector<ConversationCheckpoint> checks(2);
+        checks.reserve(8);
+        checks[0].source = ConversationCheckpoint::kRoot;
+        checks[0].ids = {7};
+        checks[0].state_a.assign(1024, 1);
+        checks[1].ids = {7, 8};
+        checks[1].state_a.assign(1024, 2);
+        checks[1].used = 42;
+        checks[1].anchor = true;
+        check(can_handoff_checkpoints(checks, 0) && !can_handoff_checkpoints(checks, 1),
+              "only a full switch may hand off the chain");
+        const auto* root = checks[0].state_a.data();
+        const auto* turn = checks[1].state_a.data();
+        SavedConversation copied;
+        copied.checkpoints = checks;
+        const auto moved = park_checkpoint_bytes(checks, true);
+        const auto copy = park_checkpoint_bytes(checks, false);
+        const size_t entries = checks.size() * sizeof(ConversationCheckpoint);
+        const size_t payload = checks[0].bytes() + checks[1].bytes();
+        check(moved.image == copied.bytes() && moved.allocation == entries,
+              "handoff charges the full image but allocates only the checkpoint entries");
+        check(copy.image == payload && copy.allocation == payload, "copy keeps its payload estimate");
+        constexpr size_t floor = 4096, capture = 1024;
+        const size_t free_ram = floor + capture + entries;
+        check(conversation_memory_admit(free_ram, capture + moved.allocation, floor) &&
+              !conversation_memory_admit(free_ram - 1, capture + moved.allocation, floor) &&
+              !conversation_memory_admit(free_ram, capture + copy.allocation, floor),
+              "an exact RAM fit admits a handoff without another copy of the payload");
+        ConversationCache cache(copied.bytes(), 1);
+        size_t bytes = 0;
+        check(!put_ram_image(cache, {}, 1, &checks, bytes) && cache.size() == 0 && checks.size() == 2 &&
+              checks[0].state_a.data() == root && checks[1].state_a.data() == turn,
+              "a held byte over budget returns both buffers to the live chain");
+        check(put_ram_image(cache, {}, 0, &checks, bytes) && checks.empty() &&
+              bytes == copied.bytes() && bytes == cache.bytes(),
+              "the park fits the copy budget despite spare live chain capacity");
+        const auto match = cache.best(std::vector<int32_t>{7, 8, 9}, {}, true);
+        check(!match.live && match.tokens == 2, "a parked turn still matches its continuation");
+        if (cache.size()) {
+            auto image = cache.take(0);
+            checks = std::move(image.checkpoints);
+            check(checks.size() == 2 && checks[0].source == ConversationCheckpoint::kRoot &&
+                  checks[0].state_a.data() == root && checks[1].state_a.data() == turn &&
+                  checks[1].state_a == copied.checkpoints[1].state_a && checks[1].used == 42 && checks[1].anchor,
+                  "restore keeps both allocations in order with their stamps and anchor");
+            ConversationCache untiered(0, 0);
+            SavedConversation slot;
+            handoff_checkpoints(checks, slot.checkpoints);
+            untiered.put_slot(std::move(slot), 1);
+            const auto saved = untiered.take(0);
+            check(checks.empty() && saved.checkpoints.size() == 2 && saved.checkpoints[1].state_a.data() == turn,
+                  "the single untiered park takes the same buffers");
+        }
+        auto& chain = copied.checkpoints;
+        chain[1].stage_parts.emplace_back();
+        check(!can_handoff_checkpoints(chain, 0), "a split state stays on the copy path");
+        chain.resize(1);
+        chain[0].ids.reserve(32);
+        check(!can_handoff_checkpoints(chain, 0), "a buffer with spare capacity stays on the copy path");
+    }
     {
         const std::vector<uint64_t> stamps = {1, 2, 3, 4, 5, 6, 7};   // chat A: root + six turns, one over
         check(eviction_victim(stamps.data(), stamps.size(), 6) == 1,
@@ -102,10 +170,11 @@ int run_conv_cache_test() {
         }
         const uint64_t gib = 1ull << 30, state = 64ull << 20, ids = 262144 * 4;   // a checkpoint's bytes, a context's tokens
         const auto big = share_ram(48 * gib, 64 * gib, state, 65536, gib), tight = share_ram(4 * gib, 32 * gib, state, 262144, 0);
-        check(big.checkpoints == 12 && big.every == 8192 && big.parked == 8 * gib - 16 * state, "RAM to spare: a checkpoint every 8K tokens, an eighth of the machine in all");
-        check(tight.checkpoints == 8 && tight.every == 49152 && tight.parked == 9 * (state + ids), "little left: a quarter of it, the checkpoints wider apart");
+        check(big.checkpoints == 12 && big.every == 8192 && big.parked == 24 * gib - 16 * state, "RAM to spare: a checkpoint every 8K tokens, half of it for the conversations");
+        check(tight.checkpoints == 8 && tight.every == 49152 && tight.parked == 2 * gib - 12 * state, "little left: the checkpoints wider apart");
         check(share_ram(4 * gib, 32 * gib, state, 262144, 2 * gib).parked == 2 * gib + 9 * (state + ids) && share_ram(gib, 32 * gib, state, 262144, 2 * gib).parked == gib,
               "one conversation of a whole context fits where the RAM is there");
+        check(share_ram(48 * gib, 64 * gib, state, 65536, gib, -1, 0, 0).parked == big.parked + basalt::program::conv_cache::kSlotCheckpoints * state, "without batch slots theirs are not set aside");
         check(share_ram(0, 32 * gib, state, 65536, gib).parked == 0, "none left: nothing is parked");
         check(share_ram(0, 32 * gib, state, 65536, gib).checkpoints == 4 && share_ram(0, 32 * gib, state, 65536, gib, -1, 9).checkpoints == 9 &&
               share_ram(48 * gib, 64 * gib, state, 65536, gib, -1, 9).checkpoints == big.checkpoints, "those the load locked count when none is left");
@@ -114,6 +183,15 @@ int run_conv_cache_test() {
         check(one.checkpoints == 1 && one.every == 393216 && share_ram(8 * gib, 32 * gib, state, 262144, gib, 0).checkpoints == 0, "one: at the turn's end");
         using basalt::program::conv_cache::file_cache;
         check(file_cache(40 * gib, 6 * gib) == 6 * gib && file_cache(12 * gib, 17 * gib) == 6 * gib, "weights read from their file keep half the free RAM at most");
+        using basalt::program::conv_cache::parked_victims;
+        const std::vector<int64_t> marks = {2000, 8000, 16000, 20000, 28000, 30000, 30500};
+        const auto left = [&](const std::vector<size_t>& gone) { return marks.size() - gone.size(); };
+        check(parked_victims(marks, 7, 0, state, 7 * state).empty(), "a chat whose K/V is larger than its checkpoints parks them all");
+        check(parked_victims(marks, 7, 0, state, 7 * state - 1) == std::vector<size_t>{4}, "else the one closest to its neighbours stays behind");
+        check(parked_victims(marks, 7, 0, state, 0) == std::vector<size_t>{4, 3, 2, 1}, "at the least the first and the last two are parked, listed last first");
+        check(left(parked_victims(marks, 3, 0, state, 0)) == 4 && parked_victims(marks, 3, 0, state, 0) == std::vector<size_t>{4, 2, 1}, "and the anchor");
+        check(parked_victims(marks, 7, 16000, state, 0) == std::vector<size_t>{4, 3}, "what the next chat goes on from is not touched");
+        check(parked_victims({}, 0, 0, state, 0).empty() && parked_victims({5}, 1, 0, state, 0).empty() && parked_victims({5, 6, 7}, 3, 0, state, 0).empty(), "short chains stay");
         int64_t gap = 0;
         for (size_t i = 1; i < chain.size(); ++i) gap = std::max(gap, chain[i] - chain[i - 1]);
         check(chain.size() == 24 && chain.front() == 0 && chain[20] == 118500 && gap <= 2 * 120000 / 19, "a long chat's checkpoints stay spread");

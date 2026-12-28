@@ -6,7 +6,9 @@
 #include "basalt/core/on_device.hpp"
 #include "oldgpu/pack_form.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace basalt::oldgpu {
 
@@ -121,26 +123,68 @@ bool Memory::find(const Tensors& pack, const std::string& name, int64_t n_out, i
 }
 
 bool Memory::matrix(const Tensors& pack, const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int part, int parts) {
-    if (newer_form(pack, name)) return rows(pack, name.substr(0, name.rfind('.')), n_out, 0, n_out, n_in, true, out, err, part, parts);
-    if (!find(pack, name, n_out, n_in, out, err, parts)) return false;
-    const size_t held = matrix_bytes(out.type, n_out, n_in);
-    const uint8_t* from = out.w;
-    uint8_t* d = nullptr;
-    if (!take(d, held + out.tail, name, err)) return false;
-    out.w = d;
-    if (counting) return true;
-    std::vector<uint8_t> cut;
-    if (parts > 1) {
-        const size_t row = held / static_cast<size_t>(n_out);
-        cut.resize(held);
-        for (size_t r = 0; r < static_cast<size_t>(n_out); ++r)
-            std::memcpy(cut.data() + r * row, from + (r * static_cast<size_t>(parts) + static_cast<size_t>(part)) * row, row);
-        from = cut.data();
+    std::vector<Matrix> one;
+    if (!join(pack, {{name, n_out, part, parts}}, n_in, one, err)) return false;
+    out = one.front();
+    return true;
+}
+
+bool Memory::join(const Tensors& pack, const std::vector<MatrixName>& names, int64_t n_in, std::vector<Matrix>& out, std::string& err) {
+    out.assign(names.size(), {});
+    std::vector<std::vector<uint8_t>> cut(names.size());
+    size_t all = 0, tail = 0;
+    for (size_t i = 0; i < names.size(); ++i) {
+        const auto& [name, n_out, part, parts] = names[i];
+        Matrix& m = out[i];
+        if (newer_form(pack, name)) {
+            if (!rows(pack, name.substr(0, name.rfind('.')), n_out, 0, n_out, n_in, false, m, err, part, parts)) return false;
+            if (!counting) cut[i] = std::move(made.back()), made.pop_back(), m.w = cut[i].data();
+        } else {
+            if (!find(pack, name, n_out, n_in, m, err, parts)) return false;
+            const size_t held = matrix_bytes(m.type, n_out, n_in), row = held / static_cast<size_t>(n_out);
+            if (parts > 1 && !counting) {   // a row's blocks lie side by side
+                cut[i].resize(held);
+                for (size_t r = 0; r < static_cast<size_t>(n_out); ++r)
+                    std::memcpy(cut[i].data() + r * row, m.w + (r * static_cast<size_t>(parts) + static_cast<size_t>(part)) * row, row);
+                m.w = cut[i].data();
+            }
+            if (!counting && !find_top(m.w, m)) return err = name + ": its values span more than the FP16 products hold", false;
+        }
+        all += matrix_bytes(m.type, n_out, n_in), tail = std::max(tail, m.tail);
     }
-    if (!good(cudaMemcpy(d, from, held, cudaMemcpyHostToDevice), name.c_str(), err) ||
-        (out.tail > 0 && !good(cudaMemset(d + held, 0, out.tail), name.c_str(), err)))
-        return false;
-    return find_top(from, out) || (err = name + ": its values span more than the FP16 products hold", false);
+    uint8_t* d = nullptr;
+    if (!take(d, all + tail, names.front().name, err)) return false;
+    for (size_t i = 0; i < names.size(); ++i) {
+        Matrix& m = out[i];
+        const size_t held = matrix_bytes(m.type, m.n_out, n_in);
+        if (held % 16 != 0 && i + 1 < names.size()) return err = names[i].name + ": no matrix can lie behind its rows", false;
+        if (!counting && !good(cudaMemcpy(d, m.w, held, cudaMemcpyHostToDevice), names[i].name.c_str(), err)) return false;
+        m.w = d;
+        if (!counting) d += held;
+    }
+    return counting || tail == 0 || good(cudaMemset(d, 0, tail), names.back().name.c_str(), err);
+}
+
+bool Memory::stack(const Tensors& pack, const std::vector<MatrixName>& names, int64_t n_in, std::vector<Matrix>& out, std::vector<int64_t>& at, std::string& err) {
+    std::vector<Matrix> each;
+    if (!join(pack, names, n_in, each, err)) return false;
+    out.clear(), at.clear();
+    std::vector<std::vector<float>> scales;
+    int64_t before = 0;
+    for (const Matrix& m : each) {
+        if (out.empty() || out.back().type != m.type) out.push_back(m), at.push_back(before), scales.emplace_back();
+        else out.back().n_out += m.n_out, out.back().top = std::max(out.back().top, m.top);
+        scales.back().insert(scales.back().end(), static_cast<size_t>(m.n_out), m.scale);
+        before += m.n_out;
+    }
+    for (size_t i = 0; i < out.size(); ++i) {
+        const std::vector<float>& s = scales[i];
+        if (std::all_of(s.begin(), s.end(), [&](float v) { return v == s.front(); })) continue;
+        float* d = nullptr;
+        if (!take(d, s.size(), "the matrices' scales", err) || (!counting && !good(cudaMemcpy(d, s.data(), s.size() * 4, cudaMemcpyHostToDevice), "the matrices' scales", err))) return false;
+        out[i].scale = 1.0f, out[i].scales = d;
+    }
+    return true;
 }
 
 bool Memory::rope(int head_dim, float base, int64_t positions, gqa::Rope& out, std::string& err) {

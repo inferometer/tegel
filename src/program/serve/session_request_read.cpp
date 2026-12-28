@@ -11,17 +11,22 @@ namespace basalt::program::serve {
 Flow SessionRequest::admit_room() {
     const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
     const int cap = ppl != nullptr ? max_verify_window() : max_window();
-    const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
+    // a held reply may stand in the prompt in more pieces than the client's text has: cells for those too, unless they are what
+    // the memory lacks
+    int64_t want = std::min<int64_t>(respelled_length() + cap, runtime_.o.max_context);
+    const int64_t least = std::min<int64_t>(n + cap, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
     mark_first_phase(FirstTokenTiming::Other);
-    const basalt::model::Result r = batch ? rt_.pool_admit(b, want) : rt_.pool_back(b, want, b != 0);
+    const auto back = [&](int64_t positions) { return batch ? rt_.pool_admit(b, positions) : rt_.pool_back(b, positions, b != 0); };
+    basalt::model::Result r = back(want);
+    if (want > least && r.status == basalt::model::Status::Refused) r = back(want = least);
     mark_first_phase(FirstTokenTiming::Kv);
     if (r.ok()) {
         runtime_.admit_backed = want;
         return Flow::proceed;
     }
     if (r.status != basalt::model::Status::Refused) {
-        emit_err("%s", r.message.c_str());
+        emit_engine_exit(r.message);
         return Flow::error;
     }
     // nothing runs that could give room back, the idle conversations and the reads that gave way are out: the pool can
@@ -397,6 +402,7 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.n_tokens = (int) (end - at);
             pr.pos = at;
             pr.total_tokens = (int) (n - 1 - at);
+            if (runtime_.req_imgs.empty()) pr.piece_tokens = (int) pieces.tokens(at);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
             if (gs.next_n > 0) {
@@ -471,8 +477,7 @@ Flow SessionRequest::read_to(int64_t to) {
             return Flow::next;
         }
         if (!r.ok()) {
-            basalt::log::error("basalt serve", "%s", r.message.c_str());
-            emit_err("%s", r.message.c_str());
+            emit_engine_exit(r.message);
             return Flow::error;
         }
         if (runtime_.halted()) {
@@ -489,7 +494,7 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     mark_first_phase(FirstTokenTiming::Other);
     if (ck_to >= 0 && !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
-        emit_err("saving a conversation checkpoint failed: %s", runtime_.err.c_str());
+        emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
         return Flow::error;
     }
     if (ck_to >= 0 && ck_to == turn_at && ck_to != root_at && turn_anchor) mark_turn_anchor(runtime_.checks, ck_to);
@@ -640,8 +645,7 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
         if (r.ok()) r = s->decode_kept(&s, &keep, 1);
         mark_first_phase(FirstTokenTiming::Commit);
         if (!r.ok()) {
-            basalt::log::error("basalt serve", "%s", r.message.c_str());
-            emit_err("%s", r.message.c_str());
+            emit_engine_exit(r.message);
             return Flow::error;
         }
         at += keep;

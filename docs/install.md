@@ -1,7 +1,7 @@
 # Install Tegel from a release
 
-The archives hold the compiled program, the server, the converter for GGUF files, and Inferometer's client for `tegel bench`. They need
-no compiler and no CUDA toolkit, only NVIDIA's driver. For an RTX 50 card use [Basalt](https://github.com/jesdga95/basalt).
+The archives hold the compiled program, the server with its own Python, the converter for GGUF files, and Inferometer's client for
+`tegel bench`. They need no compiler, no CUDA toolkit and no Python on the PC, only NVIDIA's driver. For an RTX 50 card use [Basalt](https://github.com/jesdga95/basalt).
 
 ## 1. Check your computer
 
@@ -15,8 +15,7 @@ no compiler and no CUDA toolkit, only NVIDIA's driver. For an RTX 50 card use [B
   A PC with a GTX 10 and an RTX card needs a [build from source](../README.md#build-from-source) to use both.
 - **System:** Linux x86-64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later), or Windows 10 or 11, 64 bit.
 - **CPU:** AVX2, which nearly every PC since 2015 has.
-- **RAM and disk:** the [README](../README.md#what-you-need) has the numbers for the first model.
-- **uv:** install [uv](https://docs.astral.sh/uv/getting-started/installation/) and open a new terminal. `uv --version` should answer.
+- **RAM and disk:** the [README](../README.md#what-you-need) has the numbers for the first model, and `tegel setup` shows them for each.
 
 **Windows is experimental.** Its archives are compiled and started by GitHub, but nobody has run a model with them on a card yet. Tell
 us how it goes in the [issues](https://github.com/inferometer/tegel/issues), good or bad.
@@ -26,13 +25,8 @@ us how it goes in the [issues](https://github.com/inferometer/tegel/issues), goo
 Take the archive for your card and system from the [releases](https://github.com/inferometer/tegel/releases). To check the
 download, compare it with `SHA256SUMS` on the same page: `sha256sum FILE` on Linux, `Get-FileHash FILE` in PowerShell.
 
-Unpack it, open a terminal in the new folder (it holds `bin`, `serve` and `pyproject.toml`) and run:
-
-```sh
-uv sync
-```
-
-This makes the server's Python environment in `.venv`; leave it there. Then check the installation:
+Unpack it, on Linux with `tar xzf FILE`. The new folder holds `bin`, `serve`, `python` and more; it can lie anywhere, but its parts belong
+together. To check the installation, open a terminal in it:
 
 | System | Command |
 |---|---|
@@ -41,10 +35,25 @@ This makes the server's Python environment in `.venv`; leave it there. Then chec
 
 It says what is missing. That cuBLAS is not installed is no fault: Tegel does not need it on these cards.
 
-## 3. Go on
+## 3. Set it up
 
-Get a model and start the server as the [README](../README.md#2-get-a-model) shows. On Windows write `.\bin\tegel.exe` for `bin/tegel`
-and `.venv\Scripts\python.exe` for `.venv/bin/python`, and put each command on one line, without the `\` at the line ends.
+`bin/tegel setup` asks in the terminal, `bin/tegel setup --web` in the browser; on Windows a double click on `bin\tegel.exe` opens the
+browser. [What it does](setup.md).
 
-**To update,** unpack the new archive beside the old folder and run `uv sync` in it. The `.basalt` files and `basalt_config.json` can be
-used again.
+## By hand
+
+The [README](../README.md#by-hand) shows the way with Qwen4, and the page of each model has its convert command. Those pages write
+`.venv/bin/python`, the Python of a source build. In an archive it is another one:
+
+| System | Python | Program |
+|---|---|---|
+| Linux | `python/bin/python3` | `bin/tegel` |
+| Windows | `python\python.exe` | `.\bin\tegel.exe` |
+
+On Windows also put each command on one line, without the `\` at the line ends. A model that needs a login on Hugging Face goes this way too:
+download its GGUF files in the browser and convert them with the command of the same model family.
+
+## Update
+
+Unpack the new archive into a new folder beside the old one, not over it, and move `models` and `basalt_config.json` from the old folder to
+the new one. The `.basalt` files can be used again.

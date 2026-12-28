@@ -452,6 +452,9 @@ struct QsaIndexArgs {
     const float* sin_tab = nullptr;
     QsaIndexerBuffers buffers;
     int rows = 0;
+    /// >= 0: pos_dev holds first_cell, first_cell + 1, ... (the caller knows a chunk's cells).  A card then pools the
+    /// chunk's blocks side by side, with the end state of the appends in order.
+    int64_t first_cell = -1;
     backend::Stream stream;
 };
 
@@ -532,6 +535,9 @@ struct QsaAttnPlan {
     bool gated_output = true;
     float eps = 0.0f;
     bool fp32 = false;   ///< the prompt attention without tensor cores, whose bits are the same on every card
+    /// On tensor cores the prompt attention rounds queries and softmax weights to FP16 once; else each is two FP16 halves,
+    /// within 2e-5 of FP32 at twice the products.
+    bool one_rounding = false;
 };
 
 /// QSA attention call.  The model produces q/q_full (normed + rotated), new_k/new_v (normed + rotated), indexer
@@ -706,8 +712,9 @@ struct PromptProductsArgs {
     int64_t cols = 0;    ///< the most columns of a matrix
     std::vector<std::pair<backend::QuantFormat, int64_t>> matrices;   ///< the dense matrices' formats and rows
     std::vector<RoutedExpertsPlan> experts;                           ///< the layers' experts
-    QsaKvMode kv_mode = QsaKvMode::F16;                               ///< QsaAttnPlan's, as is fp32
+    QsaKvMode kv_mode = QsaKvMode::F16;                               ///< QsaAttnPlan's, as are fp32 and one_rounding
     bool fp32 = false;
+    bool one_rounding = false;
     bool dense8 = false;   ///< dense products take their rows in 8-bit codes, not 16-bit ones
     bool gdn_chunks = false;   ///< the GDN recurrence takes 16 rows at once on FP16 tensor cores, where every card has them
     bool hc_cores = false;     ///< the hyper-connections' products take FP16 rows on those cores, not integer codes
@@ -764,6 +771,33 @@ struct RoutedAddArgs {
     float* acc = nullptr;             ///< device [..][n_embd]
     int n_rows = 0;
     int n_embd = 0;
+    backend::Stream stream;
+};
+
+/// The routes of a prompt's rows, found on the card: host_routing.hpp's router_topk_rows() for every row whose result the
+/// card's arithmetic settles, bit for bit.  ids[r * top_k] is kRouteOnHost for a row it does not settle (a logit that is not
+/// finite, a rounding too close to call, experts too close to order): the host routes that one from its logits.
+inline constexpr int32_t kRouteOnHost = -1;
+/// The logits of the rows left to the host, for it to take with the routes: `count` rows were left, and the first `rows` of
+/// them (in no order) are here, each with its row.  The caller sets count to 0 before the launch.
+struct RouteSpill {
+    int32_t* count = nullptr;   ///< device, one
+    int32_t* row = nullptr;     ///< device [rows]
+    float* logits = nullptr;    ///< device [rows][n_expert]
+    int rows = 0;               ///< the most it holds
+};
+struct RouteRowsArgs {
+    const float* logits = nullptr;   ///< device [rows][n_expert]
+    int32_t* ids = nullptr;          ///< device [rows][top_k]
+    float* weights = nullptr;        ///< device [rows][top_k]
+    RouteSpill spill;                ///< optional
+    int rows = 0;
+    int n_expert = 0;
+    int top_k = 0;
+    bool renorm = false;
+    /// For the kernel test: this lane of every row's warp decides, by itself and from the start, to leave the row to the host,
+    /// as one lane does whose own weight fails its rounding check.  A shuffle that such a lane would skip then stops the test.
+    int lone_lane = -1;
     backend::Stream stream;
 };
 
@@ -840,14 +874,25 @@ struct RowHcOpenArgs {
     backend::Stream stream;
 };
 
+/// How far a read in one launch is, on the card: its parts of work taken, its streams open, its shares of the down product done.
+struct RowHcReadCounts { uint32_t taken, opened, summed; };
+/// The counts of a stream's reads.  They take the two places by turns and each clears the other's, so every launch has its own
+/// and finds them at 0.
+struct RowHcReadTurns {
+    RowHcReadCounts* card = nullptr;   ///< [2], zeros before the first read
+    int now = 0;
+    bool alone = false;                ///< the only stream of its card with this set: its reads are about 1 us shorter
+};
+
 /// A hyper-connection read: row_hc_open, then the products down and inject over its xn, then the product up over down's out.
-/// The shapes of the released models take one launch for one token; a device has these on one stream.
+/// The shapes of the released models take one launch for one token, if there are turns.
 struct RowHcReadArgs {
     const RowHcOpenArgs* open = nullptr;   ///< host [tokens], with xn
     int tokens = 1;
     RowProduct down;     ///< RowPost::ScaledSilu
     RowProduct inject;   ///< RowPost::Plain, or no rows
     RowProduct up;       ///< RowPost::HcMix
+    RowHcReadTurns* turns = nullptr;   ///< of open's stream
 };
 
 /// The GDN step between its input and output projections: head norms of q and k, the recurrence, the closing norm and gate.
@@ -957,6 +1002,8 @@ struct Ops {
     backend::Result (*routed_add)(backend::Device& device, const RoutedAddArgs& args) = nullptr;
     backend::Result (*norm_rope)(backend::Device& device, const NormRopeArgs& args) = nullptr;
     backend::Result (*row_hc_read)(backend::Device& device, const RowHcReadArgs& args) = nullptr;
+    /// Optional: refuses a geometry its warps do not hold, and the host routes.
+    backend::Result (*route_rows)(backend::Device& device, const RouteRowsArgs& args) = nullptr;
 };
 
 /// Bitmask of non-null function pointers in `ops` (null ops -> 0).

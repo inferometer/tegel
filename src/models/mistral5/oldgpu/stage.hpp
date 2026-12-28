@@ -9,6 +9,7 @@
 #include "models/mistral5/pack.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/experts.hpp"
+#include "oldgpu/read_stop.hpp"
 #include "oldgpu/routing.hpp"
 #include "oldgpu/row_experts.hpp"
 #include "oldgpu/top_logits.hpp"
@@ -54,6 +55,8 @@ public:
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
     };
     ~Stage();
+    /// See Conversation::stop_when.
+    void stop_when(const std::function<bool()>& stop) { stop_.when(stop); }
     bool open(const Setup& s, std::string& err);
     /// Device bytes open() takes on the stage's card, and on the helper, without the experts it keeps there.
     struct Need {
@@ -73,7 +76,8 @@ public:
     static constexpr int kFewRows = 64;        ///< a prompt of at most this many has the bits of single rows
     /// The blocks over `rows` rows from position pos0, moving the state past them. `cores`: by the prompt's products, whose
     /// sums round otherwise than a single row's; a longer prompt has them for all its rows, so its chunks leave no trace.
-    bool forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err);
+    /// `stops`: a stopped read may end it between two blocks.
+    bool forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops = true);
     /// The recurrent state after the first `kept` rows of the last forward, a decoded one. The cells past them are written
     /// again by the rows that come.
     bool keep(int kept, std::string& err);
@@ -192,9 +196,11 @@ private:
     Geometry g_;
     bool counting_ = false;              ///< take() counts and gives nothing (need)
     backend::WeightMemory::Count counted_;
+    basalt::oldgpu::ReadStop stop_;
     cudaStream_t stream_ = nullptr;
     cudaStream_t beside_ = nullptr;      ///< a long chunk's recurrence and its routes on the way to the host
-    cudaEvent_t routed_ev_ = nullptr, normed_ev_ = nullptr;
+    cudaStream_t expert_stream_ = nullptr;   ///< the routed experts' products on this card
+    cudaEvent_t routed_ev_ = nullptr, computed_ev_ = nullptr, normed_ev_ = nullptr;
     std::vector<void*> owned_, owned_host_;
     core::LoadPlan plan_;                ///< load()'s tensors on their way to the card, until open() runs it
     std::vector<Block> blocks_;

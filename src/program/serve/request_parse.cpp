@@ -10,7 +10,6 @@
 namespace basalt::program::serve {
 
 Flow Request::parse() {
-    runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
     runtime_.limit_line.store(0);
     req_limit = {};
     {

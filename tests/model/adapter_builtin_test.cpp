@@ -259,6 +259,19 @@ int main(int argc, char** argv) {
     }
     check(model::find_flag("--route-prior", "qwen35") == nullptr && model::find_flag("--route-prior", "hy4flash") != nullptr,
           "a dense model does not take the routing flags");
+    // TEGEL-BEGIN: flags without effect on cards before RTX 40
+#if defined(BASALT_TEGEL_OLDGPU)
+    constexpr bool old_cards = true;
+#else
+    constexpr bool old_cards = false;
+#endif
+    check(model::no_effect_here(model::Flag::prefill, "qwen4exp") == old_cards && model::no_effect_here(model::Flag::kv_pool, "nemotronh") == old_cards &&
+              model::no_effect_here(model::Flag::max_running, "mistral5") == old_cards,
+          "flags that the runtimes for cards before RTX 40 do not read are named");
+    check(!model::no_effect_here(model::Flag::max_running, "qwen4exp") && !model::no_effect_here(model::Flag::ple_io, "qwen4exp") &&
+              !model::no_effect_here(model::Flag::kv_pool, "gemma4") && !model::no_effect_here(model::Flag::kv_pool, nullptr),
+          "and none that they read, or that another model takes");
+    // TEGEL-END
     if (const model::ModelAdapter* e = model::find_adapter("ernie55")) {
         const program::GpuModes gm = e->gpu_modes();
         check(gm.peer == 6 && gm.split == 2 && gm.tensor == 0,
@@ -319,7 +332,7 @@ int main(int argc, char** argv) {
         {"deepseek41", {"fp8", "fp16"}, {}},
         {"hy4flash", {"fp16", "fp8", "f32"}, {}},
 #if defined(BASALT_TEGEL_OLDGPU)
-        {"inkling2", {"fp16"}, {}},
+        {"inkling2", {"fp16", "int8"}, {}},
 #else
         {"inkling2", {"fp16", "fp8", "int8", "nvfp4"}, {}},
 #endif
@@ -463,7 +476,9 @@ int main(int argc, char** argv) {
 #if defined(BASALT_TEGEL_OLDGPU)
             // the row lists the upstream build's formats, its text this one's
             if (arch == "mistral5" || arch == "qwen35" || arch == "museglimmer" || arch == "inkling2") {
-                const char* text = arch == "mistral5" ? "an old-GPU build takes `fp16` alone" : "An old-GPU build keeps Qwen3.8-27B, Inkling 2 Mini, Muse Glimmer 1.5 and Mistral 5 Nano in `fp16` alone";
+                const char* text = arch == "mistral5" ? "an old-GPU build takes `fp16` alone"
+                                   : arch == "inkling2" ? "takes `fp16` or `int8` for Flash-Next, Qwen4-35B-A3B and Inkling 2 Mini"
+                                                        : "An old-GPU build keeps Qwen3.8-27B, Muse Glimmer 1.5 and Mistral 5 Nano in `fp16` alone";
                 check(row.find(text) != std::string::npos, (std::string("docs: the `kv` row names the format of ") + arch + " on an old-GPU build").c_str());
                 continue;
             }

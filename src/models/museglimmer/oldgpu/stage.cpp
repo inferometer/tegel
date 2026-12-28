@@ -159,6 +159,13 @@ void Stage::rings(std::vector<core::DeviceRegion>& r) const {
             for (void* p : {l.kv.k, l.kv.v}) r.push_back({p, static_cast<size_t>(l.kv.cap) * static_cast<size_t>(g_.n_kv) * static_cast<size_t>(g_.hd) * 2});
 }
 
+std::vector<SegKv> Stage::full_cells() const {
+    std::vector<SegKv> all;
+    for (const Layer& l : layers_)
+        if (l.sh.window == 0) all.push_back(l.kv);
+    return all;
+}
+
 // ---- the forward ------------------------------------------------------------------------------------------------------
 
 bool embedding_known(const Pack& pack, const uint8_t* file, std::string& err) {
@@ -294,6 +301,7 @@ bool Stage::forward(int rows, int64_t pos0, bool cores, const Tap& tap, std::str
     if (s_.first == 0) add_norm(x_, nullptr, layers_.front().attn_norm, rows, g_.n_embd, g_.rms_eps, xn_, stream_);
     for (size_t i = 0; i < layers_.size(); ++i) {
         const Layer& l = layers_[i];
+        if (rows > s_.window && !stop_.go_on(stream_, err)) return false;
         if (!pieces([&](size_t at, int n, int64_t p) { return attention(l, xn_ + at, y_ + at, n, p, cores, err); })) return false;
         end(l.post_attn, l.ffn_norm);
         if (!pieces([&](size_t at, int n, int64_t) { return mlp(l, xn_ + at, y_ + at, n, cores, err); })) return false;

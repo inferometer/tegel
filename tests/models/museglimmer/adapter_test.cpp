@@ -39,11 +39,20 @@ int main(int argc, char** argv) {
     check(std::strcmp(a->pretokenizer().name, "museglimmer") == 0 && a->pretokenizer().ignore_merges,
           "its own split, ignoring merges as the release's tokenizer.json sets it");
     const program::GpuModes m = a->gpu_modes();
-    check(m.peer == 0 && m.split == 8 && m.tensor == 0 && m.split_main_first, "a split over up to 8 cards, the main card first");
     const model::KvFormats kf = a->kv_formats();
+#if defined(BASALT_TEGEL_OLDGPU)
+    check(m.peer == 0 && m.split == 2 && m.tensor == 0 && m.split_main_first, "a split over two cards, the main card first");
+    check(kf.size() == 1 && std::strcmp(kf[0].name, "fp16") == 0, "fp16 alone on --kv");
+    check(a->max_slots() == 1, "one request at a time");
+    const char* taken = "fp16";
+#else
+    check(m.peer == 0 && m.split == 8 && m.tensor == 0 && m.split_main_first, "a split over up to 8 cards, the main card first");
     check(kf.size() == 4 && std::strcmp(kf[0].name, "fp16") == 0 && std::strcmp(kf[1].name, "fp8") == 0 &&
               std::strcmp(kf[2].name, "int8") == 0 && std::strcmp(kf[3].name, "nvfp4") == 0,
           "fp16 by default, fp8, int8 or nvfp4 on --kv");
+    check(a->max_slots() > 1, "slots");
+    const char* taken = "nvfp4";
+#endif
     const model::TokenNames n = a->token_names();
     check(n.eos.size() == 2 && n.eos[0] == "<|eot|>" && n.eos[1] == "<|end_of_text|>", "a reply ends on <|eot|>, not <|eom|>");
     check(n.turn == "<|start|>" && n.reply_role == "assistant" && n.system_role == "system", "the Atem turn and roles");
@@ -59,16 +68,15 @@ int main(int argc, char** argv) {
           "a call is held from its opening tag's first characters");
     check(tf.think_to == "self", "a message to self holds the thinking");
     check(a->reply_form().answer_header == " to=user<|message|>", "a JSON answer is held from the answer's message on");
-    check(a->max_slots() > 1, "slots");
     {
         program::CommonOptions o;   // no pack: no drafter, so --spec falls back to plain decode
         o.spec = 16, o.spec_given = true;
         check(!a->finish_flags(o).has_value() && o.spec == 0, "--spec 16 without a drafter turns off");
-        o.kv = "nvfp4";
-        check(!a->finish_flags(o).has_value() && o.kv == "nvfp4", "--kv nvfp4 is taken");
+        o.kv = taken;
+        check(!a->finish_flags(o).has_value() && o.kv == taken, "a --kv it lists is taken");
         o.kv = "k8v5";
         check(a->finish_flags(o).has_value(), "an unknown --kv is refused");
-        o.kv = "int8", o.spec = 99;
+        o.kv = taken, o.spec = 99;
         check(a->finish_flags(o).has_value(), "--spec past the widest window is refused");
     }
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");

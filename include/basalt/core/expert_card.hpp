@@ -72,7 +72,9 @@ public:
         const uint8_t* from = nullptr;
         Size size;
     };
-    bool fill(const std::vector<Resident>& from, int64_t n_layers, int64_t n_expert, std::string& err);
+    /// `tail`: the bytes at the places' end that an owner may take from them later, through cache().
+    bool fill(const std::vector<Resident>& from, int64_t n_layers, int64_t n_expert, std::string& err, int64_t tail = 0);
+    ExpertCache& cache() { return cache_; }
     int64_t places() const { return cache_.slots(); }
     int64_t bytes() const { return cache_.bytes(); }
     uint8_t* place(int32_t p) { return cache_.device_slot(p); }

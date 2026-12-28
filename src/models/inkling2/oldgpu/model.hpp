@@ -10,6 +10,7 @@
 #include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
 #include "models/inkling2/oldgpu/stage.hpp"
+#include "oldgpu/cell_copies.hpp"
 #include "oldgpu/second_stage.hpp"
 
 #include <memory>
@@ -32,14 +33,21 @@ private:
     int64_t position() const override { return pos_; }
     bool reset() override;
     int feed_rows() const override { return chunk_; }
-    void reading(int64_t tokens) override { long_read_ = tokens > Stage::kFewRows; }
+    static_assert(Stage::kFewRows == model::Conversation::kExactRows, "exact and rounded part where the kernels do");
+    void reading(int64_t tokens, bool rounded) override { long_read_ = rounded, read_to_ = pos_ + tokens; }
+    void stop_when(std::function<bool()> stop) override {
+        for (Stage* s : stages_) s->stop_when(stop);
+    }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return !second_ || second_->settle(err_); }
     bool logits(int row, std::vector<float>& out) override;
     void running_state(core::RunningState& s) const override;
-    void restored(int64_t position) override { pos_ = position; }
+    void restored(int64_t position) override { pos_ = position, read_to_ = 0; }
+    bool hold(int64_t positions) override { return hold_kv(positions, false); }
+    bool refused() const override { return refused_; }
     std::vector<model::ConversationCells> cells(int64_t positions) const override;
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
+    bool move_cells(std::span<const model::CellPiece> pieces, bool to_host) override { return cell_copies_.run(pieces, to_host); }
     uint64_t weights_in_file() const override { return weight_places().experts_file; }
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
@@ -47,7 +55,11 @@ private:
     model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
 
+    /// Room in every stage's caches for the first `positions` positions, before anything of a feed is computed.
+    bool hold_kv(int64_t positions, bool give_back);
+
     static constexpr int kChunk = 4096;   ///< a prompt's rows at a time
+    static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gets back the experts' room a long one took
     static constexpr int kParts = 2;      ///< of a feed, side by side in the chunk's buffers
     /// One part's streams and rows.
     struct Part {
@@ -71,6 +83,11 @@ private:
     int64_t pos_ = 0;
     int last_rows_ = 0;
     bool long_read_ = false;   ///< the prompt read under way has the prompt arithmetic, for all its rows
+    basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
+    Kv kv_ = Kv::Fp16;         ///< how the caches hold keys and values (--kv)
+    int64_t read_to_ = 0;      ///< where that read ends: its room is asked for once, before its first chunk
+    int64_t written_ = 0;      ///< tokens decoded since the last prompt
+    bool refused_ = false;     ///< the last hold_kv() lacked only room
     std::string err_;
 };
 

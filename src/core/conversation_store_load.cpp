@@ -62,7 +62,7 @@ public:
         uint64_t got = 0;
         size_t bad = SIZE_MAX;
         std::string why;
-        const Read end = read_parts(sources, parts_, got, why, bad, store_.read_bufs_);
+        const Read end = read_parts(store_.readers_, sources, parts_, got, why, bad, store_.read_bufs_);
         release();
         if (end != Read::kDone) {
             error = "conversation store: " + name_ + ": " + why;
@@ -513,7 +513,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     size_t bad = SIZE_MAX;
     std::vector<Source> sources;
     for (const auto& f : opened) sources.push_back({f.rf->fd, &f.hashes});
-    const Read end = read_parts(sources, parts, read, error, bad, read_bufs_);
+    const Read end = read_parts(readers_, sources, parts, read, error, bad, read_bufs_);
     if (end == Read::kStopped) {   // no read buffer: the files are as good as they were and stay
         for (auto& f : opened) f.rf->close();
         error = "conversation store: " + name + ": " + error;

@@ -227,6 +227,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::conversation_cache_min_free_mib: o.conversation_cache_min_free_mib = v.number; break;
     case Flag::conversation_cache_disk_mib: o.conversation_cache_disk_mib = v.number; break;
     case Flag::conversation_cache_disk_queue_mib: o.conversation_cache_disk_queue_mib = v.number; break;
+    case Flag::conversation_cache_disk_readers: o.conversation_cache_disk_readers = v.number; break;
     case Flag::conversation_cache_min_tokens: o.conversation_cache_min_tokens = (int) v.number; break;
     case Flag::conversation_idle_seconds: o.conversation_idle_seconds = (int) v.number; break;
     case Flag::conversation_cache_disk_min_tokens: o.conversation_cache_disk_min_tokens = (int) v.number; break;
@@ -241,7 +242,20 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
                                         : text == "image" ? CommonOptions::ConversationParkMode::Image
                                                           : CommonOptions::ConversationParkMode::Auto;
         break;
-    case Flag::prompt_cache_root: o.prompt_cache_root = v.number; break;
+    case Flag::prompt_cache_root: {
+        const std::string raw = args.next(row.name);
+        const bool at = raw.rfind("at:", 0) == 0;
+        int64_t n = -1;
+        const char* const end = raw.data() + raw.size();
+        const auto r = std::from_chars(raw.data() + (at ? 3 : 0), end, n);
+        if (r.ec != std::errc{} || r.ptr != end || n < (at ? 1 : 0)) {
+            basalt::log::error("basalt", "--prompt-cache-root needs a number of tokens (0 = never) or at:N (like at:32768)");
+            return 2;
+        }
+        o.prompt_cache_root = at ? model::flag_default::prompt_cache_root : n;
+        o.prompt_cache_root_at = at ? n : 0;
+        break;
+    }
     case Flag::stall_seconds: o.stall_seconds = (int) v.number; break;
     case Flag::turn_token: o.turn_token = v.number; o.turn_token_given = true; break;
     case Flag::tail_role_token: o.tail_role_token = v.number; break;
@@ -339,6 +353,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
 std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const model::ModelAdapter* adapter) {
     bool have_tokens = false;
     const char* arch = adapter != nullptr ? adapter->arch() : nullptr;
+    std::vector<std::string> unread;   // TEGEL: flags without effect on this card
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         model::FlagArgs args(argc, argv, i);
@@ -354,6 +369,12 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         int code = 0;
         if (!model::read_flag(*row, arch, args, value, code)) return code;
         if (const std::optional<int> done = store_flag(*row, value, a, args, o, adapter, have_tokens)) return done;
+        // TEGEL-BEGIN: flags without effect on cards before RTX 40
+        if (model::no_effect_here(row->id, arch)) {
+            basalt::log::warn("basalt", "%s has no effect on this card", row->name);
+            unread.push_back(row->name);
+        }
+        // TEGEL-END
     }
     if (!o.plan_reclaim.empty() && !o.gpu_plan) {
         basalt::log::error("basalt", "--plan-reclaim-mib: only with --gpu-plan");
@@ -377,6 +398,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         basalt::log::error("basalt", "--stall-seconds %d: a count of seconds, 0 = never", o.stall_seconds);
         return 2;
     }
+    std::erase_if(o.lossy, [&](const auto& f) { return std::find(unread.begin(), unread.end(), f.flag) != unread.end(); });   // TEGEL: what has no effect loses nothing
     if (!o.lossy.empty()) {
         basalt::log::warn("basalt", "lossy flags enabled, these flags will affect the accuracy of the served model");
         for (const auto& f : o.lossy) basalt::log::warn("basalt", "%s", f.effect.c_str());

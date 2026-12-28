@@ -316,9 +316,10 @@ void routed_experts() {
     const double e = row_error(out.host(), std::vector<double>(host.begin(), host.end()), n_in);
     expect(ran && e < 2e-2, "int8 prompt experts error " + num(e) + " " + err);
     l.out = tight.p, l.packed = true;
+    pe->begin();   // a layer of its own: the tables are counted for one
     again = pe->rounded(nullptr, l, err);
     basalt::oldgpu::move_rows(tight.p, back.p, dorder.p, rows, n_in, nullptr);
-    expect(again && same(back.host(), 0, out.host(), 0, static_cast<size_t>(rows) * n_in), "packed int8 results moved back have the same bits");
+    expect(again && same(back.host(), 0, out.host(), 0, static_cast<size_t>(rows) * n_in), "packed int8 results moved back have the same bits " + err);
 }
 
 void sparse_attention() {

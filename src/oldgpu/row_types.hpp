@@ -5,6 +5,8 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 /// X(name) for each, a QuantFormat. The kernels of the second list are a module of their own.
 #define OLDGPU_PLAIN_ROW_FORMATS(X) \
@@ -35,6 +37,23 @@ inline std::string experts_refused(int up_type, int down_type, bool gated) {
     const auto in = [&](int type) { return " in " + (format(type) == QuantFormat::Unknown ? "ggml type " + std::to_string(type) : std::string(backend::quant_format_name(format(type)))); };
     const std::string ups = (gated ? "gate and up rows" : "ungated up rows") + in(up_type), downs = "down rows" + in(down_type);
     return (up && !down ? downs : down && !up ? ups : ups + " with " + downs) + " are not supported";
+}
+
+/// The types row_experts reads, by name: up and down rows of one gated expert may have any two types of the same group.
+inline std::vector<std::vector<std::string>> expert_type_groups() {
+    using backend::QuantFormat;
+    std::vector<std::pair<int, std::vector<std::string>>> groups;   // a group's first type, for the comparison
+    const auto add = [&](int type, const char* name) {
+        for (auto& g : groups)
+            if (experts_refused(g.first, type, true).empty()) return g.second.push_back(name);
+        groups.push_back({type, {name}});
+    };
+#define ADD(F) add(static_cast<int>(QuantFormat::F), #F);
+    OLDGPU_ROW_FORMATS(ADD)
+#undef ADD
+    std::vector<std::vector<std::string>> out;
+    for (auto& g : groups) out.push_back(std::move(g.second));
+    return out;
 }
 
 }  // namespace basalt::oldgpu

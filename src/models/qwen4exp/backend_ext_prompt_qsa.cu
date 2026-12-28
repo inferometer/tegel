@@ -4,7 +4,8 @@
 // Eight adjacent rows walk the union of their selected blocks once per KV head, so a key and a value are read once for
 // eight rows and eight query heads.  Adapted from kernels/qsa_prompt_union*.cu, itself from NInfer (Apache-2.0, see
 // THIRD_PARTY_LICENSES).  Differences: only m16n8k8 products, which every one of these cards has, and a union wide
-// enough for eight rows that share nothing.
+// enough for eight rows that share nothing, and a form whose queries and softmax weights are two FP16 halves beside the
+// form that rounds them once, as there (Basalt-Ampere 4aaccf2ab).
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
 
 #include "basalt/core/device.hpp"
@@ -23,7 +24,7 @@ namespace {
 
 using backend::Result;
 
-constexpr int kRows = 8;            // rows of a tile, one a warp
+constexpr int kRows = kPromptQsaRows;   // rows of a tile, one a warp
 constexpr int kHeads = 8;           // query heads of a block, the columns of a product
 constexpr int kDim = 256;           // head width
 constexpr int kKeys = 32;           // keys of a stage
@@ -196,8 +197,9 @@ __device__ __forceinline__ float pool_scale(const uint16_t* scales, int64_t row,
 }
 
 /// A tile's rows over its union for eight query heads of one KV head: a warp a row, with a softmax that follows the
-/// largest score so far.
-template <bool Int8>
+/// largest score so far.  Queries and softmax weights are FP16: rounded once (Once), as in Basalt's prompt attention, or
+/// each the sum of two halves, which holds them to 2e-5 at twice the products.
+template <bool Int8, bool Once>
 __global__ void __launch_bounds__(256) qsa_union_attn_kernel(Args a) {
     __shared__ Smem s;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gid = lane >> 2, lid = lane & 3;
@@ -208,17 +210,17 @@ __global__ void __launch_bounds__(256) qsa_union_attn_kernel(Args a) {
     const UnionBlock* blocks = reinterpret_cast<const UnionBlock*>(at + sizeof(UnionHead));
     const int row = tile * kRows + warp;
 
-    // a query is the sum of two halves, and so is a weight below: one half alone costs accuracy on long prompts
-    uint32_t q[2][kDim / 16][2];
+    constexpr int kHalves = Once ? 1 : 2;
+    uint32_t q[kHalves][kDim / 16][2];
 #pragma unroll
-    for (int part = 0; part < 2; ++part) {
+    for (int half = 0; half < kHalves; ++half) {
         for (int i = tid; i < kRows * kHeads * (kDim / 8); i += 256) {
             const int line = i / (kDim / 8), d = i % (kDim / 8) * 8, r = tile * kRows + line / kHeads, h = line % kHeads;
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
             if (r < a.rows && h < heads) {
                 const float4* src = reinterpret_cast<const float4*>(a.q + (static_cast<int64_t>(r) * a.heads + head0 + h) * kDim + d);
                 float4 x = src[0], y = src[1];
-                if (part == 1) {
+                if (half == 1) {
                     x = make_float4(left(x.x), left(x.y), left(x.z), left(x.w));
                     y = make_float4(left(y.x), left(y.y), left(y.z), left(y.w));
                 }
@@ -230,7 +232,7 @@ __global__ void __launch_bounds__(256) qsa_union_attn_kernel(Args a) {
 #pragma unroll
         for (int k = 0; k < kDim / 16; ++k) {
             const int line = warp * kHeads + (lane & 7);
-            load2(q[part][k], shared_at(s.q + line * kDim + spread(line, k * 16 + ((lane >> 3) & 1) * 8)));
+            load2(q[half][k], shared_at(s.q + line * kDim + spread(line, k * 16 + ((lane >> 3) & 1) * 8)));
         }
         __syncthreads();
     }
@@ -287,8 +289,8 @@ __global__ void __launch_bounds__(256) qsa_union_attn_kernel(Args a) {
                         uint32_t key[4];
                         const int line = n * 16 + (lane & 15);
                         load4(key, shared_at(s.k + line * kDim + spread(line, k * 16 + (lane >> 4) * 8)));
-                        product(some, key, q[0][k]);
-                        product(some, key, q[1][k]);
+#pragma unroll
+                        for (int half = 0; half < kHalves; ++half) product(some, key, q[half][k]);
                     }
 #pragma unroll
                     for (int j = 0; j < 4; ++j)
@@ -322,10 +324,10 @@ __global__ void __launch_bounds__(256) qsa_union_attn_kernel(Args a) {
                 }
             }
             // from the keys' rows to the columns the next product reads, times the values' scales
-            uint32_t weight[2][kKeys / 16][2];
+            uint32_t weight[kHalves][kKeys / 16][2];
             const auto weigh = [&](int n, int of) {
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < 2 * kHalves; ++j) {
                     const int key = n * 16 + gid + (j % 2) * 8;
                     const float scale = Int8 ? s.v_scale[key][of] : 1.0f;
                     const float x = p[n][j % 2 * 2] * scale, y = p[n][j % 2 * 2 + 1] * scale;
@@ -348,8 +350,8 @@ __global__ void __launch_bounds__(256) qsa_union_attn_kernel(Args a) {
                     uint32_t value[4];
                     const int line = k * 16 + (lane & 7) + (lane >> 4) * 8;
                     load4_turned(value, shared_at(s.v + line * kDim + spread(line, n * 16 + ((lane >> 3) & 1) * 8)));
-                    product(acc[n], value, weight[0][k]);
-                    product(acc[n], value, weight[1][k]);
+#pragma unroll
+                    for (int half = 0; half < kHalves; ++half) product(acc[n], value, weight[half][k]);
                 }
             }
         }
@@ -598,8 +600,10 @@ Result prompt_qsa(const QsaAttnPlan& plan, const QsaAttnArgs& args) {
     const dim3 grid(tiles, static_cast<unsigned>(s.n_head_kv), static_cast<unsigned>((s.n_head / s.n_head_kv + kHeads - 1) / kHeads));
     qsa_union_kernel<<<tiles, 256, 0, stream>>>(a);
     const bool int8 = plan.kv_mode == QsaKvMode::INT8;
-    if (tensor_cores)
-        int8 ? qsa_union_attn_kernel<true><<<grid, 256, 0, stream>>>(a) : qsa_union_attn_kernel<false><<<grid, 256, 0, stream>>>(a);
+    if (tensor_cores && plan.one_rounding)
+        int8 ? qsa_union_attn_kernel<true, true><<<grid, 256, 0, stream>>>(a) : qsa_union_attn_kernel<false, true><<<grid, 256, 0, stream>>>(a);
+    else if (tensor_cores)
+        int8 ? qsa_union_attn_kernel<true, false><<<grid, 256, 0, stream>>>(a) : qsa_union_attn_kernel<false, false><<<grid, 256, 0, stream>>>(a);
     else
         int8 ? qsa_union_fp32_kernel<true><<<grid, 256, 0, stream>>>(a) : qsa_union_fp32_kernel<false><<<grid, 256, 0, stream>>>(a);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -607,10 +611,12 @@ Result prompt_qsa(const QsaAttnPlan& plan, const QsaAttnArgs& args) {
     return {};
 }
 
-void load_prompt_qsa(QsaKvMode mode, bool cores) {
+void load_prompt_qsa(QsaKvMode mode, bool cores, bool one_rounding) {
     const bool int8 = mode == QsaKvMode::INT8;
-    oldgpu::load_kernels(qsa_union_kernel, cores ? (int8 ? qsa_union_attn_kernel<true> : qsa_union_attn_kernel<false>)
-                                                 : (int8 ? qsa_union_fp32_kernel<true> : qsa_union_fp32_kernel<false>));
+    oldgpu::load_kernels(qsa_union_kernel,
+                         !cores         ? (int8 ? qsa_union_fp32_kernel<true> : qsa_union_fp32_kernel<false>)
+                         : one_rounding ? (int8 ? qsa_union_attn_kernel<true, true> : qsa_union_attn_kernel<false, true>)
+                                        : (int8 ? qsa_union_attn_kernel<true, false> : qsa_union_attn_kernel<false, false>));
 }
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

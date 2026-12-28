@@ -351,11 +351,7 @@ def build(a, paths, out, dry):
     if err is not None:
         die(err)
     if dry:
-        end = w.pos
-        print(f"dry run: {'section':<28} {'offset':>16} {'bytes':>16}")
-        for sec_name, off, size, _ in w.entries:
-            print(f"         {sec_name:<28} {off:>16} {size:>16}")
-        print(f"dry run: {len(w.entries)} sections, {end} bytes ({end / (1 << 30):.3f} GiB) -> {out}")
+        w.report(out)
         return
     S.publish_pack(partial, out, getattr(a, "force", False))
     total = out.stat().st_size

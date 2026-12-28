@@ -92,7 +92,9 @@ class Pc:
         streams = dict.fromkeys(("stdin", "stdout", "stderr"), terminal) if terminal is not None else \
             {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
         return subprocess.Popen([sys.executable, "-m", "serve.bench", "--engine-bin", str(self.bin / "tegel"), "--started-in",
-                                 str(self.folder), *args], cwd=ROOT, env=env, text=True, **streams)
+                                 str(self.folder), *args], cwd=ROOT, env=env, text=True, **streams,
+                                # a script's background job ignores Ctrl+C and hands that on: the program is started as from a terminal
+                                preexec_fn=(lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)) if os.name == "posix" else None)
 
     def run(self, *args):
         p = self.start(*args)
@@ -216,7 +218,7 @@ def test_upload_without_a_terminal(pc, service, args, asked):
 def test_missing_client(pc):
     (pc.bin / "inferometer").unlink()
     code, text = pc.run("--mock-engine")
-    assert code == 1 and "https://inferometer.fyi/download/" in text and "--fetch-client" in text
+    assert code == 1 and "https://inferometer.fyi/download/" in text and "--fetch-client" in text, text
     assert not (pc.bin / "pid").exists()                # said before a model loads
 
 
@@ -224,20 +226,20 @@ def test_missing_client(pc):
 def test_client_fails(pc):
     pc.mode("fail")
     code, text = pc.run("--mock-engine")
-    assert code == 1 and "boom" in text and "exit code 1" in text and "done" not in text and pc.server_gone()
+    assert code == 1 and "boom" in text and "exit code 1" in text and "done" not in text and pc.server_gone(), text
 
 
 @posix
 def test_part_of_a_run_is_no_success(pc):
     pc.mode("part")
     code, text = pc.run("--mock-engine")
-    assert code == 1 and "not complete" in text and "done" not in text
+    assert code == 1 and "not complete" in text and "done" not in text, text
 
 
 @posix
 def test_server_does_not_start(pc):
     code, text = pc.run("--model", str(pc.folder / "none.basalt"))
-    assert code == 1 and "the server did not start" in text and "file not found" in text
+    assert code == 1 and "the server did not start" in text and "file not found" in text, text
     assert not any(c[0] == "run" for c in pc.calls())
 
 
@@ -254,7 +256,7 @@ def test_stop(pc, sig):
     if sig == signal.SIGINT:                            # a terminal sends it to the client too
         subprocess.run(["pkill", "-INT", "-P", str(p.pid), "-f", str(pc.bin / "inferometer")])
     text = p.communicate(timeout=60)[0]
-    assert p.returncode == 130 and "stopped" in text and str(pc.folder / "r.json") in text
+    assert p.returncode == 130 and "stopped" in text and str(pc.folder / "r.json") in text, text
     assert pc.server_gone()
 
 
@@ -271,7 +273,7 @@ def test_endpoint(pc):
             assert time.monotonic() < end
             time.sleep(0.1)
         code, text = pc.run("--endpoint", url + "/v1/")
-        assert code == 1 and "--api-key-file" in text
+        assert code == 1 and "--api-key-file" in text, text
         code, text = pc.run("--endpoint", url + "/v1/", "--api-key-file", "key")
         assert code == 0, text
         run = next(c for c in pc.calls() if c[0] == "run")
@@ -279,12 +281,30 @@ def test_endpoint(pc):
         assert key not in json.dumps(pc.calls()) and key not in text
         assert server.poll() is None and not (pc.bin / "pid").exists()            # it goes on, and no other was started
         code, text = pc.run("--endpoint", url, "--gpu", "0")
-        assert code == 2 and "--gpu" in text
+        assert code == 2 and "--gpu" in text, text
     finally:
         server.terminate()
         server.wait(30)
     code, text = pc.run("--endpoint", f"http://127.0.0.1:{free_port()}")
-    assert code == 1 and "no Tegel server answers" in text
+    assert code == 1 and "no Tegel server answers" in text, text
+
+
+@posix
+def test_a_result_is_never_replaced(pc, monkeypatch):
+    def measure(_client, _base, _a, out, _key):
+        out.write_text(json.dumps({"complete": True, "run": len(list(pc.folder.glob("*.json")))}))
+        return 0
+
+    def run(*args):
+        a = bench.parser().parse_args(["--engine-bin", str(pc.bin / "tegel"), "--started-in", str(pc.folder), "--endpoint", "http://127.0.0.1:1", *args])
+        return bench.bench(a, [])
+    monkeypatch.setattr(bench, "measure", measure)
+    monkeypatch.setattr(bench.time, "strftime", lambda form: form.replace("%Y%m%d-%H%M%S", "20260102-030405"))      # one second for all
+    assert [run(), run(), run("--out", "r.json")] == [0, 0, 0]
+    with pytest.raises(ValueError, match="r.json: give a new file"):
+        run("--out", "r.json")
+    assert {f.name: json.loads(f.read_text())["run"] for f in pc.folder.glob("*.json")} == \
+        {"tegel-bench-20260102-030405.json": 0, "tegel-bench-20260102-030405-2.json": 1, "r.json": 2}
 
 
 def test_the_command_a_result_shows_holds_nothing_private():

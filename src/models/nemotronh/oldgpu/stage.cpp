@@ -57,6 +57,7 @@ Stage::~Stage() {
 
 template <class T>
 bool Stage::take(T*& p, size_t count, const char* what, std::string& err) {
+    if (counting_) return counted_.add(count * sizeof(T)), true;
     void* v = nullptr;
     if (!good(backend::WeightMemory::instance().alloc(&v, count * sizeof(T)), what, err)) return false;
     owned_.push_back(v);
@@ -66,6 +67,7 @@ bool Stage::take(T*& p, size_t count, const char* what, std::string& err) {
 
 template <class T>
 bool Stage::take_host(T*& p, size_t count, std::string& err) {
+    if (counting_) return true;
     void* v = nullptr;
     if (!good(cudaHostAlloc(&v, count * sizeof(T), cudaHostAllocMapped | cudaHostAllocPortable), "page-locked memory", err)) return false;
     owned_host_.push_back(v);
@@ -82,6 +84,7 @@ const uint8_t* Stage::tensor(const std::string& name, int type, uint64_t bytes, 
         return nullptr;
     }
     uint8_t* d = nullptr;
+    if (counting_) return (void) take(d, first + tail, name.c_str(), err), s_.file + t->offset;
     if (!take(d, first + tail, name.c_str(), err) || !good(cudaMemcpy(d, s_.file + t->offset, first, cudaMemcpyHostToDevice), name.c_str(), err) ||
         (tail > 0 && !good(cudaMemset(d + first, 0, tail), name.c_str(), err)))
         return nullptr;
@@ -100,7 +103,7 @@ bool Stage::matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix&
     out.tail = basalt::oldgpu::matrix_tail(out.type, n_in);
     out.w = tensor(name, out.type, matrix_bytes(out.type, n_out, n_in), out.tail, err, matrix_bytes(out.type, rows, n_in));
     if (out.w == nullptr) return false;
-    dense_.load(out);
+    if (!counting_) dense_.load(out);
     return true;
 }
 
@@ -168,7 +171,7 @@ bool Stage::buffers(std::string& err) {
     size_t other = 0;
     for (const Layer& l : layers_)
         if (!s_.half_cores && l.kind == 'E' && has_columns(l.out)) other = std::max<size_t>(other, other_form_bytes(l.out));
-    if (other > 0 && !(take(spare_, other, "room for a matrix's other form", err) && good(cudaMemset(spare_, 0, other), "room for a matrix's other form", err))) return false;
+    if (other > 0 && !(take(spare_, other, "room for a matrix's other form", err) && (counting_ || good(cudaMemset(spare_, 0, other), "room for a matrix's other form", err)))) return false;
     if (s_.window > 1 && !(take(before_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(shape_.scan_floats() + shape_.conv_floats()) * 4, "a window's state", err) &&
                            take(window_proj_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(s_.window) * static_cast<size_t>(shape_.proj()), "a window's state", err)))
         return false;
@@ -219,7 +222,7 @@ bool Stage::ready(int rows, std::string& err) {
     return true;
 }
 
-bool Stage::open_experts(std::string& err) {
+RoutedExperts::Setup Stage::experts_setup() {
     ExpertShape shape;
     shape.n_in = g_.n_embd, shape.n_ff = g_.n_ff_exp, shape.n_expert = g_.n_expert, shape.n_used = g_.n_used;
     for (int i = s_.first; i < s_.last; ++i) {
@@ -239,6 +242,7 @@ bool Stage::open_experts(std::string& err) {
     e.all_layers = s_.last == g_.n_layers;
     e.log = "basalt nemotronh";
     e.max_rows = s_.chunk;
+    e.ring = s_.ring;
     e.later_bytes = static_cast<uint64_t>(n_mamba_) * static_cast<uint64_t>(shape_.scan_floats() + shape_.conv_floats()) * 4;   // the server's own copy of the state, which a checkpoint leaves by
     e.rounds = s_.least_cc >= prefill::mmq::kLeastCc;
     e.full_chunks = s_.context > s_.chunk;
@@ -247,31 +251,61 @@ bool Stage::open_experts(std::string& err) {
     e.cpu_share = s_.cpu_share;
     for (const auto& [layer, expert] : s_.ranked)
         if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);
-    // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone.
-    // The count leaves out what the driver rounds each of the tier's allocations up to.
-    constexpr uint64_t kRounding = 8 * backend::WeightMemory::kPage;
-    size_t room = 0, all = 0;
-    if (!good(cudaMemGetInfo(&room, &all), "free memory", err)) return false;
-    RoutedExperts::Setup lending = e;
-    lending.own_rows = kPiece, lending.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
-    lends_ = s_.chunk > kPiece && n_moe_ > 0 &&
-             chunk_rows(nullptr, kPiece).bytes + backend::WeightMemory::kBlock + RoutedExperts::bytes(lending, 0) + e.later_bytes + kRounding +
-                 s_.keep_free <= room;
+    if (s_.lends) e.own_rows = kPiece, e.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
+    return e;
+}
+
+bool Stage::open_experts(std::string& err) {
+    lends_ = s_.lends;
     const int own = lends_ ? kPiece : s_.chunk;
     if (!take(own_rows_, chunk_rows(nullptr, own).bytes, "the chunk's buffers", err)) return false;
     use_rows(chunk_rows(own_rows_, own));
-    return experts_.open(lends_ ? lending : e, err);
+    return experts_.open(experts_setup(), err);
+}
+
+Dense::Room Stage::dense_room() const {
+    Dense::Room room;
+    room.rows = s_.chunk;
+    room.need(kQ8, std::max({g_.n_embd, shape_.inner(), g_.n_ff_shexp, g_.n_head * kAttnDim}));
+    room.codes = s_.least_cc >= prefill::mmq::kLeastCc;   // the weakest card decides for all
+    room.columns_out = g_.n_shared > 0 && !s_.half_cores ? g_.n_embd : 0;
+    return room;
+}
+
+bool Stage::count(const Setup& s, std::string& err) {
+    counting_ = true;
+    s_ = s, g_ = s.pack->geo, shape_ = {g_.ssm_heads, g_.ssm_groups};
+    return load(err);
+}
+
+bool Stage::need(const Setup& s, Need& n, std::string& err) {
+    Stage t;
+    if (!t.count(s, err)) return false;
+    n.weights = t.counted_.bytes();
+    if (!t.buffers(err)) return false;
+    t.counted_.add(t.dense_room().bytes());
+    t.counted_.add(t.chunk_rows(nullptr, s.lends ? kPiece : s.chunk).bytes);
+    n.kv = t.kv_bytes_;
+    const RoutedExperts::Setup e = t.experts_setup();
+    n.buffers = t.counted_.bytes() - n.weights - n.kv + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0);
+    n.later = e.later_bytes;
+    n.experts = static_cast<int64_t>(e.ranked.size());
+    for (const auto& [layer, expert] : e.ranked) n.expert_bytes += t.model_->shape().layers[static_cast<size_t>(layer)].bytes;
+    return true;
+}
+
+bool Stage::residents(const Setup& s, uint64_t left, int64_t& n, uint64_t& bytes, std::string& err) {
+    Stage t;
+    if (!t.count(s, err)) return false;
+    RoutedExperts::places(t.experts_setup(), 0, static_cast<int64_t>(left > core::ExpertCache::kReadPast ? left - core::ExpertCache::kReadPast : 0), n, bytes);
+    return true;
 }
 
 bool Stage::open(const Setup& s, std::string& err) {
     s_ = s;
     g_ = s.pack->geo;
     shape_ = {g_.ssm_heads, g_.ssm_groups};
-    Dense::Room room;
-    room.rows = s.chunk;
-    room.need(kQ8, std::max({g_.n_embd, shape_.inner(), g_.n_ff_shexp, g_.n_head * kAttnDim}));
-    room.codes = s.least_cc >= prefill::mmq::kLeastCc;   // the weakest card decides for all
-    room.columns_out = g_.n_shared > 0 && !s.half_cores ? g_.n_embd : 0;
+    const Dense::Room room = dense_room();
     const core::OnDevice on(s.device);
     return good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) &&
            good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) &&
@@ -403,7 +437,7 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
         if (l.kind == 'E') {
             if (!moe(l, rows, how, err)) return false;
             add(x_, upd_, routed_, values, stream_);
-            if (!ahead(l.state + 1)) return false;
+            if ((prompt && !stop_.go_on(stream_, err)) || !ahead(l.state + 1)) return false;   // before the next experts are sent
             continue;
         }
         for (int r = 0; r < rows; r += kPiece) {

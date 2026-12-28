@@ -35,6 +35,9 @@ if(NOT found_kernels)
 endif()
 
 if(DEFINED OUTPUT)
+  if(DEFINED LEAST AND maximum LESS LEAST)   # TEGEL
+    set(maximum ${LEAST})
+  endif()
   math(EXPR limit "((${maximum} + 15) / 16) * 16")
   file(WRITE "${OUTPUT}" "#pragma once\nnamespace basalt::models::qwen4exp {\n"
     "inline constexpr unsigned kKernelStackLimitBytes = ${limit};\n}\n")

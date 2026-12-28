@@ -100,6 +100,14 @@ std::string check_gpu_modes(const GpuChoice& choice, const std::string& model, c
 std::string check_before_sm80(const GpuChoice& choice, const std::string& model, const std::vector<std::string>& others,
                               const std::vector<GpuCard>& visible);
 
+/// Whether a card of this compute capability runs code compiled for one of `archs` (61 for sm_61): it takes the code of its own major
+/// version up to its minor one.
+inline bool runs_code_for(int cc_major, int cc_minor, const std::vector<int>& archs) {
+    for (const int a : archs)
+        if (a / 10 == cc_major && a % 10 <= cc_minor) return true;
+    return false;
+}
+
 /// For a model with kernels for the architectures `archs` (61 for sm_61): empty when each chosen card runs one of them, else the
 /// refusal. A build with a narrowed CMAKE_CUDA_ARCHITECTURES lacks some of its profile's cards.
 std::string check_kernel_archs(const GpuChoice& choice, const std::string& model, const std::vector<int>& archs,

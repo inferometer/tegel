@@ -63,13 +63,14 @@ Stage::~Stage() {
     if (stream_ == nullptr) return;
     const core::OnDevice on(s_.device);
     cudaStreamSynchronize(stream_);
-    if (beside_ != nullptr) cudaStreamSynchronize(beside_);
+    for (cudaStream_t s : {beside_, expert_stream_})
+        if (s != nullptr) cudaStreamSynchronize(s);
     for (void* p : owned_) backend::WeightMemory::instance().free(p);
     for (void* p : owned_host_) cudaFreeHost(p);
-    for (cudaEvent_t e : {routed_ev_, normed_ev_, piece_[0].ready, piece_[0].scanned, piece_[1].ready, piece_[1].scanned})
+    for (cudaEvent_t e : {routed_ev_, computed_ev_, normed_ev_, piece_[0].ready, piece_[0].scanned, piece_[1].ready, piece_[1].scanned})
         if (e != nullptr) cudaEventDestroy(e);
-    if (beside_ != nullptr) cudaStreamDestroy(beside_);
-    cudaStreamDestroy(stream_);
+    for (cudaStream_t s : {beside_, expert_stream_, stream_})
+        if (s != nullptr) cudaStreamDestroy(s);
 }
 
 // ---- weights ----------------------------------------------------------------------------------------------------------
@@ -241,7 +242,7 @@ void Stage::use_rows(const ChunkRows& c) {
 
 bool Stage::ready(int rows, std::string& err) {
     if (!s_.lends || (rows > kPiece) == (rows_ > kPiece)) return true;
-    for (cudaStream_t s : {stream_, beside_})
+    for (cudaStream_t s : {stream_, beside_, expert_stream_})
         if (!good(cudaStreamSynchronize(s), "the stage's work", err)) return false;
     if (!experts_.ready(rows, err)) return false;
     use_rows(rows > kPiece ? chunk_rows(experts_.lent(), s_.chunk) : chunk_rows(own_rows_, kPiece));
@@ -337,7 +338,7 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
     e.helper = s_.helper;
-    e.stream = stream_;
+    e.stream = expert_stream_;
     e.cpu_share = s_.cpu_share;
     for (const auto& [layer, expert] : s_.ranked)
         if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);
@@ -367,9 +368,10 @@ bool Stage::open(const Setup& s, std::string& err) {
     if (!good(cudaMemGetInfo(&room, &all), "free memory", err) || !need(s_, n, err)) return false;
     s_.lends = s_.lends && n.main + n.later + kRounding + s.keep_free <= room;
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
-        !good(cudaStreamCreateWithFlags(&beside_, cudaStreamNonBlocking), "a stream", err))
+        !good(cudaStreamCreateWithFlags(&beside_, cudaStreamNonBlocking), "a stream", err) ||
+        !good(cudaStreamCreateWithFlags(&expert_stream_, cudaStreamNonBlocking), "a stream", err))
         return false;
-    for (cudaEvent_t* e : {&routed_ev_, &normed_ev_, &piece_[0].ready, &piece_[0].scanned, &piece_[1].ready, &piece_[1].scanned})
+    for (cudaEvent_t* e : {&routed_ev_, &computed_ev_, &normed_ev_, &piece_[0].ready, &piece_[0].scanned, &piece_[1].ready, &piece_[1].scanned})
         if (!good(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "an event", err)) return false;
     if (!load(err)) return false;
     if (core::Loader loader; !loader.run(plan_, err)) return false;
@@ -533,7 +535,7 @@ bool Stage::attention(const Block& b, const float* x, float* out, int rows, int6
     return dense_.run(stream_, b.attn_out, mix_, out, rows, cores, err);
 }
 
-/// The rows' experts, weights and latent inputs, and their copies on the way to the host.
+/// The rows' experts, weights and latent inputs, and their copies on the way to the host. The experts' stream may read them then.
 bool Stage::route_rows(const Block& b, int rows, bool cores, std::string& err) {
     if (!dense_.run(stream_, b.router, xr_, rlog_, rows, cores, err)) return false;
     route(rlog_, b.router_bias, rows, g_.n_expert, g_.n_used, g_.routed_scale, ids_, weights_, stream_);
@@ -545,7 +547,7 @@ bool Stage::route_rows(const Block& b, int rows, bool cores, std::string& err) {
     }
     return good(cudaMemcpyAsync(ids_h_, ids_, static_cast<size_t>(rows) * g_.n_used * 4, cudaMemcpyDeviceToHost, s), "the routes", err) &&
            good(cudaMemcpyAsync(lat_h_, lat_, static_cast<size_t>(rows) * g_.n_latent * 4, cudaMemcpyDeviceToHost, s), "the routes", err) &&
-           good(cudaEventRecord(routed_ev_, s), "the routes", err);
+           good(cudaEventRecord(routed_ev_, s), "the routes", err) && good(cudaStreamWaitEvent(expert_stream_, routed_ev_, 0), "the routes", err);
 }
 
 bool Stage::experts_done(const Block& b, int rows, bool prompt, bool cores, std::string& err) {
@@ -555,12 +557,14 @@ bool Stage::experts_done(const Block& b, int rows, bool prompt, bool cores, std:
     RoutedExperts::Call c;
     c.layer = b.moe, c.rows = rows, c.prompt = prompt, c.rounded = cores;
     c.ids = ids_h_, c.x = lat_, c.host_x = lat_h_, c.out = pairs_, c.host_out = pairs_h_, c.off = off_h_;
-    if (!experts_.run(c, err)) return false;
+    if (!experts_.run(c, err) || !good(cudaEventRecord(computed_ev_, expert_stream_), "the experts' results", err) ||
+        !good(cudaStreamWaitEvent(stream_, computed_ev_, 0), "the experts' results", err))
+        return false;
     latent_combine_split(pairs_, pairs_h_, off_h_, weights_, rows, g_.n_used, g_.n_latent, b.lat_norm, g_.rms_eps, lat_, stream_);
     return dense_.run(stream_, b.lat_up, lat_, routed_, rows, cores, err);
 }
 
-bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err) try {
+bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > rows_ || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
     if (!prompt && rows > s_.window) return err = "more decoded rows than the window holds", false;
@@ -592,6 +596,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
         return r;
     };
     for (const Block& b : blocks_) {
+        if (prompt && stops && !stop_.go_on(stream_, err)) return false;
         if (prompt && b.moe >= 0 && !experts_.read_ahead(b.moe, rows, err)) return false;
         if (b.kind != Kind::Mlp) {
             if (b.moe >= 0) {
@@ -610,7 +615,8 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
         }
         step({read(b.ffn.read, b.ffn_norm, xa_)});
         if (!pieces([&](size_t at, int n, int64_t) { return mlp(b, xa_ + at, upd_ + at, n, cores, err); })) return false;
-        // the experts' input was read before the mixer, so the card runs the mixer and the shared expert while the host works
+        // the experts' input was read before the mixer: their products run beside it and the shared expert, on a stream of
+        // their own, so that the link's next experts find room as soon as the first are computed
         if (b.moe >= 0 && !experts_done(b, rows, prompt, cores, err)) return false;
         upd = upd_, upd2 = b.moe >= 0 ? routed_ : nullptr, to = b.ffn;
     }

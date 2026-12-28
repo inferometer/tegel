@@ -361,6 +361,10 @@ void bench(cudaStream_t s) {
     mmq::iota(ident.as<int32_t>(), ROWS, s);
     mmq::Context ctx;
     for (ggml_type t : kFormats) {
+        if (!mmq::fits((int) t, W)) {   // Q2_K before sm_70, as in format()
+            std::printf("%s: MMQ has no tile for %d rows on this device\n", ggml_type_name(t), W);
+            continue;
+        }
         const Weights w(t, W, N, rng, COLS, false);
         mmq::load((int) t, W, true);
         mmq::quantize(x_dev.as<float>(), nullptr, xq.p, (int) t, COLS, COLS, ROWS, s);

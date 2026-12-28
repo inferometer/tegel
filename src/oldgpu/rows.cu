@@ -26,6 +26,11 @@ __global__ void land_rows_kernel(const float4* __restrict__ host, float4* __rest
     }
 }
 
+__global__ void fetch_kernel(const uint32_t* __restrict__ host, uint32_t* __restrict__ card, size_t words) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * kThreads + threadIdx.x;
+    if (i < words) card[i] = host[i];
+}
+
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
@@ -44,6 +49,15 @@ void land_rows(const float* host, float* to, const int32_t* dst, int rows, int w
     land_rows_kernel<<<std::min(rows, kLandBlocks), kLandThreads, 0, (cudaStream_t) stream>>>(
         reinterpret_cast<const float4*>(host), reinterpret_cast<float4*>(to), dst, rows, width / 4);
     check("land_rows");
+}
+
+void fetch(const void* host, void* card, size_t bytes, void* stream) {
+    if (bytes == 0) return;
+    if (bytes % 4 != 0) throw std::runtime_error("fetch: not whole words");
+    const size_t words = bytes / 4;
+    fetch_kernel<<<static_cast<unsigned>((words + kThreads - 1) / kThreads), kThreads, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint32_t*>(host), static_cast<uint32_t*>(card), words);
+    check("fetch");
 }
 
 }  // namespace basalt::oldgpu

@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace basalt::oldgpu {
 
@@ -74,17 +75,33 @@ public:
     /// out [rows][n_out] = x [rows][n_in] W^T. `same_x`: the values at x are those of the last run. `ld_out`: from one row of
     /// out to the next (0: n_out).
     bool run(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x = false, int64_t ld_out = 0);
+    /// Matrices of one shape that give a sum: out [rows][n_out] = the sum over j of x_j W_j^T, x_j's row r at x + j * next +
+    /// r * ld floats, both multiples of n_in. On the tensor cores one product takes matrices of one type that lie one behind
+    /// the other (Memory::join) for up to kSumRows rows.
+    struct Sum {
+        std::vector<Matrix> parts;
+        bool one = false;     ///< load(Sum&): a product takes them all
+    };
+    static constexpr int kSumRows = 16;
+    /// Whether the current card takes matrices of this type with `n_out` rows as one int8 product. Elsewhere, and where run()
+    /// is not given `cores`, a matrix is better left whole than cut into the parts of a sum.
+    static bool sums(int type, int n_out);
+    void load(Sum& m) const;
+    /// `each`: room for [parts][min(rows, kSumRows)][n_out], or for a part's rows where they are taken one by one.
+    bool run(cudaStream_t s, const Sum& m, const float* x, int64_t next, int64_t ld, float* each, float* out, int rows, bool cores, std::string& err);
 
 private:
     /// run() without the matrix's scales.
     bool multiply(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out);
     bool half_cores_ = false;
+    int rows_ = 0;                                   ///< that the codes hold
     uint16_t* half_ = nullptr;
     void *codes_ = nullptr, *codes_low_ = nullptr;   ///< the rows' codes, and the low bytes of 16-bit ones
     float* sums_ = nullptr;                          ///< q8_by_column's
     int32_t *same_ = nullptr, *spans_ = nullptr;     ///< 0, 1, ...; {0, n} for every row count n
     const float* coded_ = nullptr;                   ///< the rows codes_ holds
     int coded_as_ = -1;                              ///< in which layout
+    int32_t *part_ids_ = nullptr, *part_bounds_ = nullptr;   ///< run(Sum)'s tables of rows
     std::unique_ptr<prefill::mmq::Context> int8_;
 };
 

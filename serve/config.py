@@ -29,7 +29,7 @@ CONFIG_VERSION = 2                          # the config file's "version"; a fil
 SERVER_FLAGS = flag_table.load()["server"]
 ENGINE_FLAGS = flag_table.load()["engine"]
 RUNNING_MAX = flag_table.facts(SERVER_FLAGS["max-running"])["max"]     # the most slots; each engine refuses a start above its own
-CONFIG_PATHS = tuple(k for k, e in SERVER_FLAGS.items() if flag_table.facts(e).get("path"))    # relative to the config file
+CONFIG_PATHS = tuple(k for k, e in (ENGINE_FLAGS | SERVER_FLAGS).items() if flag_table.facts(e).get("path"))   # relative to the config file
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset(k for k, e in SERVER_FLAGS.items() if flag_table.facts(e).get("scope") == "model-entry")
 MODEL_OPTIONS = frozenset(k for k, e in SERVER_FLAGS.items() if flag_table.facts(e).get("scope") == "entry")
@@ -99,19 +99,24 @@ ENGINE_VALUE_FORMS = {k: flag_table.facts(e)["parts"] for k, e in ENGINE_FLAGS.i
 ENGINE_COMMA_LISTS = frozenset(k for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("form") == "list")
 
 
-def engine_words(key: str, value) -> list[str]:
+def engine_words(key: str, value, where: str = "engine", here: Path = Path()) -> list[str]:
     """Convert a config entry to engine CLI words.
 
-    Booleans toggle switches. Strings and numbers take one word. Lists must
-    match the flag's argument count or supply nonnegative integers joined by commas.
+    Booleans toggle switches and optional-value flags. Strings and numbers take one word.
+    Lists must match the flag's argument count or supply nonnegative integers joined by commas.
+    A path is relative to `here`.
     """
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
     if isinstance(value, bool):
+        entry = ENGINE_FLAGS.get(name)
+        if entry is not None and flag_table.takes_value(entry) and flag_table.facts(entry).get("form") != "optional":
+            val_name = flag_table.facts(entry).get("value", "a value")
+            raise ValueError(f"{where}.{key}: takes a value ({val_name}), not true or false")
         return [flag] if value else []
     if name in ENGINE_COMMA_LISTS and isinstance(value, list):
         if not value or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in value):
-            raise ValueError(f"engine.{key}: expected a nonnegative integer or list of nonnegative integers, not {value!r}")
+            raise ValueError(f"{where}.{key}: expected a nonnegative integer or list of nonnegative integers, not {value!r}")
         return [flag, ",".join(str(x) for x in value)]
     form = ENGINE_VALUE_FORMS.get(name)
     if form:
@@ -122,7 +127,9 @@ def engine_words(key: str, value) -> list[str]:
     items = value if isinstance(value, list) else [value]
     for item in items:
         if isinstance(item, bool) or not isinstance(item, (str, int, float)) or str(item).strip() == "":
-            raise ValueError(f"engine.{key}: expected a string or number, or true/false for a switch, not {value!r}")
+            raise ValueError(f"{where}.{key}: expected a string or number, or true/false for a switch, not {value!r}")
+    if name in CONFIG_PATHS:
+        items = [here / os.path.expanduser(str(item)) for item in items]
     return [flag, *(str(item) for item in items)]
 
 
@@ -330,7 +337,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
             elif name in known:
                 raise ValueError(f'engine.{key}: a server option, set it under "server"')
             else:
-                shared_engine[name] = engine_words(key, value)
+                shared_engine[name] = engine_words(key, value, here=here)
         except ValueError as e:
             refuse(e)
     models: list[ModelEntry] = []
@@ -349,7 +356,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
                 elif name in known:
                     raise ValueError(f'{where}.{key}: a server option, set it under "server"')
                 else:
-                    entry_engine[name] = engine_words(key, value)
+                    entry_engine[name] = engine_words(key, value, where, here)
             except ValueError as e:
                 refuse(e)
         argv = [w for k, words in shared_model.items() if k not in entry_model for w in words]

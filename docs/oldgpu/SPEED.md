@@ -31,9 +31,12 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | the same | the same | 15,999 | 1,383 | 50.8 | 6ee00e193 |
 | Two RTX 3060 12 GB (120 W, PCIe 3.0 x16 each) | the same | 2,047 | 1,427 | 73.4 | 6ee00e193 |
 | the same | the same | 15,999 | 2,166 | 72.5 | 6ee00e193 |
-| RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8), Ryzen 5 3600XT | the same | 1,911 | 842 | 72.6 | 9e15374ac |
-| RTX 3070 8 GB (220 W, PCIe 4.0 x8), the same PC | the same | 1,911 | 1,607 | 82.1 | 9e15374ac |
-| RTX 3070 with the RTX 2070 SUPER | the same | 1,911 | 1,464 | 95.7 | 9e15374ac |
+| RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8), Ryzen 5 3600XT | Qwen4-35B-A3B UD-IQ4_XS | 8,191 | 2,836 | 68.6 | fe9596796 |
+| the same | the same | 16,383 | 2,723 | 69.9 | fe9596796 |
+| RTX 3070 8 GB (220 W, PCIe 4.0 x8), the same PC | the same | 8,191 | 4,014 | 76.4 | fe9596796 |
+| the same | the same | 16,383 | 3,867 | 77.9 | fe9596796 |
+| RTX 3070 with the RTX 2070 SUPER, layers split | the same | 8,191 | 4,646 | 92.1 | fe9596796 |
+| the same | the same | 16,383 | 5,019 | 91.9 | fe9596796 |
 | RTX 3070 8 GB (220 W, PCIe 4.0 x8), Ryzen 5 3600XT | Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS | 1,999 | 497 | 33.2 | b99933a3a |
 | RTX 3070 with an RTX 2070 SUPER 8 GB (215 W, PCIe 3.0 x8) | the same | 1,999 | 451 | 39.4 | b99933a3a |
 | RTX 3070 8 GB (220 W, PCIe 4.0 x8), Ryzen 5 3600XT | Nemotron Cascade 3 Q4_0, experts Q8_0 | 2,048 | 2,103 | 59.6 | 214b5977c |
@@ -56,7 +59,8 @@ Qwen4 looks up parts of its n-gram table for every token, and a text the PC has 
 the GTX 1080 Ti read such a text at 587 tok/s with 2,047 tokens, 580 with 15,999 and 454 with 59,999 (d7e754749); its rows
 in the table are for texts whose parts were in RAM.
 
-The rows with 1,911 prompt tokens: through the server with a context of 32,768, 600 tokens written; on the GTX 1080 Ti the mean of four
-runs. In the PC with the RTX 3070 and the RTX 2070 SUPER, other programs used 1 to 2.3 of the 12 CPU threads during these runs.
+The row with 1,911 prompt tokens: through the server with a context of 32,768, 600 tokens written, the mean of four runs. The rows of
+fe9596796: context 36,864, no drafting, a run of one prompt each after one that warmed up the PC; the commit before it (a4937b85d) read the
+same prompts at 2,439 and 2,324 (RTX 2070 SUPER), 3,379 and 3,377 (RTX 3070) and 3,882 and 4,173 tok/s (both).
 
 The single RTX 3060 read the 2,047 tokens at 1,104 and at 1,364 tok/s. The runs on the RTX 3060 used 20 threads of the Xeons.

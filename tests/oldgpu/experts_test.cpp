@@ -2,6 +2,7 @@
 // the expert is: on a card, on its way there, in RAM or in the file, for layers of several sizes (needs a GPU).
 #include "../core/swapped_form.hpp"
 #include "oldgpu/experts.hpp"
+#include "oldgpu/growing_kv.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -167,8 +168,8 @@ private:
 /// A tier over a model's experts, room for `resident` of the first layer's on each card, and the stage around it.
 class Bench {
 public:
-    /// `lent`: bytes the stage borrows for chunks over kOwn rows; 0: no chunk borrows.
-    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0)
+    /// `lent`: bytes the stage borrows for chunks over kOwn rows; 0: no chunk borrows. `kv_positions`: of a K/V that grows, 0: none.
+    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0)
         : model_(model), section_(section), lent_(lent) {
         cudaSetDevice(main_card);
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
@@ -178,6 +179,13 @@ public:
         s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.full_chunks = lent == 0, s.device = main_card, s.helper = helper, s.stream = stream, s.later_bytes = later_bytes;
         for (int e = 0; e < kExperts; ++e)
             for (int l = 0; l < layers; ++l) s.ranked.emplace_back(l, e);
+        if (kv_positions > 0) {
+            bool refused = false;
+            kv_pool.pool.set_budget(UINT64_MAX);
+            for (uint8_t*& c : cells) c = static_cast<uint8_t*>(kv.add(kCell, kv_positions, err));
+            if (!kv_pool.open_reservoir(err) || !kv.back(kKvStep, kv_pool, stream, refused, err)) std::exit(1);
+            s.kv = &kv, s.kv_pool = &kv_pool, s.kv_positions = kv_positions;
+        }
         bool ok = tier.open(s, err);
         const size_t want = static_cast<size_t>(resident * static_cast<double>(model.shape().layers[0].bytes)) + basalt::core::ExpertCache::kReadPast;
         size_t least = room();
@@ -227,6 +235,10 @@ public:
         return good && (lent_ == 0 || rows <= kOwn || untouched());
     }
 
+    static constexpr uint64_t kCell = 2048;
+    basalt::core::SharedKvPool kv_pool;
+    basalt::core::PooledKv kv;
+    uint8_t* cells[2] = {};
     cudaStream_t stream = nullptr;
     RoutedExperts tier;
     std::string err;
@@ -342,6 +354,50 @@ void no_room(const Named& model, const std::vector<uint8_t>& section, const std:
     check(ok && b.tier.slots() == 0 && b.tier.lendable() == 0, "a nearly full card has no places " + b.err);
 }
 
+/// The K/V takes the last places step by step, keeps what is in it, and gives them back.
+void growing(int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, uint64_t lent) {
+    constexpr int64_t kMost = 12 * kKvStep;
+    Bench b(0, helper, model, section, path, lent > 0 ? 230.0 : 130.0, UINT64_MAX, lent, 0, kMost);
+    const auto any = [&](int) { return static_cast<int>(b.rng() % kExperts); };
+    const auto use = [&] {
+        bool good = b.forward(kRows, true, true, any) && b.forward(48, true, false, any);
+        for (int i = 0; i < 10; ++i) good = good && b.forward(1, false, false, any);
+        return good;
+    };
+    const int64_t first = b.tier.slots();
+    bool ok = use(), kept = true, refused = false;
+    int64_t least = first;
+    const uint64_t at_once = b.kv.growth(kMost);
+    uint64_t stepped = 0;
+    for (int64_t p = kKvStep; ok && p < kMost; p += kKvStep) {
+        stepped += b.kv.growth(kv_step(p, kMost));
+        ok = b.tier.moves_kv(p, false) && b.tier.hold_kv(p, false, refused, b.err) && !b.tier.moves_kv(p, true) && use();
+        for (uint8_t* c : b.cells) cudaMemset(c + (p - 1) * Bench::kCell, static_cast<int>(p / kKvStep), Bench::kCell);
+        least = std::min(least, b.tier.slots());
+    }
+    std::vector<uint8_t> row(Bench::kCell);
+    for (int64_t p = kKvStep; p < kMost; p += kKvStep)
+        for (uint8_t* c : b.cells) {
+            cudaMemcpy(row.data(), c + (p - 1) * Bench::kCell, row.size(), cudaMemcpyDeviceToHost);
+            kept &= std::all_of(row.begin(), row.end(), [&](uint8_t v) { return v == static_cast<uint8_t>(p / kKvStep); });
+        }
+    check(ok && kept && least < first && least == b.tier.steady(), "the K/V grew into " + std::to_string(first - least) + " of " + std::to_string(first) + " places and kept its rows " + b.err);
+    check(stepped == at_once, "its steps take " + std::to_string(stepped) + " bytes, all at once " + std::to_string(at_once));
+    // a K/V that asks for more than the last places have
+    basalt::core::PooledKv more;
+    basalt::core::ExpertCache& places = b.tier.sides()[0]->card.cache();
+    const int64_t mapped = places.mapped_bytes(), far = 64 * kMost;
+    KvMove past;
+    bool gone = false;
+    std::string why;
+    past.want = far, past.lend = [&](int64_t) { gone = true; };
+    ok = more.add(Bench::kCell, far, b.err) != nullptr && !move_kv(more, b.kv_pool, places, past, why);
+    check(ok && past.refused && !gone && places.mapped_bytes() == mapped && more.backed() == 0 && use(), "more than the last places have is refused and nothing moves " + why + " " + b.err);
+    const uint64_t pages = b.kv_pool.reservoir.owned_bytes();
+    ok = b.tier.hold_kv(1, true, refused, b.err) && b.tier.slots() == first && b.kv_pool.reservoir.owned_bytes() < pages && use() && use();
+    check(ok, "and gave them back " + b.err);
+}
+
 /// Experts of a chunk stay in places whose own experts are still on their way to RAM when the layer runs again.
 void late_place(const std::vector<uint8_t>& section, const std::string& path) {
     const Named model(1);
@@ -391,6 +447,9 @@ int main() {
     if (cards > 1) moving(1, large, section, path.string(), UINT64_MAX, kLent, 115.0);
     late_lending(large, section, path.string());
     apart(large, section, path.string()), no_room(large, section, path.string());
+    std::printf("a K/V that grows\n");
+    growing(-1, large, section, path.string(), 0), growing(-1, large, section, path.string(), kLent);
+    if (cards > 1) growing(1, large, section, path.string(), kLent);
     std::printf("a form in RAM\n");
     const Named formed(3, true);
     moving(cards > 1 ? 1 : -1, formed, section, path.string(), UINT64_MAX);

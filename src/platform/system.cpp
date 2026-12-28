@@ -166,6 +166,8 @@ int64_t process_id() { return (int64_t) GetCurrentProcessId(); }
 std::string host_os_name() { return "Windows"; }
 
 std::string python_interpreter(const std::string& root) {
+    const std::string own = root + "/python/python.exe";   // TEGEL: a release archive brings its Python
+    if (path_executable(own)) return own;
     const std::string venv = root + "/.venv/Scripts/python.exe";
     return path_executable(venv) ? venv : "python";
 }
@@ -181,9 +183,13 @@ bool keep_full_speed() {
 }
 
 // TEGEL-BEGIN
-void hold_own_console() {
+bool started_by_click() {
     DWORD ids[2];
-    if (GetConsoleProcessList(ids, 2) != 1) return;
+    return GetConsoleProcessList(ids, 2) == 1;
+}
+
+void hold_own_console() {
+    if (!started_by_click()) return;
     std::fputs("Press Enter to close this window.\n", stdout);
     (void) std::getchar();
 }
@@ -295,6 +301,8 @@ std::string host_os_name() {
 }
 
 std::string python_interpreter(const std::string& root) {
+    const std::string own = root + "/python/bin/python3";   // TEGEL: a release archive brings its Python
+    if (path_executable(own)) return own;
     const std::string venv = root + "/.venv/bin/python";
     return path_executable(venv) ? venv : "python3";
 }
@@ -304,7 +312,16 @@ void prefer_oom_victim() {
 }
 
 bool keep_full_speed() { return true; }   // the scheduler does not slow a process for its window's state
-void hold_own_console() {}   // TEGEL
+// TEGEL-BEGIN
+bool started_by_click() {
+    struct stat out {};
+    if (isatty(STDIN_FILENO) || isatty(STDOUT_FILENO) || isatty(STDERR_FILENO)) return false;
+    if (fstat(STDOUT_FILENO, &out) == 0 && S_ISFIFO(out.st_mode)) return false;   // another program reads the help
+    return std::getenv("DISPLAY") != nullptr || std::getenv("WAYLAND_DISPLAY") != nullptr;
+}
+
+void hold_own_console() {}
+// TEGEL-END
 bool leave_background_priority() { return false; }   // a nice value is the user's to choose here
 
 // WSL2 reaches the GPU through the Windows driver, which pages

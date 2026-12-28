@@ -6,6 +6,7 @@
 #include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
 #include "models/mistral5/oldgpu/stage.hpp"
+#include "oldgpu/cell_copies.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -65,7 +66,11 @@ private:
     int64_t position() const override { return pos_; }
     bool reset() override;
     int feed_rows() const override { return chunk_; }
-    void reading(int64_t tokens) override { reading_ = tokens; }
+    static_assert(Stage::kFewRows == model::Conversation::kExactRows, "exact and rounded part where the kernels do");
+    void reading(int64_t tokens, bool rounded) override { reading_ = tokens, rounded_ = rounded; }
+    void stop_when(std::function<bool()> stop) override {
+        for (Stage* s : stages_) s->stop_when(stop);
+    }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     /// feed()'s work; the position stays.
     bool advance(const int32_t* tokens, int n, bool prompt);
@@ -87,6 +92,7 @@ private:
     void aside_state(int copy, core::RunningState& s) const override;
     std::vector<model::ConversationCells> cells(int64_t positions) const override;
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
+    bool move_cells(std::span<const model::CellPiece> pieces, bool to_host) override { return cell_copies_.run(pieces, to_host); }
     uint64_t weights_in_file() const override;
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
@@ -104,6 +110,7 @@ private:
     int chunk_ = kChunk;
     int window_ = 1;                   ///< rows a decoded feed may hold (--spec)
     int64_t reading_ = 0;              ///< tokens the feeds read together
+    bool rounded_ = false;             ///< in a long prompt's arithmetic
     std::unique_ptr<Stage> first_;
     std::unique_ptr<SecondStage> second_;
     std::unique_ptr<HeadPart> head_rest_;   ///< on the card that does not run the last block; it reads and writes the last stage's host memory
@@ -113,6 +120,7 @@ private:
     int decoded_ = 0;                  ///< rows of the last feed, if it decoded them
     int aside_next_ = -1;              ///< the copy the next prompt feed leaves of the state at its end
     int64_t aside_job_[2] = {-1, -1};  ///< by copy, the second card's chunk that leaves it
+    basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
     std::string err_;
 };
 

@@ -112,6 +112,69 @@ __global__ void qsa_index_append_kernel(QsaIndexKernelArgs a) {
     }
 }
 
+// The appends of a chunk whose rows are the cells a.first_cell, a.first_cell + 1, ...: one block of threads pools one
+// block of cells that ends inside the chunk, with the sums in the order of qsa_index_append_kernel, so the bits are
+// its bits.  After Basalt's native_qsa_indexer_append_batch (src/models/qwen4exp/kernels/native_qsa_indexer.cu,
+// Basalt-Ampere 4aaccf2ab, MIT, see THIRD_PARTY_LICENSES): the idea of a chunk's appends in three launches; written
+// new for this kernel's state.
+__global__ void qsa_index_pool_blocks_kernel(QsaIndexKernelArgs a, int64_t first_cell) {
+    __shared__ float red[8];
+    const int64_t D = a.idx_dim;
+    const int64_t R = a.idx_block;
+    const int64_t half = a.n_rot / 2;
+    const float inv_r = 1.0f / static_cast<float>(R);
+    const int tid = threadIdx.x;
+    const int64_t block = first_cell / R + blockIdx.x;
+    // a cell before the chunk is in the tail, where its append left it
+    auto mean_at = [&](int64_t d) -> float {
+        float sum = 0.0f;
+        for (int64_t j = 0; j < R; ++j) {
+            const int64_t row = block * R + j - first_cell;
+            sum += row < 0 ? a.tail[j * D + d] : fp16_bits_to_f32(f32_to_fp16(a.raw_k[row * D + d]));
+        }
+        return sum * inv_r;
+    };
+    float part = 0.0f;
+    for (int64_t d = tid; d < D; d += blockDim.x) {
+        const float m = mean_at(d);
+        part += m * m;
+    }
+    const float ss = block_sum_256_qsa(part, red);
+    const float scale = rsqrt_f32(ss / static_cast<float>(D) + a.eps);
+    const int64_t rot_pos = static_cast<int64_t>(a.pos_base) + block * R;
+    float* dst = a.pooled + block * a.pooled_stride;
+    for (int64_t d = tid; d < D; d += blockDim.x) {
+        if (d < a.n_rot) continue;
+        dst[d] = (scale * mean_at(d)) * a.gamma[d];
+    }
+    for (int64_t i = tid; i < half; i += blockDim.x) {
+        const float av = (scale * mean_at(i)) * a.gamma[i];
+        const float bv = (scale * mean_at(i + half)) * a.gamma[i + half];
+        float oa = 0.0f, ob = 0.0f;
+        rope_neox_pair(av, bv, a.cos_tab[rot_pos * half + i], a.sin_tab[rot_pos * half + i], oa, ob);
+        dst[i] = oa;
+        dst[i + half] = ob;
+    }
+}
+
+// What the chunk's appends leave behind them: the tail's cells, the dead key after the last pooled block (`pooled`
+// of them, 0 for none) and that block's position.  Runs after the blocks kernel, which reads the tail of before.
+__global__ void qsa_index_tail_kernel(QsaIndexKernelArgs a, int64_t first_cell, int64_t pooled) {
+    const int64_t D = a.idx_dim;
+    const int64_t R = a.idx_block;
+    const int tid = threadIdx.x;
+    for (int64_t row = a.rows > R ? a.rows - R : 0; row < a.rows; ++row) {
+        const int64_t slot = (first_cell + row) % R;
+        if (slot == R - 1) continue;
+        for (int64_t d = tid; d < D; d += blockDim.x) a.tail[slot * D + d] = fp16_bits_to_f32(f32_to_fp16(a.raw_k[row * D + d]));
+    }
+    if (pooled <= 0) return;
+    const int64_t last = first_cell / R + pooled - 1;
+    float* spare = a.pooled + (last + 1) * a.pooled_stride;
+    for (int64_t d = tid; d < D; d += blockDim.x) spare[d] = a.dead[d];
+    if (tid == 0) a.block_pos[0] = static_cast<int32_t>(static_cast<int64_t>(a.pos_base) + last * R);
+}
+
 // ---- qsa_select ------------------------------------------------------------------------------------------------
 
 struct QsaSelectKernelArgs {
@@ -622,7 +685,20 @@ Result qsa_index_append_op(backend::Device&, const QsaIndexPlan& plan, const Qsa
                           plan.shape.idx_block,
                           plan.shape.n_rot,
                           args.buffers.max_cells};
-    qsa_index_append_kernel<<<1, 256, 0, static_cast<cudaStream_t>(args.stream.handle)>>>(ka);
+    const cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
+    const int64_t block = plan.shape.idx_block, c0 = args.first_cell;
+    if (c0 >= 0 && block > 1 && args.rows > block && c0 + args.rows <= args.buffers.max_cells) {
+        if (c0 == 0) {   // the first cell's own key, which the dead key keeps
+            QsaIndexKernelArgs one = ka;
+            one.rows = 1;
+            qsa_index_append_kernel<<<1, 256, 0, stream>>>(one);
+        }
+        const int64_t pooled = (c0 + args.rows) / block - c0 / block;
+        if (pooled > 0) qsa_index_pool_blocks_kernel<<<static_cast<unsigned>(pooled), 256, 0, stream>>>(ka, c0);
+        qsa_index_tail_kernel<<<1, 256, 0, stream>>>(ka, c0, pooled);
+    } else {
+        qsa_index_append_kernel<<<1, 256, 0, stream>>>(ka);
+    }
     return launch_check("qsa_index_append");
 }
 
@@ -692,7 +768,7 @@ Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelec
 }
 
 void load_qsa_select_kernels() {
-    oldgpu::load_kernels(qsa_index_append_kernel, qsa_select_scores_kernel<1>, qsa_select_scores_kernel<kScoreRows>, qsa_select_topk_kernel,
+    oldgpu::load_kernels(qsa_index_append_kernel, qsa_index_pool_blocks_kernel, qsa_index_tail_kernel, qsa_select_scores_kernel<1>, qsa_select_scores_kernel<kScoreRows>, qsa_select_topk_kernel,
                          qsa_select_maxima_kernel, qsa_select_deep_kernel);
 }
 

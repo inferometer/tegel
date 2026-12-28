@@ -9,7 +9,7 @@ if(BUILD_TESTING)
   # the judgements over a made-up machine: driver versions, card tables
   add_executable(doctor_test ${CMAKE_CURRENT_LIST_DIR}/../tests/program/doctor_test.cpp
                              ${CMAKE_CURRENT_LIST_DIR}/../src/program/cli/doctor.cpp)
-  target_include_directories(doctor_test PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../src/program/cli)
+  target_include_directories(doctor_test PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../src/program/cli ${CMAKE_CURRENT_LIST_DIR}/../include)
   target_link_libraries(doctor_test PRIVATE warnings)
   basalt_cpu_test(NAME doctor_test COMMAND doctor_test)
   # the help names what this build's doctor asks for
@@ -49,4 +49,15 @@ if(BUILD_TESTING)
     set_tests_properties(runpath_cublas_test PROPERTIES PASS_REGULAR_EXPRESSION
       "tegel doctor: cuBLAS [0-9.]+ \\(${_cuda_lib_re}/libcublas\\.so\\.[0-9]+\\)")
   endif()
+endif()
+if(BUILD_TESTING AND BASALT_TEGEL_OLDGPU AND BASALT_MODEL_QWEN4EXP)
+  # the program with a test where its server is; run by hand, as it needs a model: qwen4exp_stopped_read_test --model PACK
+  get_target_property(_program_sources basalt SOURCES)
+  list(FILTER _program_sources EXCLUDE REGEX "generate\\.cpp$")
+  add_executable(qwen4exp_stopped_read_test EXCLUDE_FROM_ALL tests/models/qwen4exp/oldgpu_stopped_read_test.cpp ${_program_sources})
+  get_target_property(_program_includes basalt INCLUDE_DIRECTORIES)
+  target_include_directories(qwen4exp_stopped_read_test PRIVATE src src/program ${CMAKE_BINARY_DIR}/stamp ${_program_includes})
+  get_target_property(_program_libraries basalt LINK_LIBRARIES)
+  target_link_libraries(qwen4exp_stopped_read_test PRIVATE ${_program_libraries})
+  add_dependencies(qwen4exp_stopped_read_test git_stamp)
 endif()

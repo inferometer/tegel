@@ -38,6 +38,8 @@ class GgufFile;
 namespace basalt::core {
 struct ConversationKv;
 struct ConversationKvReuse;
+struct ConversationStart;
+struct ConversationCheckpoint;
 class ConversationSegmentPool;
 struct ConversationKvSource;
 class ConversationKvRead;
@@ -172,7 +174,7 @@ struct PrefillImageSpan {
 struct PrefillCallbacks {
     std::function<void(int)> progress;   ///< called at the end of each chunk
     std::function<void(int)> live;       ///< an estimate from a driver thread inside a chunk
-    std::function<bool()> stop;          ///< true ends the read at a chunk's end
+    std::function<bool()> stop;          ///< true ends the read, at a chunk's end or inside one; from then on it stays true until the call returns
 };
 
 struct PrefillRequest : PrefillCallbacks {
@@ -182,6 +184,9 @@ struct PrefillRequest : PrefillCallbacks {
     /// Positions between these tokens and the read's stop, -1 unknown. State is saved or resumed only at that stop: a model
     /// may leave rows further back short of its last layers.
     int64_t rows_after = -1;
+    /// Tokens of the piece of the prompt that these are a part of, 0: they are one of their own. A model that computes short
+    /// pieces otherwise than long ones goes by it, so that a cut inside a piece changes no bit.
+    int piece_tokens = 0;
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
     PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
@@ -370,6 +375,11 @@ public:
     virtual int64_t prompt_fold_turn_limit() const { return 0; }
     /// Whether a prompt read can keep checkpoints on its way (PrefillRequest::keep).
     virtual bool checkpoints_in_read() const { return false; }
+    /// A prompt may be read in parts that end at multiples of so many tokens without a change of its bits; the server ends the
+    /// start that chats share at one.
+    virtual int64_t prompt_block_rows() const { return 1; }
+    /// A piece of a prompt of at most so many tokens is computed otherwise than a longer one (0: no difference).
+    virtual int64_t prompt_exact_tokens() const { return 0; }
     /// The most rows a prompt read may run past a checkpoint position before the checkpoint is saved there: the model's
     /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
     /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
@@ -459,6 +469,18 @@ public:
         if (reused_bytes) *reused_bytes = 0;
         return save_cells(kv, positions);
     }
+    /// Whether save_sharing_cells does more than save_reusing_cells.
+    virtual bool shares_starts() const { return false; }
+    /// save_reusing_cells for a conversation whose first cells are stored once for all that begin with them. `start` given: the
+    /// session holds its cells unchanged, and only those after it are copied, with it as the head of each buffer. Null: one is
+    /// made of the cells below `root` (null: none), unless retained buffers hold them already. Null after the call: `kv` shares nothing.
+    virtual Result save_sharing_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationKvReuse& reuse,
+                                      size_t* reused_bytes, const core::ConversationCheckpoint* root,
+                                      std::shared_ptr<const core::ConversationStart>& start) {
+        (void) root;
+        start.reset();
+        return save_reusing_cells(kv, positions, reuse, reused_bytes);
+    }
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// The positional state below `positions` copied device to device from `from`, another session of this model whose
     /// cells below `positions` hold the conversation to continue; copies_cells() says whether the model does.
@@ -486,6 +508,9 @@ public:
     virtual int64_t disk_min_tokens() const { return 8192; }
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).
     virtual int64_t disk_row_cells() const { return 1; }
+    /// How a conversation's K/V rows and running state are laid out here, as words. The disk store keeps the conversations
+    /// of another layout apart as those of another model (empty: every session of this model lays them out alike).
+    virtual std::string stored_form() const { return {}; }
     /// The routed experts of decode so far: `lookups` the main card or the CPU served, `hits` the main card's share of
     /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups`
     /// read from the file.
@@ -642,6 +667,7 @@ struct TokenNames {
 
 class FlagArgs;
 struct FlagRow;     // flag_table.hpp
+enum class Flag : int;
 struct MemoryAsk;   // memory_plan.hpp
 struct MemoryPlan;
 struct FlagValue;
@@ -715,6 +741,9 @@ public:
     /// Whether this build has the model's kernels for cards before sm_80 too (GTX 10, GTX 16, RTX 20). A build for older cards
     /// compiles upstream's for sm_80 and sm_86 only, so just a model with a runtime of its own there says yes.
     virtual bool before_sm80() const { return false; }
+    /// The flags the model takes that its runtime for older cards does not read, beside those that no such runtime reads
+    /// (no_effect_here): the start says of each one given that it has no effect.
+    virtual std::vector<Flag> unread_flags() const { return {}; }
     virtual TokenNames token_names() const = 0;
     /// The pre-tokenizer's name in the pack's tokenizer.json and its rule. `ignore_merges`: a piece that is itself a
     /// vocabulary entry is that token, not merged from its bytes (Hugging Face BPE's ignore_merges; llama.cpp ties it to

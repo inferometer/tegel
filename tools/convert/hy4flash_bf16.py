@@ -453,11 +453,7 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
                 pass
             partial.unlink(missing_ok=True)
     if dry:
-        end = w.pos
-        print(f"dry run: {'section':<28} {'offset':>16} {'bytes':>16}")
-        for n, off, size, _ in w.entries:
-            print(f"         {n:<28} {off:>16} {size:>16}")
-        print(f"dry run: {len(w.entries)} sections, {end} bytes ({end / (1 << 30):.3f} GiB) -> {out}")
+        w.report(out)
         return
     S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")

@@ -105,3 +105,9 @@ def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
     from . import qwen4exp, deepseek41, hy4flash, glm5next, nemotronh, qwen35, museglimmer, mistral5  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]
+
+
+def engine_name(name) -> str | None:
+    """The program's name for `general.architecture`; None for one the converter has no rules for."""
+    for_architecture(name)
+    return "inkling2" if name == "inkling2_loop" else REGISTRY[name].name if name in REGISTRY else None

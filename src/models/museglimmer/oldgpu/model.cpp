@@ -5,6 +5,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "models/museglimmer/meta.hpp"
+#include "oldgpu/cells.hpp"
 #include "oldgpu/pack_form.hpp"
 
 #include <algorithm>
@@ -172,6 +173,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s", s.device, s.first, s.last - 1, hosted.c_str(),
                           s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str());
     }
+    if (stages_.size() > 1) two_cards_ = "split:" + std::to_string(cut.first) + "/" + std::to_string(g.n_layers);
     if (stages_.size() > 1)
         for (Crossing& c : crossing_) {
             if (!good(cudaHostAlloc(reinterpret_cast<void**>(&c.rows), static_cast<size_t>(chunk_) * static_cast<size_t>(g.n_embd) * 8, cudaHostAllocPortable), "the cards' exchange", err_)) return fail(err_);
@@ -271,13 +273,29 @@ bool Model::draft(int32_t anchor, int n, const std::function<bool(int, int)>&, i
 
 void Model::running_state(core::RunningState& s) const {
     const bool one = stages_.size() == 1;
+    // the drafter's behind all layers', so that a saved state has the same bytes wherever the cards divide the layers
     stages_.front()->rings(s.regions);
+    if (!one) stages_.back()->rings(s.peer_regions);
     if (drafter_) drafter_->rings(one ? s.regions : s.peer_regions);
     s.stream = stages_.front()->stream();
     if (one) return;
-    stages_.back()->rings(s.peer_regions);
     s.peer_stream = stages_.back()->stream();
     s.peer_device = stages_.back()->device();
+}
+
+std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
+    std::vector<model::ConversationCells> all;
+    const Geometry& g = pack_.geo;
+    const size_t row = static_cast<size_t>(g.n_kv) * static_cast<size_t>(g.hd) * sizeof(uint16_t);
+    for (const auto& s : stages_)
+        for (const SegKv& c : s->full_cells()) all.push_back(basalt::oldgpu::cells_of(s->device(), positions, g.n_kv, g.hd, {{c.k, row}, {c.v, row}}));
+    return all;
+}
+
+bool Model::copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
+    for (const auto& s : stages_)
+        if (s->device() == device) return basalt::oldgpu::copy_cells(device, s->stream(), to, from, bytes, to_host);
+    return false;
 }
 
 std::vector<model::ModelSession::CardKv> Model::card_kv() const {

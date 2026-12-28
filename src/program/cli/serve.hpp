@@ -19,7 +19,8 @@ bool read_server_args(int argc, char** argv, ServerArgs& out);
 
 int serve_subcommand(int argc, char** argv);
 // TEGEL-BEGIN
-int bench_subcommand(int argc, char** argv);
+int module_subcommand(int argc, char** argv, const char* module);   // `bench`, `setup` and `tune`: the Python module that does it
+int click_subcommand(char* program);   // `open`, and a start from the desktop: the server with its page when there are settings, else the setup's page
 // TEGEL-END
 
 }  // namespace basalt::program::cli

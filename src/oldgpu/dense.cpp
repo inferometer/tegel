@@ -109,13 +109,13 @@ uint64_t Dense::Room::bytes() const {
 
 Dense::~Dense() {
     auto& mem = backend::WeightMemory::instance();
-    for (void* p : {static_cast<void*>(half_), static_cast<void*>(sums_), codes_, codes_low_, static_cast<void*>(same_), static_cast<void*>(spans_)})
+    for (void* p : {static_cast<void*>(half_), static_cast<void*>(sums_), codes_, codes_low_, static_cast<void*>(same_), static_cast<void*>(spans_), static_cast<void*>(part_ids_), static_cast<void*>(part_bounds_)})
         if (p != nullptr) mem.free(p);
 }
 
 bool Dense::open(const Room& room, std::string& err) {
     const int rows = std::min(room.rows, kPiece);
-    half_cores_ = room.half_cores;
+    half_cores_ = room.half_cores, rows_ = rows;
     auto& mem = backend::WeightMemory::instance();
     cudaError_t e = cudaSuccess;
     if (room.half) e = mem.alloc(reinterpret_cast<void**>(&half_), static_cast<size_t>(rows) * static_cast<size_t>(room.n_in) * 2);
@@ -127,6 +127,8 @@ bool Dense::open(const Room& room, std::string& err) {
         if ((e = mem.alloc(&codes_, codes)) == cudaSuccess && (!room.wide || (e = mem.alloc(&codes_low_, codes)) == cudaSuccess) &&
             (e = mem.alloc(reinterpret_cast<void**>(&same_), static_cast<size_t>(rows) * 4)) == cudaSuccess &&
             (e = mem.alloc(reinterpret_cast<void**>(&spans_), spans.size() * 4)) == cudaSuccess &&
+            (e = mem.alloc(reinterpret_cast<void**>(&part_ids_), kMostParts * kSumRows * 4)) == cudaSuccess &&
+            (e = mem.alloc(reinterpret_cast<void**>(&part_bounds_), (kMostParts + 1) * 4)) == cudaSuccess &&
             (e = cudaMemcpy(spans_, spans.data(), spans.size() * 4, cudaMemcpyHostToDevice)) == cudaSuccess) {
             mmq::iota(same_, rows, nullptr);
             int8_ = std::make_unique<mmq::Context>();
@@ -191,6 +193,47 @@ bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out
         int8_->run(p, s);
     }
     if (layout >= 0) coded_ = rows <= kPiece ? x : nullptr, coded_as_ = layout;
+    return true;
+}
+
+bool Dense::sums(int type, int n_out) { return !on_half(type) && int8_cores() && mmq::supported(type) && mmq::fits(type, n_out); }
+
+void Dense::load(Sum& m) const {
+    bool one = m.parts.size() > 1 && m.parts.size() <= kMostParts;
+    for (Matrix& p : m.parts) {
+        load(p);
+        one = one && p.int8 && p.type == m.parts.front().type && p.scales == nullptr;
+    }
+    const uint64_t held = matrix_bytes(m.parts.front().type, m.parts.front().n_out, m.parts.front().n_in);
+    for (size_t j = 1; one && j < m.parts.size(); ++j) one = m.parts[j].w == m.parts[0].w + j * held;
+    m.one = one;
+}
+
+bool Dense::run(cudaStream_t s, const Sum& m, const float* x, int64_t next, int64_t ld, float* each, float* out, int rows, bool cores, std::string& err) {
+    const Matrix& a = m.parts.front();
+    const int parts = static_cast<int>(m.parts.size());
+    if (!(m.one && cores && rows <= kSumRows && parts * rows <= rows_)) {
+        for (int j = 0; j < parts; ++j) {
+            // rows of other inputs between a part's: one at a time
+            for (int r = 0; r < rows; r += ld == a.n_in ? rows : 1)
+                if (!run(s, m.parts[static_cast<size_t>(j)], x + j * next + r * ld, (j == 0 ? out : each) + static_cast<int64_t>(r) * a.n_out, ld == a.n_in ? rows : 1, cores, err)) return false;
+            if (j > 0) add(out, each, static_cast<int64_t>(rows) * a.n_out, s);
+        }
+        return true;
+    }
+    coded_ = nullptr;
+    const int n = parts * rows;
+    float scales[kMostParts];
+    for (int j = 0; j < parts; ++j) scales[j] = m.parts[static_cast<size_t>(j)].scale;
+    part_rows(part_ids_, part_bounds_, parts, rows, static_cast<int>(next / a.n_in), static_cast<int>(ld / a.n_in), s);
+    void* low = on_wide(a.type) ? codes_low_ : nullptr;
+    mmq::quantize(x, part_ids_, codes_, a.type, a.n_in, a.n_in, n, s, low);
+    mmq::Product p;
+    p.w = a.w, p.type = a.type, p.w_rows = a.n_out, p.w_cols = a.n_in, p.expert_bytes = matrix_bytes(a.type, a.n_out, a.n_in), p.n = parts;
+    p.xq = codes_, p.xq_low = low, p.bounds = part_bounds_, p.ids = same_, p.total_rows = n, p.max_rows = rows;
+    p.dst = each, p.ld_dst = a.n_out;
+    int8_->run(p, s);
+    sum_parts(each, scales, parts, rows, a.n_out, out, s);
     return true;
 }
 

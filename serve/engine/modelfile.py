@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from model_file import ModelFile  # noqa: E402
 from serve.benchinfo import about_model  # noqa: E402
-from serve.models import chat_protocol, dialect_for  # noqa: E402
+from serve.models import chat_protocol, dialect_for, pack_name  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
 
 VISION_EXE = "basalt-vision"
@@ -23,8 +23,6 @@ GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p
                  "general.sampling.top_k": "top_k", "general.sampling.min_p": "min_p",
                  "general.sampling.penalty_repeat": "repetition_penalty",
                  "general.sampling.penalty_last_n": "penalty_last_n"}
-
-QWEN4EXP_NAMES = {2560: "Qwen3.8-Flash-Next", 2048: "Qwen4-35B-A3B"}   # by hidden size, as in src/models/registry_table.cpp
 
 
 def cache_root() -> Path:
@@ -98,18 +96,6 @@ class ModelSpec:
     vision: bool | str = False
     engine_words: tuple[str, ...] = ()
     vision_exe: str | None = None
-
-
-def pack_name(meta: dict) -> str | None:
-    """The model's name in its pack. The two models of the architecture qwen4exp are told apart by their width: the
-    converter used to call every GGUF of it Flash-Next."""
-    kv, name = meta.get("gguf_kv") or {}, meta.get("name")
-    if kv.get("general.architecture") == "qwen4exp" and name:
-        own = QWEN4EXP_NAMES.get(kv.get("qwen4exp.embedding_length"))
-        for other in QWEN4EXP_NAMES.values():
-            if own and other != own and str(name).startswith(other):
-                return own + str(name)[len(other):]
-    return name
 
 
 def model_config(spec: ModelSpec, engine_bin: str) -> dict:

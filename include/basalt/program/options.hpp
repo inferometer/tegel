@@ -209,6 +209,7 @@ struct CommonOptions {
     /// its copy off the card until its files are written).  A conversation whose image is larger is not written that
     /// way: a park the RAM tier cannot hold may instead be written from the session (--conversation-cache-park-mode).
     int64_t conversation_cache_disk_queue_mib = model::flag_default::conversation_cache_disk_queue_mib;
+    int64_t conversation_cache_disk_readers = model::flag_default::conversation_cache_disk_readers;   ///< 0: one on a rotating drive, else 8
     /// --serve: which parked conversation leaves the RAM cache first when it is under pressure: Lru (the default,
     /// the oldest) or Value (the one expected to save the least prefill per MiB of RAM it keeps, weighted by how
     /// often it was reused and how long it has sat idle since)
@@ -225,6 +226,7 @@ struct CommonOptions {
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = model::flag_default::prompt_cache_root;
+    int64_t prompt_cache_root_at = 0;   ///< at:N: that checkpoint after N tokens instead (0: not given)
     /// --serve: the token that opens a chat turn (the pack's own, or --turn-token).  The last one in a prompt is where the chat's
     /// history ends and the new assistant turn begins, which is the checkpoint the next request can reuse.
     int64_t turn_token = model::flag_default::turn_token;

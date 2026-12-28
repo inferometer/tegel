@@ -15,7 +15,7 @@ def test_package_holds_the_program_and_no_encoder(tmp_path, windows):
     (tmp_path / "bin").mkdir()
     for name in ("tegel", "basalt", "basalt-vision"):
         (tmp_path / "bin" / (name + suffix)).touch()
-    for rel in package.FILES + package.TOOLS:
+    for rel in package.FILES + package.TOOLS + package.LINUX_FILES:
         path = tmp_path / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()

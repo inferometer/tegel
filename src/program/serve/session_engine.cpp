@@ -22,6 +22,10 @@ int SessionRuntime::init_before_input() {
     if (session().checkpoints_in_read() && session().running_bytes() > 0) share_host_ram();
     conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
                           o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
+    conversations->on_drop([](const basalt::core::SavedConversation& gone, basalt::core::ConversationDrop cause) {
+        basalt::log::info("basalt serve", "conversation cache: dropped a parked conversation of %zu tokens (%.0f MiB): %s",
+                          gone.live.ids.size(), (double) gone.bytes() / 1048576.0, basalt::core::conversation_drop_text(cause));
+    });
     if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
         basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB leaves first");
     // Parked conversations are the one host region here nothing else pins, so left alone the OS compresses them
@@ -29,25 +33,22 @@ int SessionRuntime::init_before_input() {
     conversations->enable_default_lock();
     if (o.conversation_cache_disk_mib > 0) {
         const auto t0 = Clock::now();
-        std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
-        if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
-        const uint64_t identity = basalt::core::conversation_store_hash_file(
-            o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
         std::string de;
         disk.set_row_cells(session().disk_row_cells());
+        disk.set_readers((int) o.conversation_cache_disk_readers);
         if (o.prompt_cache <= 0) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: --prompt-cache 0");
-        } else if (!disk.open(o.conversation_cache_dir, identity, (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
+        } else if (!disk.open(o.conversation_cache_dir, stored_identity(), (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
         } else {
             conversations->set_spill(true);
             const auto st = disk.stats();
             basalt::log::info("basalt serve", "conversation cache on disk: %s, %zu conversations of this model "
-                              "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, parks %s, "
+                              "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, parks %s, %d reader%s, "
                               "indexed in %.0f ms", o.conversation_cache_dir.c_str(), st.files,
                               (double) st.bytes / 1073741824.0,
                               (long long) o.conversation_cache_disk_mib, (long long) o.conversation_cache_disk_queue_mib,
-                              park_mode_text(),
+                              park_mode_text(), disk.readers(), disk.readers() == 1 ? "" : "s",
                               std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
         }
     }
@@ -102,6 +103,15 @@ std::string SessionRuntime::identity_words() const {
     return "quant=" + quant + " gpus=" + ids + " ";
 }
 
+/// What the disk store tells conversations of this server from others' by: one it could not take is never matched or read, does
+/// not pass for this server's own, and stays for the server that stored it.
+uint64_t SessionRuntime::stored_identity() const {
+    std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
+    if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
+    if (const std::string form = sessions_[0]->stored_form(); !form.empty()) text += " " + form;
+    return basalt::core::conversation_store_hash_file(o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
+}
+
 /// Sizes the checkpoints and the parked conversations that no flag sizes, from the RAM the load left.
 void SessionRuntime::share_host_ram() {
     basalt::platform::HostMemory ram;
@@ -117,7 +127,7 @@ void SessionRuntime::share_host_ram() {
     const auto share = basalt::program::conv_cache::share_ram(
         usable > in_file ? usable - in_file : 0,
         ram.capacity(basalt::platform::total_physical_memory()).available, state, o.max_context,
-        session().cells_bytes(o.max_context), o.prompt_cache_given ? o.prompt_cache : -1, locked > 0 ? (int64_t) locked - 1 : 0);
+        session().cells_bytes(o.max_context), o.prompt_cache_given ? o.prompt_cache : -1, locked > 0 ? (int64_t) locked - 1 : 0, o.batch);
     check_every = o.prompt_cache_every_given ? o.prompt_cache_every : share.every;
     o.prompt_cache = share.checkpoints;
     if (!o.conversation_cache_mib_given && session().streams_cells()) o.conversation_cache_mib = (int64_t) ((share.parked + (1u << 20) - 1) >> 20);

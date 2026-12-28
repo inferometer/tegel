@@ -58,6 +58,27 @@ inline size_t spaced_victim(const std::vector<int64_t>& lengths, const std::vect
     return v;
 }
 
+/// Which checkpoints a conversation that leaves the card for RAM gives up, as indices into `lengths` (ascending), the last
+/// first: while they take more than its K/V of `cells` bytes, `state` bytes each, the one whose neighbours are closest
+/// together. The first one, the last two and `anchor` (an index, or the size) stay, and those up to `kept`, which the next
+/// conversation goes on from. Where a state is large a parked conversation is otherwise mostly checkpoints.
+inline std::vector<size_t> parked_victims(const std::vector<int64_t>& lengths, size_t anchor, int64_t kept, uint64_t state, uint64_t cells) {
+    constexpr size_t kLatest = 2;
+    std::vector<size_t> stay(lengths.size()), gone;
+    for (size_t i = 0; i < stay.size(); ++i) stay[i] = i;
+    while (stay.size() * state > cells) {
+        size_t v = 0;
+        const auto gap = [&](size_t i) { return lengths[stay[i + 1]] - lengths[stay[i - 1]]; };
+        for (size_t i = 1; i + kLatest < stay.size(); ++i)
+            if (stay[i] != anchor && lengths[stay[i]] > kept && (v == 0 || gap(i) < gap(v))) v = i;
+        if (v == 0) break;
+        gone.push_back(stay[v]);
+        stay.erase(stay.begin() + (std::ptrdiff_t) v);
+    }
+    std::sort(gone.rbegin(), gone.rend());
+    return gone;
+}
+
 /// The checkpoints a batch slot keeps between its requests: its shortest (the system prompt, which other chats share)
 /// and its latest turn ends.  At least kSlotCheckpoints, so a client's side request between two turns leaves the turn
 /// before it, and up to `prompt_cache` when `--prompt-cache` is larger so a client that shortens older messages keeps
@@ -90,23 +111,25 @@ struct RamShare {
     uint64_t parked = 0;     ///< bytes for the conversations that left the cards, their checkpoints included
 };
 
-/// One bound for all of it: a quarter of the RAM the load left `usable`, and no more than an eighth of the machine's, which
-/// other programs and the page cache need too. The checkpoints of `state` bytes take half at most: a context of them kEvery
+/// The checkpoints' bound: a quarter of the RAM the load left `usable`, and no more than an eighth of the machine's, which
+/// other programs and the page cache need too. Those of `state` bytes take half of it at most: a context of them kEvery
 /// tokens apart and as many as half of that again for its last turns; with less room they are spaced wider. `given`: the
-/// user's number of them, -1 for none; `locked`: those the load locked already, which count however little it left. The parked
-/// ones get the rest, and at least the room for one conversation of a full context, `cells` bytes, its tokens and its
-/// checkpoints with theirs, so that a long one is not refused outright; each park still leaves the free-RAM floor alone.
+/// user's number of them, -1 for none; `locked`: those the load locked already, which count however little it left; `slots`: the
+/// batch slots, which have some of their own. The parked ones get what is left of half the usable RAM: agents take turns with
+/// several long chats, and one that finds no room is read again whole, while a parked one leaves as soon as the RAM runs short.
+/// They get at least the room for one conversation of a full context, `cells` bytes, its tokens and its checkpoints with theirs,
+/// so that a long one is not refused outright; each park still leaves the free-RAM floor alone.
 inline RamShare share_ram(uint64_t usable, uint64_t machine, uint64_t state, int64_t context, uint64_t cells, int64_t given = -1,
-                          int64_t locked = 0) {
+                          int64_t locked = 0, int64_t slots = 1) {
     constexpr int64_t kEvery = 8192, kLeast = 4;
     const uint64_t all = std::min(usable / 4, machine / 8);
     const int64_t fit = std::max(locked, state == 0 ? 0 : (int64_t) (all / 2 / state)), wanted = context * 3 / 2 / kEvery;
     RamShare s;
     s.checkpoints = (int) (given >= 0 ? given : std::max(kLeast, std::min(std::max<int64_t>(wanted, 6), fit)));
     s.every = std::max(kEvery, context * 3 / 2 / std::max(s.checkpoints, 1));
-    const uint64_t held = (pool_most(s.checkpoints, 1) + 1) * state;   // the page-locked pool, a save's block included
+    const uint64_t held = (pool_most(s.checkpoints, slots) + 1) * state;   // the page-locked pool, a save's block included
     const uint64_t whole = cells + (uint64_t) (s.checkpoints + 1) * (state + (uint64_t) context * sizeof(int32_t));
-    s.parked = std::max(all > held ? all - held : 0, std::min(usable, whole));
+    s.parked = std::max(usable / 2 > held ? usable / 2 - held : 0, std::min(usable, whole));
     return s;
 }
 

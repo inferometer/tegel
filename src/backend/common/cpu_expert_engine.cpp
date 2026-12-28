@@ -90,7 +90,10 @@ const std::vector<int>& pool_cores() {
     return cores;
 }
 
+std::atomic<int> g_asked_threads{0};   // set_cpu_threads()
+
 int default_threads() {
+    if (const int asked = g_asked_threads.load(std::memory_order_relaxed); asked > 0) return std::min(asked, static_cast<int>(pool_cores().size()));
     static const int n = cpu_pool_threads(static_cast<int>(pool_cores().size()), kernels::cpu::cgroup_cpu_quota());
     return n;
 }
@@ -736,6 +739,8 @@ int cpu_pool_threads(int cores, double quota) {
 }
 
 int cpu_task_threads(int n_threads) { return threads_for(n_threads); }
+
+void set_cpu_threads(int n) { g_asked_threads.store(std::max(n, 0), std::memory_order_relaxed); }
 
 void run_cpu_tasks(int n_threads, int n, const std::function<void(int)>& task) {
     parallel_for(threads_for(n_threads), n, 1, [&task](int64_t b, int64_t e) {

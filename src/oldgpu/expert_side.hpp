@@ -54,6 +54,7 @@ public:
     bool use_lent(bool yes, std::string& err);
     bool helper() const { return s_.helper; }
     int device() const { return s_.device; }
+    int ring() const { return s_.parts; }        ///< the upload ring's parts beside a long chunk
     cudaStream_t stream() const { return s_.stream; }
 
     /// A new layer: the work launched before has run.
@@ -71,7 +72,8 @@ public:
 
     core::ExpertCard card;
     int32_t first = 0;                           ///< its first place among every card's
-    int32_t lent_from = INT32_MAX;               ///< the first of those that long chunks borrow
+    int32_t lent_from = INT32_MAX;               ///< the first of the places whose experts may have to leave: long chunks borrow
+    int32_t lent_to = INT32_MAX;                 ///< those before this one, the K/V takes the others as it grows
     double link = 1.0;                           ///< its share of the uploads, by its link's speed
     CardClock clock;                             ///< of a long feed's products here
 

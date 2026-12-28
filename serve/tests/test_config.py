@@ -17,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.config import (  # noqa: E402
     CONFIG_VERSION,
+    CONFIG_PATHS,
     ENGINE_VALUE_FORMS,
     ENTRY_OPTIONS,
     MODEL_OPTIONS,
@@ -207,9 +208,10 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(entry.own_words, ["--max-context", "32768"])
 
     def test_paths_are_relative_to_the_file(self):
-        p = conf({"server": {"tokenizer": "tok"}, "models": [{"model": "m/x.basalt"}]})
+        p = conf({"server": {"tokenizer": "tok"}, "models": [{"model": "m/x.basalt", "mtp": "m/d.basalt"}]})
         cfg = load_config_file(p, build_parser())
         here = Path(os.path.abspath(p)).parent
+        self.assertEqual(cfg.models[0].own_words, ["--mtp", str(here / "m" / "d.basalt")])
         self.assertEqual(cfg.server_argv, ["--tokenizer", str(here / "tok")])
         self.assertEqual(cfg.models[0].argv, ["--model", str(here / "m" / "x.basalt")])
         self.assertEqual(cfg.models[0].path, str(here / "m" / "x.basalt"))
@@ -432,6 +434,9 @@ class ConfigFile(unittest.TestCase):
                          ({"models": [entry], "engine": {"control-vector-layer-range": [4, [44]]}}, "expected a string or number"),
                          ({"models": [entry], "engine": {"control-vector-layer-range": [4, True]}}, "expected a string or number"),
                          ({"models": [entry], "engine": {"kv": {"a": 1}}}, "expected a string or number"),
+                         ({"models": [entry], "engine": {"expert-profile-save": True}}, "engine\\.expert-profile-save: takes a value \\(P\\), not true or false"),
+                         ({"models": [{"model": "m.basalt", "expert-profile-save": True}]}, "models\\[0\\]\\.expert-profile-save: takes a value \\(P\\), not true or false"),
+                         ({"models": [{"model": "m.basalt", "kv": False}]}, "models\\[0\\]\\.kv: takes a value \\(FORMAT\\), not true or false"),
                          ({"models": [entry], "engine": []}, "must be an object")):
             with self.assertRaisesRegex(ValueError, msg, msg=str(obj)):
                 load_config_file(conf(obj), ap)
@@ -852,6 +857,9 @@ class EveryOption(unittest.TestCase):
             _, _, file_words, _ = parse([], {"engine": {flag: cfgv}})
             self.assertEqual(cli_words[:1], [flag], flag)
             self.assertEqual(cli_words[1:], ["5"] * takes_value, flag)
+            if flag[2:] in CONFIG_PATHS:                   # beside the file
+                self.assertTrue(os.path.isabs(file_words[1]), flag)
+                file_words = [flag, os.path.basename(file_words[1])]
             self.assertEqual(file_words, [flag, "5"] if takes_value else [flag], flag)
             check_engine_flags(cli_words, known, "cli")
             check_engine_flags(file_words, known, "config")

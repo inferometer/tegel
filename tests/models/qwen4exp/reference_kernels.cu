@@ -114,7 +114,16 @@ __global__ void attention_kernel(AttentionReference a) {
     a.attn_gated[head * D + tid] = raw * math::sigmoid(a.q_full[head * 2 * D + D + tid]);
 }
 
+__global__ void route_exp_kernel(const float* a, const float* b, double* out, int count) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < count) out[i] = math::route_exp(a[i], b[i]);
+}
+
 }  // namespace
+
+void route_exp_reference(const float* a, const float* b, double* out, int count, void* stream) {
+    route_exp_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(a, b, out, count);
+}
 
 void rotate_reference(float* x, const int32_t* pos, const float* cos_tab, const float* sin_tab, int count, int cols, int n_rot, void* stream) {
     rotate_kernel<<<static_cast<unsigned>(count), 256, 0, static_cast<cudaStream_t>(stream)>>>(x, pos, cos_tab, sin_tab, cols, n_rot);

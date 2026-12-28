@@ -4,9 +4,12 @@
 // expert's output has the same bits on either side, so these choices move nothing but time.
 #pragma once
 
+#include "oldgpu/host_share.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace basalt::oldgpu {
@@ -32,6 +35,7 @@ public:
         stages_us_.assign(layer_bytes.size(), kStagesUs);
         saves_us_.assign(layer_bytes.size(), 4.0 * kGuessUs);
         guesses_.assign(layer_bytes.size(), 1);
+        out_.assign(layer_bytes.size(), {});
         right_ = kRight;
     }
     bool link() const { return link_; }
@@ -41,14 +45,35 @@ public:
     /// the card with `held` experts of its own.
     int to_card(int64_t layer, int misses, double busy, int held = 0) const {
         if (!link()) return 0;
-        const double cpu = cpu_us_[at(layer)], send = link_us_[at(layer)];
+        const double cpu = cpu_us_[at(layer)];
         int best = 0;
         double least = layer_us(layer, misses, held);
         for (int n = 1; n <= misses; ++n) {
-            const double us = std::max((misses - n) * cpu, std::max(busy + n * send, held * kHeldUs) + kCardUs);
+            const double us = std::max((misses - n) * cpu, card_us(layer, n, busy, held));
             if (us < least) least = us, best = n;
         }
         return best;
+    }
+
+    /// to_card() left the CPU nothing, once a window: whether the CPU takes one of the `misses` all the same. It is timed only
+    /// when it computes, so a slow spell would else keep it out for good. HostShare's rule: windows in which a faster CPU
+    /// would have had a share count, the waits grow while it stays too slow, and a look costs little of those windows' time.
+    bool again(int64_t layer, int misses, double busy, int held = 0) {
+        if (!link() || misses <= 0) return false;
+        Out& o = out_[at(layer)];
+        ++o.since;
+        const double alone = card_us(layer, misses, busy, held), rest = misses > 1 ? card_us(layer, misses - 1, busy, held) : held * kHeldUs;
+        if (rest >= (1.0 - HostShare::kWorth) * alone) return false;
+        ++o.windows, o.us += alone + stages_us_[at(layer)];
+        if (o.windows < o.wait || std::max(cpu_us_[at(layer)], rest) - alone > HostShare::kLook * o.us) return false;
+        o.windows = 0, o.us = 0.0, o.wait = std::min(2 * o.wait, HostShare::kMostAgain), o.looks = true;
+        return true;
+    }
+    /// The layers whose misses all went to the card for kAgain windows or more, and for how many in the layer with the most.
+    std::pair<int, int64_t> left_out() const {
+        std::pair<int, int64_t> out{0, 0};
+        for (const Out& o : out_) out.first += o.since >= HostShare::kAgain, out.second = std::max(out.second, o.since);
+        return out;
     }
 
     /// Whether the layer, with `on_cpu` experts for the CPU and `held` for the card already, ends sooner with one more for the
@@ -71,7 +96,16 @@ public:
 
     /// The CPU computed `experts` of the layer's in `us`; its other stages took `us`.
     void cpu_took(int64_t layer, int experts, double us) {
-        if (experts > 0) follow(cpu_us_[at(layer)], us / experts);
+        if (experts <= 0) return;
+        double& usual = cpu_us_[at(layer)];
+        const double now = us / experts;
+        Out& o = out_[at(layer)];
+        // what a look finds counts in full, up to four times the time expected
+        const bool looked = std::exchange(o.looks, false);
+        if (!looked || now < 0.8 * usual) o.wait = HostShare::kAgain;
+        if (looked) usual = std::min(now, 4.0 * usual);
+        else follow(usual, now);
+        o.windows = 0, o.us = 0.0, o.since = 0;
     }
     void stages_took(int64_t layer, double us) { follow(stages_us_[at(layer)], us); }
     /// Of the layer's `experts` the tier lacked `misses`; of the `sent` guesses for it `used` were among them.
@@ -85,6 +119,15 @@ public:
     }
 
 private:
+    /// What is known of a layer whose misses all go to the card.
+    struct Out {
+        int windows = 0, wait = HostShare::kAgain;   ///< that count since the last look or share, and how many until the next look
+        double us = 0.0;                             ///< their time
+        bool looks = false;                          ///< a look is under way
+        int64_t since = 0;                           ///< windows with misses since the CPU last computed one
+    };
+    /// The card with `n` misses the link brings, and `held` experts of its own.
+    double card_us(int64_t layer, int n, double busy, int held) const { return std::max(busy + n * link_us_[at(layer)], held * kHeldUs) + kCardUs; }
     /// The CPU's experts beside the card's.
     double layer_us(int64_t layer, int on_cpu, int held) const { return std::max(on_cpu * cpu_us_[at(layer)], held * kHeldUs); }
     static size_t at(int64_t layer) { return static_cast<size_t>(layer); }
@@ -94,6 +137,7 @@ private:
     std::vector<double> cpu_us_, link_us_, stages_us_;   // an expert's by layer, and a layer's
     std::vector<double> saves_us_;                       // by layer: one miss less
     std::vector<uint8_t> guesses_;                       // by layer: whether they go on
+    std::vector<Out> out_;                               // by layer
     double right_ = 0.0;                                 // the part of the guesses that is used
 };
 

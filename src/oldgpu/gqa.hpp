@@ -34,9 +34,10 @@ struct Cells {
 
 /// Rows at positions pos0 + r before their attention: per head, queries and keys through an RMS norm (weighted where there
 /// is a weight [128]), the queries times q_scale, both rotated by the layer's tables; keys and values into their cells.
-/// Row r's heads lie at q + r * n_head * 128, k and v + r * n_kv * 128. q null: keys and values alone.
+/// Row r's heads lie at q, k and v + r * ld; ld 0: at q + r * n_head * 128, k and v + r * n_kv * 128. q null: keys and values alone.
 struct Prepare {
     const float *q = nullptr, *k = nullptr, *v = nullptr;
+    int64_t ld = 0;
     const float *q_weight = nullptr, *k_weight = nullptr;
     float q_scale = 1.0f, eps = 1e-5f;
     int64_t pos0 = 0;

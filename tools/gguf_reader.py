@@ -5,6 +5,7 @@ gguf-py cannot open these files: its quantization enum has no type 42 (`Q2_0`). 
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import pathlib
 import struct
@@ -73,14 +74,15 @@ class TensorInfo:
 
 
 class GGUFFile:
-    def __init__(self, path: pathlib.Path):
+    def __init__(self, path: pathlib.Path, header=None):
+        """`header`: a file object to read the header from in place of `path`."""
         self.path = pathlib.Path(path)
         self.metadata: dict[str, Any] = {}
         self.meta_types: dict[str, str] = {}
         self.tensors: list[TensorInfo] = []
         self.version = 0
         self.alignment = 32
-        with self.path.open("rb") as fh:
+        with self.path.open("rb") if header is None else contextlib.nullcontext(header) as fh:
             self._parse(fh)
         self.data_start = self._data_start
 

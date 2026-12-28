@@ -64,8 +64,9 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   a forecast: they came out 19 to 38 % under the measured reads.
   An idle card runs slower for its first 0.2 s (its clock rises after that: an RTX 3070 by 10 %, an RTX 2070 SUPER by 19 %), so the cards
   work for 0.3 s before they are timed, both at once, and a cut whose time is within 2 % of the best one's gives way to the next higher
-  cut, so that the choice stays the same from start to start. The RTX 2070 SUPER's rate still read 8,927 once against 9,712 G weights a
-  second; the cut stayed at 15.
+  cut. That makes the choice steadier, not fixed: the RTX 2070 SUPER's rate read 8,927 once against 9,712 G weights a second and the cut
+  stayed at 15, but at a context of 16,384 two starts cut at 14 and at 15, near the 2 % border. The start prints the free memory and the
+  times of the two best cuts. To compare two programs on a split, give both the same cut with `--diag-gpu-cut N`.
 - **`--gpu-mode auto`** chooses among the three by a plain rule, with no estimate of speed: one card where it holds every expert (a second
   one then adds only its link); else the split, where a cut leaves both cards room for their layers; else the helper. If the chosen way
   does not start, it takes the next. The log says which and why (`gpu-mode auto: split: one card lacks room for the experts, and both take
@@ -86,18 +87,54 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
 - 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime; `--vram-reserve-mib` changes it.
   Another 244 MiB of the first card are left for a copy of the conversation's state, which only the server takes.
 
-`--max-context` is 32,768 unless given. The KV cache is fp16.
+`--max-context` is 32,768 unless given.
+
+## K/V
+
+The 8 visits of the full-attention layers keep every position: 32 KiB a token with `--kv fp16`, the default, and 17 KiB with
+`--kv int8`. At 131,072 tokens that is 4.0 and 2.1 GiB. The 40 visits of the window layers keep the last 1,536 positions: 240 and
+128 MiB (all calculated).
+
+- **It grows with the chat,** like Qwen4's ([LONG_CONTEXT.md](LONG_CONTEXT.md)): 2,048 positions at the start, then 2,048 more at a time
+  from the places of the least used experts, which get them back once a much shorter chat has written 64 tokens in a row. With the layers
+  on two cards it grows on each. The logits do not change.
+- **The start refuses** a context whose K/V can never fit beside the weights, and names the longest that does.
+- **A prompt's chunks** are 4,096 tokens long, and shorter where the K/V of the whole context leaves too little room for their
+  rows beside it, first with fewer parts of the experts' upload ring. The log says so (`a prompt is read N tokens at a time`, `its upload
+  ring has N parts`). Shorter chunks read slower, with the same logits.
+- **`--kv int8`** stores codes of 8 bits with an FP16 scale for every 64 values of a head, in the windows too, as the upstream runtime
+  does. **It costs accuracy, so fp16 is the default.** Against exact arithmetic (the mean KL divergence of the last 512 rows of a text, RTX 2070
+  SUPER, b7956fb2a and later with the same kernels): 0.0078 for int8 and 0.0049 for fp16 at 8,192 tokens (three texts), 0.0080 and 0.0054
+  at 32,768 (two texts). The likeliest token stays the same in 96.7 % and 97.7 % of the rows at 8,192, and in 98.4 % and 98.5 % at 32,768.
+  A chat stored on disk with one format is read again by a server with the other.
+- **Not in RAM:** a token's attention reads the whole cache. At 131,072 tokens int8 that is 2.3 GB, about 0.18 s for each
+  token over a link of 13 GB/s (calculated).
+
+Measured on a GTX 1080 (8 GB, 180 W, PCIe 3.0 x8, Ryzen 5 2600) with `--max-context 131072`, prompts read cold, 64 tokens written, one run
+for each number. Before: ec3e3d813, which reserved the K/V of the whole context at the start. After: b7956fb2a.
+
+| | Experts at the start | At 131,072 tokens | After 300 tokens | After 8,000 | After 32,000 |
+|---|---|---|---|---|---|
+| Before, fp16: written | 263 | 263 | 14.9 tok/s | 13.0 | 12.4 |
+| After, fp16: written | 1,154 | 256 | 24.6 | 23.2 | 19.0 |
+| After, int8: written | 1,195 | 737 | 25.4 | 23.2 | 21.4 |
+| Before, fp16: read | | | | 310 | 244 |
+| After, fp16: read | | | | 311 | 245 |
+| After, int8: read | | | | 306 | 234 |
+
+Both fp16 programs wrote the same tokens. On a GTX 10 int8 reads a little slower: its FP32 prompt attention takes 13 to 16 % longer for
+the full layers from 8,000 positions on.
 
 The model has run on these cards:
 
 | Cards | Longest prompt, tokens |
 |---|---|
 | One RTX 2080 Ti | 8,200 |
-| One RTX 2070 SUPER | 8,200 |
-| RTX 3070, with an RTX 2070 SUPER for experts | 8,200 |
+| One RTX 2070 SUPER | 32,000 |
+| RTX 3070, with an RTX 2070 SUPER for experts | 130,899 |
 | One RTX 3060 | 8,200 |
 | Two RTX 3060, the second for experts | 8,200 |
-| One GTX 1080 | 3,319 |
+| One GTX 1080 | 32,767 |
 | One GTX 1080 Ti | 1,984 |
 | One RTX 3070 | 300 with the generated ones |
 
@@ -128,6 +165,23 @@ The model has run on these cards:
   was read 4.0 % faster (6,586 and 6,584 ms before, 6,307 and 6,355 ms after) and one of 8,191 tokens 4.0 % faster (27.3 and 27.6 s before,
   26.4 and 26.4 s after), with the same tokens and logits and the same speed of writing. On an RTX 3070 alone (PCIe 4.0 x8, Ryzen 5 3600XT,
   `--max-context 16384`) the 8,191 tokens were read 13.5 % faster: 4,823 and 4,895 ms before, 4,284 and 4,280 ms after, same tokens.
+- That FP32 attention computes a cache cell's address by sums and stages the relative table's rows, since commit 855325e68, with the same
+  bits over FP16 and over int8 cells. A 64-bit product for an address costs a GTX 10 ten instructions, and the bias read the table from the
+  card's memory for every row and key. The kernel alone, 512 rows, before and after: a window layer 8.6-10.0 to 4.6 ms on a GTX 1080 and
+  3.3-3.7 to 2.0 ms on an RTX 3070; a full layer over 8,000 keys 40.0 to 29.5 ms and 16.8-18.9 to 13.3 ms; over 32,000 keys 145 to 113 ms
+  and 61.4 to 50.8 ms. A run of RTX cards alone does not use this kernel: it reads with FP16 attention on tensor cores, so its prompts do
+  not change.
+- The same kernel stages a tile's keys as the cache has them and the relative table by quads. Three blocks then run on a GTX 10's
+  processor where two did, and a warp's 32 reads of the table no longer wait for two banks of shared memory. Same bits. The kernel alone,
+  512 rows, before and after: a window layer 4.68 to 3.69 ms on a GTX 1080, 4.15 to 3.01 ms on an RTX 2070 SUPER and 2.04 to 1.66 ms on an
+  RTX 3070; a full layer over 8,000 keys 30.0 to 25.7 ms, 26.6 to 21.2 ms and 13.3 to 11.8 ms. On the GTX 1080 a cold prompt of 8,190
+  tokens (`--max-context 16384`) was read in 14.5 and 14.4 s against 15.6 and 15.4 s before (567 against 529 tok/s), the same logits.
+- A long chunk's expert products read their small tables (bounds, rows, expert pointers) on the card, since commit f5190d70e, with the same
+  bits. They lay in page-locked host memory, and on the GTX 1080 rounding 2,560 rows by row numbers kept there took 1.36 ms against
+  0.13 ms with the numbers on the card. Every launch of every layer paid that.
+- The two together on the GTX 1080 above, `--max-context 16384`, a cold prompt of 8,190 tokens: 24.5, 24.6 and 24.6 s before (383574e71,
+  333 tok/s), 15.4 s after (531 tok/s), the same logits and tokens. With 32,000 tokens (`--max-context 36864`) 131.1 s at 6ef65dda2 and
+  83.2 s at d9da715c9, the same logits.
 - Where a prompt is cut into chunks, how many experts lie in VRAM, and a second card do not change the output. The first five rows of the
   table above gave the same tokens and the same probabilities for the same requests.
 
@@ -146,6 +200,36 @@ allows 170 W and ran at the limit it had. The RTX 2070 SUPER ran commit 88bc0a08
 
 A GTX 1080 Ti (250 W, PCIe 3.0 x16, Core i5-8500 with 5.76 CPUs for the container) held 1,493 of the 3,072 experts with `--max-context 8192`.
 It read prompts of 1,984 tokens at 351 and 374 tok/s and wrote 128 tokens at 28.5 and 28.0 tok/s, at commit d7e754749 through the server.
+
+### Against other engines on a GTX 1080
+
+The same file for all, `Inkling-2-Mini-UD-Q4_K_XL`, on a GTX 1080 (8 GB, 180 W, PCIe 3.0 x8, Ryzen 5 2600, 45 GiB RAM): a cold prompt, 128
+tokens written, a context of 36,864, drafting off, every expert computed. The engines ran one after the other and then in reverse order,
+so each figure has two runs, both shown.
+
+| Engine | Read 2,048 tokens, tok/s | Read 8,192 | Read 16,384 | Written, tok/s | Experts in VRAM |
+|---|---|---|---|---|---|
+| Tegel f5190d70e, the IQ4_NL file | 526 and 509 | 531 and 527 | 471 and 469 | 23.5 to 24.1 | 1,154 of 3,072 |
+| Tegel f5190d70e | 490 and 491 | 488 and 487 | 436 and 436 | 23.5 to 25.4 | 1,154 of 3,072 |
+| Tegel a4937b85d (c) | 240 | 245 and 245 | 229 | 23.8 to 25.4 | 1,154 of 3,072 |
+| Tegel 6ef65dda2 | 236 (a) | 244 and 245 | 228 and 228 | 22.0 to 24.2 | 921 of 3,072 |
+| RustingStrata 1.9.1 | 284 and 282 | 240 and 237 | 203 and 205 | 12.6 to 18.5 | none kept (its log) |
+| PolyStrata 1d358f5 | 170 and 171 | 180 and 180 | 178 and 177 | 9.9 to 10.4 | 1,357 of 3,072 |
+| llama.cpp b13708 | 116 and 117 | 117 (b) | 116 (b) | 11.9 to 12.5 | not in its log |
+
+(a) Its other run, the first of the whole series, gave 214. (b) One run: the longer prompts were left out of the reverse order for time.
+(c) A second series an hour later, against d9da715c9 (f5190d70e merged with it), which read 490, 485 and 486, and 435 tok/s there; one run
+at 2,048 and 16,384 tokens. With the IQ4_NL file at 8,192 tokens: 321 tok/s against 529.
+
+- Tegel: the command line with a token file, K/V in FP16. f5190d70e lets the K/V grow with the chat (0.30 GiB at the start); 6ef65dda2 takes
+  1.36 GiB for the whole context at the start and so holds fewer experts. It counts 2,047, 8,191 and 16,383 prompt tokens.
+- RustingStrata: `bench` on its CUDA backend, `--kv f16 --mtp 0 --spec-type none --tail-skip 0`.
+- PolyStrata: `strata-poly` with the flags its setup writes for this card, `--attn-requant q5_k --loop-bf16`, without the setup's
+  `--tail-skip 4`, and with `--no-draft --window 1 --lookup 0`. The two setup flags change its output a little.
+- llama.cpp: `llama-completion -fa on -fitt 700 -t 6`, the same text as a prompt.
+- What separates the Tegel rows: a4937b85d has the K/V that grows with the chat and so 233 more experts in VRAM than 6ef65dda2, and reads
+  no faster for it. The step to f5190d70e is the two changes above: the attention's addresses and the tables on the card.
+- Limits: one series on one day; two runs a figure; the outputs of the engines were not compared with each other.
 
 ## Checked against llama.cpp
 
@@ -174,4 +258,4 @@ more than one chunk, the second card. The second card gives the same output as o
 
 ## Not there yet
 
-One conversation at a time, no images, no drafting, no `--kv` but fp16.
+One conversation at a time, no images, no drafting, `--kv` fp16 or int8 only.

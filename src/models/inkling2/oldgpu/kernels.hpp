@@ -21,9 +21,18 @@ struct RelBias {
     const float* table = nullptr;
     int n_rel = 16, extent = 1024;
 };
-/// One layer application's cache: FP16 keys and values [cells][kv_heads][128].
+/// How a cache holds a key or a value: FP16, or INT8 codes with an FP16 scale for every kKvGroup values of a head, the
+/// largest magnitude among them / 127.
+enum class Kv { Fp16, Int8 };
+constexpr int kKvGroup = 64;
+/// The bytes of one position's keys, or of its values.
+__host__ __device__ constexpr size_t kv_cell_bytes(Kv kv, int kv_heads) {
+    return static_cast<size_t>(kv_heads) * (kv == Kv::Int8 ? kHeadDim + 8 : kHeadDim * 2);
+}
+/// One layer application's cache: keys and values, a cell a position (cells.cuh).
 struct Attend {
-    const uint16_t *k = nullptr, *v = nullptr;
+    const uint8_t *k = nullptr, *v = nullptr;
+    Kv kv = Kv::Fp16;
     int n_head = 0, kv_heads = 0;
     int window = 0;               ///< positions a row attends, its own among them; 0: every one
     int ring = 0;                 ///< cells, position p in p % ring; 0: position p in cell p

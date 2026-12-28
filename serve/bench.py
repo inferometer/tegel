@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import http.client
+import itertools
 import json
 import os
 import re
@@ -30,6 +31,7 @@ from serve.config import ENGINE_FLAGS, SERVER_FLAGS, build_parser, engine_groups
 from serve.engine import lifeline
 from serve.engine.vision import flag_refused
 from serve.security import LOOPBACK_NAMES, api_key_from_file, api_key_of, lan_addresses
+from serve.util.config_json import load_config_json
 
 # what a server that lives for one benchmark has no use for: refused on the command line, left out of a config file
 NOT_HERE = ("host", "port", "web-host", "web-port", "open", "alias", "api-key", "api-key-file", "totals-file", "totals-reset",
@@ -43,6 +45,8 @@ CLIENT_STOP_S = 10                          # seconds the client gets to write w
 SERVICE = ("INFEROMETER_SERVER", "INFEROMETER_BASE_URL")    # where the client reads another service's address
 SERVICE_URL = "https://api.inferometer.fyi"                 # its own; named, it makes a run ask for a challenge
 LOG_TAIL = 15
+# A load may take so many seconds, and more for the bytes of the file at the speed of a slow drive; the size of a file that is not known.
+LOAD_S, LOAD_RATE, UNKNOWN = 600, 30e6, 150 << 30
 
 
 class BenchError(Exception):
@@ -132,13 +136,25 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def model_bytes(words: list[str]) -> int:
+    """The size of the largest model that these words of `tegel serve` name; UNKNOWN where they do not say."""
+    named = dict(zip(words, words[1:]))
+    try:
+        paths = [Path(named["--model"])] if "--model" in named else [
+            Path(named["--config"]).absolute().parent / m["model"] for m in load_config_json(named["--config"])["models"]]
+        return max(p.stat().st_size for p in paths)
+    except (OSError, ValueError, KeyError, TypeError):
+        return UNKNOWN
+
+
 class OwnServer:
     """`tegel serve` on a free port, for as long as the `with` block runs. It is no part of the terminal's process group, so
     Ctrl+C reaches the client first and the server ends after it; it also ends when this process does."""
 
-    def __init__(self, engine_bin: str, words: list[str], log: Path):
-        self.log, port = log, free_port()
+    def __init__(self, engine_bin: str, words: list[str], log: Path, tell=say):
+        self.log, self.tell, port = log, tell, free_port()
         self.base = f"http://127.0.0.1:{port}"
+        self.limit = LOAD_S + model_bytes(words) / LOAD_RATE
         self.command = [engine_bin, "serve", *words, "--host", "127.0.0.1", "--port", str(port), "--python", sys.executable]
 
     def __enter__(self) -> "OwnServer":
@@ -156,20 +172,24 @@ class OwnServer:
 
     def wait_loaded(self) -> None:
         start = said = time.monotonic()
-        say("starting the server and loading the model")
+        self.tell("starting the server and loading the model")
         while True:
             if self.proc.poll() is not None:
-                lines = self.log.read_text(encoding="utf-8", errors="replace").splitlines()[-LOG_TAIL:]
-                raise BenchError("the server did not start. Its last lines:\n  " + "\n  ".join(lines))
+                raise BenchError(f"the server did not start. {self.last_lines()}")
+            if time.monotonic() - start > self.limit:
+                raise BenchError(f"the model was not loaded after {self.limit / 60:.0f} minutes, so the server was stopped. {self.last_lines()}")
             health = get(self.base, "/health") or {}
             if health.get("loaded") and not health.get("loading"):
-                say(f"loaded after {time.monotonic() - start:.0f} s")
+                self.tell(f"loaded after {time.monotonic() - start:.0f} s")
                 return
             if time.monotonic() - said >= 10:
                 said = time.monotonic()
                 percent = health.get("percent")
-                say(f"loading{f', {percent:.0f} %' if isinstance(percent, (int, float)) else ''}")
+                self.tell(f"loading{f', {percent:.0f} %' if isinstance(percent, (int, float)) else ''}")
             time.sleep(0.3)
+
+    def last_lines(self) -> str:
+        return "Its last lines:\n  " + "\n  ".join(self.log.read_text(encoding="utf-8", errors="replace").splitlines()[-LOG_TAIL:])
 
     def stop(self) -> None:
         if self.proc.poll() is None:
@@ -277,9 +297,15 @@ def ask(question: str) -> bool:
     return bool(answer) and answer.strip().lower() in ("", "y", "yes")
 
 
+def new_result(folder: Path) -> Path:
+    """A name of the date and time that no result in `folder` has: two short runs can start within one second."""
+    stem = time.strftime("tegel-bench-%Y%m%d-%H%M%S")
+    return next(f for n in itertools.count(1) if not (f := folder / f"{stem}{f'-{n}' if n > 1 else ''}.json").exists())
+
+
 def bench(a, rest: list[str]) -> int:
     folder = Path(a.started_in)
-    out = folder / (a.out or time.strftime("tegel-bench-%Y%m%d-%H%M%S.json"))
+    out = folder / a.out if a.out else new_result(folder)
     base, key, words = None, "", []
     if a.endpoint:
         base, key = endpoint_of(a.endpoint, rest, folder)

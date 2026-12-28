@@ -19,7 +19,7 @@ int64_t process_id();
 /// Windows subsystem.
 std::string host_os_name();
 
-/// The Python the server runs under: the virtual environment in `root` (`install_root()`) when it has one, else the interpreter name
+/// The Python the server runs under: the one a release archive brings in `root`/python, else the virtual environment in `root` (`install_root()`) when it has one, else the interpreter name
 /// the platform puts on PATH.
 std::string python_interpreter(const std::string& root);
 
@@ -34,6 +34,10 @@ void prefer_oom_victim();
 bool keep_full_speed();
 
 // TEGEL-BEGIN
+/// Whether this process was started from the desktop and not from a terminal or by another program: on Windows it is alone in its
+/// console, elsewhere it has a desktop, no terminal and no reader of its output.
+bool started_by_click();
+
 /// Waits for Enter when this process is alone in its console, as after a double click on Windows, where the window would close
 /// with the text in it. Returns at once in a terminal and on every other OS.
 void hold_own_console();

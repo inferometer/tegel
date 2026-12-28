@@ -145,7 +145,7 @@ with fp16 cells), or two 16 GB cards for the pack.
 ## Cards without FP4 tensor cores
 
 Tegel's builds ([building](../oldgpu/BUILD.md)) run the packs made from GGUFs ([model file](../model-file/museglimmer.md))
-on GeForce 10, 20 and 30 cards, every tensor in the GGUF's own type. In the toolkit's folder, after `uv sync`, with a program built with
+on GeForce 10, 20 and 30 cards, every tensor in the GGUF's own type. In the toolkit's folder, with a program built with
 `museglimmer` in `BASALT_MODELS` or with every model (the README's example builds two others):
 
 ```sh
@@ -231,6 +231,9 @@ without its call. With tools offered every message names its recipient, as in tr
 make up a tool's result in place of the call. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
+
+The first `</atem:parameter>` ends a string value. Stray text before the next parameter or invoke close leaves the call
+incomplete. A streaming client may already have seen part of the arguments. Wait for a complete call before running the tool.
 
 With tools offered, a call drafted after prose in a `to=self` message stays plain text. To keep tags from repeating after
 `</atem:function_calls>`, the guard rules out `<` as the next nonblank character. The message can still end, and the

@@ -25,7 +25,7 @@ class ProcessMemory(unittest.TestCase):
 
     def test_holders_say_when_a_size_is_unreadable(self):
         with mock.patch.object(vram, "processes", return_value=[(7, None), (8, 2 << 30)]), \
-                mock.patch.object(vram, "_command", side_effect=lambda pid: f"cmd{pid}"):
+                mock.patch.object(vram, "command", side_effect=lambda pid: f"cmd{pid}"):
             text = vram.holders([0], ignore=None)
         self.assertIn("pid 7 (cmd7) an unreadable amount on GPU 0", text)
         self.assertIn("pid 8 (cmd8) 2.0 GiB on GPU 0", text)

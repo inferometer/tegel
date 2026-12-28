@@ -1,16 +1,21 @@
 // src/models/nemotronh/oldgpu/model.cpp - see model.hpp.
 #include "models/nemotronh/oldgpu/model.hpp"
 
+#include "backend/common/cpu_expert_run.hpp"
+#include "backend/common/weight_memory.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "models/nemotronh/meta.hpp"
 #include "oldgpu/expert_ranking.hpp"
+#include "oldgpu/fit.hpp"
 #include "oldgpu/window.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <utility>
 
 namespace basalt::models::nemotronh::oldgpu {
@@ -28,7 +33,109 @@ int cut_layers(const Geometry& g, double first_share) {
     return l;
 }
 
+std::vector<int> devices_of(const model::LoadRequest& req) {
+    std::vector<int> d{req.gpus.cards.empty() ? 0 : req.gpus.cards.front().device};
+    if (req.gpus.cards.size() > 1) d.push_back(req.gpus.cards[1].device);
+    return d;
+}
+
+std::string gib(uint64_t b) {
+    char t[32];
+    std::snprintf(t, sizeof t, "%.2f GiB", static_cast<double>(b) / kGiB);
+    return t;
+}
+
 }  // namespace
+
+bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* file, int64_t context, const std::vector<uint64_t>& free, Laid& out, std::string& err) {
+    const Geometry& g = pack.geo;
+    const std::vector<int> devices = devices_of(req);
+    Stage::Setup s;
+    s.pack = &pack;
+    s.file = file;
+    s.last = g.n_layers;
+    s.context = context;
+    s.chunk = static_cast<int>(std::min<int64_t>(kChunk, context));
+    s.window = std::clamp(req.spec, 1, kWindow);
+    s.cpu_share = req.prefill_cpu_share;
+    const uint64_t reserve = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kNemotronhReserve.mib)) << 20;
+    s.keep_free = reserve + core::pin_mapping_bytes(pack.experts_range.bytes);   // the tables of the experts held in page-locked RAM
+    if (!basalt::oldgpu::rank_experts(req.expert_profile, g.moe_layers(), g.n_expert, s.ranked, err)) return false;
+    s.least_cc = compute_capability(devices.front());
+    for (const int d : devices) s.least_cc = std::min(s.least_cc, compute_capability(d));
+    s.half_cores = core::devices_tensor_cores({devices.front(), devices.back()});
+    out.stages.assign(devices.size(), s);
+    if (devices.size() > 1) {
+        const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(free[0]) / static_cast<double>(free[0] + free[1]);
+        out.stages[0].last = out.stages[1].first = cut_layers(g, share);
+        // the card without the last layers has nothing to do when the logits are due: it takes the output matrix's last rows
+        out.stages[1].head_rows = HeadPart::first(g.n_vocab);
+        out.head = HeadPart::bytes(Stage::output_matrix(pack, file, s.window));
+    }
+    // the longest prompt chunk with which every card holds its layers: a shorter one's buffers take less, and a long prompt more time
+    bool read = true;
+    (void) basalt::oldgpu::chunk_to_fit(s.chunk, Stage::kPiece, {RoutedExperts::kRing, RoutedExperts::kRing / 2}, [&](int rows, int parts) {
+        out.needs.clear(), out.why.clear();
+        for (size_t i = 0; i < devices.size() && read && out.why.empty(); ++i) {
+            Stage::Setup& t = out.stages[i];
+            for (Stage::Setup& all : out.stages) all.chunk = rows, all.ring = parts;
+            t.device = devices[i];
+            // the count leaves out what the driver rounds each of the tier's allocations up to
+            const auto room = [&](const Stage::Need& n) { return n.all() + (i == 0 ? out.head : 0) + 8 * backend::WeightMemory::kPage + t.keep_free; };
+            Stage::Need& n = out.needs.emplace_back();
+            // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone
+            for (const bool lends : {rows > Stage::kPiece, false}) {
+                t.lends = lends;
+                read = read && Stage::need(t, n = {}, err);
+                if (!read || room(n) <= free[i]) break;
+            }
+            if (read && room(n) > free[i])
+                out.why = "layers " + std::to_string(t.first) + " to " + std::to_string(t.last - 1) + " take " + gib(room(n)) + " on card " + std::to_string(t.device) + " with a context of " +
+                          std::to_string(context) + " and " + std::to_string(rows) + " rows of a prompt at a time, and " + gib(free[i]) + " are free";
+        }
+        return !read || out.why.empty();
+    });
+    if (!read) return false;
+    return true;
+}
+
+void Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+    struct Read {
+        Pack pack;
+        std::string err;
+        bool ok = false;
+    };
+    const Read& read = ask.reads->get<Read>([&](Read& r) { r.ok = open_pack(ask.req.paths.front(), r.pack, r.err); });
+    const Geometry& g = read.pack.geo;
+    std::string err = read.err;
+    if (read.ok) err = Stage::refusal(g);
+    if (!err.empty()) return (void) (p.reason = "nemotronh: " + err);
+    p.kv = ask.kv;
+    p.context = ask.context > 0 ? ask.context : kContext;
+    p.longest = g.context_length;
+    std::vector<uint64_t> free;
+    for (const model::CardRoom& c : ask.cards) free.push_back(c.free);
+    Laid laid;
+    if (!lay(ask.req, read.pack, nullptr, p.context, free, laid, err)) return (void) (p.reason = "nemotronh: " + err);
+    p.why = laid.why;
+    if (g.context_length > 0 && p.context > g.context_length) p.why = "--max-context " + std::to_string(p.context) + " is over the model's " + std::to_string(g.context_length);
+    for (size_t i = 0; i < laid.needs.size(); ++i) {   // where the plan does not fit, up to the first card that lacks room
+        const Stage::Setup& s = laid.stages[i];
+        const Stage::Need& n = laid.needs[i];
+        model::CardMemory& c = p.cards.emplace_back();
+        c.device = s.device, c.role = i == 0 ? "main" : "split";
+        c.free = free[i], c.total = ask.cards[i].total, c.reserve = s.keep_free;
+        c.weights = n.weights + (i == 0 ? laid.head : 0), c.kv = c.kv_full = n.kv, c.workspace = n.buffers + n.later;
+        c.kv_per_token = n.kv / static_cast<uint64_t>(p.context);
+        const uint64_t taken = c.used() + c.reserve;
+        if (!Stage::residents(s, taken < c.free ? c.free - taken : 0, c.experts, c.expert_bytes, err)) return (void) (p.reason = "nemotronh: " + err);
+        c.experts_full = c.experts;
+        p.experts_total += n.experts, p.experts_total_bytes += n.expert_bytes;
+        p.host.experts += n.experts - c.experts;
+        p.host.expert_bytes += n.expert_bytes - std::min(n.expert_bytes, c.expert_bytes);
+    }
+    p.host.available = ask.host_available;
+}
 
 model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "nemotronh: " + e}; };
@@ -50,39 +157,41 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (!map) return fail(err_);
     map_ = std::move(*map);
 
-    Stage::Setup s;
-    s.pack = &pack_;
-    s.file = map_.data();
-    s.device = req.gpus.cards.empty() ? 0 : req.gpus.cards.front().device;
-    s.last = g.n_layers;
-    s.context = context_;
-    s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(kChunk, context_));
-    s.window = window_ = std::clamp(req.spec, 1, kWindow);
-    s.cpu_share = req.prefill_cpu_share;
-    s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kNemotronhReserve.mib)) << 20;
-    s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
-    if (!basalt::oldgpu::rank_experts(req.expert_profile, g.moe_layers(), g.n_expert, s.ranked, err_)) return fail(err_);
-    const bool split = req.gpus.cards.size() > 1;
-    s.least_cc = compute_capability(s.device);
-    if (split) s.least_cc = std::min(s.least_cc, compute_capability(req.gpus.cards[1].device));
-    s.half_cores = core::devices_tensor_cores({s.device, split ? req.gpus.cards[1].device : s.device});
-    if (split) {
-        const std::vector<model::GpuCards::Card>& c = req.gpus.cards;
-        const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(c[0].free) / static_cast<double>(c[0].free + c[1].free);
-        s.last = cut_layers(g, share);
-        // the card without the last layers has nothing to do when the logits are due: it takes the output matrix's last rows
-        s.head_rows = HeadPart::first(g.n_vocab);
-        head_rest_ = std::make_unique<HeadPart>();   // before the stage counts the card's free memory
+    std::vector<uint64_t> free;
+    for (int device : devices_of(req)) {
+        const core::OnDevice on(device);
+        size_t f = 0, all = 0;
+        if (const cudaError_t e = core::gpu_mem_info(&f, &all); e != cudaSuccess) return fail(std::string("free memory: ") + cudaGetErrorString(e));
+        free.push_back(f);
+    }
+    backend::common::set_cpu_threads(req.pool_workers);
+    Laid laid;
+    if (!lay(req, pack_, map_.data(), context_, free, laid, err_)) return fail(err_);
+    if (!laid.why.empty()) {
+        const int64_t longest = basalt::oldgpu::largest_to_fit(1024, context_, [&](int64_t context) {
+            Laid l;
+            return lay(req, pack_, map_.data(), context, free, l, err_) && l.why.empty();
+        });
+        return fail(laid.why + (longest > 0 ? "; --max-context " + std::to_string(longest) + " is the most that fits" : "; no context fits"));
+    }
+    const Stage::Setup& s = laid.stages.front();
+    if (s.chunk < std::min<int64_t>(kChunk, context_))
+        basalt::log::warn("basalt nemotronh", "a context of %lld tokens leaves VRAM for %d tokens of a prompt at a time, not %d: a longer prompt takes longer; a smaller --max-context keeps the speed",
+                          static_cast<long long>(context_), s.chunk, kChunk);
+    chunk_ = s.chunk, window_ = s.window;
+    if (laid.stages.size() > 1) {
+        int moe = 0;
+        for (int l = 0; l < s.last; ++l) moe += g.kind(l) == 'E';
+        two_cards_ = "split:" + std::to_string(moe) + "/" + std::to_string(g.moe_layers());
+        head_rest_ = std::make_unique<HeadPart>();
         if (!head_rest_->open(Stage::output_matrix(pack_, map_.data(), window_), s.device, err_)) return fail(err_);
     }
     first_ = std::make_unique<Stage>();
     if (!first_->open(s, err_)) return fail(err_);
     stages_ = {first_.get()};
-    if (split) {
-        s.device = req.gpus.cards[1].device;
-        s.first = std::exchange(s.last, g.n_layers);
+    if (laid.stages.size() > 1) {
         second_ = std::make_unique<basalt::oldgpu::SecondStage<Stage>>();
-        if (!second_->open(s, static_cast<size_t>(chunk_) * static_cast<size_t>(g.n_embd), err_)) return fail(err_);
+        if (!second_->open(laid.stages[1], static_cast<size_t>(chunk_) * static_cast<size_t>(g.n_embd), err_)) return fail(err_);
         stages_.push_back(&second_->stage);
     }
     for (const Stage* t : stages_)

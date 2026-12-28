@@ -13,6 +13,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -79,11 +80,11 @@ void check(const std::string& what, const Floats& got, const std::vector<double>
     failures += !ok;
     std::printf("  %s %-52s max abs %.2e  max rel %.2e  (room %.1e)%s\n", ok ? "ok  " : "FAIL", what.c_str(), worst, rel, tol, finite ? "" : "  not finite");
 }
-void same(const std::string& what, const Floats& a, const Floats& b) {
+void same(const std::string& what, const Floats& a, const Floats& b, const char* how = ", rows alone") {
     size_t differ = a.size() == b.size() ? 0 : 1;
     for (size_t i = 0; i < a.size() && i < b.size(); ++i) differ += std::memcmp(&a[i], &b[i], 4) != 0;
     failures += differ != 0;
-    std::printf("  %s %-52s %zu of %zu values differ\n", differ ? "FAIL" : "ok  ", (what + ", rows alone").c_str(), differ, a.size());
+    std::printf("  %s %-52s %zu of %zu values differ\n", differ ? "FAIL" : "ok  ", (what + how).c_str(), differ, a.size());
 }
 Floats join(std::vector<Floats> v) {
     Floats out;
@@ -168,15 +169,23 @@ void test_conv(bool fresh) {
 struct Cache {
     Attend a;
     int cells;
-    Dev<uint16_t> k, v;
-    Cache(int cells, int window, int ring) : cells(cells), k(cells * kKvRow), v(k.n) {
-        good(cudaMemset(k.p, 0xff, k.n * 2)), good(cudaMemset(v.p, 0xff, v.n * 2));   // not a number until written
+    Dev<uint8_t> k, v;
+    Cache(int cells, int window, int ring, Kv kv = Kv::Fp16) : cells(cells), k(cells * kv_cell_bytes(kv, kKv)), v(k.n) {
+        good(cudaMemset(k.p, 0xff, k.n)), good(cudaMemset(v.p, 0xff, v.n));   // not a number until written
+        a.kv = kv;
         a.n_head = kHeads, a.kv_heads = kKv, a.window = window, a.ring = ring;
         a.k = k.p, a.v = v.p;
     }
     Floats read(bool values) const {
         Floats out;
-        for (const uint16_t h : (values ? v : k).host()) out.push_back(half(h));
+        const std::vector<uint8_t> at = (values ? v : k).host();
+        const auto fp16 = [&](size_t byte) {
+            uint16_t h;
+            return std::memcpy(&h, &at[byte], 2), half(h);
+        };
+        for (size_t h = 0; h < at.size(); h += kv_cell_bytes(a.kv, 1))
+            for (size_t i = 0; i < kHeadDim; ++i)
+                out.push_back(a.kv == Kv::Fp16 ? fp16(h + 2 * i) : static_cast<float>(static_cast<int8_t>(at[h + i])) * fp16(h + kHeadDim + i / kKvGroup * 2));
         return out;
     }
 };
@@ -221,14 +230,14 @@ void test_clips(float alpha, float floor, int64_t pos) {
     }
 }
 
-void test_store(bool taps) {
+void test_store(bool taps, Kv kv) {
     const std::vector<int> calls = {1, 9, 1, 30};
     const int rows = 41, ring = 64;
     const int64_t pos = 50;   // the rows cross the ring's end
     const Floats k = normal(rows * kKvRow, 2.5f), v = normal(rows * kKvRow), kw = normal(kKvRow * 4, 0.4f), vw = normal(kKvRow * 4, 0.4f), st = normal(kKvRow * 3),
                  kt = normal(rows * kKv * 4, 0.3f), vt = normal(rows * kKv * 4, 0.3f);
     Dev<float> dk(k), dv(v), dkw(kw), dvw(vw), dkt(kt), dvt(vt), ks(st), vs(st), ks1(st), vs1(st);
-    Cache c(ring, ring, ring), c1(ring, ring, ring);
+    Cache c(ring, ring, ring, kv), c1(ring, ring, ring, kv);
     const auto store = [&](Cache& to, float* kst, float* vst, int at, int n) {
         KvStore s;
         s.k = dk.p + at * kKvRow, s.v = dv.p + at * kKvRow, s.k_conv = dkw.p, s.v_conv = dvw.p, s.k_state = kst, s.v_state = vst;
@@ -255,8 +264,15 @@ void test_store(bool taps) {
     for (int cell = 0; cell < ring; ++cell)   // cells no row has reached
         if (const int64_t p = cell + ((pos - cell + ring - 1) / ring) * ring; p >= pos + rows)
             for (int i = 0; i < kKvRow; ++i) gk[cell * kKvRow + i] = gv[cell * kKvRow + i] = 0.0f;
-    const std::string what = std::string("keys and values") + (taps ? ", taps" : "");
-    check(what + ": keys", gk, rk, 8e-3), check(what + ": values", gv, rv, 4e-3), same(what, both, both1);
+    double room[2] = {8e-3, 4e-3};
+    if (kv == Kv::Int8)   // half a step of the largest group, and what the scale's own rounding moves its largest codes
+        for (const bool values : {false, true}) {
+            double top = 0;
+            for (const double x : values ? rv : rk) top = std::max(top, std::fabs(x));
+            room[values] = top * (0.5 / 127 + 1.0 / 2048);
+        }
+    const std::string what = std::string("keys and values") + (taps ? ", taps" : "") + (kv == Kv::Int8 ? ", int8" : "");
+    check(what + ": keys", gk, rk, room[0]), check(what + ": values", gv, rv, room[1]), same(what, both, both1);
 }
 
 /// A mix, and beside it in the call one of two of its states for a query; `normed`: with norms, and its last state made by a
@@ -419,12 +435,13 @@ void test_control_bits() {
     std::printf("  %s %-52s %016llx\n", h == kBits ? "ok  " : "FAIL", "controllers, the bits of the first kernels", static_cast<unsigned long long>(h));
 }
 
-uint64_t chunk_bits = kNoBits;   ///< of every prompt attention so far, without tensor cores
+uint64_t chunk_bits = kNoBits;   ///< of every prompt attention over FP16 cells so far, without tensor cores
 
+uint64_t chunk_bits_int8 = kNoBits;   ///< and over int8 cells
 /// Rows [pos, pos + rows) over a cache every cell of which holds its position's key and value.
-void test_attend(int64_t pos, int rows, int window) {
+void test_attend(int64_t pos, int rows, int window, Kv kv = Kv::Fp16) {
     const int ring = window > 0 ? window + 512 : 0, cells = window > 0 ? ring : static_cast<int>(pos) + rows;
-    Cache c(cells, window, ring);
+    Cache c(cells, window, ring, kv);
     const int64_t first = window > 0 ? std::max<int64_t>(0, pos + rows - ring) : 0;
     const int filled = static_cast<int>(pos + rows - first);
     {
@@ -476,18 +493,25 @@ void test_attend(int64_t pos, int rows, int window) {
         for (const int t : checked) some.insert(some.end(), all.begin() + t * kHeads * kHeadDim, all.begin() + (t + 1) * kHeads * kHeadDim);
         return some;
     };
-    const std::string what = std::string(window > 0 ? "window" : "full") + ", " + std::to_string(rows) + " rows at " + std::to_string(pos);
+    const std::string what = std::string(window > 0 ? "window" : "full") + ", " + std::to_string(rows) + " rows at " + std::to_string(pos) + (kv == Kv::Int8 ? ", int8" : "");
     if (rows <= 64) {
         for (int t = 0; t < rows; t += 8) run(y.p, t, std::min(8, rows - t), Way::Rows);
         for (int t = 0; t < rows; ++t) run(y1.p, t, 1, Way::Rows);
         check("attention, " + what, picked(y), ref, 2e-5), same("attention, " + what, y.host(), y1.host());
     }
+    const auto divided = [&](Way way, const std::string& name) {   // the rows of y in two calls, at an odd one
+        const int m = rows / 2 | 1;
+        run(y1.p, 0, m, way), run(y1.p, m, rows - m, way);
+        same(name + what, y.host(), y1.host(), ", in two calls");
+    };
     run(y.p, 0, rows, Way::Chunk);
     check("prompt attention, " + what, picked(y), ref, 7.5e-3);
-    chunk_bits = fold(chunk_bits, y.host());
+    divided(Way::Chunk, "prompt attention, ");
+    (kv == Kv::Fp16 ? chunk_bits : chunk_bits_int8) = fold(kv == Kv::Fp16 ? chunk_bits : chunk_bits_int8, y.host());
     if (!basalt::oldgpu::attention::has_cores()) return;
     run(y.p, 0, rows, Way::Cores);   // rounds queries, weights and values to FP16
     check("prompt attention on tensor cores, " + what, picked(y), ref, 7.5e-3);
+    divided(Way::Cores, "prompt attention on tensor cores, ");
 }
 
 }  // namespace
@@ -504,7 +528,7 @@ int main() {
         test_rows();
         test_clips(0.0f, 0.0f, 0), test_clips(0.1f, 8192.0f, 8188), test_clips(0.1f, 8192.0f, 100000);
         for (const bool fresh : {true, false}) test_conv(fresh);
-        for (const bool taps : {false, true}) test_store(taps);
+        for (const bool taps : {false, true}) test_store(taps, Kv::Fp16);
         for (const bool normed : {false, true}) {
             for (int n = 1; n <= kMaxStates; ++n) test_mix(n, 1, normed);
             test_mix(2, 3, normed), test_mix(4, 3, normed), test_mix(2, 4, normed);
@@ -518,6 +542,14 @@ int main() {
         failures += chunk_bits != kChunkBits;
         std::printf("  %s %-52s %016llx\n", chunk_bits == kChunkBits ? "ok  " : "FAIL", "prompt attention, the bits of the first kernel", static_cast<unsigned long long>(chunk_bits));
         chunk_bits = kNoBits;
+        for (const auto& [pos, rows, window] : {std::tuple(0, 5, 0), std::tuple(0, 5, 1024), std::tuple(1500, 40, 1024), std::tuple(5000, 9, 0), std::tuple(1400, 512, 1024), std::tuple(3000, 512, 0)})
+            test_attend(pos, rows, window, Kv::Int8);
+        // over int8 cells too: the accuracy gate's verdict on int8 K/V holds for a faster kernel only if it writes these
+        constexpr uint64_t kChunkBitsInt8 = 0x3738fd50d88c362d;
+        failures += chunk_bits_int8 != kChunkBitsInt8;
+        std::printf("  %s %-52s %016llx\n", chunk_bits_int8 == kChunkBitsInt8 ? "ok  " : "FAIL", "prompt attention over int8 cells, the bits", static_cast<unsigned long long>(chunk_bits_int8));
+        chunk_bits_int8 = kNoBits;
+        for (const bool taps : {false, true}) test_store(taps, Kv::Int8);
     }
     std::printf("%s\n", failures == 0 ? "all ok" : (std::to_string(failures) + " checks FAILED").c_str());
     return failures == 0 ? 0 : 1;

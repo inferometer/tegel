@@ -8,6 +8,8 @@
 // that are in the prompt arithmetic take it, and cards without FP16 tensor cores keep the row form.
 #pragma once
 
+#include "models/qwen4exp/backend_ext_matrix.hpp"
+
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
@@ -26,7 +28,10 @@ inline constexpr uint64_t gdn_chunk_bytes(int64_t rows, int64_t k_heads, int64_t
 }
 
 struct GdnChunkArgs {
-    const float* qkv;       ///< [rows][(2 k_heads + v_heads) 128]: q and k convolved and normalized, v convolved
+    const float* qkv;       ///< [rows][(2 k_heads + v_heads) 128]: the projections, before the convolution
+    detail::MatView conv;   ///< [(2 k_heads + v_heads) 128][4]: a channel's weights over its last four rows
+    float* history;         ///< [(2 k_heads + v_heads) 128][3]: a channel's rows before the first, in and out
+    float eps;              ///< of the q and k rows' norm
     const float* alpha;     ///< [rows][v_heads], before the softplus
     const float* beta;      ///< [rows][v_heads], before the sigmoid
     const float* dt_bias;   ///< [v_heads]

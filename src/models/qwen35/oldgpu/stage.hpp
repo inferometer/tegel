@@ -12,6 +12,7 @@
 #include "oldgpu/dense.hpp"
 #include "oldgpu/gdn.hpp"
 #include "oldgpu/host_mlp.hpp"
+#include "oldgpu/read_stop.hpp"
 
 #include <cuda_runtime.h>
 
@@ -53,6 +54,8 @@ public:
     ~Stage();
     Stage(const Stage&) = delete;
     Stage& operator=(const Stage&) = delete;
+    /// See Conversation::stop_when.
+    void stop_when(const std::function<bool()>& stop) { stop_.when(stop); }
     bool open(const Setup& s, std::string& err);
     /// Device bytes open() takes; 0 with `err`.
     static uint64_t need(const Setup& s, std::string& err);
@@ -85,7 +88,10 @@ public:
     /// Goes on from drafted() with its token's embedding, in cell `cell`.
     bool chain(const float* next, int64_t cell, std::string& err);
 
+    /// Layer after layer, so that a saved state has the same bytes wherever the cards divide the layers.
     void running_state(std::vector<core::DeviceRegion>& r) const;
+    /// The keys and values of each head of each attention layer, the drafter's last: a position after the other from 0 on.
+    std::vector<basalt::oldgpu::attention::Cache> caches() const;
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
     int layers() const { return s_.last - s_.first; }
@@ -142,6 +148,7 @@ private:
     uint8_t* arena_ = nullptr;               ///< every weight and buffer room() gives
     size_t arena_bytes_ = 0, used_ = 0;
     uint64_t beside_ = 0;                    ///< device bytes the parts below take themselves
+    basalt::oldgpu::ReadStop stop_;
     cudaStream_t stream_ = nullptr;
     std::vector<void*> owned_host_;
     std::vector<Layer> layers_;

@@ -4,10 +4,11 @@ target_include_directories(model_nemotronh PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/sr
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_nemotronh PUBLIC model tokenizer core ${_gpu_runtime_target})
 # model (ModelAdapter::start) uses core::Loader while core's static library is ordered ahead of model in executables;
-# a rescan link group keeps the two host libraries resolving each other in static links.
+# a rescan link group keeps the two host libraries resolving each other in static links. CMake places the group behind
+# every library outside it, so platform, which core uses, is in it too.
 # MSVC's linker looks through every library again by itself, and CMake has no such group for it.
 if(NOT MSVC)
-  target_link_libraries(model_nemotronh PUBLIC "$<LINK_GROUP:RESCAN,core,model>")
+  target_link_libraries(model_nemotronh PUBLIC "$<LINK_GROUP:RESCAN,core,model,platform>")
 endif()
 if(BASALT_TEGEL_OLDGPU)   # the runtime for cards without FP8 tensor cores
   add_library(nemotronh_kernels STATIC src/models/nemotronh/oldgpu/mamba.cu src/models/nemotronh/oldgpu/attend.cu

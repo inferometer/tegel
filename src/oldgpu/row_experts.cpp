@@ -29,7 +29,7 @@ namespace {
 constexpr int kMxfp4 = static_cast<int>(backend::QuantFormat::MXFP4), kMxfp8 = static_cast<int>(backend::QuantFormat::MXFP8);
 constexpr int kQ4_0 = static_cast<int>(backend::QuantFormat::Q4_0);
 
-constexpr int kBeside = 512;   ///< pairs of a layer the CPU computes beside the link
+constexpr int kBeside = 1024;   ///< pairs of a layer the CPU computes beside the link, at most
 
 /// Device bytes of a gated expert's values between the CPU's two products.
 size_t beside_hidden_bytes(const ExpertShape& s, size_t most) { return s.gated ? std::min(most, static_cast<size_t>(kBeside)) * static_cast<size_t>(s.n_ff) * 4 : 0; }
@@ -58,6 +58,16 @@ size_t rounded_bytes(const ExpertShape& s, int most) {
     return std::max(mmq::q8_bytes(most, width), on_half(s) ? static_cast<size_t>(most) * static_cast<size_t>(width) * 2 : 0);
 }
 
+/// A layer's rounded launches' tables, for `total` pairs in launches of `n_expert` experts together: two rows and a scale tail a
+/// pair, two pointers and a bound an expert, one more bound a launch (4 bytes, and no launch is without an expert), and what a
+/// launch leaves unused: up to 4 bytes before the next one's pointers, or up to 12 before its MXFP8 parts, which begin at a
+/// multiple of 16 and end at one.
+size_t table_bytes(const ExpertShape& s, int total) {
+    const size_t parts = on_half(s) ? 2 * sizeof(mx::Part) * (static_cast<size_t>(total) / mx::Part::kMostRows + static_cast<size_t>(s.n_expert)) : 0;
+    return parts + static_cast<size_t>(total) * 12 + static_cast<size_t>(s.n_expert) * (20 + 4 + (on_half(s) ? 12 : 4));
+}
+size_t card_table_bytes(const ExpertShape& s, int most, int total) { return (table_bytes(s, total) + 15) / 16 * 16 + std::min(static_cast<size_t>(most), static_cast<size_t>(kBeside)) * 4; }
+
 class Products final : public ExpertProduct {
 public:
     Products(const ExpertShape& s, ExpertActivation act, bool by_column, bool half_cores) : s_(s), act_(act), by_column_(by_column), half_cores_(half_cores) {}
@@ -71,18 +81,19 @@ public:
         for (void* p : {static_cast<void*>(b_from_), static_cast<void*>(b_pair_), b_xq_, static_cast<void*>(b_prod_), static_cast<void*>(b_out_)}) cudaFreeHost(p);
     }
 
-    /// The buffers' bytes: the items, the hidden values, by_column's sums, the rounded rows, i at i, the hidden values of the CPU's pairs.
-    static std::array<size_t, 6> sizes(const ExpertShape& s, int most, int total, bool rounded, bool by_column) {
+    /// The buffers' bytes: the items, the hidden values, by_column's sums, the rounded rows, i at i, the hidden values of the CPU's pairs,
+    /// the tables.
+    static std::array<size_t, 7> sizes(const ExpertShape& s, int most, int total, bool rounded, bool by_column) {
         return {static_cast<size_t>(total) * sizeof(mx::Item), static_cast<size_t>(most) * hidden_width(s, rounded) * 4, by_column ? by_column_sums(s.n_in) * 4 : 0,
                 rounded ? rounded_bytes(s, most) : 0, rounded ? static_cast<size_t>(most) * 4 : 0,
-                rounded ? beside_hidden_bytes(s, static_cast<size_t>(most)) : 0};
+                rounded ? beside_hidden_bytes(s, static_cast<size_t>(most)) : 0, rounded ? card_table_bytes(s, most, total) : 0};
     }
     static size_t aligned(size_t bytes) { return (bytes + 255) / 256 * 256; }
 
     bool open(int most, int total, bool rounded, uint8_t* at, std::string& err) {
         most_ = static_cast<size_t>(most);
         shared_ = at != nullptr;
-        const std::array<size_t, 6> n = sizes(s_, most, total, rounded, by_column_);
+        const std::array<size_t, 7> n = sizes(s_, most, total, rounded, by_column_);
         cudaError_t e = cudaHostAlloc(reinterpret_cast<void**>(&items_h_), n[0], cudaHostAllocDefault);
         const auto take = [&](auto*& p, size_t bytes) {
             if (e != cudaSuccess || bytes == 0) return;
@@ -91,12 +102,11 @@ public:
             else if ((e = backend::WeightMemory::instance().alloc(&got, bytes)) == cudaSuccess) owned_.push_back(got);
             p = static_cast<std::remove_reference_t<decltype(p)>>(got);
         };
-        take(items_d_, n[0]), take(hidden_, n[1]), take(sums_, n[2]), take(rounded_, n[3]), take(same_, n[4]), take(b_hidden_, n[5]);
+        take(items_d_, n[0]), take(hidden_, n[1]), take(sums_, n[2]), take(rounded_, n[3]), take(same_, n[4]), take(b_hidden_, n[5]), take(tables_card_, n[6]);
         if (rounded) {
-            // a launch's tables: two pointers and a bound an expert and one more bound, two rows and a scale tail a pair
-            const size_t parts = on_half(s_) ? 2 * sizeof(mx::Part) * (static_cast<size_t>(total) / mx::Part::kMostRows + static_cast<size_t>(s_.n_expert)) : 0;
-            const size_t bytes = parts + static_cast<size_t>(total) * 12 + static_cast<size_t>(s_.n_expert) * (20 + 4 + 8);
+            const size_t bytes = table_room_ = table_bytes(s_, total);
             if (e == cudaSuccess) e = cudaHostAlloc(reinterpret_cast<void**>(&tables_), bytes, cudaHostAllocMapped);
+            b_from_card_ = reinterpret_cast<int32_t*>(tables_card_ + (bytes + 15) / 16 * 16);
         }
         if (e != cudaSuccess) return err = std::string("the experts' buffers: ") + cudaGetErrorString(e), false;
         if (!rounded) return true;
@@ -153,8 +163,10 @@ public:
         size_t pairs = 0, longest = 0;
         for (const Work& w : work) pairs += w.pairs->size(), longest = std::max(longest, w.pairs->size());
         used_ = (used_ + 7) / 8 * 8;
+        const size_t first = used_;
         auto** up = reinterpret_cast<const void**>(tables_ + used_);
         used_ += n * 16 + (n + 1) * 4 + pairs * 12;
+        if (used_ > table_room_) return err = "internal: a layer's launches have more experts or pairs than their tables were counted for", false;
         const void** down = up + n;
         auto* bounds = reinterpret_cast<int32_t*>(down + n);
         int32_t *from = bounds + n + 1, *to = from + pairs, *scales = to + pairs;
@@ -170,6 +182,8 @@ public:
             for (const int32_t p : *work[e].pairs) from[i] = p / s_.n_used, to[i] = l.packed ? i : p, scales[i] = static_cast<int32_t>((work[e].blob - lowest) / 16), ++i;
         }
         bounds[n] = i;
+        fetch(tables_ + first, tables_card_ + first, used_ - first, s);
+        up = on_card(up), down = on_card(down), bounds = on_card(bounds), from = on_card(from), to = on_card(to), scales = on_card(scales);
 
         mmq::Product m;
         m.n = static_cast<int>(n);
@@ -211,7 +225,8 @@ public:
         }
         b_layer_ = l.layer, b_total_ = n, b_to_ = l.out, b_columns_ = l.ram_form;
         if (!good(cudaEventRecord(ready_, s), err) || !good(cudaStreamWaitEvent(own_, ready_, 0), err)) return false;
-        mmq::quantize(l.x, b_from_, b_xq_, at.up_type, s_.n_in, s_.n_in, n, own_);
+        fetch(b_from_, b_from_card_, static_cast<size_t>(n) * 4, own_);
+        mmq::quantize(l.x, b_from_card_, b_xq_, at.up_type, s_.n_in, s_.n_in, n, own_);
         return true;
     }
 
@@ -278,13 +293,23 @@ private:
         }
         used_ = (used_ + 15) / 16 * 16;
         auto* parts = reinterpret_cast<mx::Part*>(tables_ + used_);
-        const std::array<int, 3> of = mx::order_parts(m.w_ptrs, m.bounds, m.n, parts);
-        used_ += static_cast<size_t>(of[0] + of[1] + of[2]) * sizeof(mx::Part);
+        size_t most = 0;
+        for (int e = 0; e < m.n; ++e) most += static_cast<size_t>(in_host(m.bounds)[e + 1] - in_host(m.bounds)[e] + mx::Part::kMostRows - 1) / mx::Part::kMostRows;
+        if (used_ + most * sizeof(mx::Part) > table_room_) return err = "internal: a layer's launches have more MXFP8 parts than their tables were counted for", false;
+        const std::array<int, 3> of = mx::order_parts(in_host(m.w_ptrs), in_host(m.bounds), m.n, parts);
+        const size_t bytes = static_cast<size_t>(of[0] + of[1] + of[2]) * sizeof(mx::Part);
+        fetch(tables_ + used_, tables_card_ + used_, (bytes + 3) / 4 * 4, s);
+        used_ += bytes;
         auto* half = static_cast<uint16_t*>(rounded_);
         return mx::to_half(s, x, from, half, rows, cols, err) &&
-               mx::mxfp8_parts(s, parts, of[0], of[1], of[2], static_cast<int>(m.w_rows), cols, half, m.ids, m.dst, static_cast<int>(m.ld_dst), err);
+               mx::mxfp8_parts(s, on_card(parts), of[0], of[1], of[2], static_cast<int>(m.w_rows), cols, half, m.ids, m.dst, static_cast<int>(m.ld_dst), err);
     }
     int64_t up_rows() const { return s_.gated ? 2 * static_cast<int64_t>(s_.n_ff) : s_.n_ff; }
+    /// A table's copy on the card, and back.
+    template <class T>
+    T* on_card(T* host) const { return reinterpret_cast<T*>(tables_card_ + (reinterpret_cast<const uint8_t*>(host) - tables_)); }
+    template <class T>
+    T* in_host(T* card) const { return reinterpret_cast<T*>(tables_ + (reinterpret_cast<const uint8_t*>(card) - tables_card_)); }
 
     static bool good(cudaError_t e, std::string& err) {
         return e == cudaSuccess || (err = std::string("experts beside the link: ") + cudaGetErrorString(e), false);
@@ -319,8 +344,10 @@ private:
     std::vector<void*> owned_;    ///< device memory of its own
     bool shared_ = false;         ///< or none: others write into the buffers between two layers
     bool stale_ = true;           ///< same_ has yet to be written
-    uint8_t* tables_ = nullptr;   ///< page-locked; the card reads them in place: a copy would wait behind the experts on their way up
-    size_t used_ = 0;
+    uint8_t* tables_ = nullptr;   ///< page-locked: the host writes a launch's tables there, and a kernel brings them over (fetch)
+    uint8_t* tables_card_ = nullptr;   ///< where the products read them: in host memory every block of a product waited for the link
+    int32_t* b_from_card_ = nullptr;   ///< b_from_ there
+    size_t used_ = 0, table_room_ = 0;   ///< bytes of the tables written since begin(), and how many there are
     // the experts the CPU computes beside the link
     struct Held {
         const uint8_t* blob;      ///< in host memory
@@ -347,8 +374,8 @@ RowExperts::RowExperts(ExpertShape shape, ExpertActivation act, const char* who,
         const DownShape down{l.down_type, shape_.n_in, shape_.n_ff};
         const auto like = std::find_if(forms_.begin(), forms_.end(), [&](const auto& f) { return f != nullptr && f->is(down, l.down_at); });
         // Q4_0 by columns only for a run without tensor cores: with them a long prompt's products are so quick that turning
-        // the experts to rows for them and back cost more of a prompt than the tokens' gain was worth (Nemotron on an
-        // RTX 3070 with an RTX 2070 SUPER: 2,048 tokens read in 782 ms against 734 ms)
+        // the experts to rows for them and back cost more of a prompt than the tokens' gain was worth (on an RTX 3070 with
+        // an RTX 2070 SUPER: 2,048 tokens read in 782 ms against 734 ms)
         const bool turned = l.down_type != kQ4_0 || !half_cores_;
         forms_.push_back(shape_.gated || !turned || !down.has_columns() ? nullptr : like != forms_.end() ? *like : std::make_shared<DownByColumn>(down, l.down_at));
     }

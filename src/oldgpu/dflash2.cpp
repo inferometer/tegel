@@ -4,6 +4,7 @@
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/on_device.hpp"
 #include "oldgpu/blocks.hpp"
+#include "oldgpu/pack_form.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -14,7 +15,9 @@ namespace basalt::oldgpu {
 
 namespace {
 
-constexpr int kRank = 256;   ///< the selector's
+constexpr int kRank = 256;        ///< the selector's
+constexpr int kContextRows = 256;  ///< rows of the context whose keys and values are made at once
+constexpr int kBlockColumns = 2048;   ///< of a down matrix's part
 
 }  // namespace
 
@@ -24,25 +27,32 @@ bool Dflash2::load(std::string& err) {
     const auto f = [&](const std::string& name, int64_t n, const float*& to) { return mem_.f32(s_.pack, name, n, to, err); };
     PackTensor one;
     const bool whole = !s_.pack("fc.0.weight", one);   // a pack may hold a matrix a tap
-    fc_.resize(static_cast<size_t>(d_.taps));
-    for (int j = 0; j < d_.taps; ++j)
-        if (whole ? !mem_.matrix(s_.pack, "fc.weight", E, E, fc_[static_cast<size_t>(j)], err, j, d_.taps) : !m("fc." + std::to_string(j) + ".weight", E, E, fc_[static_cast<size_t>(j)])) return false;
+    std::vector<MatrixName> taps, all;
+    for (int j = 0; j < d_.taps; ++j) taps.push_back(whole ? MatrixName{"fc.weight", E, j, d_.taps} : MatrixName{"fc." + std::to_string(j) + ".weight", E});
+    if (!mem_.join(s_.pack, taps, E, fc_.parts, err)) return false;
     if (!f("hidden_norm.weight", E, hidden_norm_) || !f("norm.weight", E, norm_) || !m("selector.hidden.weight", d_.rank, E, select_)) return false;
     if (d_.rank != kRank) return err = "the drafter's selector has rank " + std::to_string(d_.rank) + ", not 256", false;
     if (!pred_.open(s_.pack, "selector.pred", vocab_, kRank, err) || !succ_.open(s_.pack, "selector.succ", vocab_, kRank, err)) return false;
     for (int i = 0; i < d_.layers; ++i) {
         const std::string b = "blk." + std::to_string(i) + ".";
         Layer l;
-        if (!m(b + "attn_q.weight", q, E, l.q) || !m(b + "attn_k.weight", kv, E, l.k) || !m(b + "attn_v.weight", kv, E, l.v) ||
-            !m(b + "attn_output.weight", E, q, l.o) || !m(b + "ffn_gate.weight", d_.n_ff, E, l.gate) || !m(b + "ffn_up.weight", d_.n_ff, E, l.up) ||
-            !m(b + "ffn_down.weight", E, d_.n_ff, l.down) || !m(b + "attn_conv.weight", dyn, E, l.conv_a) || !m(b + "ffn_conv.weight", dyn, E, l.conv_f) ||
+        // in parts only where one product takes them: else each row of each part would be a product of its own
+        const bool cut = d_.n_ff > kBlockColumns && d_.n_ff % kBlockColumns == 0 && d_.n_ff / kBlockColumns <= kMostParts;
+        const int parts = cut && s_.half_cores && s_.pack(b + "ffn_down.weight", one) && Dense::sums(block_type(one.type), width_) ? d_.n_ff / kBlockColumns : 1;
+        std::vector<MatrixName> down;
+        for (int j = 0; j < parts; ++j) down.push_back({b + "ffn_down.weight", E, j, parts});
+        all.push_back({b + "attn_k.weight", kv}), all.push_back({b + "attn_v.weight", kv});
+        if (!mem_.stack(s_.pack, {{b + "attn_q.weight", q}, {b + "attn_k.weight", kv}, {b + "attn_v.weight", kv}}, E, l.qkv, l.qkv_at, err) ||
+            !mem_.stack(s_.pack, {{b + "ffn_gate.weight", d_.n_ff}, {b + "ffn_up.weight", d_.n_ff}}, E, l.gate_up, l.gate_up_at, err) ||
+            !mem_.join(s_.pack, down, d_.n_ff / parts, l.down.parts, err) || !m(b + "attn_output.weight", E, q, l.o) ||
+            !m(b + "attn_conv.weight", dyn, E, l.conv_a) || !m(b + "ffn_conv.weight", dyn, E, l.conv_f) ||
             !f(b + "attn_norm.weight", E, l.attn_norm) || !f(b + "post_attention_norm.weight", E, l.ffn_norm) ||
             !f(b + "attn_q_norm.weight", d_.hd, l.q_norm) || !f(b + "attn_k_norm.weight", d_.hd, l.k_norm) ||
             !f(b + "attn_conv.base", 4 * E, l.base_a) || !f(b + "ffn_conv.base", 4 * E, l.base_f))
             return false;
         layers_.push_back(l);
     }
-    return true;
+    return mem_.stack(s_.pack, all, E, kv_, kv_at_, err);
 }
 
 bool Dflash2::buffers(std::string& err) {
@@ -56,9 +66,11 @@ bool Dflash2::buffers(std::string& err) {
     const size_t V = static_cast<size_t>(s_.head_rows > 0 ? s_.head_rows : vocab_), parts = static_cast<size_t>(gqa::top_parts(static_cast<int64_t>(V)));
     uint8_t* scratch = nullptr;
     if (!mem_.rope(d_.hd, d_.rope_base, s_.context + d_.block, rope_, err) || !mem_.take(sum_, R * E, what, err) ||
-        !mem_.take(tmp_, P * E, what, err) || (s_.hold > 0 && !mem_.take(held_, fc_.size() * static_cast<size_t>(s_.hold) * E, what, err)) || !mem_.take(k_, std::max(R, B) * kv, what, err) || !mem_.take(v_, std::max(R, B) * kv, what, err) ||
+        !mem_.take(tmp_, P * E, what, err) || (s_.hold > 0 && !mem_.take(held_, fc_.parts.size() * static_cast<size_t>(s_.hold) * E, what, err)) ||
+        !mem_.take(kvs_, std::min(R, static_cast<size_t>(kContextRows)) * layers_.size() * 2 * kv, what, err) || !mem_.take(qkv_, B * (q + 2 * kv), what, err) ||
+        !mem_.take(each_, std::max(fc_.parts.size(), layers_.front().down.parts.size()) * static_cast<size_t>(Dense::kSumRows) * E, what, err) ||
         !mem_.take(x_, B * E, what, err) || !mem_.take(masks_, (B - 1) * E, what, err) || !mem_.take(xn_, B * E, what, err) || !mem_.take(y_, B * E, what, err) || !mem_.take(b_, B * E, what, err) ||
-        !mem_.take(dyn_, B * 4 * E / static_cast<size_t>(d_.conv_group), what, err) || !mem_.take(q_, B * q, what, err) || !mem_.take(gate_, B * std::max(ff, q), what, err) ||
+        !mem_.take(dyn_, B * 4 * E / static_cast<size_t>(d_.conv_group), what, err) || !mem_.take(q_, B * q, what, err) || !mem_.take(gate_, B * std::max(2 * ff, q), what, err) ||
         !mem_.take(up_, B * ff, what, err) || !mem_.take(logits_, B * V, what, err) || !mem_.take(sel_, B * kRank, what, err) ||
         !mem_.take(scratch, gqa::attend_scratch_bytes(d_.block, d_.window + d_.block, d_.n_kv), what, err) || !mem_.take(top_, B * parts, what, err))
         return false;
@@ -96,10 +108,15 @@ bool Dflash2::open(const Setup& s, std::string& err) {
     if (!s_.embed(masks.data(), d_.block - 1, emb_h_ + width_, err) ||
         !good(cudaMemcpy(masks_, emb_h_ + width_, static_cast<size_t>(d_.block - 1) * static_cast<size_t>(width_) * 4, cudaMemcpyHostToDevice), "the drafter's rows", err))
         return false;
-    for (Matrix& m : fc_) dense_.load(m);
+    dense_.load(fc_);
+    for (Matrix& m : kv_) dense_.load(m);
     dense_.load(select_);
-    for (Layer& l : layers_)
-        for (Matrix* m : {&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down, &l.conv_a, &l.conv_f}) dense_.load(*m);
+    for (Layer& l : layers_) {
+        for (std::vector<Matrix>* ms : {&l.qkv, &l.gate_up})
+            for (Matrix& m : *ms) dense_.load(m);
+        dense_.load(l.down);
+        for (Matrix* m : {&l.o, &l.conv_a, &l.conv_f}) dense_.load(*m);
+    }
     cudaMemGetInfo(&after, &all);
     bytes_ = before > after ? before - after : 0;
     return true;
@@ -115,9 +132,15 @@ bool Dflash2::project(int j, const float* x, int row0, int rows, bool cores, std
     for (int r = 0; r < rows; r += piece) {
         const int n = std::min(piece, rows - r);
         float* sum = sum_ + static_cast<size_t>(row0 + r) * E;
-        if (!dense_.run(stream_, fc_[static_cast<size_t>(j)], x + static_cast<size_t>(r) * E, j == first_ ? sum : tmp_, n, cores, err)) return false;
+        if (!dense_.run(stream_, fc_.parts[static_cast<size_t>(j)], x + static_cast<size_t>(r) * E, j == first_ ? sum : tmp_, n, cores, err)) return false;
         if (j != first_) add(sum, tmp_, static_cast<int64_t>(n) * width_, stream_);
     }
+    return true;
+}
+
+bool Dflash2::side_by_side(const std::vector<Matrix>& m, const std::vector<int64_t>& at, int64_t width, const float* x, float* out, int rows, bool of_block, bool cores, std::string& err) {
+    for (size_t i = 0; i < m.size(); ++i)
+        if (!dense_.run(stream_, m[i], x, out + at[i], rows, of_block ? this->cores(m[i]) : cores, err, i > 0, width)) return false;
     return true;
 }
 
@@ -171,9 +194,9 @@ bool Dflash2::settle(std::string& err) try {
         size_t e = i + 1;
         int rows = waiting[i].rows;
         for (; e < waiting.size() && waiting[e].at == waiting[i].at + rows && waiting[e].pos0 == waiting[i].pos0 + rows && waiting[e].cores == waiting[i].cores; ++e) rows += waiting[e].rows;
-        first_ = -1;
-        for (size_t j = 0; j < fc_.size(); ++j)
-            if (!project(static_cast<int>(j), held_ + (j * static_cast<size_t>(s_.hold) + static_cast<size_t>(waiting[i].at)) * static_cast<size_t>(width_), 0, rows, waiting[i].cores, err)) return false;
+        const int64_t E = width_;
+        for (int r = 0; r < rows; r += Dense::kSumRows)
+            if (!dense_.run(stream_, fc_, held_ + (waiting[i].at + r) * E, s_.hold * E, E, each_, sum_ + r * E, std::min(Dense::kSumRows, rows - r), waiting[i].cores, err)) return false;
         if (rows > 0 && !commit(rows, waiting[i].pos0, waiting[i].cores, err)) return false;
         i = e;
     }
@@ -195,12 +218,17 @@ bool Dflash2::commit(int rows, int64_t pos0, bool cores, std::string& err) try {
     }
     const core::OnDevice on(mem_.device);
     add_norm(sum_, nullptr, hidden_norm_, rows, width_, d_.eps, sum_, stream_);
-    for (size_t i = 0; i < layers_.size(); ++i) {
-        const Layer& l = layers_[i];
-        if (!dense_.run(stream_, l.k, sum_, k_, rows, cores, err, i > 0) || !dense_.run(stream_, l.v, sum_, v_, rows, cores, err, true)) return false;
-        gqa::Prepare p;
-        p.k = k_, p.v = v_, p.k_weight = l.k_norm, p.eps = d_.eps, p.pos0 = pos0, p.rope = rope_, p.sh = sh_, p.kv = l.kv;
-        gqa::prepare(p, rows, stream_);
+    const int64_t kv = static_cast<int64_t>(d_.n_kv) * d_.hd, all = static_cast<int64_t>(layers_.size()) * 2 * kv;
+    for (int r = 0; r < rows; r += kContextRows) {
+        const int n = std::min(kContextRows, rows - r);
+        if (!side_by_side(kv_, kv_at_, all, sum_ + static_cast<int64_t>(r) * width_, kvs_, n, false, cores, err)) return false;
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            const Layer& l = layers_[i];
+            gqa::Prepare p;
+            p.k = kvs_ + static_cast<int64_t>(2 * i) * kv, p.v = p.k + kv, p.ld = all;
+            p.k_weight = l.k_norm, p.eps = d_.eps, p.pos0 = pos0 + r, p.rope = rope_, p.sh = sh_, p.kv = l.kv;
+            gqa::prepare(p, n, stream_);
+        }
     }
     return true;
 } catch (const std::exception& e) {
@@ -222,10 +250,10 @@ bool Dflash2::layer(const Layer& l, int64_t pos, int B, std::string& err) {
     add_norm(x_, nullptr, l.attn_norm, B, E, d_.eps, xn_, stream_);
     if (!dense_.run(stream_, l.conv_a, xn_, dyn_, B, cores(l.conv_a), err)) return false;
     gqa::block_conv(xn_, dyn_, ld, l.base_a, B, E, d_.conv_group, b_, stream_);
-    if (!dense_.run(stream_, l.q, b_, q_, B, cores(l.q), err) || !dense_.run(stream_, l.k, b_, k_, B, cores(l.k), err, true) || !dense_.run(stream_, l.v, b_, v_, B, cores(l.v), err, true))
-        return false;
+    const int64_t q = static_cast<int64_t>(d_.n_head) * d_.hd, kv = static_cast<int64_t>(d_.n_kv) * d_.hd;
+    if (!side_by_side(l.qkv, l.qkv_at, q + 2 * kv, b_, qkv_, B, true, false, err)) return false;
     gqa::Prepare p;
-    p.q = q_, p.k = k_, p.v = v_, p.q_weight = l.q_norm, p.k_weight = l.k_norm, p.q_out = q_;
+    p.q = qkv_, p.k = qkv_ + q, p.v = p.k + kv, p.ld = q + 2 * kv, p.q_weight = l.q_norm, p.k_weight = l.k_norm, p.q_out = q_;
     p.q_scale = 1.0f / std::sqrt(static_cast<float>(d_.hd)), p.eps = d_.eps, p.pos0 = pos, p.rope = rope_, p.sh = sh_, p.kv = l.kv;
     gqa::prepare(p, B, stream_);
     gqa::Attend a;
@@ -236,9 +264,9 @@ bool Dflash2::layer(const Layer& l, int64_t pos, int B, std::string& err) {
     add_norm(x_, b_, l.ffn_norm, B, E, d_.eps, xn_, stream_);
     if (!dense_.run(stream_, l.conv_f, xn_, dyn_, B, cores(l.conv_f), err)) return false;
     gqa::block_conv(xn_, dyn_, ld, l.base_f, B, E, d_.conv_group, b_, stream_);
-    if (!dense_.run(stream_, l.gate, b_, gate_, B, cores(l.gate), err) || !dense_.run(stream_, l.up, b_, up_, B, cores(l.up), err, true)) return false;
-    swiglu(gate_, up_, static_cast<int64_t>(B) * d_.n_ff, stream_);
-    if (!dense_.run(stream_, l.down, up_, y_, B, cores(l.down), err)) return false;
+    if (!side_by_side(l.gate_up, l.gate_up_at, 2 * d_.n_ff, b_, gate_, B, true, false, err)) return false;
+    swiglu_rows(gate_, B, d_.n_ff, up_, stream_);
+    if (!dense_.run(stream_, l.down, up_, l.down.parts.front().n_in, d_.n_ff, each_, y_, B, cores(l.down.parts.front()), err)) return false;
     gqa::block_conv(y_, dyn_ + 2 * groups, ld, l.base_f + 2 * E, B, E, d_.conv_group, b_, stream_);
     add(x_, b_, static_cast<int64_t>(B) * E, stream_);
     return true;

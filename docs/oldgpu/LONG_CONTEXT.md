@@ -44,6 +44,8 @@ so the output has the same bits as with the K/V in VRAM.
   when it goes to RAM. When RAM has no room for it either, the start ends before loading and names the context that VRAM holds.
 - **Just below the longest context the card holds**, few or no experts stay in VRAM: none at 237,568 with Qwen4 on an RTX 3070 (8 GB).
   `--kv-resident 20480` keeps about 2,500 there. The speeds were not measured.
+- **On two cards** (`--gpu-mode split`) the layers are cut so that each card has room for the K/V of its layers at the whole context, beside
+  the buffers of a prompt, wherever such a cut exists. A card without that room sets all of its K/V aside at the start and holds no expert.
 - **`--kv-resident N`** does it with N cells of a layer on the card (at least 20,480). N equal to `--max-context` keeps all in VRAM.
   It pays in long chats: a GTX 1080 (`--max-context 131072`) writes 42.3 tokens a second with 120,000 tokens in use instead of 39.9, but
   44.3 instead of 45.4 with 4,000; the two are even at about 65,000 (calculated from these).
@@ -51,6 +53,21 @@ so the output has the same bits as with the K/V in VRAM.
 - The RAM is taken at the start, for all of `--max-context`: 2.5 GiB (Qwen4) and 3.0 GiB (Flash-Next) at 128K, twice that at 256K.
   The start line `attention history in RAM` states the sizes.
 - A pasted file is read a little slower, since a long prompt picks many more blocks than a generated token.
+
+## What 128K and 256K cost a chat
+
+Qwen4-35B-A3B UD-IQ4_XS, `--kv fp16`, no drafter, greedy, one run for each number, commit 84850e978. A cold prompt of 7,389 tokens, another of
+59,867, then a next question in that second chat; 128 tokens written after each. At 262,144 the K/V lies in RAM on one card, and in VRAM
+on the two. The text is the same at both contexts. Tokens a second:
+
+| Cards | `--max-context` | Experts in VRAM at the start | 7,389 read / written after it | 59,867 read / written after it | Written after the next question |
+|---|---|---|---|---|---|
+| GTX 1080 (PCIe 3.0 x8) | 131,072 | 3,110 | 871 / 44.7 | 823 / 42.1 | 42.7 |
+| | 262,144 | 2,662 | 905 / 44.2 | 768 / 42.0 | 41.9 |
+| RTX 3070 (PCIe 4.0 x8) | 131,072 | 2,917 | 2,966 / 88.1 | 2,642 / 81.4 | 76.0 |
+| | 262,144 | 2,469 | 3,092 / 84.8 | 2,566 / 80.2 | 77.3 |
+| RTX 3070 with an RTX 2070 SUPER, `--gpu-mode split` | 131,072 | 7,113 | 3,571 / 105.0 | 3,888 / 97.3 | 95.9 |
+| | 262,144 | 7,089 | 3,488 / 104.3 | 3,857 / 98.9 | 95.3 |
 
 ## Measured
 

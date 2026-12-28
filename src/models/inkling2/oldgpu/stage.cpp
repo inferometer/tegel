@@ -8,7 +8,10 @@
 #include "basalt/core/spin_wait.hpp"
 #include "oldgpu/attend.hpp"
 #include "oldgpu/chunk_buffers.hpp"
+#include "oldgpu/fit.hpp"
+#include "oldgpu/growing_kv.hpp"
 #include "oldgpu/routing.hpp"
+#include "oldgpu/rows.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -189,10 +192,11 @@ bool Stage::buffers(std::string& err) {
         if (i > 0 && mine(g_.visits[i - 1])) runs_.back().second = static_cast<int>(i) + 1;
         else runs_.emplace_back(static_cast<int>(i), static_cast<int>(i) + 1);
     }
-    state_bytes_ = (full + window) * conv * 4 + window * ring * kv * 4;
-    uint16_t* cells = nullptr;
-    if (!take(state_, state_bytes_, "the conversation's state", err) || !take(cells, full * static_cast<size_t>(s_.context) * kv * 2, "the KV cache", err)) return false;
-    kv_bytes_ = window * ring * kv * 4 + full * static_cast<uint64_t>(s_.context) * kv * 4;
+    const size_t rings = 2 * ring * cell_bytes();   // a window's keys and values
+    state_bytes_ = (full + window) * conv * 4 + window * rings;
+    if (!take(state_, state_bytes_, "the conversation's state", err)) return false;
+    rings_bytes_ = window * rings;
+    kv_positions_ = s_.context + basalt::oldgpu::kKvPast;
     slots_.resize(g_.visits.size());
     uint8_t* state = state_;
     const auto place = [&](const Visit& v) {
@@ -201,15 +205,25 @@ bool Stage::buffers(std::string& err) {
         s.k_conv = c, s.v_conv = c + kv * (kTaps - 1), s.out_conv = s.v_conv + kv * (kTaps - 1), s.ffn_conv = s.out_conv + E * (kTaps - 1);
         state += conv * 4;
         const bool swa = g_.swa[static_cast<size_t>(v.layer)];
-        const size_t n = (swa ? ring : static_cast<size_t>(s_.context)) * kv;
-        s.k = swa ? reinterpret_cast<uint16_t*>(state) : cells, s.v = s.k + n;
-        if (swa) state += 2 * n * sizeof(uint16_t);
-        else cells += 2 * n;
-        s.ring = swa ? static_cast<int>(ring) : 0;
+        if (!swa) {
+            for (uint8_t** c : {&s.k, &s.v})
+                if ((*c = static_cast<uint8_t*>(kv_.add(cell_bytes(), kv_positions_, err))) == nullptr) return false;
+            return true;
+        }
+        s.k = state, s.v = s.k + ring * cell_bytes(), s.ring = static_cast<int>(ring);
+        state += rings;
+        return true;
     };
     for (int l = s_.first; l < s_.last; ++l)   // by layer, a core layer's passes together: see running_state()
         for (const Visit& v : g_.visits)
-            if (v.layer == l) place(v);
+            if (v.layer == l && !place(v)) return false;
+    if (!kv_.empty()) {
+        kv_pool_.pool.set_budget(UINT64_MAX);
+        std::string none;
+        bool refused = false;
+        (void) kv_pool_.open_reservoir(none);   // without virtual memory the caches are whole from the start
+        if (!kv_.back(std::min(basalt::oldgpu::kKvStep, kv_positions_), kv_pool_, stream_, refused, err)) return false;
+    }
     const char* what = "the chunk's buffers";
     const size_t H = s_.helper >= 0 ? R : std::min(R, static_cast<size_t>(kFewRows));   // rows with experts off the card
     for (int i = 0; i < 4; ++i)
@@ -237,15 +251,20 @@ Stage::ChunkRows Stage::rows_at(const Geometry& g, uint8_t* at, int rows) {
     basalt::oldgpu::ChunkBuffers part(at);
     for (float*& r : c.rows) part(r, R * E);
     part(c.ffn_in, R * E), part(c.ffn_out, R * E), part(c.logit, R * static_cast<size_t>(g.n_expert)), part(c.weights, R * k), part(c.pairs, R * k * E);
+    part(c.off, (R * k + 3) / 4 * 4);
     c.bytes = part.bytes();
     return c;
 }
 Stage::ChunkRows Stage::chunk_rows(uint8_t* at, int rows) const { return rows_at(g_, at, rows); }
+uint64_t Stage::kv_array_bytes(const Geometry& g, Kv kv, int64_t context) {
+    constexpr uint64_t kPage = backend::WeightMemory::kPage;
+    return (static_cast<uint64_t>(context + basalt::oldgpu::kKvPast) * kv_cell_bytes(kv, g.n_head_kv) + kPage - 1) / kPage * kPage;
+}
 uint64_t Stage::chunk_bytes(const Geometry& g, int rows) { return rows_at(g, nullptr, rows).bytes; }
 
 void Stage::use_rows(const ChunkRows& c) {
     std::copy(std::begin(c.rows), std::end(c.rows), std::begin(rows_));
-    ffn_in_ = c.ffn_in, ffn_out_ = c.ffn_out, logit_ = c.logit, weights_ = c.weights, pairs_ = c.pairs;
+    ffn_in_ = c.ffn_in, ffn_out_ = c.ffn_out, logit_ = c.logit, weights_ = c.weights, pairs_ = c.pairs, off_ = c.off;
     chunk_rows_ = c.n;
 }
 
@@ -301,19 +320,42 @@ bool Stage::open(const Setup& s, std::string& err) {
     RoutedExperts::Setup e;
     e.later_bytes = state_bytes_;   // the server's own copy of the state, which a checkpoint leaves by
     if (!experts_setup(e, err)) return false;
-    // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone.
-    // The count leaves out what the driver rounds each of the tier's allocations up to.
-    constexpr uint64_t kRounding = 8 * backend::WeightMemory::kPage;
+    if (!kv_.empty()) e.kv = &kv_, e.kv_pool = &kv_pool_, e.kv_positions = kv_positions_;
+    // Beside the K/V of the whole context the stage needs rows of its own for a piece, a long chunk's in places the experts
+    // lend, and the upload ring. The count leaves out what the driver rounds each of the tier's allocations up to.
+    constexpr uint64_t kRounding = 16 * backend::WeightMemory::kPage;
     size_t room = 0, all = 0;
     if (!good(cudaMemGetInfo(&room, &all), "free memory", err)) return false;
-    RoutedExperts::Setup lending = e;
-    lending.own_rows = kPiece, lending.lent_bytes = chunk_rows(nullptr, s.chunk).bytes;
-    lends_ = s.chunk > kPiece && chunk_rows(nullptr, kPiece).bytes + backend::WeightMemory::kBlock + RoutedExperts::bytes(lending, 0) + e.later_bytes + kRounding +
-                                         s.keep_free <= room;
-    const int own = lends_ ? kPiece : s.chunk;
+    const int own = std::min(kPiece, s_.chunk);
+    const uint64_t whole = kv_.growth(kv_positions_);
+    const auto needs = [&](int rows, int parts, uint64_t grown) {
+        e.ring = parts, e.max_rows = rows, e.own_rows = own, e.lent_bytes = rows > own ? chunk_rows(nullptr, rows).bytes : 0, e.full_chunks = s.context > rows;
+        return chunk_rows(nullptr, own).bytes + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0) + e.later_bytes + grown + kRounding + s.keep_free;
+    };
+    constexpr int kLeast = RoutedExperts::kRing / 2;
+    const basalt::oldgpu::ChunkFit fit =
+        basalt::oldgpu::chunk_to_fit(s_.chunk, kPiece, {RoutedExperts::kLongRing, RoutedExperts::kRing, kLeast}, [&](int rows, int parts) { return needs(rows, parts, whole) <= room; });
+    if (fit.rows > 0) s_.chunk = fit.rows;
+    if (const uint64_t need = fit.rows > 0 ? needs(fit.rows, fit.parts, whole) : needs(own, kLeast, whole); need > room) {
+        // what the message names is counted as this start was
+        const uint64_t past = need - room;
+        const int64_t fits = basalt::oldgpu::largest_to_fit(basalt::oldgpu::kKvStep, s.context, [&](int64_t context) { return needs(own, kLeast, kv_.growth(context + basalt::oldgpu::kKvPast)) <= room; });
+        const bool int8 = s.kv == Kv::Fp16 && needs(own, kLeast, 2 * full_cells().size() * kv_array_bytes(g_, Kv::Int8, s.context)) <= room;
+        return err = "card " + std::to_string(s.device) + " lacks " + std::to_string((past + (1u << 20) - 1) >> 20) + " MiB for the K/V of " + std::to_string(s.context) + " tokens (" +
+                     std::to_string(most_kv_bytes() >> 20) + " MiB)" + (fits > 0 ? ": --max-context " + std::to_string(fits) + " fits" : "") +
+                     (int8 ? std::string(fits > 0 ? ", and" : ":") + " --kv int8 fits " + std::to_string(s.context) : ""), false;
+    }
+    lends_ = s_.chunk > own;
     if (!take(own_rows_, chunk_rows(nullptr, own).bytes, "the chunk's buffers", err)) return false;
     use_rows(chunk_rows(own_rows_, own));
-    return experts_.open(lends_ ? lending : e, err) && reset(err) && experts_.fill(s.keep_free, err) && experts_.hold(err);
+    return experts_.open(e, err) && reset(err) && experts_.fill(s.keep_free, err) && experts_.hold(err);
+}
+
+bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err) {
+    const core::OnDevice on(s_.device);
+    if (experts_.hold_kv(positions, give_back, refused, err)) return true;
+    if (refused) err = "the K/V could not grow to " + std::to_string(positions) + " tokens on CUDA" + std::to_string(s_.device) + ": " + err;
+    return false;
 }
 
 bool Stage::reset(std::string& err) {
@@ -475,7 +517,7 @@ bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64
     const float alpha = w.full ? g_.log_alpha : 0.0f, floor = w.full ? g_.log_floor : 0.0f;
     const Clip clips[2] = {{p.q, w.q_clip, g_.head_dim, heads, g_.qk_clip, alpha, floor}, {p.rel, w.rel_clip, g_.rel, heads, g_.rel_clip, alpha, floor}};
     Attend a;
-    a.k = slot.k, a.v = slot.v, a.n_head = heads, a.kv_heads = kv, a.window = w.full ? 0 : g_.window, a.ring = slot.ring;
+    a.k = slot.k, a.v = slot.v, a.kv = s_.kv, a.n_head = heads, a.kv_heads = kv, a.window = w.full ? 0 : g_.window, a.ring = slot.ring;
     KvStore s;
     s.k = p.k, s.v = p.v, s.k_conv = w.k_conv, s.v_conv = w.v_conv, s.k_state = slot.k_conv, s.v_state = slot.v_conv;
     if (w.full) s.k_taps = p.k_taps, s.v_taps = p.v_taps;
@@ -522,7 +564,10 @@ bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, bool core
     c.layer = v.layer - s_.first, c.rows = rows, c.prompt = prompt, c.rounded = cores;
     c.ids = ids_h_, c.x = ffn_in_, c.host_x = x_h_, c.out = pairs_, c.host_out = pairs_h_, c.off = off_h_;
     if (!experts_.run(c, err)) return false;
-    basalt::oldgpu::combine_pairs(pairs_, pairs_h_, off_h_, weights_, rows, g_.n_used, g_.n_embd, ffn_out_, stream_);
+    // every block of the sum asks where its row's pairs are: for many rows that is asked on the card, where no block waits for the link
+    const bool many = rows > kFewRows;
+    if (many) basalt::oldgpu::fetch(off_h_, off_, (static_cast<size_t>(rows) * g_.n_used + 3) / 4 * 4, stream_);
+    basalt::oldgpu::combine_pairs(pairs_, pairs_h_, many ? off_ : off_h_, weights_, rows, g_.n_used, g_.n_embd, ffn_out_, stream_);
     conv_rows({ffn_out_, w.ffn_conv, slots_[static_cast<size_t>(v.slot)].ffn_conv, false, cur()}, rows, g_.n_embd, stream_);
     return true;
 }
@@ -578,6 +623,7 @@ bool Stage::forward(int rows, int64_t pos0, const Rows& how, std::string& err) t
     for (int i = from; i < to_visit; ++i) {
         const Visit& v = g_.visits[static_cast<size_t>(i)];
         const Layer& w = layers_[static_cast<size_t>(v.layer)];
+        if (how.prompt && !stop_.go_on(stream_, err)) return false;
         // a layer runs a second time in this forward
         if (i > from && v.pass > g_.visits[static_cast<size_t>(i) - 1].pass && !experts_.settle(err)) return false;
         t.enter(g_, v);

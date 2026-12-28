@@ -4,10 +4,12 @@
 // held in page-locked RAM, as many as fit, and half the room left keeps copies of residents; a resident without one goes
 // back to RAM when it is replaced, into the place of the expert that replaced it. A helper card, if there is one, holds the
 // next most used and computes those and its share of a prompt's others. The buffers that only a long chunk needs lie in the
-// last places of each card, whose experts keep their copies in RAM and leave the card for that chunk.
+// last places of each card, whose experts keep their copies in RAM and leave the card for that chunk. Behind those lie the
+// places whose memory the main card's K/V takes as the conversation grows (growing_kv.hpp).
 #pragma once
 
 #include "basalt/core/expert_heat.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "oldgpu/expert_side.hpp"
 #include "oldgpu/host_share.hpp"
@@ -26,6 +28,7 @@ namespace basalt::oldgpu {
 
 class RoutedExperts {
 public:
+    static constexpr int kRing = 8, kLongRing = 16;   ///< parts of a card's upload ring
     struct Setup {
         const ExpertModel* model = nullptr;                  ///< this card's layers of routed experts, or null without any
         const uint8_t* blobs = nullptr;                      ///< the pack's experts section, mapped
@@ -43,7 +46,11 @@ public:
         int helper = -1;                                     ///< the helper card
         std::vector<std::pair<int32_t, int32_t>> ranked;     ///< (layer here, expert), most used first, every pair
         cudaStream_t stream = nullptr;                       ///< the stage's
+        int ring = 0;                                        ///< the main card's upload ring has at most so many parts; 0: as many as suit it
         uint64_t later_bytes = 0;                            ///< what the owner still takes on the main card after fill()
+        core::PooledKv* kv = nullptr;                        ///< the main card's K/V, which grows into the experts' places (hold_kv); it outlives them
+        core::SharedKvPool* kv_pool = nullptr;
+        int64_t kv_positions = 0;                            ///< that it backs at the full context
         double cpu_share = -1.0;                             ///< --prefill-cpu-share; below 0: by the measured times
         double link[2] = {0.0, 0.0};                         ///< bytes a second from the host to the main card and the helper (link_rate); 0: fill() times it
     };
@@ -53,6 +60,8 @@ public:
 
     /// Device bytes on card `i`, the main card, then the helper: open()'s, and what long chunks borrow, which fill() finds room for.
     static uint64_t bytes(const Setup& s, size_t i);
+    /// How many experts of the ranking, from the `first` on, have places in `room` bytes of a card, and what those take.
+    static void places(const Setup& s, int64_t first, int64_t room, int64_t& n, uint64_t& bytes);
     /// The staging buffers; the resident experts come after everything else has its memory (fill).
     bool open(const Setup& s, std::string& err);
     /// Loads the first experts of the ranking into what the card has free beyond `keep_free` bytes.
@@ -68,6 +77,15 @@ public:
     uint8_t* lent() const { return lent_at_; }
     /// The places that long chunks borrow, on every card.
     int64_t lendable() const;
+    /// The places that stay when the K/V backs the whole context.
+    int64_t steady() const { return slots_ - (sides_.empty() ? 0 : taken_most_); }
+
+    /// Room in the K/V for the first `positions` positions, with no work on the stage's stream; the main card's last places
+    /// give way for it. `give_back`: they return where a conversation before was far longer. After a failure `refused` says
+    /// whether only the room was lacking and everything is as it was.
+    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err);
+    /// Whether hold_kv() has anything to do.
+    bool moves_kv(int64_t positions, bool give_back) const;
 
     /// Before a forward's layers, with no work on the stage's stream: the experts decoded tokens missed that are now
     /// used more than residents start on their way into the tier. A prompt waits for them. `rounded`: the calls' (Call).
@@ -96,7 +114,8 @@ public:
     /// On return the CPU's pairs are in host_out, and the stream computes or waits for the cards'.
     bool run(const Call& c, std::string& err);
 
-    int64_t slots() const { return slots_; }
+    /// The places now.
+    int64_t slots() const { return slots_ - taken_; }
     int64_t total() const { return static_cast<int64_t>(n_layers_) * n_expert_; }
     int64_t bytes() const {
         int64_t n = 0;
@@ -119,7 +138,7 @@ private:
     uint8_t* set_apart(int device, uint64_t bytes, std::string& err);
     /// The place after side i's last.
     int64_t end_of(size_t i) const { return i + 1 < sides_.size() ? sides_[i + 1]->first : slots_; }
-    /// Whether an expert in the place keeps its copy in RAM, as the place may be lent.
+    /// Whether an expert in the place keeps its copy in RAM, as the place may be lent or taken.
     bool lendable(int32_t slot) const { return slot >= side_of(slot).lent_from; }
     ExpertSide& side_of(int32_t slot) const { return *sides_[sides_.size() > 1 && slot >= sides_[1]->first ? 1 : 0]; }
     bool holds(int32_t slot) const { const ExpertSide& s = side_of(slot); return s.card.holds(slot - s.first); }
@@ -171,9 +190,9 @@ private:
     void leave_ram(size_t key);
     /// Puts what RAM holds, just read from the file, into the experts' forms.
     void to_ram_forms();
-    static constexpr int kRing = 8, kLongRing = 16;   ///< parts of a card's upload ring
     /// Available memory that copies of residents leave: 9 GiB to stay free, and 2 for what a run takes after hold().
     static constexpr uint64_t kFreeBesideCopies = uint64_t{11} << 30;
+    static constexpr int64_t kTailSpare = 8 << 20;   ///< of the places: what the K/V's part and theirs lose to whole pages
     static constexpr uint8_t kByStream = 1, kByUpload = 2;   ///< arriving_
     static constexpr double kLayerUs = 400.0;    ///< a layer's other work on a card while decoding
     static constexpr int kAheadRows = 512;
@@ -193,7 +212,8 @@ private:
     int ahead_ = -1, ahead_rows_ = -1;           ///< experts the links took of the last layer by that share (-1: no share), and its chunk's rows
     bool rounds_ = false;                        ///< long chunks take the rounded products
     bool feed_ram_form_ = false;                 ///< this feed's uploaded experts lie in RAM's form on the card
-    int64_t slots_ = 0;                          ///< every card's places, the main card's first
+    int64_t slots_ = 0;                          ///< every card's places, the main card's first, those the K/V has taken included
+    int64_t taken_ = 0, taken_most_ = 0;         ///< the places the K/V has now, and at the full context
     bool lending_ = false;                       ///< since the last ready()
     uint8_t* lent_at_ = nullptr;                 ///< the owner's
     static constexpr uint64_t kLentGap = core::ExpertCache::kReadPast;   ///< before the buffers, zeros: the last loads of the place before read them

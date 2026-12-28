@@ -280,11 +280,15 @@ RunBytes run_bytes(const backend_ext::Geometry& g, int64_t layers, int64_t conte
     return b;
 }
 
-uint64_t host_bytes(const backend_ext::Geometry& g, int64_t context, bool split, uint64_t expert_bytes, bool from_file) {
-    const int64_t rows = std::min((split ? shape::kSplitChunkRows : shape::kChunkRows) + shape::kPieceRows, context);
-    const int64_t embeddings = g.has_ple ? 2 : 1, pair = 36;   // a row's tokens and n-grams; a (row, expert) pair's tables
+uint64_t host_row_bytes(int64_t n_embd, int64_t n_expert, int64_t used, bool ngrams) {
+    constexpr int64_t kPair = 36;   // a (row, expert) pair's tables
+    return static_cast<uint64_t>(4 * ((ngrams ? 2 : 1) * n_embd + n_expert) + used * kPair);
+}
+
+uint64_t host_bytes(const backend_ext::Geometry& g, int64_t context, uint64_t expert_bytes, bool from_file) {
+    const int64_t rows = std::min(shape::kChunkRows + shape::kPieceRows, context);
     const uint64_t page = 4096, staging = 32 * ((1ull << 20) + page);
-    return static_cast<uint64_t>(rows * (4 * (embeddings * g.n_embd + g.n_expert) + g.n_expert_used * pair)) +
+    return static_cast<uint64_t>(rows) * host_row_bytes(g.n_embd, g.n_expert, g.n_expert_used, g.has_ple) +
            (from_file ? static_cast<uint64_t>(shape::kFileParts * shape::kStreamBlobs) * ((expert_bytes + page - 1) / page * page) + staging : 0);
 }
 
@@ -506,7 +510,7 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     // no refusal for want of RAM: what it does not hold is read from the file
     plan.expert_slots_ram = remaining_experts;
     if (plan.expert_bytes_host > options.host_ram_bytes && plan.expert_blob_bytes > 0) {
-        const uint64_t beside = host_bytes(pack.geo, options.context, options.split, plan.expert_blob_bytes, true);
+        const uint64_t beside = host_bytes(pack.geo, options.context, plan.expert_blob_bytes, true);
         plan.expert_slots_ram = options.host_ram_bytes > beside ? (options.host_ram_bytes - beside) / plan.expert_blob_bytes : 0;
     }
     const bool cached = plan.expert_bytes_host <= options.page_cache_bytes;

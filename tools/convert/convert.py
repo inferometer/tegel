@@ -589,11 +589,7 @@ def convert(a) -> None:
         gc.collect()
         die(err)
     if dry:
-        end = w.pos
-        print(f"dry run: {'section':<28} {'offset':>16} {'bytes':>16}")
-        for name, off, size, _ in w.entries:
-            print(f"         {name:<28} {off:>16} {size:>16}")
-        print(f"dry run: {len(w.entries)} sections, {end} bytes ({end / (1 << 30):.3f} GiB) -> {out}")
+        w.report(out)
         return
     S.publish_pack(partial, out, a.force)
     total = out.stat().st_size
@@ -792,8 +788,12 @@ def main():
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
-                    help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
+                    help="with --gguf: print every section's offset and size without writing the output pack")
+    ap.add_argument("--headers-only", metavar="ARCHS",
+                    help="--dry-run for GGUF files whose data is not there yet (`tegel setup`): a model of another architecture than "
+                         "these, separated by commas, is refused, and checks of values are left out")
     a = ap.parse_args()
+    a.dry_run = a.dry_run or a.headers_only is not None
     if a.max_part_gb <= 0:
         ap.error("--max-part-gb must be above 0")
     global _PART_CUT
@@ -1042,6 +1042,11 @@ def main():
         ap.error("--gguf is required")
     if not Path(a.gguf[0]).is_file():
         ap.error(f"missing input: {a.gguf[0]}")
+    if a.headers_only is not None:
+        source = source_architecture(Path(a.gguf[0]))
+        if A.engine_name(source) not in a.headers_only.split(","):
+            die(f"models of the architecture {source} do not run on this card yet")
+        S.SourceModel.headers_only = True
     if a.nvfp4:
         if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark:
             ap.error("--nvfp4 takes --gguf, --hf-dir, --mmproj, --dfly, --dense-q6k, --name, --workers, --dry-run, --no-vision and --force")
@@ -1055,8 +1060,6 @@ def main():
     if src_arch == "dflash":
         ap.error("a DFlash GGUF is a drafter, not a model: --gguf takes the Muse Glimmer GGUF, --drafter this one")
     if src_arch in ("inkling2_loop", "inkling2"):
-        if a.dry_run:
-            ap.error("--dry-run is not supported for inkling2 GGUF conversions")
         import inkling2_gguf as IG
         IG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
         return

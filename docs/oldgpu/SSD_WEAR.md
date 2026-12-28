@@ -61,6 +61,12 @@ used up are chats and versions deleted, the longest unused first. A lower budget
 does **not** lower the amount written.
 `POST /v1/cache/clear` empties the folder.
 
+### Where they lie, and who can read them
+
+In `conversations` inside the model's cache folder (`~/.cache/basalt/<model>/conversations`), or in the folder of `--conversation-cache-dir`.
+They hold your chats: the tokens as they are, not encrypted. Only your own user can read them (files 0600, folders 0700). To delete them, use
+`POST /v1/cache/clear` while the server runs, or delete that folder while it does not.
+
 ## What that means for a drive
 
 Makers state endurance as TBW, terabytes written. A common figure for a 1 TB consumer drive is 600 TBW. Small, old and
@@ -71,6 +77,11 @@ QLC drives can have much less: look yours up. Calculated, not measured, from the
 | 5 new chats of 27K tokens, 30 pauses over five minutes | 9 GB | about 180 years |
 | 20 first saves of 27K tokens | 18 GB | about 90 years |
 | 100 first saves of 82K tokens | 250 GB | about 6.6 years |
+| Agents at work all day: three or four chats of 50K to 200K tokens in turn, more than RAM holds | 220 to 235 GB | 7 years |
+
+The last line is a forecast for Qwen4: one log of two days, in which several agents shared one slot, replayed on these rules, with fp16 K/V and 12 to 17 GB for parked
+chats. NemoChonk's K/V is smaller: 93 to 96 GB, 17 years. With room in RAM for the chats in use most of it is not written, and a single chat
+writes far less: the first lines.
 
 Drives also write somewhat more inside than they are sent, more so when nearly full.
 
@@ -78,7 +89,10 @@ Drives also write somewhat more inside than they are sent, more so when nearly f
 
 - Prefer RAM for chats you switch between (`--conversation-cache-mib`); the disk is for keeping them over a restart.
 - Raise `--conversation-cache-disk-min-tokens` so that only long chats, which are slow to read again, are saved.
-- `--conversation-cache-dir` puts them on another drive.
+- `--conversation-cache-dir` puts them on another drive. A hard disk will do: a chat lies in files of 4,096 tokens each, written and read from
+  front to back. Calculated for 150 to 250 MB/s, a chat of 100,000 tokens returns in 4 to 6 s (NemoChonk, fp16 K/V) or 9 to 15 s (Qwen4, fp16), and
+  reading it again takes 25 s or more. On a drive that rotates one thread reads instead of eight (`--conversation-cache-disk-readers`).
+  None of this has been tried on a hard disk yet.
 - Do not let the machine swap: `vmstat 5` shows it in the column `so`. Leave more RAM free, or use a smaller model.
 - At its end the server logs how much it wrote since the start. `sudo smartctl -a /dev/nvme0` shows the drive's own total
   (`Data Units Written`) and `Percentage Used`.

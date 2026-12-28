@@ -23,6 +23,13 @@ struct PackTensor {
 /// A pack's tensor by name; false where the pack has none.
 using Tensors = std::function<bool(const std::string& name, PackTensor& out)>;
 
+/// A tensor of a pack that is a matrix of n_out rows, or the `part`-th of `parts` blocks of n_in columns of one.
+struct MatrixName {
+    std::string name;
+    int64_t n_out = 0;
+    int part = 0, parts = 1;
+};
+
 bool good(cudaError_t e, const char* what, std::string& err);
 
 /// While `counting`, take() adds up and gives nothing.
@@ -57,6 +64,10 @@ public:
     bool rows(const Tensors& pack, const std::string& name, int64_t rows, int64_t first, int64_t n_out, int64_t n_in, bool card, Matrix& out, std::string& err,
               int part = 0, int parts = 1);
     std::vector<std::vector<uint8_t>> made;
+    /// Matrices of n_in columns one behind the other in the card's memory. stack() makes one matrix of those that share a type:
+    /// a product then gives the outputs of all, one after the other in a row; `at`: each result's first output.
+    bool join(const Tensors& pack, const std::vector<MatrixName>& names, int64_t n_in, std::vector<Matrix>& out, std::string& err);
+    bool stack(const Tensors& pack, const std::vector<MatrixName>& names, int64_t n_in, std::vector<Matrix>& out, std::vector<int64_t>& at, std::string& err);
     /// The keys' and values' cells of a layer, `cap` of `width` values each, all zero: a tensor-core attention multiplies the
     /// cells after the last row by zero too, which an Inf left in fresh memory would not survive.
     bool cells(gqa::Cells& kv, int64_t cap, size_t width, std::string& err);

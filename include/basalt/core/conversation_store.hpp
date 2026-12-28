@@ -65,6 +65,9 @@ class ConversationStore {
 public:
     /// Cells behind one pooled row of a K/V layer's index (before open).
     void set_row_cells(int64_t cells) { row_cells_ = cells > 0 ? cells : 1; }
+    /// Reads in flight when a conversation comes back (before open); 0: open() asks the drive, one if it rotates.
+    void set_readers(int n) { readers_ = n > 64 ? 64 : n; }
+    int readers() const { return readers_; }
     struct Match {
         size_t index = 0;
         int64_t tokens = 0;
@@ -281,6 +284,7 @@ private:
     std::vector<std::unique_ptr<ConversationStoreBuffer>> read_bufs_;   ///< the loads' aligned read buffers, kept
     std::thread thread_;
     int64_t row_cells_ = 1;
+    int readers_ = 0;
     basalt::platform::FileLock dir_lock_{};   ///< the directory's lock file while held (dir_lock_depth_ > 0)
     int dir_lock_depth_ = 0;
     std::mutex dir_lock_mu_;                   ///< guards dir_lock_depth_ / dir_lock_held_ while a DirLock takes the OS lock

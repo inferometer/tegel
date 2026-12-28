@@ -206,6 +206,50 @@ __global__ void hc_norm_kernel(HcNormKernelArgs a) {
     }
 }
 
+constexpr int kHcNormPer = 8;   ///< values of a stream a thread of hc_norm_row_kernel holds: streams of 2,048
+
+/// The same for a row's streams in one block, 256 threads a stream, with FP32 norm weights: a thread keeps its values in
+/// registers between the two passes, and the sums are added in hc_norm_kernel's order, so the bits are its bits.
+__global__ void __launch_bounds__(1024) hc_norm_row_kernel(HcNormKernelArgs a) {
+    __shared__ float sums[4][8];
+    const int64_t t = blockIdx.x;
+    const int c = threadIdx.x >> 8, g = threadIdx.x & 255, lane = threadIdx.x & 31, warp = g >> 5;
+    const float gw = a.apply ? 2.0f * math::sigmoid(a.inj_prev[t * a.hc + c] / static_cast<float>(a.hc)) : 0.0f;
+    float* rt = a.R + t * a.D + c * a.n_embd;
+    const float* bot = a.apply ? a.bo_prev + t * a.n_embd : nullptr;
+    const float* norm = reinterpret_cast<const float*>(a.norm.data) + c * a.n_embd;
+    float r[kHcNormPer], part = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kHcNormPer; ++k) r[k] = rt[g + k * 256];
+    if (a.apply) {
+        float b[kHcNormPer];
+#pragma unroll
+        for (int k = 0; k < kHcNormPer; ++k) b[k] = bot[g + k * 256];
+#pragma unroll
+        for (int k = 0; k < kHcNormPer; ++k) rt[g + k * 256] = r[k] = fmaf(b[k], gw, r[k]);
+    }
+#pragma unroll
+    for (int k = 0; k < kHcNormPer; ++k) {
+        const float rv = r[k];
+        part += rv * rv;
+    }
+    for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xFFFFFFFFu, part, off);
+    if (lane == 0) sums[c][warp] = part;
+    __syncthreads();
+    float total = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) total += sums[c][w];
+    const float rs = math::rsqrt_f32(total / static_cast<float>(a.n_embd) + a.eps);
+    if (g == 0) a.rs[t * a.hc + c] = rs;
+    const int64_t at = t * a.D + c * a.n_embd;
+#pragma unroll
+    for (int k = 0; k < kHcNormPer; ++k) {
+        const float v = r[k] * norm[g + k * 256] * rs;
+        if (a.half != nullptr) a.half[at + g + k * 256] = __half_as_ushort(__float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f)));
+        else a.xn[at + g + k * 256] = v;
+    }
+}
+
 __global__ void hc_lo_kernel(float* lo, float inv_hc, int64_t total) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < total) lo[i] = math::silu(lo[i] * inv_hc);
@@ -272,8 +316,11 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
                        (!has_inject || inject.fmt == QuantFormat::Q8_0) && down.row_bytes == math::row_bytes(down.fmt, D) &&
                        up.row_bytes == math::row_bytes(up.fmt, LR) && (!has_inject || inject.row_bytes == down.row_bytes);
     HcNormKernelArgs na{norm, args.R, args.bo_prev, args.inj_prev, args.apply, args.rs, xn, cores ? reinterpret_cast<uint16_t*>(xn) : nullptr, hc, N, D, plan.eps};
-    hc_norm_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(hc)), kThreads,
-                     static_cast<size_t>(N) * sizeof(float), stream>>>(na);
+    if (cuda::prompt_arithmetic() && hc == 4 && N == 256 * kHcNormPer && norm.fmt == QuantFormat::F32)
+        hc_norm_row_kernel<<<static_cast<unsigned>(rows), static_cast<unsigned>(hc) * 256, 0, stream>>>(na);
+    else
+        hc_norm_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(hc)), kThreads,
+                         static_cast<size_t>(N) * sizeof(float), stream>>>(na);
     if (Result r = launch_check("hc_read norm"); !r.ok()) return r;
     if (cores) {
         const bool injects = has_inject && args.inject_out != nullptr;
@@ -497,17 +544,18 @@ Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
     if (!grid_blocks(C, kThreads, conv_blocks, e, "gdn conv")) return e;
     if (!grid_blocks(rows * 2 * HK, kWarps, norm_blocks, e, "gdn norm")) return e;
     if (!grid_blocks(rows * HV, kWarps, close_blocks, e, "gdn close")) return e;
-    gdn_conv_kernel<<<conv_blocks, kThreads, 0, stream>>>(conv, qkv_buf, args.state + S * HV * S, rows, C);
-    gdn_qk_norm_kernel<<<norm_blocks, kThreads, 0, stream>>>(qkv_buf, C, S, 2 * HK, rows * 2 * HK, plan.eps);
-    if (cuda::prompt_gdn_chunks() && cuda::gdn_chunk_covers(static_cast<int>(S), static_cast<int>(HK), static_cast<int>(HV))) {
+    if (cuda::prompt_gdn_chunks() && cuda::gdn_chunk_covers(static_cast<int>(S), static_cast<int>(HK), static_cast<int>(HV)) && K == 4) {
         static_assert(gdn_scratch_bytes(16, 64 * 128, 32, 128) - gdn_scratch_bytes(0, 64 * 128, 32, 128) ==
                           16 * (64 * 128 + 2 * 32 * 128 + 2 * 32) * 4 + cuda::gdn_chunk_bytes(16, 16, 32),
                       "the scratch holds the chunks' packets");
         uint8_t* work = reinterpret_cast<uint8_t*>(beta_buf + rows * HV);
         work += (256 - reinterpret_cast<uintptr_t>(work) % 256) % 256;
-        cuda::gdn_chunk_solve(stream, {qkv_buf, alpha_buf, beta_buf, plan.dt_bias, plan.ssm_a, args.state, y_buf, work, static_cast<int>(rows),
-                                       static_cast<int>(HK), static_cast<int>(HV)});
+        // the convolution and the norm of q and k run inside
+        cuda::gdn_chunk_solve(stream, {qkv_buf, conv, args.state + S * HV * S, plan.eps, alpha_buf, beta_buf, plan.dt_bias, plan.ssm_a, args.state, y_buf, work,
+                                       static_cast<int>(rows), static_cast<int>(HK), static_cast<int>(HV)});
     } else {
+        gdn_conv_kernel<<<conv_blocks, kThreads, 0, stream>>>(conv, qkv_buf, args.state + S * HV * S, rows, C);
+        gdn_qk_norm_kernel<<<norm_blocks, kThreads, 0, stream>>>(qkv_buf, C, S, 2 * HK, rows * 2 * HK, plan.eps);
         GdnRecurrenceArgs ra{qkv_buf, alpha_buf, beta_buf, plan.dt_bias, plan.ssm_a, args.state, y_buf, rows, C, HK, HV, S};
         const dim3 grid(static_cast<unsigned>(kGdnState / kGdnColumns), static_cast<unsigned>(HV));
         gdn_recurrence_kernel<kGdnState><<<grid, kGdnColumns, 0, stream>>>(ra);
@@ -743,6 +791,155 @@ Result shared_expert_gated_op(backend::Device&, const SharedExpertGatedPlan& pla
     return launch_check("shared_expert_gated");
 }
 
+// ---- a prompt's routes ---------------------------------------------------------------------------------------------
+//
+// The host took 4 ms a layer for 8,192 rows while the card waited.  A warp has a row: a lane keeps every 32nd logit.  The
+// result must be router_topk_rows()'s, whose exponentials are the host library's: the card's may differ from them in the last
+// bits (NVIDIA lists one ulp and guarantees none; the kernel test holds them to two of the host's), so a row is settled here
+// only where a difference of up to seven ulp cannot change a float, and left to the host otherwise.  That the card routes a
+// prompt's rows is Basalt's (route_kernel, src/models/qwen4exp/prefill/kernels_body_moe.inc, Basalt-Ampere 4aaccf2ab, MIT),
+// which does it in FP32; written new for the host's bits.
+
+constexpr int kRouteLane = 16;   // logits a lane: 512 experts, or 8 of them: 256
+constexpr int kRouteTop = 32;    // one chosen expert a lane
+constexpr float kRouteFinite = std::numeric_limits<float>::max();
+constexpr int kRouteNone = std::numeric_limits<int>::max();
+
+/// The margin of a chosen expert's chance: the card's exponential may be seven ulp from the host's, and the product's rounding
+/// takes the eighth.
+constexpr double kRouteExpError = 0x1p-49;
+/// The margin of the sum of a row's exponentials against the host's, which adds its own in order: 2^-42 where seven ulp an
+/// exponential and a rounding an expert in either order stay below 2^-49 + 512 * 2^-52.
+constexpr double kRouteSumError = 0x1p-42;
+
+template <class T>
+__device__ __forceinline__ T warp_from(T v, int lane) {
+    return __shfl_sync(0xffffffffu, v, lane);
+}
+
+__device__ __forceinline__ double warp_sum(double v) {
+    for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    return v;
+}
+
+template <int REG>
+__global__ void route_rows_kernel(RouteRowsArgs a) {
+    const int row = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) + (static_cast<int>(threadIdx.x) >> 5);
+    if (row >= a.rows) return;
+    const int lane = static_cast<int>(threadIdx.x) & 31, k = a.top_k;
+    const float* const l = a.logits + static_cast<int64_t>(row) * a.n_expert;
+    float v[REG];
+    double e[REG];
+    bool host = lane == a.lone_lane;   // the row is left to the host: a lane's own word until the warp asks all of them
+    float most = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < REG; ++i) {
+        v[i] = l[lane + i * 32];
+        host = host || !(fabsf(v[i]) <= kRouteFinite);
+        most = fmaxf(most, v[i]);
+    }
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) most = fmaxf(most, __shfl_xor_sync(0xffffffffu, most, m));
+    const double top = most;
+    double sum = 0.0;
+#pragma unroll
+    for (int i = 0; i < REG; ++i) {
+        e[i] = math::route_exp(v[i], most);
+        sum += e[i];
+    }
+    sum = warp_sum(sum);
+    const float inv = static_cast<float>(1.0 / (sum * (1.0 + kRouteSumError)));
+    host = host || inv != static_cast<float>(1.0 / (sum * (1.0 - kRouteSumError)));
+
+    // the k highest logits, the lower expert first among equals: lane j keeps the j-th
+    uint32_t taken = 0;
+    float score = 0.0f, p = 0.0f;
+    int32_t expert = 0;
+    for (int rank = 0; rank < k; ++rank) {
+        float best = -INFINITY;
+        int at = -1;
+#pragma unroll
+        for (int i = 0; i < REG; ++i)
+            if ((taken >> i & 1u) == 0 && (at < 0 || v[i] > best)) best = v[i], at = i;
+        int ex = at < 0 ? kRouteNone : lane + at * 32;
+        const double mine = at < 0 ? 0.0 : e[at];
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, m);
+            const int there = __shfl_xor_sync(0xffffffffu, ex, m);
+            if (other > best || (other == best && there < ex)) best = other, ex = there;
+        }
+        const int owner = ex & 31;
+        if (owner == lane) taken |= 1u << (ex >> 5);
+        const double chance = warp_from(mine, owner) * static_cast<double>(inv);
+        if (rank == lane) {
+            score = best, expert = ex, p = static_cast<float>(chance * (1.0 - kRouteExpError));
+            host = host || p != static_cast<float>(chance * (1.0 + kRouteExpError));
+        }
+    }
+    // the host looks again at experts whose scores are this close to the last one chosen, with a margin of half this one
+    const double least = warp_from(score, k - 1);
+    const float near = static_cast<float>(least - 2e-6 * (1.0 + fabs(least) + top - least));
+    int close = 0;
+#pragma unroll
+    for (int i = 0; i < REG; ++i) close += static_cast<int>(v[i] >= near);
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) close += __shfl_xor_sync(0xffffffffu, close, m);
+    // by every lane: `host` differs between the lanes here (a lane's own rounding check), and a shuffle that some of them skip
+    // behind || is never answered: the kernel then stands still on cards from sm_70 on
+    const float last = warp_from(p, k - 1);
+    host = host || close > k || last < 1e-30f;
+    host = __any_sync(0xffffffffu, static_cast<int>(host)) != 0;
+
+    // in the order of p, the lower expert first among equals
+    int place = 0;
+    for (int j = 0; j < k; ++j) {
+        const float pj = warp_from(p, j);
+        const int32_t ej = warp_from(expert, j);
+        place += static_cast<int>(pj > p || (pj == p && ej < expert));
+    }
+    float w = 0.0f;
+    int32_t id = 0;
+    for (int j = 0; j < k; ++j) {
+        const float pj = warp_from(p, j);
+        const int32_t ej = warp_from(expert, j);
+        if (warp_from(place, j) == lane) w = pj, id = ej;
+    }
+    if (a.renorm) {
+        double s = 0.0;
+        for (int j = 0; j < k; ++j) s += static_cast<double>(warp_from(w, j));
+        s = fmax(s, 0x1p-14);
+        w = static_cast<float>(static_cast<double>(w) / s);
+    }
+    // `host` is the whole warp's word from here on.  The row's logits go with the routes, while there is room.
+    if (host && a.spill.count != nullptr) {
+        int slot = lane == 0 ? atomicAdd(a.spill.count, 1) : 0;
+        slot = warp_from(slot, 0);
+        if (slot < a.spill.rows) {
+            if (lane == 0) a.spill.row[slot] = row;
+#pragma unroll
+            for (int i = 0; i < REG; ++i) a.spill.logits[static_cast<int64_t>(slot) * a.n_expert + lane + i * 32] = v[i];
+        }
+    }
+    if (lane >= k) return;
+    a.ids[static_cast<int64_t>(row) * k + lane] = host && lane == 0 ? kRouteOnHost : id;
+    a.weights[static_cast<int64_t>(row) * k + lane] = w;
+}
+
+Result route_rows_op(backend::Device&, const RouteRowsArgs& args) {
+    if (args.rows == 0) return {};
+    if (args.rows < 0 || args.n_expert <= 0 || args.top_k <= 0 || args.top_k > args.n_expert) return err("route_rows: invalid geometry");
+    if (args.logits == nullptr || args.ids == nullptr || args.weights == nullptr) return err("route_rows: null argument");
+    if (args.spill.count != nullptr && (args.spill.row == nullptr || args.spill.logits == nullptr || args.spill.rows < 0)) return err("route_rows: invalid spill");
+    if ((args.n_expert != 32 * 8 && args.n_expert != 32 * kRouteLane) || args.top_k > kRouteTop)
+        return backend::not_implemented("qwen4exp extension: route_rows: 256 or 512 experts, others are routed on the host");
+    const auto stream = static_cast<cudaStream_t>(args.stream.handle);
+    const unsigned blocks = static_cast<unsigned>((args.rows + kWarps - 1) / kWarps);
+    if (args.n_expert == 32 * 8) route_rows_kernel<8><<<blocks, kThreads, 0, stream>>>(args);
+    else route_rows_kernel<kRouteLane><<<blocks, kThreads, 0, stream>>>(args);
+    return launch_check("route_rows");
+}
+
 // ---- the sums of the routed experts ------------------------------------------------------------------------------
 
 __global__ void routed_sum_kernel(RoutedSumArgs a, int64_t total) {
@@ -821,7 +1018,7 @@ const Ops& portable_ops() {
         &ple_block_op, &shared_expert_gated_op, &routed_sum_op,
         &prompt_products_op, &prompt_experts_op,
         &row_products_op, &row_hc_open_op, &row_gdn_op, &row_gdn_keep_op, &row_history_keep_op, &row_best_op, &routed_add_op,
-        &norm_rope_op, &row_hc_read_op,
+        &norm_rope_op, &row_hc_read_op, &route_rows_op,
     };
     return ops;
 }
@@ -834,9 +1031,9 @@ Result fetch_table(cudaStream_t stream, void* dst, const void* host, size_t byte
 const Ops& phase1_ops() { return portable_ops(); }
 
 void load_block_kernels() {
-    oldgpu::load_kernels(rms_norm_kernel, hc_norm_kernel, hc_lo_kernel, hc_mix_kernel, hc_write_kernel, gdn_conv_kernel,
+    oldgpu::load_kernels(rms_norm_kernel, hc_norm_kernel, hc_norm_row_kernel, hc_lo_kernel, hc_mix_kernel, hc_write_kernel, gdn_conv_kernel,
                          gdn_qk_norm_kernel, gdn_recurrence_kernel<kGdnState>, gdn_close_kernel, fetch_table_kernel, ple_gate_kernel,
-                         ple_conv_kernel, ple_history_kernel, swiglu_kernel, row_gate_kernel, routed_add_kernel);
+                         ple_conv_kernel, ple_history_kernel, swiglu_kernel, row_gate_kernel, routed_add_kernel, route_rows_kernel<8>, route_rows_kernel<kRouteLane>);
 }
 
 }  // namespace cuda

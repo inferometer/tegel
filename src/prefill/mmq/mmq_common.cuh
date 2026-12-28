@@ -26,6 +26,10 @@
 #include "basalt/ggml/ggml_common.h"
 #include "basalt/kernels/dp4a.hpp"
 
+// A sum that starts here is, read as a float, kFloatZero plus its value (below 2^22 either way): no conversion is needed.
+constexpr int   kIntZero   = 0x4B400000;
+constexpr float kFloatZero = 12582912.0f;
+
 #define WARP_SIZE 32
 #define MATRIX_ROW_PADDING 512  // last row of quant. matrices is a multiple of this to avoid out-of-bounds memory accesses
 #define GGML_CUDA_MAX_DEVICES 16

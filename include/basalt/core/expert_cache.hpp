@@ -178,6 +178,8 @@ public:
     /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
     /// call failed.  With `pages` the memory of the elastic tail's segments joins it instead of going back to the driver.
     bool shrink(int64_t keep_bytes, std::string& err, KvReservoir* pages = nullptr);
+    /// Whether `shrink(keep_bytes, .., &pages)` stays within the segments that can lend their pages.
+    bool lends_to(int64_t keep_bytes, const KvReservoir& pages) const;
     /// `slots()` after `shrink(keep_bytes)`, without shrinking.
     int64_t slots_after_shrink(int64_t keep_bytes) const;
     /// The largest segment start below `pos` among the segments mapped now (the last mapped segment's own
@@ -270,6 +272,7 @@ private:
     Segments layout_;   // the segments: each one's offset and size in the arena (the last may be shorter)
     int64_t tail_req_ = 0;   // the elastic tail asked for (0: none)
     int64_t head_end_ = 0;   // where the granule-sized tail segments start
+    int64_t segments_for(int64_t keep_bytes) const;   // the segments [0, n) hold the first keep_bytes
     int64_t mapped_segs_ = 0;   // segments [0, mapped_segs_) are backed
     std::vector<int32_t> residency_;   ///< [n_layers * n_expert] -> slot or kNotResident
     int64_t slots_ = 0;

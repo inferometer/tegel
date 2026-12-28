@@ -676,8 +676,10 @@ Result Session::host_draw(const uint32_t* allow_mask, const float* bias, int32_t
     d.allow_mask = allow_mask;
     d.history = h_history_.empty() ? nullptr : h_history_.data();
     d.history_len = (int) h_history_.size();
+    kernels::SamplerParams p = sampling_;
+    p.counter = core::redraw_counter(p.counter, allow_mask != nullptr, bias != nullptr);
     std::string e;
-    return model::sample_host(h_logits_, (int) g_.n_vocab, sampling_, d, token, e) ? Result{} : fail(m_.o.arch + ": " + e);
+    return model::sample_host(h_logits_, (int) g_.n_vocab, p, d, token, e) ? Result{} : fail(m_.o.arch + ": " + e);
 }
 // TEGEL-END
 

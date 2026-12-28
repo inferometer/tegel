@@ -83,14 +83,20 @@ public:
     int64_t cells() const { return layers_.front().kv.cap; }
 
 private:
+    friend struct Dflash2Test;            // tests/oldgpu/dflash2_test.cpp
     struct Layer {
-        Matrix q, k, v, o, gate, up, down, conv_a, conv_f;
+        std::vector<Matrix> qkv, gate_up;     ///< products over the same rows, their outputs side by side
+        std::vector<int64_t> qkv_at, gate_up_at;
+        Dense::Sum down;                      ///< by blocks of its columns, which the tensor cores take side by side
+        Matrix o, conv_a, conv_f;
         const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr, *base_f = nullptr;
         gqa::Cells kv;
     };
     bool load(std::string& err);
     bool buffers(std::string& err);
     bool project(int j, const float* x, int row0, int rows, bool cores, std::string& err);
+    /// x's rows through matrices whose outputs lie side by side in out's rows of `width` values.
+    bool side_by_side(const std::vector<Matrix>& m, const std::vector<int64_t>& at, int64_t width, const float* x, float* out, int rows, bool of_block, bool cores, std::string& err);
     bool from_host(float* to, const float* host, int rows, std::string& err);
     /// Whether a block's product with m takes the prompt arithmetic: the drafts change no output, and a block's rows cost a
     /// third of what they do in FP32. Not without tensor cores, and not for BF16, whose rows are faster in FP32.
@@ -106,7 +112,9 @@ private:
     cudaStream_t stream_ = nullptr;
     uint64_t bytes_ = 0;
     std::vector<Layer> layers_;
-    std::vector<Matrix> fc_;
+    Dense::Sum fc_;                       ///< a matrix a tap
+    std::vector<Matrix> kv_;              ///< every layer's K and V projection once more, for the context's rows
+    std::vector<int64_t> kv_at_;
     Matrix select_;
     Dense dense_;
     const float *hidden_norm_ = nullptr, *norm_ = nullptr;
@@ -114,7 +122,7 @@ private:
     gqa::Rope rope_;
     int64_t from_ = 0;                    ///< the first position whose row the context holds
     // a chunk's rows
-    float *sum_ = nullptr, *tmp_ = nullptr, *k_ = nullptr, *v_ = nullptr;
+    float *sum_ = nullptr, *tmp_ = nullptr, *kvs_ = nullptr;
     std::vector<float*> taps_h_[2];       ///< two forwards' taps on their way between cards
     unsigned crossed_[2] = {};            ///< bit j: tap j lies there
     int first_ = -1;                      ///< the forward's first tap, whose rows start the sum
@@ -126,7 +134,8 @@ private:
     bool holding_ = false;                ///< the forward under way waits
     float* held(int j) const { return held_ + (static_cast<size_t>(j) * static_cast<size_t>(s_.hold) + static_cast<size_t>(held_n_)) * static_cast<size_t>(width_); }
     // a block's rows
-    float *x_ = nullptr, *xn_ = nullptr, *y_ = nullptr, *b_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *up_ = nullptr;
+    float *x_ = nullptr, *xn_ = nullptr, *y_ = nullptr, *b_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qkv_ = nullptr, *up_ = nullptr;
+    float* each_ = nullptr;               ///< a sum's parts
     float *gate_ = nullptr, *logits_ = nullptr, *sel_ = nullptr;
     void* scratch_ = nullptr;
     gqa::TopPart *top_ = nullptr, *top_h_ = nullptr;

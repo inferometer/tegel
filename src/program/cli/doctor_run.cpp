@@ -7,7 +7,15 @@
 #include "basalt/log.hpp"
 // TEGEL-BEGIN: old-GPU profile build code (0 in legacy/modern; 120/121 upstream)
 #include "basalt/core/cuda_cc.hpp"
+#if defined(BASALT_TEGEL_OLDGPU)
+#include "basalt/model/adapter.hpp"
+#include "basalt/models/builtin.hpp"
+#include "oldgpu/blocks.hpp"
+#include "oldgpu/row_types.hpp"
+#endif
 // TEGEL-END
+#include "basalt/kernels/cpu/cpu_quota.hpp"   // TEGEL
+#include "basalt/platform/cpu.hpp"            // TEGEL
 #include "basalt/platform/cublas_library.hpp"
 #include "basalt/platform/dynlib.hpp"
 #include "basalt/platform/file.hpp"
@@ -72,6 +80,20 @@ void add_ram(MachineReport& r) {
     r.findings.back().id = "ram";
 }
 
+// TEGEL-BEGIN
+void add_cpu(MachineReport& r) {
+    const basalt::platform::CpuTopology cpu = basalt::platform::detect_cpu_topology(false);
+    const std::vector<int>& cores = cpu.worker_cores;
+    r.cores = (int) cores.size();
+    r.performance_cores = cpu.is_hybrid ? cpu.p_cores : r.cores;
+    r.expert_threads = basalt::kernels::cpu::threads_in_quota(std::min(r.cores, 64));   // the pool has no more
+    for (const std::vector<int>& group : basalt::platform::cpu_l3_groups(true)) {
+        const auto here = [&](int c) { return std::find(group.begin(), group.end(), c) != group.end(); };
+        if (const int n = (int) std::count_if(cores.begin(), cores.end(), here); n > 0) r.l3_cores.push_back(n);
+    }
+}
+// TEGEL-END
+
 }  // namespace
 
 MachineReport machine_report() {
@@ -85,7 +107,14 @@ MachineReport machine_report() {
     for (const GpuCard& c : visible_gpus(r.cards_known))
         r.cards.push_back({c.smi, c.name, c.cc_major, c.cc_minor, (unsigned long long) (c.vram >> 20)});
     // TEGEL-BEGIN: pass kCudaCC (0 in old-GPU profiles, BASALT_CUDA_CC upstream) instead of the undefined old-GPU macro
-    r.findings.push_back(check_gpus(r.cards, r.cards_known, basalt::core::kCudaCC));
+#if defined(BASALT_TEGEL_OLDGPU)
+    r.kernel_archs = basalt::oldgpu::kernel_archs();
+    basalt::models::register_builtin_models();
+    r.models = basalt::models::models_before_sm80(true);
+    for (const std::string& m : r.models) r.kv.push_back(basalt::model::kv_default(basalt::model::find_adapter(m.c_str())->kv_formats()));
+    r.expert_types = basalt::oldgpu::expert_type_groups();
+#endif
+    r.findings.push_back(check_gpus(r.cards, r.cards_known, basalt::core::kCudaCC, r.kernel_archs));
     // TEGEL-END
     r.findings.back().id = "gpu";
     r.findings.push_back(check_cublas());
@@ -97,6 +126,7 @@ MachineReport machine_report() {
         r.cublas_version = std::to_string(lib.major) + "." + std::to_string(lib.minor) + "." + std::to_string(lib.patch);
     }
     add_ram(r);
+    add_cpu(r);   // TEGEL
     if (Finding w = check_wsl(basalt::platform::host_os_name()); !w.text.empty()) r.findings.push_back(w);
     return r;
 }

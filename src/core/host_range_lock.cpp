@@ -3,6 +3,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/memory.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 
@@ -55,7 +56,8 @@ void ConversationCache::enable_default_lock() {
     set_lock(&kMlockRange, [this] {
         bool known = false;
         const uint64_t spare = basalt::platform::ram_budget(&known);
-        return known && spare < budget_ ? static_cast<size_t>(spare) : static_cast<size_t>(budget_);
+        // half of it at most: the other programs get RAM back from the unlocked half before the RAM guard has to act
+        return known ? static_cast<size_t>(std::min<uint64_t>(spare / 2, budget_)) : static_cast<size_t>(budget_);
     });
 }
 

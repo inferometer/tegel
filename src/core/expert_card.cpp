@@ -85,11 +85,12 @@ void ExpertCard::close() {
 
 bool ExpertCard::ready(HostPart& h, std::string& err) { return good(cudaEventSynchronize(h.copied), "an expert copy", err); }
 
-bool ExpertCard::fill(const std::vector<Resident>& from, int64_t n_layers, int64_t n_expert, std::string& err) {
+bool ExpertCard::fill(const std::vector<Resident>& from, int64_t n_layers, int64_t n_expert, std::string& err, int64_t tail) {
     const int64_t n = static_cast<int64_t>(from.size());
     if (n == 0) return true;
     std::vector<int64_t> places;
     for (const Resident& e : from) places.push_back(static_cast<int64_t>(e.size.bytes + e.size.zeros));
+    cache_.set_elastic_tail(tail);
     if (!cache_.open_sized(places, n_layers, n_expert, err, copy_)) return false;   // zeroed before what follows on that stream
     in_ram_form_.assign(from.size(), 0);
     constexpr size_t kReadAhead = 64;   // experts of the file on their way to memory, so the drive has a full queue

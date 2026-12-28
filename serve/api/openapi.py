@@ -100,7 +100,7 @@ def _schemas() -> dict:
                                   {"type": "null"}]},
             "name": {"type": "string"}, "tool_call_id": {"type": "string"},
             "tool_calls": {"type": "array", "items": {"type": "object"}},
-            "reasoning_content": {"type": "string"}}, "required": ["role"]},
+            "reasoning_content": {"type": "string"}, "reasoning": {"type": "string"}}, "required": ["role"]},
         "Tool": {"type": "object", "properties": {
             "type": {"type": "string", "enum": ["function", "custom"]},
             "name": {"type": "string"}, "description": {"type": "string"},
@@ -231,7 +231,7 @@ def _schemas() -> dict:
             {"type": "object", "properties": {"type": {"const": "tool_use"}, "id": {"type": "string"},
                                               "name": {"type": "string"}, "input": {"type": "object"}}},
             {"type": "object", "properties": {"type": {"const": "tool_result"}, "tool_use_id": {"type": "string"},
-                                              "content": {}}}]},
+                                              "is_error": {"type": "boolean"}, "content": {}}}]},
         "MessagesRequest": {"type": "object", "properties": {
             "model": {"type": "string"},
             "messages": {"type": "array", "items": {"type": "object", "properties": {

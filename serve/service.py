@@ -85,6 +85,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 if 1 < len(seq) <= 4:
                     sampling["think_close_seq"] = ",".join(str(i) for i in seq)
         parser = self.dialect.parser_for_prompt(ids, self.tok, thinking, tools, stream_tools=stream_tools, grammar=spec)
+        if force and hasattr(parser, "set_forced_opening"):
+            parser.set_forced_opening(force)
         parallel = (sampling or {}).get("parallel_tool_calls") is not False
         if parallel and isinstance(spec, dict) and spec.get("parallel") is False:
             parallel = False
@@ -742,6 +744,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         admitted=stamps.get("admitted"), kv_refused=kv_refused,
                         cut_thinking=finish == "length" and parser.state == "reasoning",
                         raw_ids=raw_ids if DEBUG else None)
+                    self.monitor.note_timings(timings)
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
