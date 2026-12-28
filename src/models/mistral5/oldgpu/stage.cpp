@@ -601,7 +601,7 @@ bool Stage::gdp_pieces(const Block& b, const float* x, float* out, int rows, std
     return end((rows - 1) / kPiece * kPiece);
 }
 
-bool Stage::attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err) {
+bool Stage::attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, int row0, bool cores, std::string& err) {
     const int64_t q = static_cast<int64_t>(g_.n_head) * g_.head_dim, width = b.qkv.n_out;
     const Cache c = cache(b.state);
     layernorm(x, b.q_norm, b.q_norm_b, rows, g_.n_embd, g_.idx_eps, xln_, stream_);
@@ -616,7 +616,7 @@ bool Stage::attention(const Block& b, const float* x, float* out, int rows, int6
                 1.0f / (std::sqrt(static_cast<float>(g_.idx_dim)) * std::sqrt(static_cast<float>(g_.idx_heads))), c, qf_, qw_, stream_);
     const float scale = 1.0f / std::sqrt(static_cast<float>(g_.head_dim));
     const bool half = cores && s_.half_cores;
-    const int32_t* pos = pos_ + (pos0 - chunk_pos_);
+    const int32_t* pos = pos_ + row0;
     for (int r = 0; r < rows;) {
         const int64_t room = std::max<int64_t>(1, score_cap_ / (pos0 + rows));
         const int n = static_cast<int>(std::min<int64_t>({kAttendRows, rows - r, room}));
@@ -661,18 +661,25 @@ bool Stage::experts_done(const Block& b, int rows, bool prompt, bool cores, std:
     return dense_.run(stream_, b.lat_up, lat_, routed_, rows, cores, err);
 }
 
-bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops) try {
+bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops, std::span<const ChatRows> chats) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > rows_ || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
-    if (!prompt && rows > s_.window) return err = "more decoded rows than the window holds", false;
+    int of_chats = 0;
+    for (const ChatRows& c : chats) {
+        if (c.rows < 1 || c.rows > s_.window || c.pos + c.rows > s_.context || c.chat < 0 || c.chat >= s_.chats) return err = "a conversation's rows outside its window, the context or the stage's conversations", false;
+        of_chats += c.rows;
+    }
+    if (!chats.empty() && (of_chats != rows || prompt || cores || rows > kFewRows)) return err = "rows of several conversations are a few written ones", false;
+    if (!prompt && chats.empty() && rows > s_.window) return err = "more decoded rows than the window holds", false;
     const size_t E = static_cast<size_t>(g_.n_embd);
     if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !experts_.begin(prompt, cores, err)) return false;
     if (!lay_downs(cores, err)) return false;
-    decoded_ = prompt ? 0 : rows;
+    decoded_ = prompt || !chats.empty() ? 0 : rows;
     if (decoded_ > 1 && !copy_state(false, err)) return false;
-    chunk_pos_ = pos0;
     logits_row_ = -1;
     for (int r = 0; r < rows; ++r) pos_h_[r] = static_cast<int32_t>(pos0 + r);
+    for (int r = 0; const ChatRows& c : chats)
+        for (int i = 0; i < c.rows; ++i) pos_h_[r++] = static_cast<int32_t>(c.pos + i);
     if (!good(cudaMemcpyAsync(pos_, pos_h_, static_cast<size_t>(rows) * 4, cudaMemcpyHostToDevice, stream_), "the positions", err)) return false;
 
     const float *upd = nullptr, *upd2 = nullptr;
@@ -703,10 +710,15 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
                 step({read(b.attn.read, b.attn_norm, xa_)});
             }
             const bool beside = b.kind == Kind::Gdp && cores && rows > kPiece && piece_[1].proj != nullptr;
-            if (beside ? !gdp_pieces(b, xa_, upd_, rows, err) : !pieces([&](size_t at, int n, int64_t p) {
-                    return b.kind == Kind::Gdp ? gdp(b, xa_ + at, upd_ + at, n, cores, err) : attention(b, xa_ + at, upd_ + at, n, p, cores, err);
-                }))
-                return false;
+            const auto mixer = [&](size_t at, int n, int64_t p) {
+                return b.kind == Kind::Gdp ? gdp(b, xa_ + at, upd_ + at, n, cores, err) : attention(b, xa_ + at, upd_ + at, n, p, static_cast<int>(at / E), cores, err);
+            };
+            for (int r = 0; const ChatRows& c : chats) {   // each conversation's rows on its own state and caches
+                select(c.chat);
+                if (!mixer(static_cast<size_t>(r) * E, c.rows, c.pos)) return false;
+                r += c.rows;
+            }
+            if (chats.empty() && (beside ? !gdp_pieces(b, xa_, upd_, rows, err) : !pieces(mixer))) return false;
             upd = upd_, to = b.attn;
             if (b.moe < 0) continue;
         }

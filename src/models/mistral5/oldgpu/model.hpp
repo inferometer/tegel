@@ -84,11 +84,16 @@ private:
     bool hold_kv(int64_t positions, bool give_back, bool left = false);
     /// With --max-running the cards hold several conversations, and the calls above reach the one select() named last.
     bool select(int slot) override;
+    /// A written token of each of several conversations in one forward (Stage::forward's `chats`).
+    int slots_rows() const override { return kMostChats; }
+    bool feed_slots(std::span<const model::SlotRows> rows) override;
     void trim(int64_t positions) override;
     /// feed()'s work; the position stays.
     bool advance(const int32_t* tokens, int n, bool prompt);
     bool settle() override { return !second_ || second_->settle(err_); }
     bool logits(int row, std::vector<float>& out) override;
+    /// Row `row` of this conversation's last feed among the rows the stages hold, or -1 with the error.
+    int fed_row(int row);
     bool shortlist(int row, int n, float temperature, model::ShortList& out) override;
     int window_rows() const override { return window_; }
     bool keep(int64_t position) override;
@@ -155,6 +160,9 @@ private:
         bool rounded = false;
     };
     std::vector<Chat> chats_;          ///< by slot, with several
+    std::vector<int> together_;        ///< by slot, its row in the last feed_slots() or -1; empty: the last feed was one conversation's
+    std::vector<Stage::ChatRows> pieces_;   ///< of the feed_slots() under way
+    std::vector<int32_t> pieces_tokens_;
     int chat_ = 0;                     ///< the one the members above are of
     std::vector<std::unique_ptr<model::Conversation>> slots_;   ///< each slot's view of the model, which its session serves
     int aside_next_ = -1;              ///< the copy the next prompt feed leaves of the state at its end

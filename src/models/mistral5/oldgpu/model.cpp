@@ -378,6 +378,38 @@ bool Model::select(int slot) {
     return true;
 }
 
+bool Model::feed_slots(std::span<const model::SlotRows> rows) {
+    if (chats_.empty()) return err_ = "this start feeds one conversation at a time", false;
+    if (!end_pictures()) return false;
+    pieces_.clear(), pieces_tokens_.clear();
+    for (const model::SlotRows& r : rows) {
+        const bool twice = std::any_of(pieces_.begin(), pieces_.end(), [&](const Stage::ChatRows& p) { return p.chat == r.slot; });
+        if (r.n != 1 || twice) return err_ = "a feed of several conversations has one written token of each", false;
+        if (!select(r.slot)) return false;
+        if (pos_ + 1 > context_) return err_ = "a feed outside the context", false;
+        read_to_ = 0, ++written_;
+        if (!hold_kv(pos_ + 1, written_ >= kLongAnswer)) return false;   // its room before anything of the feed is computed
+        pieces_.push_back({r.slot, pos_, 1});
+        pieces_tokens_.push_back(r.tokens[0]);
+    }
+    const int n = static_cast<int>(pieces_.size());
+    if (n < 1 || n > kMostChats) return err_ = "a feed of several conversations outside its rows", false;
+    Stage& s = *first_;
+    if (!s.embed(pieces_tokens_.data(), n, 0, err_) || !s.forward(n, 0, false, false, err_, true, pieces_)) return false;
+    if (second_) {   // the rows of all conversations cross in one transfer
+        float* across = second_->buffer(err_);
+        if (across == nullptr || !s.give_streams(across, n, err_)) return false;
+        if (!second_->settle(err_) || !second_->stage.take_streams(across, n, err_) || !second_->stage.forward(n, 0, false, false, err_, true, pieces_)) return false;
+    }
+    together_.assign(chats_.size(), -1);
+    for (int row = 0; const Stage::ChatRows& p : pieces_) {
+        if (!select(p.chat)) return false;   // the stages are on the last conversation, as this is at the end
+        ++pos_;
+        together_[static_cast<size_t>(p.chat)] = row++;
+    }
+    return true;
+}
+
 void Model::trim(int64_t positions) {
     // one conversation keeps its room until a shorter one has written kLongAnswer tokens (feed): nobody else wants it.
     // With several, what this one has past `positions` is another's room at once; one that left the cards keeps its first step.
@@ -465,6 +497,7 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
         if (second_ && !second_->settle(dropped) && err_ == model::kReadStopped) err_ = dropped;   // a fault there outweighs the stop here
         return false;
     }
+    together_.clear();
     pos_ += n;
     last_rows_ = n;
     decoded_ = prompt ? 0 : n;
@@ -503,14 +536,22 @@ bool Model::keep(int64_t position) {
 
 double Model::off_card_expert_share() const { return basalt::oldgpu::off_card_share(stages_); }
 
+int Model::fed_row(int row) {
+    // after a feed of several conversations this one's token is one row among theirs
+    const int mine = together_.empty() ? -1 : together_[static_cast<size_t>(chat_)];
+    if (mine >= 0 && row == 0) return mine;
+    if (together_.empty() && row >= 0 && row < last_rows_) return row;
+    return err_ = "logits of a row that was not fed", -1;
+}
+
 bool Model::logits(int row, std::vector<float>& out) {
-    if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
+    if ((row = fed_row(row)) < 0) return false;
     out.resize(static_cast<size_t>(pack_.geo.n_vocab));
     return stages_.back()->logits(row, head_rest_.get(), out.data(), err_);
 }
 
 bool Model::shortlist(int row, int n, float temperature, model::ShortList& out) {
-    if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
+    if ((row = fed_row(row)) < 0) return false;
     return stages_.back()->shortlist(row, head_rest_.get(), n, temperature, out, err_);
 }
 

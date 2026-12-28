@@ -91,7 +91,15 @@ public:
     /// The blocks over `rows` rows from position pos0, moving the state past them. `cores`: by the prompt's products, whose
     /// sums round otherwise than a single row's; a longer prompt has them for all its rows, so its chunks leave no trace.
     /// `stops`: a stopped read may end it between two blocks.
-    bool forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops = true);
+    /// `chats`: the rows are written tokens of several conversations, one after the other, each at its own position: the
+    /// mixers run each conversation's rows on its state and its caches, all else once for all rows, and the stage works
+    /// on the last of them afterwards.
+    struct ChatRows {
+        int chat = 0;
+        int64_t pos = 0;
+        int rows = 0;
+    };
+    bool forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops = true, std::span<const ChatRows> chats = {});
     /// The recurrent state after the first `kept` rows of the last forward, a decoded one. The cells past them are written
     /// again by the rows that come.
     bool keep(int kept, std::string& err);
@@ -213,7 +221,8 @@ private:
     /// A conversation's caches in `kv`, with room for the first positions; a count takes that of the whole context for the
     /// first conversation, which all of them share on the card, and the first positions for a further one.
     bool caches(core::PooledKv& kv, std::vector<Cache>& list, bool first, std::string& err);
-    bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
+    /// `row0`: the first of the rows among the forward's.
+    bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, int row0, bool cores, std::string& err);
     bool route_rows(const Block& b, int rows, bool cores, std::string& err);
     bool experts_done(const Block& b, int rows, bool prompt, bool cores, std::string& err);
 
@@ -232,7 +241,6 @@ private:
     std::vector<Block> blocks_;
     int n_gdp_ = 0, n_sdsa_ = 0, first_moe_ = -1, n_moe_ = 0;
     int idx_kw_cols_ = 0;                ///< floats a row of idx_kw, or of idx_k and idx_w, has
-    int64_t chunk_pos_ = 0;
     Matrix head_;
     Dense dense_;
     Dense::Room dense_room_;
