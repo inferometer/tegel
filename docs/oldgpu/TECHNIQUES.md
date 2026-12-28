@@ -69,7 +69,7 @@ The last two are dense: they have no experts.
 - (j) Its small FP32 products of a prompt (norms, gates, low-rank parts) were not read for this.
 - (k) `RoutedExperts` decides expert by expert what the link, the CPU and the other card may take, and its experts change places. Fixed places are not tried there.
 - (l) Only in a run whose cards have no tensor cores (GTX 10, GTX 16): see 1.
-- (m) `--kv zha`, off by default. It is 1.5 to 2.7 times as far from FP16 as INT8 (three chats, four texts, up to 38,243 tokens); its speed against INT8 is not measured.
+- (m) `--kv zha`, off by default. It is 1.5 to 2.7 times as far from FP16 as INT8 up to 38,000 tokens, and 3 (a coding agent) to 15 times (a dialogue) from 92,000 on, with a loss of likelihood; its speed against INT8 is not measured.
 
 ## Experts and the link
 

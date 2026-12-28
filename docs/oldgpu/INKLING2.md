@@ -149,22 +149,26 @@ int8.** Where int8 fits, use int8; the start says so.
   best: all of them in a chat of up to about 17,000 tokens, a sixth at 100,000. Every other chunk counts as its best summary. The windows stay
   in fp16.
 - **Memory (calculated):** RAM 1.1 GiB at 131,072 tokens and 2.3 GiB at 262,144. On the card about 0.5 and 0.6 GiB, where int8 takes 2.1 and 4.2.
-- **Accuracy (measured):** 1.5 to 2.7 times as far from fp16 as int8. KL divergence from fp16 on an RTX A4000 (int8 1bd090a43, zha 3dfa94465),
-  for the first 48 tokens of 19 to 45 replies in three public chats that grew turn by turn, and for the last 512 rows of four public texts read
-  cold (a manual, a language reference, library code twice); +- is the standard error over the replies or the texts:
+- **Accuracy in the long chats it is meant for (measured):** 3 times as far from fp16 as int8 in a coding agent's chat and 15 times in a
+  dialogue between people, and the replies' likelihood gets measurably worse in both. Up to about 38,000 tokens it is 1.5 to 2.7 times as far,
+  without a measurable loss. KL divergence from fp16 on an RTX A4000 (3dfa94465; int8 of the first four rows 1bd090a43), +- 95 % bounds:
 
   | Read | int8 | zha | Same likeliest token, int8 | zha | Negative log likelihood, zha |
   |---|---|---|---|---|---|
-  | A coding agent, 34,911 tokens | 0.0009 +- 0.0003 | 0.0015 +- 0.0004 | 99.3 % | 99.3 % | -0.002 +- 0.002 |
-  | A coding agent, 38,243 tokens | 0.0012 +- 0.0003 | 0.0019 +- 0.0003 | 99.4 % | 98.2 % | +0.002 +- 0.004 |
-  | Two people over many days, 23,303 tokens | 0.0008 +- 0.0001 | 0.0021 +- 0.0005 | 98.6 % | 97.5 % | -0.001 +- 0.002 |
-  | Four texts, 32,000 tokens | 0.0034 +- 0.0010 | 0.0058 +- 0.0020 | 98.3 % | 97.9 % | +0.002 +- 0.001 |
+  | Four texts, 32,000 tokens | 0.0034 +- 0.0033 | 0.0058 +- 0.0062 | 98.3 % | 97.9 % | +0.002 +- 0.003 |
+  | A coding agent, 34,911 tokens | 0.0009 +- 0.0006 | 0.0015 +- 0.0008 | 99.3 % | 99.3 % | -0.002 +- 0.004 |
+  | A coding agent, 38,243 tokens | 0.0012 +- 0.0007 | 0.0019 +- 0.0007 | 99.4 % | 98.2 % | +0.002 +- 0.008 |
+  | Two people over many days, 23,303 tokens | 0.0008 +- 0.0001 | 0.0021 +- 0.0009 | 98.6 % | 97.5 % | -0.001 +- 0.004 |
+  | The second agent, at 91,600 to 123,900 tokens | 0.0009 +- 0.0003 | 0.0029 +- 0.0010 | 99.4 % | 98.5 % | +0.009 +- 0.008 |
+  | The two people, at 96,000 to 115,300 tokens | 0.0011 +- 0.0002 | 0.0163 +- 0.0020 | 98.6 % | 92.4 % | +0.022 +- 0.015 |
 
-- **Limits:** no accuracy figure beyond 38,243 tokens, where a token reads a smaller share of the chunks. The replies are another model's or
-  people's, and fp16 is not exact itself.
-- **The published method also stops at 16 % of the chunks,** which binds up to about 103,000 tokens. It was further off: 0.0081, 0.0111 and 0.0207
-  in the three chats, whose likelihood got worse by 0.005 to 0.024, and 0.0148 for the texts. Reading up to 256 costs 7 % of the reading speed and 3 to 4 % of
-  the writing speed (24,000 and 60,000 tokens, 128 written, RTX A4000, both programs twice).
+  Chats: public ones that grew turn by turn, the first 48 tokens of 19 to 45 replies; the last two rows are the same replies behind other
+  chats of the same kind. Texts: the last 512 rows of a cold read. Ten access codes in 130,700 tokens, at 5 to 95 % of their depth, were
+  all found.
+- **Limits:** three chats and four texts. The replies are another model's or people's, and fp16 is not exact itself.
+- **The published method also stops at 16 % of the chunks,** which binds up to about 103,000 tokens; beyond, the two are the same. It was further
+  off in the three short chats (0.0081, 0.0111 and 0.0207) and the texts (0.0148). Reading up to 256 costs 7 % of the reading speed and 3 to 4 %
+  of the writing speed (24,000 and 60,000 tokens, 128 written, RTX A4000, both programs twice).
 - **Speed against int8: not measured yet.**
 - **Not yet:** more than one chat at a time and layers divided between two cards (both stop the start). A second card can compute experts.
 
