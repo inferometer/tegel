@@ -1,7 +1,7 @@
-# Pictures on GTX 10, RTX 20 and RTX 30 cards
+# Pictures and video on GTX 10, RTX 20 and RTX 30 cards
 
-Qwen4-35B-A3B reads pictures on these cards. The other models of an old-GPU build do not yet, and no model reads video
-there yet. What a picture is and how a client sends one: [vision](../running.md#vision---vision).
+Qwen4-35B-A3B reads pictures and video on these cards. The other models of an old-GPU build do not yet. Video needs
+FFmpeg's libraries on the machine ([video](../running.md#video)). What a picture is and how a client sends one: [vision](../running.md#vision---vision).
 
 ## The vision tower
 
@@ -36,6 +36,7 @@ cards; `cpu` and a GPU number start Basalt's separate encoder program, which no 
 
 | Card | 256 tokens | 1,024 tokens |
 |---|---|---|
+| RTX A4000 | 72 ms | 260 ms |
 | RTX 2070 SUPER | 129 ms | 387 ms |
 | GTX 1080 | 0.67 s | 4.5 s |
 | CPU (Ryzen 5 2600, 6 threads) | 4.2 s | 28.5 s |
@@ -46,11 +47,12 @@ does (0.7 % on another picture): the card rounds activations to BF16 and attenti
 
 ## What was tested
 
-Three drawn pictures with one right answer each (shapes to count, printed text, a bar chart), on a GTX 1080: all
-answered right, by the one-shot prompt and through the server, with the lookup drafter on; a second turn on a chat with
-a picture reuses the picture's cells; two pictures in one message; a chat with a picture continued from disk after the
-server started again. Card and CPU encoder gave the same answers there. On an RTX A4000 the same pictures were answered
-right by an earlier build, whose products were cuBLAS's. Two cards together have not run a picture yet.
+Three drawn pictures with one right answer each (shapes to count, printed text, a bar chart), on a GTX 1080 and an RTX
+A4000: all answered right, by the one-shot prompt and through the server, with the lookup drafter on; a second turn on
+a chat with a picture reuses the picture's cells; two pictures in one message; a chat with a picture continued from disk
+after the server started again. On the GTX 1080, card and CPU encoder gave the same answers. A drawn clip of four seconds
+(a disc that moves over a printed word) on the RTX A4000: direction and word right, a second turn reuses the clip's cells.
+Decoding and encoding its 32 frames took 0.3 s there. Two cards together have not run a picture yet.
 
 ## Limits
 
