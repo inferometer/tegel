@@ -188,8 +188,11 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
   no bit.
 - **Pictures and video** (`--vision`, new: built for GTX 10, RTX 20 and RTX 30 cards; no picture has been answered right on a
   card yet, and video has not run). The tower's kernels agree with its CPU steps on an RTX 2070 SUPER (a small tower of random
-  weights), and the CPU steps agree with llama.cpp's encoder on the release's projector (rows of a 448 x 448 and a 672 x 448
-  picture, median cosine 0.998). A first run on an RTX A4000 kept the text's bits with and without `--vision` and took 1.3 to
+  weights), and with the projector file itself a picture of 64 cells agrees to a cosine of 0.99994 a row there (522 ms). The CPU steps
+  agree with llama.cpp's encoder on the release's projector with its matrices widened to FP32: a 448 x 448 picture's rows
+  to a median cosine of 1.0000 (lowest 0.992), a 672 x 448 picture's to 0.9996 (lowest 0.88), and to 1.0000 (lowest 0.97)
+  when the table's edge is read as llama.cpp reads it. The release weighs a tap outside the position table with 0, which
+  the tower does; llama.cpp repeats the edge. A first run on an RTX A4000 kept the text's bits with and without `--vision` and took 1.3 to
   2.0 s for a picture of 308 to 391 cells, but misread the pictures: two mistakes in the layout, mended since. The pack needs the public projector file (`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` of the GGUF's
   repository, 2.06 GB): `tools/convert/convert.py --mmproj FILE --into PACK --undo-dir DIR`. Its weights wait in RAM. While a
   request's pictures are read the tower takes free memory of the first card, a layer's matrices at a time, and nothing between
