@@ -531,6 +531,35 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
 - **Gap:** GTX 10 could take the rows (byte dot products) and has no gate run. The 13 k/v matrices of a
   layer in Q8_0 keep their own FP32 kernel (1.2 ms a token).
 
+### 41 A few written rows in one pass on the int8 tensor cores
+- **What:** 40's windows of 3 to 16 rows at little more than one row's price, with 40's bits. A block of 128 threads takes 16
+  weight rows, and the product has the weights as its 16 rows and 8 rows of activations as its columns, so a thread decodes the
+  weights it multiplies and nothing is shared but the bytes: each warp copies the next span's 16 weight rows into its own two
+  places in shared memory while it works on this one (`cp.async`), as llama.cpp's `mul_mat_q_few` does (ggml-cuda `mmq-few.cu`,
+  b13708, MIT). The window's codes are written once more in the order a thread takes them (`Q8Codes::quarters`, one byte a value
+  of room), so a span's activations are 8 wide loads a thread, issued while the span before settles: that halved the time of the
+  first form, which read them as 32 single loads. Each warp works on its own quarter of 40's chains, so the float sums keep 40's
+  order and the rows 40's bits: no gate.
+- **When:** RTX 30 and newer (the copy needs sm_80), every window of 3 rows and more of the matrices that 40 writes in 8 bits;
+  1 and 2 rows stay with 40's chains, and RTX 20 keeps 40's tile from 7 rows.
+- **Where:** `src/oldgpu/q8_block.cuh` (`row::q8_few_kernel`), `q8_rows.cu` (`kFewFrom`).
+- **Kernel alone,** ms a product under steady load (32 products back to back, median of 9 batches), 40's chains or tile (the
+  better) against this. RTX A4000 held at 140 W by its box (1,380 to 1,515 MHz in these blocks), 17,408 x 5,120: IQ3_S 4 rows
+  0.218 and 0.176, 8 rows 0.307 and 0.180, 16 rows 0.315 and 0.271; IQ3_XXS 0.206 and 0.169, 0.291 and 0.176, 0.300 and 0.257;
+  IQ4_XS 0.206 and 0.175, 0.269 and 0.184, 0.277 and 0.234; Q4_K 0.229 and 0.182, 0.367 and 0.189, 0.376 and 0.252; Q6_K 0.289
+  and 0.253, 0.336 and 0.259, 0.346 and 0.314. 19,968 x 6,656, IQ3_S: 0.347 and 0.268, 0.453 and 0.278, 0.467 and 0.364.
+  12,288 x 2,048, Q4_K: 0.082 and 0.055, 0.110 and 0.055, 0.110 and 0.077. 2,048 x 4,096, Q4_K: 0.024 and 0.017, 0.039 and 0.018,
+  0.053 and 0.026. One row costs 0.127 (IQ3_S) and 0.143 (Q4_K) at the first shape, so 8 rows are 1.4 and 1.3 rows' time.
+  llama.cpp b13708's kernels in the same job (the card at 92 to 102 W and 1,890 MHz while they ran, so not the same clock):
+  IQ3_S 0.156 to 0.161, 0.139 to 0.143 and 0.153 to 0.155; Q4_K 0.154, 0.155 and 0.172 to 0.175.
+  RTX 3070, 17,408 x 5,120: IQ3_S 0.172 and 0.134, 0.248 and 0.137, 0.253 and 0.213; Q4_K 0.172 and 0.133, 0.291 and 0.139,
+  0.300 and 0.189.
+- **Output:** the same bits (`oldgpu_q8_rows_test`: 15 types, 1 to 64 rows, each way against the definition and every decoded
+  weight against the CPU's decoder; RTX A4000, RTX 3070).
+- **Gap:** no figure in an engine yet. The second group of 8 rows costs half a pass more where llama.cpp's costs a tenth. At
+  5,120 x 17,408 (long rows, few of them) 3 and 4 rows of the IQ types are 3 to 15 % slower than the chains on the RTX A4000 and
+  faster from 5; Q4_K and Q6_K from 4. A third place for the copies was slower at 4 to 8 rows.
+
 ### 16 Recurrence beside the next products
 - **What:** a recurrence has few threads and long waits. On a second stream the next piece's products fill the card.
 - **When:** the model has a recurrent layer, and a trace shows the card nearly idle in it.

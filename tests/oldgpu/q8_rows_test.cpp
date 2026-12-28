@@ -132,6 +132,7 @@ std::vector<float> reference(QuantFormat f, const std::vector<uint8_t>& w, int n
 }
 
 bool g_cores = false;   // the card has int8 tensor cores
+bool g_copies = false;  // and copies to shared memory without a register
 
 bool check(QuantFormat f, const char* name, int n_out, int n_in, bool times, bool bits = true) {
     constexpr int kRows = 64;
@@ -149,13 +150,13 @@ bool check(QuantFormat f, const char* name, int n_out, int n_in, bool times, boo
     const auto codes = basalt::oldgpu::q8_codes_at(room.p, kRows, n_in);
     size_t wrong = 0;
     if (bits)
-      for (const int way : {0, 1})   // without the tensor cores, and with them where the card has them
+      for (const int way : {0, 1, 2})   // without the tensor cores, and with them where the card has them
         for (const int rows : {1, 2, 3, 4, 5, 7, 8, 9, 13, 16, 17, 31, 64})
             for (const int first : {0, kRows - rows}) {
                 const size_t before = wrong;
                 ck(cudaMemset(dy.p, 0xff, ld * kRows * 4));
                 ck(basalt::oldgpu::q8_codes(nullptr, static_cast<const float*>(dx.p) + static_cast<size_t>(first) * static_cast<size_t>(n_in), rows, n_in, codes));
-                if (way == 1 && !g_cores) continue;
+                if ((way == 1 && !g_cores) || (way == 2 && !g_copies)) continue;
                 ck(basalt::oldgpu::q8_product_by(nullptr, f, weights, n_out, n_in, codes, rows, static_cast<float*>(dy.p), static_cast<int64_t>(ld), way));
                 std::vector<float> got(ld * kRows);
                 ck(cudaMemcpy(got.data(), dy.p, got.size() * 4, cudaMemcpyDeviceToHost));
@@ -195,6 +196,7 @@ bool check(QuantFormat f, const char* name, int n_out, int n_in, bool times, boo
         time("FP32 rows", [&](int n) { basalt::oldgpu::row_product(nullptr, f, weights, n_out, n_in, static_cast<const float*>(dx.p), static_cast<float*>(dy.p), n_out, n, err); });
         time("8 bits   ", [&](int n) { ck(basalt::oldgpu::q8_product_by(nullptr, f, weights, n_out, n_in, codes, n, static_cast<float*>(dy.p), n_out, 0)); });
         if (g_cores) time("its tile ", [&](int n) { ck(basalt::oldgpu::q8_product_by(nullptr, f, weights, n_out, n_in, codes, n, static_cast<float*>(dy.p), n_out, 1)); });
+        if (g_copies) time("few rows ", [&](int n) { ck(basalt::oldgpu::q8_product_by(nullptr, f, weights, n_out, n_in, codes, n, static_cast<float*>(dy.p), n_out, 2)); });
         time("its codes", [&](int n) { ck(basalt::oldgpu::q8_codes(nullptr, static_cast<const float*>(dx.p), n, n_in, codes)); });
     }
     return wrong == 0;
@@ -207,7 +209,7 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceProperties(&card, 0) != cudaSuccess) return 77;
     std::printf("%s\n", card.name);
     if (card.major * 10 + card.minor < 61) return std::printf("no byte dot products\n"), 77;
-    g_cores = card.major * 10 + card.minor >= 75;
+    g_cores = card.major * 10 + card.minor >= 75, g_copies = card.major >= 8;
     const bool times = argc > 1 && std::strcmp(argv[1], "--times") == 0;
     const std::pair<QuantFormat, const char*> types[] = {{IQ1_S, "IQ1_S"}, {IQ1_M, "IQ1_M"}, {IQ2_XXS, "IQ2_XXS"}, {IQ2_XS, "IQ2_XS"}, {IQ2_S, "IQ2_S"}, {IQ3_XXS, "IQ3_XXS"},
                                                          {IQ3_S, "IQ3_S"},   {IQ4_XS, "IQ4_XS"}, {IQ4_NL, "IQ4_NL"},   {Q2_K, "Q2_K"},     {Q3_K, "Q3_K"},   {Q4_K, "Q4_K"},
