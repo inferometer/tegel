@@ -38,16 +38,13 @@ has never run on a card.
 - Linux x86-64 (Ubuntu 22.04, Debian 12, Fedora 36 or newer), a CPU with AVX2, and an NVIDIA card with this driver: 580 or newer for GTX
   16, RTX 20 and RTX 30, 535 or newer for GTX 10. Windows is experimental: the program is built for it, but nobody has run a model with
   it on a card yet. WSL2 has not been tried.
-- 32 GB of RAM for the size of Qwen4 that setup recommends on most PCs. With 16 GB setup takes a smaller
-  one: UD-IQ1_S, which is less accurate, or UD-IQ3_XXS where the card has 12 GB.
+- 32 GB of RAM for the size of Qwen4 that setup recommends on most PCs. With 16 GB setup takes a smaller one, UD-IQ3_XXS, unless the card
+  has 16 GB. With less than 12 GB of VRAM a part of its experts is then read from the SSD, which is slower.
+  UD-IQ1_S is clearly less accurate, for PCs where nothing larger starts.
   [What the RAM does](docs/oldgpu/MEMORY.md).
 - 70 GB of free disk for that model: 32 GB of downloads and Tegel's own file made from them. The downloads can go afterwards.
 
 ### Start
-
-This page describes the next release. The archives of v0.10.0-tegel.1 have no setup and no Python of their own: for them follow
-[the page of that release](https://github.com/inferometer/tegel/blob/v0.10.0-tegel.1/README.md#quickstart), or build this version
-[from source](#build-from-source).
 
 1. Download the archive for your card from the [releases](https://github.com/inferometer/tegel/releases): `gtx16-rtx20-rtx30` or `gtx10`,
    for Linux or Windows.

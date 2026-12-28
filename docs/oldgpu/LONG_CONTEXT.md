@@ -49,6 +49,16 @@ so the output has the same bits as with the K/V in VRAM.
 - **`--kv-resident N`** does it with N cells of a layer on the card (at least 20,480). N equal to `--max-context` keeps all in VRAM.
   It pays in long chats: a GTX 1080 (`--max-context 131072`) writes 42.3 tokens a second with 120,000 tokens in use instead of 39.9, but
   44.3 instead of 45.4 with 4,000; the two are even at about 65,000 (calculated from these).
+  With 6 GB of VRAM every prompt is read in 50 to 60 % of the time, and short chats are written about 5 % slower. Without it the room left at
+  131,072 tokens is so small that prompts are read 512 tokens at a time instead of 8,192. `tegel setup` therefore writes it there. GTX 1080
+  with 2 GB of its VRAM held by another program, Qwen4 UD-IQ4_XS, no drafter, 128 tokens written of which 112 are timed, A B B A, two runs
+  each with the same text, commit 0a6818cd5:
+
+  | Prompt, tokens | Read with it, seconds | Without it | Written with it, tok/s | Without it |
+  |---|---|---|---|---|
+  | 2,702 | 3.4, 2.9 | 5.2, 5.2 | 39.2, 40.6 | 42.5, 41.5 |
+  | 22,181 | 24.6, 23.3 | 46.7, 46.7 | 38.2, 39.6 | 41.0, 39.9 |
+  | 85,362 | 106.3, 104.8 | 213.5, 214.0 | 36.9, 38.4 | 35.4, 34.4 |
 - **`--kv int8`** halves the RAM and the traffic, and changes the output.
 - The RAM is taken at the start, for all of `--max-context`: 2.5 GiB (Qwen4) and 3.0 GiB (Flash-Next) at 128K, twice that at 256K.
   The start line `attention history in RAM` states the sizes.

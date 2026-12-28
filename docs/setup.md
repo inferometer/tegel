@@ -34,9 +34,25 @@ setup ends by itself after ten minutes without a page and without work.
 
 ## Which size is recommended
 
-A 4-bit file (IQ4, Q4), the smallest of them, if it fits this PC with a chat of 128K tokens and leaves 2 GB of RAM free. If it does not, the
-next smaller class that fits. A larger file is never recommended, but it stays in the list with its numbers. Fewer
+A 4-bit file (IQ4, Q4), the smallest of them, if it fits this PC with a chat of 128K tokens and leaves 2 GB of RAM free. If it does not, a
+3-bit file that fits. A larger file is never recommended, but it stays in the list with its numbers. Fewer
 of its experts fit in VRAM, so it writes slower.
+
+A file under 3 bits, such as UD-IQ1_S of Qwen4, is never recommended: it is clearly less accurate. Where no larger file fits well, setup
+selects the smallest one of 3 bits or more that starts, without recommending it, and says how much of it is read from the SSD. Only where
+none of those starts does it select the smaller one.
+
+For Qwen4-35B-A3B that means (calculated for a chat of 128K tokens, with 13 of 16 GB of RAM free, 20.5 of 24, or 27 of 32):
+
+| VRAM | 16 GB of RAM | 24 GB of RAM | 32 GB of RAM or more |
+|---|---|---|---|
+| 6 GB | UD-IQ3_XXS, 5.1 GB read from the SSD | UD-IQ3_XXS, recommended | UD-IQ4_XS, recommended |
+| 8 GB | UD-IQ3_XXS, 3.3 GB read from the SSD | UD-IQ4_XS, recommended | UD-IQ4_XS, recommended |
+| 10 GB | UD-IQ3_XXS, 1.2 GB read from the SSD | UD-IQ4_XS, recommended | UD-IQ4_XS, recommended |
+| 12 GB | UD-IQ3_XXS, recommended | UD-IQ4_XS, recommended | UD-IQ4_XS, recommended |
+| 16 GB, or two cards of 8 GB | UD-IQ4_XS, recommended | UD-IQ4_XS, recommended | UD-IQ4_XS, recommended |
+
+How fast UD-IQ3_XXS writes while it reads from the SSD has not been measured.
 
 Setup recommends a smaller file before a shorter context: the instructions and tools of a coding agent alone can fill much of 32K.
 If a file fits only with a shorter one, of 8K at least, it stands under "Not recommended on this PC" with the longest chat that does fit. It can be
@@ -48,6 +64,7 @@ The numbers are calculated from the sizes of the model's parts, for a chat of 12
 
 - **VRAM:** the model without its experts, the conversation, and the program's buffers; with two cards, on both together. VRAM beyond
   that holds experts, and RAM then needs less. If the conversation of Qwen4-35B-A3B or Qwen3.8-Flash-Next does not fit, [it lies in RAM](oldgpu/LONG_CONTEXT.md), and the numbers show it there.
+  Setup also puts it there (`kv-resident`) where it would fit but leave no VRAM for experts, and RAM has room for both, as with 6 GB of VRAM.
 - **RAM:** the experts that are not in VRAM, and 4 GB beside them: 2 GB for the program and 2 GB that it leaves free. It is compared with what
   is free now, so closing other programs can change the answer.
 - **Slower: ... read from the SSD:** the experts do not all fit in RAM, and the missing ones are read when they are needed.
@@ -200,7 +217,7 @@ Setup names each file by its version on Hugging Face and its checksum. When the 
 is shown first under its own name with "On this PC", and works as before. Setup neither replaces nor deletes it. The newer one gets a name of its own.
 
 On 28 December 2026 Unsloth replaced eleven sizes of Qwen4-35B-A3B with files made by "Unsloth Dynamic v3.5". Of the six sizes that setup
-offers this changed four. How accurate the new files are has not been measured yet:
+offers this changed four. [How accurate they are](oldgpu/TENSOR_TYPES.md) has been measured for all but UD-Q6_K:
 
 - UD-IQ1_S is the new file, `...-UD-IQ1_S-v3.5.basalt`. It is 0.6 GB larger, and in 20 of its 40 layers the experts' gate rows are in another
   type than their up rows.

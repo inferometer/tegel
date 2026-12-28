@@ -328,6 +328,7 @@ Flow SessionRequest::restore_image() {
         // back to the cache for a later turn instead of being lost.
         if (r.status == basalt::model::Status::Refused && incoming && !incoming_kv) {
             repark_refused(*rt_.conversations, incoming, rt_.bs.size());
+            rt_.store_spilled();
         } else {
             drop_incoming();
         }
