@@ -16,7 +16,8 @@ constexpr int kFewRows = 64;     ///< up to here a row's bits are its own, on ev
 /// A layer's cache: FP16 [kv_heads][cells][256], keys normed and turned to their positions.
 /// A cache whose heads were reserved one by one (a K/V that grows, core::PooledKv) names the way from a head to the next:
 /// k_next and v_next values (of 16 bits) from head g's first cell to head g + 1's, which may be negative; 0: the heads lie end
-/// to end. Heads reserved apart lie at one distance only when there are two of them, which is what such a cache may have.
+/// to end. Heads reserved apart lie at one distance only when there are two of them, which is what such a cache may have. The
+/// way is a whole number of cells (a multiple of kDim), as between heads end to end: the kernels read a cell in wider words.
 struct Cache {
     uint16_t *k = nullptr, *v = nullptr;
     int64_t cells = 0;

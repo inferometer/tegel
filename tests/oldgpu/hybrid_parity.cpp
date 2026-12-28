@@ -285,7 +285,7 @@ void attend(int rows, int64_t pos0) {
     expect(shares(false, few), name + ": a share of the heads alone has the bits it has among all");
     /// Heads reserved apart, as a K/V that grows a head at a time has them (Cache::k_next, v_next): the second head's cells
     /// begin past the first's, by another way for the keys than for the values.
-    const size_t head = attention::Cache::values(1, cells), gap_k = 3 * n(D) + 2, gap_v = 7 * n(D);
+    const size_t head = attention::Cache::values(1, cells), gap_k = 3 * n(D), gap_v = 7 * n(D);   // whole cells
     Dev<uint16_t> a_ck(n(kv) * (head + gap_k)), a_cv(n(kv) * (head + gap_v));
     attention::Cache apart{a_ck.p, a_cv.p, cells};
     apart.k_next = static_cast<int64_t>(head + gap_k), apart.v_next = static_cast<int64_t>(head + gap_v);
