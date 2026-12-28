@@ -107,7 +107,8 @@ __device__ __forceinline__ void down_weights(const RowProduct& down, const RowPr
 /// The rows of the up matrix of elements first + kWarps * k + warp of the mix, k < Rows, of the lane's stream: two weights a word.
 template <QuantFormat F, int Rank, int Rows>
 __device__ __forceinline__ void up_weights(const RowProduct& up, const int (&at)[Rows], uint32_t (&v)[Rows][Rank / 32][2]) {
-    using S = std::conditional_t<F == QuantFormat::Q6_K, row::Span<QuantFormat::Q6_K, 8, true>, row::SpanHalf<Rank / 32, true>>;
+    using S = std::conditional_t<F == QuantFormat::BF16, row::SpanHalf<Rank / 32, true>, row::Span<F, 8, true>>;
+    static_assert(F == QuantFormat::BF16 || Rank == 256);
     S stored[Rows];
 #pragma unroll
     for (int k = 0; k < Rows; ++k) stored[k].read(static_cast<const uint8_t*>(up.data) + static_cast<int64_t>(at[k]) * up.row_bytes, threadIdx.x & 7);
@@ -121,8 +122,9 @@ __device__ __forceinline__ void up_weights(const RowProduct& up, const int (&at)
         }
 }
 
-/// The two shapes of the released models: BF16 weights rounded from Q8_0 and Q6_K, and stored as BF16.
-enum class HcReadShape { None, Rounded2048, Bf16_2560 };
+/// The shapes of the released files: BF16 weights rounded from Q8_0, with the up matrix in Q6_K (the UD files) or Q8_0 (the GSQ-RCO
+/// files), and stored as BF16.
+enum class HcReadShape { None, Q8_0_Q6_K, Q8_0_Q8_0, Bf16_2560 };
 /// The shape of a read whose products read and write its tokens in order, or None: such a read takes the launches of its steps.
 inline HcReadShape hc_read_shape(const RowHcReadArgs& a) {
     const auto shape = [&](const RowProduct& p, QuantFormat f, int cols) {
@@ -135,7 +137,10 @@ inline HcReadShape hc_read_shape(const RowHcReadArgs& a) {
         return shape(a.down, down, cols) && a.down.rows == rank && (a.inject.rows == 0 || (shape(a.inject, down, cols) && a.inject.x == a.down.x)) && shape(a.up, up, rank);
     };
     if (a.open->hc != kStreams || a.open->xn == nullptr || a.up.rows != a.open->hc * a.open->n_embd) return HcReadShape::None;
-    if (a.down.as_bf16 && a.up.as_bf16 && fits(QuantFormat::Q8_0, QuantFormat::Q6_K, 8192, 256)) return HcReadShape::Rounded2048;
+    if (a.down.as_bf16 && a.up.as_bf16) {
+        if (fits(QuantFormat::Q8_0, QuantFormat::Q6_K, 8192, 256)) return HcReadShape::Q8_0_Q6_K;
+        if (fits(QuantFormat::Q8_0, QuantFormat::Q8_0, 8192, 256)) return HcReadShape::Q8_0_Q8_0;
+    }
     return fits(QuantFormat::BF16, QuantFormat::BF16, 10240, 320) ? HcReadShape::Bf16_2560 : HcReadShape::None;
 }
 

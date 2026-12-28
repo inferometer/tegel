@@ -413,7 +413,8 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
 - **A hyper-connection read in one launch** (Qwen4 and Flash-Next, `backend_ext_hc_read_rows.cu`). The open, the down product and the up product were three
   launches for more than one token. Now the blocks of one launch wait for each other: a block holds its weights in registers when the step before it
   ends and takes one token after the other. RTX A4000, us for 1, 2, 3, 4 and 8 tokens, Qwen4-35B's shape: 24.2 27.6 33.6 39.0 69.1 by the steps, 17.1 20.4 23.9
-  27.1 43.7 in one launch; RTX 2070 SUPER 25.0 32.7 40.8 47.9 85.2 to 18.8 22.8 25.4 29.1 42.4 (8cf923855). For Flash-Next's BF16 matrices it pays from four tokens on (67.7 to 64.6, eight 96.7 to 84.9). With it a window of
+  27.1 43.7 in one launch; RTX 2070 SUPER 25.0 32.7 40.8 47.9 85.2 to 18.8 22.8 25.4 29.1 42.4 (8cf923855). The GSQ-RCO files have the up matrix in
+  Q8_0 in place of Q6_K: RTX A4000 27.0 31.1 36.4 42.7 75.1 to 21.4 24.9 28.5 31.2 48.6. For Flash-Next's BF16 matrices it pays from four tokens on (67.7 to 64.6, eight 96.7 to 84.9). With it a window of
   4 rows takes 22.5 ms in place of 24.0, one of 8 34.8 in place of 37.3. Found by comparing traces with strata-relic, whose fused read of four tokens
   took 35 us on an RTX 3060 where these steps took 67; the kernel is Tegel's own. Not on GTX 10, which keeps the steps.
 - **One launch for runs of several lengths** (IQ1, IQ2 and IQ3 experts, `launch_together()` in `row_steps.cuh`). A window's experts ran in up to three

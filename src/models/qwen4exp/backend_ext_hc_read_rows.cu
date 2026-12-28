@@ -184,7 +184,8 @@ struct HcReadRows {
 template <bool ByNumber>
 HcReadRows rows_in_one(HcReadShape shape) {
     switch (shape) {
-        case HcReadShape::Rounded2048: return {hc_read_rows_kernel<ByNumber, QuantFormat::Q8_0, QuantFormat::Q6_K, 8192, 256, 4>, 4};
+        case HcReadShape::Q8_0_Q6_K: return {hc_read_rows_kernel<ByNumber, QuantFormat::Q8_0, QuantFormat::Q6_K, 8192, 256, 4>, 4};
+        case HcReadShape::Q8_0_Q8_0: return {hc_read_rows_kernel<ByNumber, QuantFormat::Q8_0, QuantFormat::Q8_0, 8192, 256, 4>, 4};
         case HcReadShape::Bf16_2560: return {hc_read_rows_kernel<ByNumber, QuantFormat::BF16, QuantFormat::BF16, 10240, 320, 2>, 2};
         case HcReadShape::None: break;
     }

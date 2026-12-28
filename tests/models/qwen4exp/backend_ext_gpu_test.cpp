@@ -1650,23 +1650,24 @@ void test_row_products() {
                        {QuantFormat::Q5_1, 1024, 2048}, {QuantFormat::Q3_K, 640, 2560}, {QuantFormat::Q5_0, 100, 2080}, {QuantFormat::Q8_0, 2048, 4096}});
 }
 
-/// The read as one launch against its steps, for the two released shapes and one that takes the steps: with and without inject,
+/// The read as one launch against its steps, for the shapes of the released files and one that takes the steps: with and without inject,
 /// after a mixer and after experts, and over again, as the launch leaves its counts for the next.
 void test_row_hc_read() {
     inputs_of("row hc read");
     ext::RowHcReadTurns turns{dev_zero<ext::RowHcReadCounts>(2), 0, false};
     const struct { QuantFormat down, up; int N, LR; bool as_bf16, released; } shapes[] = {
         {QuantFormat::Q8_0, QuantFormat::Q6_K, 2048, 256, true, true}, {QuantFormat::BF16, QuantFormat::BF16, 2560, 320, false, true},
-        {QuantFormat::Q8_0, QuantFormat::Q8_0, 2048, 256, true, false}};
+        {QuantFormat::Q8_0, QuantFormat::Q8_0, 2048, 256, true, true}, {QuantFormat::BF16, QuantFormat::BF16, 2048, 256, false, false}};
     for (const auto& h : shapes) {
         const int hc = 4, D = hc * h.N;
+        const std::string kind = std::string(backend::quant_format_name(h.up)) + " " + std::to_string(D);
         const auto down = mat(h.down, h.LR, D), up = mat(h.up, D, h.LR), inj = mat(h.down, hc, D);
         const size_t n = static_cast<size_t>(h.N);
         const float *norm = dev(randn(static_cast<size_t>(D))), *bo = dev(randn(n)), *prev = dev(randn(hc)), *shared = dev(randn(n)), *gate = dev(randn(1));
         const float* slots = dev(randn(3 * n));
         for (int T = 1; T <= ext::kRowTokens; ++T)
             for (int round = 0; round < 8; ++round) {
-                inputs_of(std::string("row hc read ") + backend::quant_format_name(h.up) + tokens_name(T) + " round " + std::to_string(round));
+                inputs_of("row hc read " + kind + tokens_name(T) + " round " + std::to_string(round));
                 const bool experts = (round & 1) != 0, inject = (round & 2) == 0;
                 const size_t TD = static_cast<size_t>(T * D), TN = static_cast<size_t>(T) * n, TL = static_cast<size_t>(T * h.LR), TH = static_cast<size_t>(T * hc);
                 const std::vector<float> R = randn(TD);
@@ -1693,17 +1694,17 @@ void test_row_hc_read() {
                         products({a.up});
                     } else {
                         const bool one = h.released && device->caps().cc_major >= 7 && (T == 1 || T >= 4 || h.up != QuantFormat::BF16);
-                        check(ext::cuda::row_hc_read_in_one(*device, a) == one, std::string("row hc read ") + backend::quant_format_name(h.up) + (one ? " is" : " is not") + " one launch");
+                        check(ext::cuda::row_hc_read_in_one(*device, a) == one, "row hc read " + kind + (one ? " is" : " is not") + " one launch");
                         run(ops->row_hc_read(*device, a), "row_hc_read");
                     }
                     got[way][0] = fetch(r, TD), got[way][1] = fetch(io, TH), got[way][2] = fetch(mixed, TN);
                 }
                 const char* what[] = {"residual", "inject", "mixed"};
                 for (int k = 0; k < 3; ++k)
-                    bits(std::string("row hc read ") + backend::quant_format_name(h.up) + " " + what[k] + tokens_name(T) + " round " + std::to_string(round), got[1][k], got[0][k]);
+                    bits("row hc read " + kind + " " + what[k] + tokens_name(T) + " round " + std::to_string(round), got[1][k], got[0][k]);
             }
         for (const bool one : {false, true}) {
-            std::printf("  bench row hc read %-6s %s, us by tokens:", backend::quant_format_name(h.up), one ? "as the op takes it" : "by its steps");
+            std::printf("  bench row hc read %-10s %s, us by tokens:", kind.c_str(), one ? "as the op takes it" : "by its steps");
             for (int T = 1; T <= ext::kRowTokens; ++T) {
                 const size_t TD = static_cast<size_t>(T * D), TN = static_cast<size_t>(T) * n;
                 float *r = dev(randn(TD)), *xn = dev_zero<float>(TD), *lo = dev_zero<float>(static_cast<size_t>(T * h.LR)), *io = dev_zero<float>(static_cast<size_t>(T * hc)), *mixed = dev_zero<float>(TN);
@@ -1737,7 +1738,7 @@ void test_row_hc_read_of_streams() {
     }
     if (device->caps().cc_major < 7) return;
     constexpr int kChains = 4, hc = 4;
-    const struct { QuantFormat down, up; int N, LR; bool as_bf16; } shapes[] = {{QuantFormat::Q8_0, QuantFormat::Q6_K, 2048, 256, true},
+    const struct { QuantFormat down, up; int N, LR; bool as_bf16; } shapes[] = {{QuantFormat::Q8_0, QuantFormat::Q6_K, 2048, 256, true}, {QuantFormat::Q8_0, QuantFormat::Q8_0, 2048, 256, true},
                                                                                 {QuantFormat::BF16, QuantFormat::BF16, 2560, 320, false}};
     for (const int T : {1, 4, ext::kRowTokens})
     for (const auto& h : shapes) {
