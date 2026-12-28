@@ -25,6 +25,7 @@ Flow Request::execute() {
         return flow;
     };
     if (const Flow flow = parse(); flow != Flow::proceed) return finish_request(flow);
+    runtime_.settle_ahead(ids, geni || cvec_wanted() != runtime_.cvec_cached);
     if (const Flow flow = prepare_prompt(); flow != Flow::proceed) return finish_request(flow);
     if (const Flow flow = restore(); flow != Flow::proceed) return finish_request(flow);
     if (const Flow flow = read_prompt(); flow != Flow::proceed) return finish_request(flow);

@@ -227,6 +227,11 @@ Flow Runtime::dispatch() {
         bool got = try_next_line(line), parking = true;
         int park_wait_ms = 0;   // >0: the wait is open only until a conversation ripens for parking, and for that long
         if (!got && !asleep && expire_idle_conversations()) stats_tick(true);   // after the read: a turn already waiting keeps its KV
+        if (!got && !asleep && !ahead.next.empty()) {
+            const BusyScope busy_scope("read ahead");
+            read_ahead();
+            got = try_next_line(line);
+        }
         if (!got && !asleep) prefault_during_idle();
         std::string pe;
         const auto now = [] { return std::chrono::duration<double>(Clock::now().time_since_epoch()).count(); };
@@ -274,6 +279,7 @@ Flow Runtime::dispatch() {
         if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
     if (is_request_line(line)) quiet_save.request();
+    else put_back();
     finish_park_prefault(true);
     // the slots: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
     // request's prompt and first token as a GEN 1, then continues it in that slot
