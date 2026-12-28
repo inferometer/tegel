@@ -199,19 +199,31 @@ the order threads finish in, so that a chat gives the same logits after a restor
   several clients that should not wait for each other's whole answers, not for more tokens a second. A prompt is still
   read in one piece: the others wait for it.
 - **Same output:** a chat gives the tokens it gives alone. Checked on a GTX 1080 (PCIe 3.0 x8, 180 W) with
-  `--max-running 3 --max-context 32768`: three chats of two turns each, prompts of 289 to 5,252 tokens, 48 tokens written,
-  greedy; all six answers were the ones the same chats got one after the other on a start without the flag.
+  `--max-running 3 --max-context 32768`, with `--kv fp16` and with `--kv int8`: three chats of two turns each, prompts of
+  279 to 5,254 tokens, 48 tokens written, greedy; all six answers were the ones the same chats got one after the other on
+  a start without the flag. The same on an RTX 2070 SUPER alone with fp16.
 - **Memory:** every further chat takes room from the experts at the start, for its rings, its convolution inputs and the
-  first 2,048 positions of its caches. On that GTX 1080 at 32,768 tokens of context 912 of the 3,072 experts were in VRAM
-  with three chats, 1,154 with one: 121 experts (0.55 GiB) a further chat, and experts found on the card for 60 to 65 % of
-  a token's uses in place of 68 to 80 %.
+  first 2,048 positions of its caches. On that GTX 1080 at 32,768 tokens of context, fp16: 1,154 of the 3,072 experts in
+  VRAM with one chat, 1,030 with two slots, 912 with three: about 120 experts (0.55 GiB) a further chat. With int8:
+  1,195 with one, 1,055 with three (70 experts, 0.33 GiB, a further chat).
+- **Speed** on that GTX 1080 (fp16, `--max-context 32768`, cold prompts of 3,253 to 4,649 tokens, 146 to 160 tokens
+  written, every count twice): one chat writes 20.0 and 21.0 tokens a second on a start without slots, 20.9 and 21.1 on
+  one with two slots, 19.3 and 19.4 on one with three (6 % less: fewer experts on the card). Two chats at once write
+  18.1 and 19.2 tokens a second together with two slots, three at once 16.4 and 17.0 together with three, 4 to 7 each.
+  A chat's rate includes the time it stands still while another chat's prompt is read; the prompts were read at 477 to
+  610 tokens a second, one after the other, so the third chat's first token came after all three reads.
 - **The caches share one context:** all chats together hold at most the K/V of one whole `--max-context` in the experts'
-  last places; a growth past that is refused before anything moves (the tier's test). Where every expert fits beside
-  one whole K/V but not beside N, the chats still share that one context's room, and the memory beside the experts stays
-  unused.
-- **Not measured yet:** the speed of one chat on a start with several, RTX cards, two cards, `--kv int8`, and chats that
-  together need more K/V than one context's (the server then parks idle chats or lets the request wait, as for any model
-  with slots; not run here).
+  last places; a growth past that is refused before anything moves (the tier's test). The server then moves idle chats
+  to RAM, or lets a chat wait for another's window, and a chat that left the card gives back all but its first 2,048
+  positions at once. Checked on that GTX 1080 with `--max-context 8192` and three chats that grew to 4,526, 5,673 and
+  5,780 tokens: every turn was answered and reused its chat's start, nothing was refused. Chats that together pass the
+  room swap through RAM every few tokens, which is slow; it was not timed. Where every expert fits beside one whole K/V
+  but not beside N, the chats still share that one context's room, and the memory beside the experts stays unused.
+- **A chat that its client closes** while others write leaves them as they are: checked with three chats on that GTX
+  1080, the two others gave the text they give alone and the closed chat's next request reused its prompt.
+- **Not with** `--kv zha` or `--vision`: the index and a prompt's pictures are one conversation's, and the start refuses
+  them with `--max-running` 2 or more.
+- **Not measured yet:** two cards (a helper card, divided layers), and RTX cards' speeds.
 
 ## Output
 
