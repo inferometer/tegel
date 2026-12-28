@@ -1,6 +1,6 @@
-# src/oldgpu/row_product.cmake - the products of a few rows with packed weights: FP32 for any quantized type, 16-bit activations for some
+# src/oldgpu/row_product.cmake - the products of a few rows with packed weights: FP32 for any quantized type, 16-bit or 8-bit activations for some
 add_library(tegel_rows STATIC src/oldgpu/row_product.cpp src/oldgpu/row_product_k.cu src/oldgpu/row_product_iq.cu
-  src/oldgpu/row_product_block.cu src/oldgpu/row_product_fp.cu src/oldgpu/int_rows.cu)
+  src/oldgpu/row_product_block.cu src/oldgpu/row_product_fp.cu src/oldgpu/int_rows.cu src/oldgpu/q8_rows.cu)
 target_include_directories(tegel_rows PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(tegel_rows PUBLIC warnings basalt_backend_common ${_gpu_runtime_target})
 set_target_properties(tegel_rows PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_RUNTIME_LIBRARY Static
@@ -20,6 +20,10 @@ if(BUILD_TESTING)
   target_link_libraries(oldgpu_int_rows_test PRIVATE tegel_rows basalt_backend_common ${_gpu_runtime_target})
   basalt_gpu_test(MUST_RUN NAME oldgpu_int_rows_test COMMAND oldgpu_int_rows_test)
   set_tests_properties(oldgpu_int_rows_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(oldgpu_q8_rows_test tests/oldgpu/q8_rows_test.cpp)
+  target_link_libraries(oldgpu_q8_rows_test PRIVATE tegel_rows basalt_backend_common ${_gpu_runtime_target})
+  basalt_gpu_test(MUST_RUN NAME oldgpu_q8_rows_test COMMAND oldgpu_q8_rows_test)
+  set_tests_properties(oldgpu_q8_rows_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # a long feed's products on the CPU against the card's
   add_executable(oldgpu_prompt_host_parity tests/oldgpu/prompt_host_parity.cpp ${_prompt_host_srcs})
   target_link_libraries(oldgpu_prompt_host_parity PRIVATE tegel_rows mmq kernels_cpu basalt_backend_common ${_gpu_runtime_target})
