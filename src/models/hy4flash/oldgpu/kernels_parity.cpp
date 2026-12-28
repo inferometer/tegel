@@ -1,5 +1,5 @@
 // src/models/hy4flash/oldgpu/kernels_parity.cpp - the kernels only Hy4-flash has on old cards (kernels.hpp). On the host:
-// the Engram table's rows of each type against values built from the formats' definitions, and the row norm. On every
+// the norm of an Engram table's row (the rows' decoding is tests/oldgpu/table_row_test.cpp). On every
 // visible card: the Engram step, the output gate and the FP32 products against references in double precision, and a
 // row's bits independent of the rows beside it. Exit 77 without a card when the host part passed.
 #include "models/hy4flash/oldgpu/kernels.hpp"
@@ -13,49 +13,6 @@ void host_part() {
     constexpr int n = 96;
     std::mt19937 rng(3);
     float got[n];
-    // E4M3: every code by its fields
-    for (int type : {43, 44}) {
-        uint8_t row[n];
-        double want[n];
-        for (int i = 0; i < n; ++i) {
-            row[i] = static_cast<uint8_t>((i * 37 + 11) & 0xff);
-            if ((row[i] & 0x7f) == 0x7f) row[i] = 0x35;
-            const int e = (row[i] >> 3) & 15, m = row[i] & 7;
-            want[i] = (e ? std::ldexp(1.0 + m / 8.0, e - 7) : std::ldexp(static_cast<double>(m), -9)) * ((row[i] & 0x80) ? -1.0 : 1.0);
-        }
-        check(engram_row_bytes(type, n) == 96 && engram_row_values(type, row, n, got) && worst(got, want, n, 0.0) == 0.0, "E4M3 rows (type " + std::to_string(type) + ") decode by their fields");
-    }
-    {   // BF16: the upper half of a float
-        uint8_t row[2 * n];
-        double want[n];
-        const std::vector<float> v = bell(n, 0.3f, rng);
-        for (int i = 0; i < n; ++i) {
-            uint32_t u;
-            std::memcpy(&u, &v[i], 4);
-            u &= 0xffff0000u;
-            float f;
-            std::memcpy(&f, &u, 4);
-            want[i] = f, row[2 * i] = static_cast<uint8_t>(u >> 16), row[2 * i + 1] = static_cast<uint8_t>(u >> 24);
-        }
-        check(engram_row_bytes(30, n) == 192 && engram_row_values(30, row, n, got) && worst(got, want, n, 0.0) == 0.0, "BF16 rows decode");
-    }
-    {   // IQ4_NL: an FP16 step and 32 nibbles a block, the low nibbles first, through llama.cpp's table of 16 levels
-        static const int8_t levels[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-        uint8_t row[54];
-        double want[n];
-        for (int b = 0; b < 3; ++b) {
-            const uint16_t d = static_cast<uint16_t>(0x2c00 + 0x155 * b);   // 2^-4 (1 + m / 1024)
-            std::memcpy(row + 18 * b, &d, 2);
-            const double step = std::ldexp(1.0 + (d & 1023) / 1024.0, ((d >> 10) & 31) - 15);
-            for (int i = 0; i < 16; ++i) {
-                const int lo = (i * 5 + b) & 15, hi = (i * 3 + 7 * b + 1) & 15;
-                row[18 * b + 2 + i] = static_cast<uint8_t>(lo | (hi << 4));
-                want[32 * b + i] = step * levels[lo], want[32 * b + 16 + i] = step * levels[hi];
-            }
-        }
-        check(engram_row_bytes(20, n) == 54 && engram_row_values(20, row, n, got) && worst(got, want, n, 0.0) < 1e-7, "IQ4_NL rows decode by llama.cpp's levels");
-    }
-    check(engram_row_bytes(12, n) == 0 && engram_row_bytes(20, 100) == 0 && !engram_row_values(12, nullptr, n, got), "other row types are refused");
     const std::vector<float> v = bell(n, 0.2f, rng), w = bell(n, 1.0f, rng);
     double ss = 0.0, want[n];
     for (int i = 0; i < n; ++i) ss += static_cast<double>(v[i]) * v[i];

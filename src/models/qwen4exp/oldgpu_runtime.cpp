@@ -32,7 +32,6 @@
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
 #include "models/qwen4exp/oldgpu_block_pack.hpp"
 #include "models/qwen4exp/host_routing.hpp"
-#include "models/qwen4exp/host_rows.hpp"
 #include "model/host_sampler.hpp"
 #include "models/qwen4exp/oldgpu_expert_flights.hpp"
 #include "models/qwen4exp/oldgpu_help_rule.hpp"
@@ -50,6 +49,7 @@
 #include "oldgpu/parts.hpp"
 #include "oldgpu/read_stop.hpp"
 #include "oldgpu/row_experts.hpp"
+#include "oldgpu/table_row.hpp"
 #include "oldgpu/top_logits.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "program/cli/tokens.hpp"
@@ -1511,7 +1511,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
     const auto readable = [&](const char* name, const MetaTensor& t) {   // a row of it, now rather than at the first token
         std::vector<float> probe(static_cast<size_t>(t.cols), 0.0f);
         std::string derr;
-        if (dequantize_row_host(t.fmt, t.data, t.cols, t.row_bytes, probe.data(), derr)) return true;
+        if (basalt::oldgpu::table_row(t.fmt, t.data, t.cols, t.row_bytes, probe.data(), derr)) return true;
         err_ = std::string(name) + " format " + backend::quant_format_name(t.fmt) + " is not supported by the host row decoder: " + derr;
         return false;
     };
@@ -2897,7 +2897,7 @@ bool OldGpuQwen4Runtime::decode_ple_rows(const uint8_t* rows, int from, int to, 
     const int64_t pdim = ple_table_cols_;   // a token's rows lie side by side in its n_embd values
     std::string derr;
     for (int64_t r = int64_t{from} * basalt::kernels::PLE_N_HEADS; r < int64_t{to} * basalt::kernels::PLE_N_HEADS; ++r)
-        if (!dequantize_row_host(ple_table_fmt_, rows + r * ple_table_row_bytes_, pdim, ple_table_row_bytes_, h_ple_emb_ + r * pdim, derr)) {
+        if (!basalt::oldgpu::table_row(ple_table_fmt_, rows + r * ple_table_row_bytes_, pdim, ple_table_row_bytes_, h_ple_emb_ + r * pdim, derr)) {
             err = "PLE table row decode: " + derr;
             return false;
         }
@@ -2977,7 +2977,7 @@ bool OldGpuQwen4Runtime::run_chunk(const std::vector<int32_t>& seq, int rows, in
                 return false;
             }
             std::string derr;
-            if (!dequantize_row_host(embed_fmt_, embed_base_ + static_cast<uint64_t>(tok) * static_cast<uint64_t>(embed_row_bytes_),
+            if (!basalt::oldgpu::table_row(embed_fmt_, embed_base_ + static_cast<uint64_t>(tok) * static_cast<uint64_t>(embed_row_bytes_),
                                      embed_cols_, embed_row_bytes_, h_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N), derr)) {
                 e = "token embedding row decode: " + derr;
                 return false;
@@ -5298,7 +5298,7 @@ bool OldGpuQwen4Runtime::mtp_cells(const float* R, const int32_t* next, int64_t 
     for (int i = 0; i < n; ++i) {
         float* e = m.h_tokens + i * N;
         if (next[i] < 0 || next[i] >= n_vocab_ ||
-            !dequantize_row_host(embed_fmt_, embed_base_ + static_cast<uint64_t>(next[i]) * static_cast<uint64_t>(embed_row_bytes_), embed_cols_,
+            !basalt::oldgpu::table_row(embed_fmt_, embed_base_ + static_cast<uint64_t>(next[i]) * static_cast<uint64_t>(embed_row_bytes_), embed_cols_,
                                  embed_row_bytes_, e, err_)) {
             err_ = "draft layer: token " + std::to_string(next[i]) + ": " + err_;
             return false;
@@ -5493,7 +5493,7 @@ bool OldGpuQwen4Runtime::load_block() {
     };
     s.embed = [this](const int32_t* tokens, int rows, float* out, std::string& err) {
         for (int r = 0; r < rows; ++r)
-            if (std::string why; !dequantize_row_host(embed_fmt_, embed_base_ + static_cast<uint64_t>(tokens[r]) * static_cast<uint64_t>(embed_row_bytes_), embed_cols_, embed_row_bytes_,
+            if (std::string why; !basalt::oldgpu::table_row(embed_fmt_, embed_base_ + static_cast<uint64_t>(tokens[r]) * static_cast<uint64_t>(embed_row_bytes_), embed_cols_, embed_row_bytes_,
                                                       out + static_cast<int64_t>(r) * gm_.n_embd, why))
                 return err = "token embedding row decode: " + why, false;
         return true;

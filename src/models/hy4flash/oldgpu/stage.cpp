@@ -14,6 +14,7 @@
 #include "oldgpu/routing.hpp"
 #include "oldgpu/row_types.hpp"
 #include "oldgpu/staged_model.hpp"
+#include "oldgpu/table_row.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -403,20 +404,8 @@ bool Stage::embed(const int32_t* tokens, int rows, int64_t pos0, std::string& er
         if (tokens[r] < 0 || tokens[r] >= g_.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
         const uint8_t* src = s_.file + t->offset + static_cast<uint64_t>(tokens[r]) * row;
         float* dst = emb_h_ + static_cast<size_t>(r) * E;
-        if (t->type == kQ8) {
-            for (int b = 0; b < E / 32; ++b) {
-                const uint8_t* blk = src + static_cast<size_t>(b) * 34;
-                uint16_t h;
-                std::memcpy(&h, blk, 2);
-                const float d = backend::lowbit::fp16_to_f32(h);
-                for (int i = 0; i < 32; ++i) dst[b * 32 + i] = d * static_cast<float>(static_cast<int8_t>(blk[2 + i]));
-            }
-        } else {
-            for (int i = 0; i < E; ++i) {
-                const uint32_t u = static_cast<uint32_t>(src[2 * i] | (src[2 * i + 1] << 8)) << 16;
-                std::memcpy(dst + i, &u, 4);
-            }
-        }
+        if (!basalt::oldgpu::table_row(t->type == kQ8 ? backend::QuantFormat::Q8_0 : backend::QuantFormat::BF16, src, E, static_cast<int64_t>(row), dst, err))
+            return err = "the token embedding: " + err, false;
     }
     if (eng_h_ != nullptr && (!s_.engram || !s_.engram(tokens, rows, pos0, eng_h_, err))) return err.empty() ? (err = "the Engram rows have no reader", false) : false;
     if (!good(cudaMemcpyAsync(c_.y, emb_h_, static_cast<size_t>(rows) * E * 4, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;

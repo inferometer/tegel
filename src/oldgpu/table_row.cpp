@@ -1,11 +1,11 @@
-// src/models/qwen4exp/host_rows.cpp - see host_rows.hpp.
-#include "models/qwen4exp/host_rows.hpp"
+// src/oldgpu/table_row.cpp - see table_row.hpp.
+#include "oldgpu/table_row.hpp"
 
 #include "backend/common/lowbit_decode.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/platform/compiler.hpp"
 
-namespace basalt::models::qwen4exp {
+namespace basalt::oldgpu {
 namespace {
 
 using backend::QuantFormat;
@@ -91,7 +91,7 @@ bool decode_blocks(QuantFormat fmt, const uint8_t* src, int64_t blocks, int elem
 
 }  // namespace
 
-bool dequantize_row_host(QuantFormat fmt, const uint8_t* src, int64_t cols, int64_t row_bytes, float* dst, std::string& err) {
+bool table_row(QuantFormat fmt, const uint8_t* src, int64_t cols, int64_t row_bytes, float* dst, std::string& err) {
     const auto disagree = [&] { err = std::string("row bytes disagree with ") + backend::quant_format_name(fmt) + " width"; return false; };
     switch (fmt) {
         case QuantFormat::F32:
@@ -105,6 +105,10 @@ bool dequantize_row_host(QuantFormat fmt, const uint8_t* src, int64_t cols, int6
         case QuantFormat::BF16:
             if (row_bytes != cols * 2) return disagree();
             basalt::dequantize_bf16(src, dst, static_cast<int>(cols));
+            return true;
+        case QuantFormat::F8_E4M3:
+            if (row_bytes != cols) return disagree();
+            for (int64_t i = 0; i < cols; ++i) dst[i] = e4m3_to_f32(src[i]);
             return true;
         default: break;
     }
@@ -123,4 +127,18 @@ bool dequantize_row_host(QuantFormat fmt, const uint8_t* src, int64_t cols, int6
     return false;
 }
 
-}  // namespace basalt::models::qwen4exp
+int64_t table_row_bytes(QuantFormat fmt, int64_t cols) {
+    if (cols <= 0) return 0;
+    switch (fmt) {
+        case QuantFormat::F32: return cols * 4;
+        case QuantFormat::F16:
+        case QuantFormat::BF16: return cols * 2;
+        case QuantFormat::F8_E4M3: return cols;
+        default: break;
+    }
+    int elems = 0, bytes = 0;
+    if (!backend::lowbit::geometry(fmt, elems, bytes) || elems <= 0 || bytes <= 0 || cols % elems != 0) return 0;
+    return decode_blocks(fmt, nullptr, 0, elems, bytes, nullptr) ? cols / elems * bytes : 0;   // no block is read: only whether the format has a reader
+}
+
+}  // namespace basalt::oldgpu

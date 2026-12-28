@@ -29,11 +29,7 @@ void f32_rows(const float* w, int n_out, int n_in, float scale, const float* x, 
 /// A table row as the Engram projection takes it, on the host: out[i] = ((v[i] * r) * norm_w[i]) * valid with
 /// r = 1 / sqrt(sum v^2 / n + 1.1920929e-07), the sum in order, in float: Basalt's host loop, bit for bit.
 void engram_norm_row(const float* v, const float* norm_w, float valid, int n, float* out);
-/// A table row's values from its bytes: `type` 43 or 44 (E4M3, a byte a value), 30 (BF16) or 20 (IQ4_NL, blocks of 32).
-/// False for another type or a row that is not whole blocks.
-bool engram_row_values(int type, const uint8_t* row, int n, float* out);
-/// A row's bytes in the table, 0 for a type engram_row_values() does not read.
-uint32_t engram_row_bytes(int type, int n);
+/// The table's rows themselves are read by oldgpu::table_row (oldgpu/table_row.hpp).
 
 // ---- host references ---------------------------------------------------------------------------------------------------
 void engram_apply_reference(const float* kv, const float* kv_b, const float* gate_w, const float* pre_gamma, const float* hc_scale, const float* valid, int rows,

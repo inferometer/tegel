@@ -4,6 +4,7 @@
 // parked cells); this class opens the pack, lays the stages, and reads the Engram table's rows for each feed.
 #pragma once
 
+#include "basalt/backend/types.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/platform/mapped_file.hpp"
@@ -45,6 +46,7 @@ private:
     std::vector<int32_t> history_;
     std::vector<uint32_t> ids_;
     std::vector<uint8_t> raw_;
+    backend::QuantFormat engram_fmt_ = backend::QuantFormat::F8_E4M3;   ///< the Engram table's rows as the pack has them
 };
 
 }  // namespace basalt::models::hy4flash::oldgpu

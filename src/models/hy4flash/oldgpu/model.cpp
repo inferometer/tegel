@@ -14,6 +14,7 @@
 #include "models/hy4flash/oldgpu/kernels.hpp"
 #include "oldgpu/cells.hpp"
 #include "oldgpu/lay.hpp"
+#include "oldgpu/table_row.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -105,7 +106,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     // the Engram table: its rows as the file has them, and each layer's norm weights
     const EngramInfo& en = pack_.engram;
     if (en.present) {
-        if (en.row_values != Stage::kEngramValues || engram_row_bytes(en.type, en.row_values) != en.row_bytes)
+        // 43 is the GGUF's id of E4M3 rows, 44 the pack's; the rows are the same bytes
+        engram_fmt_ = en.type == 43 ? backend::QuantFormat::F8_E4M3 : backend::quant_format_from_type(static_cast<uint16_t>(en.type));
+        const bool typed = en.type == 43 || en.type == 44 || en.type == 30 || en.type == 20;
+        if (!typed || en.row_values != Stage::kEngramValues || basalt::oldgpu::table_row_bytes(engram_fmt_, en.row_values) != static_cast<int64_t>(en.row_bytes))
             return fail("the Engram table's rows (type " + std::to_string(en.type) + ", " + std::to_string(en.row_bytes) + " bytes) are not E4M3, BF16 or IQ4_NL rows of 96 values");
         for (const int l : en.layers) {
             const TensorRef* t = pack_.find(l, "engram_lookup_norm.weight");
@@ -228,7 +232,7 @@ bool Model::engram_rows(const int32_t* tokens, int rows, int64_t pos0, float* ou
         for (size_t r = 0; r < R; ++r)
             for (size_t c = 0; c < cols; ++c) {
                 const size_t i = (e * R + r) * cols + c;
-                if (!engram_row_values(en.type, raw_.data() + i * en.row_bytes, static_cast<int>(W), v)) return err = "the Engram table's row type has no reader", false;
+                if (!basalt::oldgpu::table_row(engram_fmt_, raw_.data() + i * en.row_bytes, static_cast<int64_t>(W), en.row_bytes, v, err)) return err = "the Engram table: " + err, false;
                 engram_norm_row(v, lookup_norm_[e] + c * W, valid[r], static_cast<int>(W), out + e * block + (r * cols + c) * W);
             }
     }
