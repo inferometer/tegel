@@ -163,13 +163,14 @@ int8.** Where int8 fits, use int8; the start says so.
   | The two people, at 96,000 to 115,300 tokens | 0.0011 +- 0.0002 | 0.0163 +- 0.0020 | 98.6 % | 92.4 % | +0.022 +- 0.015 |
 
   Chats: public ones that grew turn by turn, the first 48 tokens of 19 to 45 replies; the last two rows are the same replies behind other
-  chats of the same kind. Texts: the last 512 rows of a cold read. Ten access codes in 130,700 tokens, at 5 to 95 % of their depth, were
-  all found.
-- **Limits:** three chats and four texts. The replies are another model's or people's, and fp16 is not exact itself.
+  chats of the same kind. Texts: the last 512 rows of a cold read. Ten access codes in 130,700 tokens, at 5 to 95 % depth, were all found.
+- **Limits:** three chats and four texts, with replies by another model or by people; fp16 is not exact itself.
 - **The published method also stops at 16 % of the chunks,** which binds up to about 103,000 tokens; beyond, the two are the same. It was further
   off in the three short chats (0.0081, 0.0111 and 0.0207) and the texts (0.0148). Reading up to 256 costs 7 % of the reading speed and 3 to 4 %
   of the writing speed (24,000 and 60,000 tokens, 128 written, RTX A4000, both programs twice).
-- **Speed against int8: not measured yet.**
+- **Speed (measured on an RTX A4000, 16 GB, where int8 fits too):** `--max-context 131072`, 128 tokens written, 3dfa94465, int8 / zha / zha /
+  int8. After 100,000 tokens read cold zha wrote 40.0 and 40.1 tok/s and int8 33.4 and 36.1, and it read 1,434 and 1,437 against 1,306 and 1,313.
+  After 8,000 it was slower: 47.0 and 42.8 against 49.3 and 47.8, read 1,726 and 1,722 against 1,853 and 1,875. An 8 GB card: not measured yet.
 - **Not yet:** more than one chat at a time and layers divided between two cards (both stop the start). A second card can compute experts.
 
 The method is CrownedSilverFox's (PolyStrata [#336](https://github.com/simplexai-labs/PolyStrata/pull/336), MIT, after
