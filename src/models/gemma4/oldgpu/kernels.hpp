@@ -7,8 +7,8 @@
 // The formulas are Basalt's (include/basalt/models/gemma4/kernels.hpp, src/models/gemma4/kernels/*.cu, MIT); the kernels
 // are new: FP32 only, no tensor cores, no cluster launch, no PDL. Every pointer is device memory, every call a pure
 // enqueue on `stream`, and a row's bits do not depend on the rows beside it. The glue kernels and prepare() have host
-// twins with the same bits (kernels_host.cpp); attend() is checked against a plain reference within a tolerance and
-// against itself for a row's bits in any call (kernels_parity.cpp).
+// twins with the same bits (kernels_host.cpp); attend() and attend_chunk() are checked against a plain reference within a
+// tolerance and against themselves for a row's bits in any call (kernels_parity.cpp).
 #pragma once
 
 #include "basalt/models/gemma4/kernels.hpp"
@@ -111,6 +111,14 @@ size_t attend_scratch_floats(int rows, int n_head, int hd, int parts);
 void attend(const Attend& a, int rows, float* scratch, void* stream);
 /// A plain reference in double precision over cells in host memory: one softmax a head over all its keys.
 void attend_reference(const Attend& a, int rows);
+
+/// Whether the current card has the FP16 tensor cores attend_chunk() uses: RTX 20 and later.
+bool attend_cores();
+/// attend() for the rows of a prompt's chunk on FP16 tensor cores (attend_chunk.cu): a block takes 64 queries of a key
+/// head of 256 values, or 32 of 512, and reads their keys once, where attend() reads them once a row. Queries, the keys a
+/// full layer derives from its values and the softmax weights are rounded to FP16, the sums are FP32: other bits than
+/// attend()'s, for long prompts only. No scratch. A row has the same bits beside any others; throws without the cores.
+void attend_chunk(const Attend& a, int rows, void* stream);
 
 /// Whether the shape has kernels here; else `why` says what is missing.
 bool shape_known(const LayerShape& sh, const char*& why);

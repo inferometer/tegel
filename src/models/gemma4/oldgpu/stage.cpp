@@ -14,6 +14,7 @@
 #include "oldgpu/staged_model.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -293,6 +294,10 @@ bool Stage::open(const Setup& s, std::string& err) {
         !good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) || !load(err) || !buffers(err))
         return false;
     mem_.room.codes = mem_.room.codes && s.least_cc >= prefill::mmq::kLeastCc;   // the weakest card decides for all
+    // BASALT_GEMMA4_ATTEND=fp32 keeps a long prompt's attention on the FP32 kernel: for the comparison the tensor-core
+    // kernel owes (its speed, and the KLD of its rounding), not a setting
+    const char* way = std::getenv("BASALT_GEMMA4_ATTEND");
+    chunk_cores_ = s.half_cores && attend_cores() && !(way != nullptr && std::string(way) == "fp32");
     if (!dense_.open(mem_.room, err)) return false;
     for (Layer& l : layers_)
         for (Matrix* m : {&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down})
@@ -369,6 +374,9 @@ bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_)
 bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::string& err) {
     const LayerShape& sh = l.sh;
     const size_t E = static_cast<size_t>(g_.n_embd), qd = static_cast<size_t>(sh.n_head) * sh.hd, kd = static_cast<size_t>(sh.n_kv) * sh.hd;
+    // A long prompt's rows share one pass over their keys on FP16 tensor cores where every card of the run has them
+    // (a run's cards round alike); its other rows, and every row on a GTX card, keep the FP32 kernel's bits.
+    const bool on_cores = cores && chunk_cores_;
     for (int r0 = 0; r0 < rows; r0 += kPiece) {
         const int n = std::min(kPiece, rows - r0);
         const float* x = in_ + static_cast<size_t>(r0) * E;
@@ -381,15 +389,18 @@ bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::s
             // as many rows as the scratch holds of their parts; a window layer's ring holds kRingPast rows beyond the window
             int group = std::min(n - at, sh.window > 0 ? kRingPast : n);
             a.q = qp_ + static_cast<size_t>(at) * qd;
-            const size_t a_row = attend_scratch_floats(1, sh.n_head, sh.hd, attend_parts(a, group));
-            group = static_cast<int>(std::clamp<size_t>(kScratch / 4 / a_row, 1, static_cast<size_t>(group)));
+            if (!on_cores) {   // the tensor-core kernel has no scratch
+                const size_t a_row = attend_scratch_floats(1, sh.n_head, sh.hd, attend_parts(a, group));
+                group = static_cast<int>(std::clamp<size_t>(kScratch / 4 / a_row, 1, static_cast<size_t>(group)));
+            }
             Prepare p;
             p.q = q_ + static_cast<size_t>(at) * qd, p.k = k_ + static_cast<size_t>(at) * kd, p.v = v_ + static_cast<size_t>(at) * kd;
             p.q_norm = l.q_norm, p.k_norm = l.k_norm, p.eps = g_.rms_eps, p.pos0 = a.pos0, p.rope = l.rope, p.sh = sh, p.kv = l.kv;
             p.q_out = qp_ + static_cast<size_t>(at) * qd;
             prepare(p, group, stream_);
             a.out = q_ + static_cast<size_t>(at) * qd;   // over the projection's rows, which prepare() has read
-            attend(a, group, scratch_, stream_);
+            if (on_cores) attend_chunk(a, group, stream_);
+            else attend(a, group, scratch_, stream_);
             at += group;
         }
         if (!dense_.run(stream_, l.o, q_, y_ + static_cast<size_t>(r0) * E, n, cores, err)) return false;

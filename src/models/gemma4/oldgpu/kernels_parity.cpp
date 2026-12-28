@@ -247,6 +247,28 @@ void attention(const Layer& l, std::mt19937& rng) {
     expect(alone, "attend: a row alone has the bits it has in a window" + tag);
     as_first_card("attend" + tag, got);
 
+    // a chunk's rows on FP16 tensor cores: other rounding (queries, derived keys and weights in FP16), the same answer
+    if (attend_cores()) {
+        Dev<float> chunk(q_last.size());
+        Attend c = a;
+        c.out = chunk.p;
+        attend_chunk(c, l.rows, nullptr);
+        const Floats on_cores = chunk.host();
+        const double e1 = off(on_cores, want);
+        // the limit is a guess until the first run prints what the rounding costs on these random heads (scores of tens)
+        expect(e1 < 2e-2, "attend_chunk against the reference" + tag + ": off by " + std::to_string(e1) + " of the largest");
+        bool alone = true;
+        for (const int r : {0, l.rows / 2, l.rows - 1}) {
+            Dev<float> one(static_cast<size_t>(qd));
+            Attend b = c;
+            b.q = dq.p + static_cast<size_t>(r) * qd, b.pos0 = l.pos0 + r, b.out = one.p;
+            attend_chunk(b, 1, nullptr);
+            alone = alone && same(one.host(), Floats(on_cores.begin() + static_cast<size_t>(r) * qd, on_cores.begin() + static_cast<size_t>(r + 1) * qd));
+        }
+        expect(alone, "attend_chunk: a row alone has the bits it has in a chunk" + tag);
+        as_first_card("attend_chunk" + tag, on_cores);
+    }
+
     // a drafter's row: one query row turned at the anchor's position, the keys up to the position before it
     if (l.pos0 > 0) {
         const Floats q = normal(rng, static_cast<size_t>(qd), 2.0f);
@@ -289,6 +311,11 @@ void attentions() {
         {"31B window layer", window31, 1e4, 1088, 1300, 4},
         {"31B full layer", full31, 1e6, 2048, 900, 4},
         {"drafter over a window cache", draft_window, 1e4, 1088, 1100, 2},
+        // chunks: more rows than a block of the tensor-core kernel has (32 and 4 of the 26B's), and not whole blocks
+        {"26B window layer, a chunk's group", window26, 1e4, 1088, 2000, 64},
+        {"26B window layer, a chunk's first rows", window26, 1e4, 1088, 0, 50},
+        {"26B full layer, a chunk", full26, 1e6, 4096, 1000, 150},
+        {"31B full layer, a chunk", full31, 1e6, 4096, 3000, 37},
     };
     for (const Layer& l : layers) attention(l, rng);
 }
