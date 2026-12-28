@@ -206,7 +206,7 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act,
     for (int p = pairs - 1; p >= 0; --p) ids[p] = p < 14 ? 1 : p % 3, of[ids[p]].push_back(p);
     const std::vector<float> x = normal(static_cast<size_t>(rows) * s.n_in, 1.5f);
     std::vector<float> host(static_cast<size_t>(pairs) * s.n_in);
-    const std::string name = std::string(gated ? "gated " : "") + (act.up_softcap > 0 ? "capped " : "") + backend::quant_format_name(up) + " / " + backend::quant_format_name(down);
+    const std::string name = std::string(gated ? "gated " : "") + (act.up_softcap > 0 ? "capped " : "") + (act.gelu ? "GELU " : act.gate_max > 0 ? "limited " : "") + backend::quant_format_name(up) + " / " + backend::quant_format_name(down);
 
     const RowExperts model(s, act, "test", core::device_tensor_cores());
     std::string err;
@@ -355,6 +355,25 @@ int main() {
         refused("NVFP4 beside another type", QuantFormat::NVFP4, QuantFormat::Q8_0, 512, 512, true, {});
         refused("a width of 1.25 blocks", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 40, true, {});
         experts(QuantFormat::IQ2_XS, QuantFormat::Q2_0, true, {}, 200);   // more items than travel with a launch
+        // the newer models' gated forms: hard limits, wide and so tight that most values meet them, and GELU; every type on the
+        // card against the CPU, then a few with many rows and with the CPU's integer products
+        {
+            ExpertActivation limits, tight, gelu;
+            limits.gate_max = limits.up_limit = 10.0f, tight.gate_max = 0.5f, tight.up_limit = 0.25f, gelu.gelu = true;
+            for (const QuantFormat f : kTypes) {
+                if (f == QuantFormat::NVFP4) continue;   // a tail of scales has neither
+                experts(f, f, true, tight), experts(f, f, true, gelu);
+            }
+            experts(QuantFormat::IQ4_NL, QuantFormat::IQ3_S, true, limits), experts(QuantFormat::IQ2_XS, QuantFormat::Q2_0, true, tight, 200);
+            experts(QuantFormat::Q4_K, QuantFormat::Q8_0, true, gelu, 200), experts(QuantFormat::IQ4_NL, QuantFormat::IQ4_NL, true, limits, 200);
+            ExpertActivation one = limits, both = limits, capped = limits;
+            one.up_limit = 0.0f, both.gelu = true, capped.gate_softcap = 4.0f, capped.up_softcap = 25.0f;
+            refused("one limit of two", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, true, one);
+            refused("limits with GELU", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, true, both);
+            refused("limits with soft caps", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, true, capped);
+            refused("limits without a gate", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, false, limits);
+            refused("NVFP4 with limits", QuantFormat::NVFP4, QuantFormat::NVFP4, 512, 512, true, limits);
+        }
         // the CPU's integer products beside the link: ungated, capped, and many rows an expert
         experts(QuantFormat::Q4_0, QuantFormat::Q4_0, false, {}), experts(QuantFormat::IQ4_NL, QuantFormat::IQ4_NL, false, {0.0f, 16.0f});
         experts(QuantFormat::IQ4_NL, QuantFormat::IQ4_NL, true, {4.0f, 25.0f}, 200), experts(QuantFormat::Q4_0, QuantFormat::Q4_0, false, {}, 200);
