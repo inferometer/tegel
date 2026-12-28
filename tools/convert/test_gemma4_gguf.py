@@ -79,7 +79,7 @@ def write_gguf(path: pathlib.Path, moe: bool = True, freqs=None, router_scale: b
     q("token_embd.weight", [H, len(toks)])
     f32("output_norm.weight", [H])
     gw.add_raw("rope_freqs.weight", [256], "F32",
-               np.asarray([1.0] * 64 + [0.0] * 192 if freqs is None else freqs, dtype="<f4").tobytes())
+               np.asarray([1.0] * 64 + [1e30] * 192 if freqs is None else freqs, dtype="<f4").tobytes())
     for l in range(N_LAYERS):
         b = f"blk.{l}."
         hd, kv = (256, 2) if l == 0 else (512, 1)
@@ -186,7 +186,7 @@ class Gemma4Gguf(unittest.TestCase):
             write_gguf(src, freqs=[0.5] * 256)
             r = self.convert(src, out)
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("rope_freqs.weight is not ones", r.stdout + r.stderr)
+            self.assertIn("rope_freqs.weight is not 1 for the pairs that rotate", r.stdout + r.stderr)
             write_gguf(src, router_scale=False)
             r = self.convert(src, out)
             self.assertNotEqual(r.returncode, 0)
@@ -214,8 +214,10 @@ class Gemma4Gguf(unittest.TestCase):
 
     def test_rotating_share(self):
         self.assertEqual(GG.rotating_share(np.asarray([1.0] * 4, np.float32)), 1.0)
-        with self.assertRaises(S.ConvertError):
-            GG.rotating_share(np.asarray([1.0, 0.0, 1.0, 0.0], np.float32))
+        self.assertEqual(GG.rotating_share(np.asarray([1.0, 1e30, 1e30, 1e30], np.float32)), 0.25)   # as llama.cpp's files have them
+        for bad in ([1.0, 1e30, 1.0, 1e30], [1.0, 0.0, 0.0, 0.0], [1e30] * 4):
+            with self.assertRaises(S.ConvertError):
+                GG.rotating_share(np.asarray(bad, np.float32))
 
 
 if __name__ == "__main__":

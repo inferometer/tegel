@@ -101,11 +101,12 @@ def tokenizer_kv(src_kv: dict) -> dict:
 
 
 def rotating_share(freqs: np.ndarray) -> float:
-    """The share of a full layer's pairs that rotate, from llama.cpp's rope_freqs factors: ones for the pairs that turn,
-    then zeros. Anything else is refused: the runtime's tables are computed, not read."""
-    turning = int(np.count_nonzero(freqs))
-    if turning == 0 or np.any(freqs[:turning] != 1.0) or np.any(freqs[turning:] != 0.0):
-        raise S.ConvertError("rope_freqs.weight is not ones for the pairs that rotate, then zeros")
+    """The share of a full layer's pairs that rotate, from llama.cpp's rope_freqs: a pair's frequency is divided by its
+    factor, so the pairs that turn have 1 and the others, behind them, 1e30 (an angle that no position makes visible in
+    FP32). Anything else is refused: the runtime's tables are computed, not read."""
+    turning = int(np.count_nonzero(freqs == 1.0))
+    if turning == 0 or np.any(freqs[:turning] != 1.0) or np.any(freqs[turning:] < 1e30):
+        raise S.ConvertError("rope_freqs.weight is not 1 for the pairs that rotate, then 1e30 for those that do not")
     return turning / len(freqs)
 
 
