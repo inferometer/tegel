@@ -38,9 +38,10 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
 
 - **Text only**, one conversation, K/V in FP16 (the precision the model was trained and released with; `--kv` takes
   `fp16` alone).
-- **Layers.** A window layer keeps a ring of 1,088 positions (window 1,024 and 64 beyond it) of keys and values; a full
+- **Layers.** A window layer keeps a ring of 1,536 positions (window 1,024 and 512 beyond it, a piece of a prompt's
+  rows) of keys and values; a full
   layer keeps values only where the model's keys are its values (the 26B and the 31B), and the kernel derives each key
-  from the value as it reads it. The 26B takes 10,240 bytes a position in its five full layers and 213 MiB for the rings of
+  from the value as it reads it. The 26B takes 10,240 bytes a position in its five full layers and 300 MiB for the rings of
   its 25 window layers (calculated): 0.31 GiB of full cells at 32,768 tokens, 1.25 GiB at 131,072. The full cells grow
   with the conversation in steps of 2,048 positions into VRAM that experts hold until then.
 - **Attention in FP32** for every written row and for prompts of up to 64 tokens, on every card, with one order of sums,

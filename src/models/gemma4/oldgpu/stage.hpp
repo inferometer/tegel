@@ -49,7 +49,9 @@ public:
     /// time: each such group writes its cells and reads its window before the next group writes over the oldest ones, so a
     /// chunk of any length needs no longer ring and no second place for its own keys. A decode window of up to so many rows
     /// can also be cut short (keep) without a copy: every cell a kept row reads is still there.
-    static constexpr int kRingPast = 64;
+    /// As many as a piece of a prompt's rows: on the tensor cores a piece is then one launch that fills the card (64 rows
+    /// were 16 blocks of the 26B's), for 8 KB a position and layer of the 26B.
+    static constexpr int kRingPast = kPiece;
     static constexpr size_t kScratch = size_t{48} << 20;   ///< bytes of the attention's scratch
 
     struct Setup {

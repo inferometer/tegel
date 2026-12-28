@@ -28,7 +28,7 @@ public:
     static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out);
 
     static constexpr int kChunk = 4096;   ///< a prompt's rows at a time, where the cards have the room
-    static constexpr int kWindow = 16;    ///< rows a decoded feed has at most (Stage::kRingPast holds 64)
+    static constexpr int kWindow = 16;    ///< rows a decoded feed has at most (Stage::kRingPast holds more)
 
 private:
     /// How the layers lie on the cards: what plan() opens and plan_memory() tells.

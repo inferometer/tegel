@@ -302,18 +302,20 @@ void attentions() {
     const LayerShape window31 = shape(32, 16, 256, 128, 1024, false), full31 = shape(32, 4, 512, 64, 0, true);
     const LayerShape draft_window = shape(16, 8, 256, 128, 1024, false);   // the assistant reads the 26B's own caches
     const Layer layers[] = {
-        {"26B window layer, ring of 1088", window26, 1e4, 1088, 0, 5},          // the first rows: fewer keys than a tile
-        {"26B window layer, ring of 1088", window26, 1e4, 1088, 700, 16},       // inside the window, three tiles
-        {"26B window layer, ring of 1088", window26, 1e4, 1088, 3000, 64},      // the ring has wrapped, five tiles, a window's first key inside a tile
+        {"26B window layer, ring of 1536", window26, 1e4, 1536, 0, 5},          // the first rows: fewer keys than a tile
+        {"26B window layer, ring of 1536", window26, 1e4, 1536, 700, 16},       // inside the window, three tiles
+        {"26B window layer, ring of 1536", window26, 1e4, 1536, 3000, 64},      // the ring has wrapped, five tiles, a window's first key inside a tile
         {"26B full layer, keys from values", full26, 1e6, 4096, 0, 3},
         {"26B full layer, keys from values", full26, 1e6, 4096, 1500, 8},       // six tiles
         {"26B full layer, keys from values", full26, 1e6, 20480, 20000, 4},     // 79 tiles: two tiles a part
-        {"31B window layer", window31, 1e4, 1088, 1300, 4},
+        {"31B window layer", window31, 1e4, 1536, 1300, 4},
         {"31B full layer", full31, 1e6, 2048, 900, 4},
-        {"drafter over a window cache", draft_window, 1e4, 1088, 1100, 2},
+        {"drafter over a window cache", draft_window, 1e4, 1536, 1100, 2},
         // chunks: more rows than a block of the tensor-core kernel has (32 and 4 of the 26B's), and not whole blocks
-        {"26B window layer, a chunk's group", window26, 1e4, 1088, 2000, 64},
-        {"26B window layer, a chunk's first rows", window26, 1e4, 1088, 0, 50},
+        {"26B window layer, a chunk's group", window26, 1e4, 1536, 2000, 64},
+        {"26B window layer, a chunk's first rows", window26, 1e4, 1536, 0, 50},
+        {"26B window layer, a chunk's piece of 512", window26, 1e4, 1536, 2100, 512},   // every cell beyond the window written before it is read
+        {"26B window layer, a piece at the start", window26, 1e4, 1536, 0, 300},
         {"26B full layer, a chunk", full26, 1e6, 4096, 1000, 21},
         {"31B full layer, a chunk", full31, 1e6, 4096, 1500, 9},
     };
