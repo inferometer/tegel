@@ -1,6 +1,6 @@
 // src/models/qwen35/oldgpu/stage.hpp - a range of the model's layers on one card: their weights, their part of the
 // conversation's state, and the forward over a prompt chunk's rows or a decoded window's. The last stage has the head and
-// the drafter. Stages hand each other the residual rows.
+// the pack's one-layer drafter. Stages hand each other the residual rows, and a block drafter those of its layers.
 //
 // A window keeps the recurrent state before it, so that keep() can drop its last rows.
 #pragma once
@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -39,14 +40,19 @@ struct Pack {
 
 class Stage {
 public:
-    static constexpr int kWindow = 4;        ///< rows of a decoded window at most
+    static constexpr int kWindow = 8;        ///< rows of a decoded window at most
+    static constexpr int kLayerWindow = 4;   ///< with the one-layer drafter
+    /// Called when a layer of Setup::taps has ended: its residual rows on the stage's card and stream.
+    using Tap = std::function<bool(int layer, const float* x, int rows, std::string& err)>;
     struct Setup {
         const Pack* pack = nullptr;
         int device = 0;
         int first = 0, last = 0;             ///< layers [first, last)
         int64_t context = 0;
         int chunk = 0;                       ///< rows of a prompt chunk at most
-        int window = 1;                      ///< rows of a decoded window at most; over 1 the last stage drafts
+        int window = 1;                      ///< rows of a decoded window at most
+        bool mtp = false;                    ///< the last stage holds the pack's one-layer drafter
+        std::vector<int> taps;               ///< the layers whose rows a forward's Tap gets
         int hosted = 0;                      ///< of its layers, spread over them, keep their MLP in host memory
         int threads = 0;                     ///< for those (0: as many as the CPU has cores)
         bool half_cores = false;             ///< every card of the run has FP16 tensor cores, for a long prompt
@@ -69,8 +75,8 @@ public:
     bool drain(std::string& err);
     /// How a prompt's rows are computed: as a window's, or, in a long prompt, rounded to 8 and 16 bits for the integer and tensor cores.
     enum class Rows { window, prompt, long_prompt };
-    /// The layers over `rows` rows from position pos0, moving the state past them.
-    bool forward(int rows, int64_t pos0, Rows how, std::string& err);
+    /// The layers over `rows` rows from position pos0, moving the state past them. `tap` (may be empty): see Tap.
+    bool forward(int rows, int64_t pos0, Rows how, const Tap& tap, std::string& err);
     /// Leaves the state as after the first `rows` rows of the last window.
     bool keep(int rows, std::string& err);
     /// The state was written over with that of another position.
@@ -92,11 +98,15 @@ public:
 
     /// Layer after layer, so that a saved state has the same bytes wherever the cards divide the layers.
     void running_state(std::vector<core::DeviceRegion>& r) const;
-    /// The keys and values of each head of each attention layer, the drafter's last: a position after the other from 0 on.
+    /// The keys and values of each head of each attention layer, the one-layer drafter's last: a position after the other from 0 on.
     std::vector<basalt::oldgpu::attention::Cache> caches() const;
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
+    int first() const { return s_.first; }
+    /// Room for a chunk's rows that nothing uses between take() and the forward.
+    float* spare_rows() const { return update_; }
     int layers() const { return s_.last - s_.first; }
+    const Matrix& head_matrix() const { return head_; }
     uint64_t kv_bytes() const { return kv_bytes_; }
     /// Of the MLPs in host memory.
     uint64_t hosted_bytes() const { return host_.held(); }
@@ -154,7 +164,7 @@ private:
     cudaStream_t stream_ = nullptr;
     std::vector<void*> owned_host_;
     std::vector<Layer> layers_;
-    int n_recurrent_ = 0, n_attention_ = 0;  ///< the drafter's layer among the latter
+    int n_recurrent_ = 0, n_attention_ = 0;  ///< the one-layer drafter's among the latter
     basalt::oldgpu::gdn::Shape gdn_;
     basalt::oldgpu::attention::Shape attn_;
     Dense dense_;
@@ -165,7 +175,7 @@ private:
     float* mlp_h_ = nullptr;                 ///< page-locked: a window's rows on the way to the CPU and back
     Matrix head_, draft_head_;
     const float* output_norm_ = nullptr;
-    // the drafter
+    // the one-layer drafter
     Matrix fc_;
     Layer draft_;
     const float *token_norm_ = nullptr, *hidden_norm_ = nullptr, *draft_norm_ = nullptr;
