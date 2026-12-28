@@ -29,9 +29,8 @@ constexpr int kRecent = 1024;    ///< keys before a row that it always reads exa
 constexpr int kTile = 64;
 /// Query heads that share a key/value head and choose together: they read the same keys, so a chunk is fetched once.
 constexpr int kPer = 3;
-/// What a choice takes of the far chunks: this share, at least one, and no more than kMost. The published accuracy was measured
-/// with these numbers.
-constexpr double kShare = 0.16;
+/// What a choice takes of the far chunks: so many, or all of them where there are fewer. The published method also stops at 16 % of
+/// them; without that a short chat pays what a long one does and is closer to attention over every key.
 constexpr int kMost = 256;
 /// Chunks a key/value head keeps on the card for the tokens it writes, at least kMost + 1: the next token then fetches only
 /// what the ones before did not read.

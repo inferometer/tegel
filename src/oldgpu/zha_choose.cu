@@ -128,7 +128,7 @@ __device__ float threshold(const float* x, int n, int want, Room& m) {
 
 /// The choice of `n` far chunks by their marks x[1 .. n]: a bit a chunk, chunk 0's always; list, where set, as kListInts says.
 __device__ __forceinline__ void choose(const float* x, int n, int chunks, uint32_t* bits, int* list, Room& m) {
-    const int want = n > 0 ? min(n, max(1, min(kMost, static_cast<int>(lrintf(static_cast<float>(kShare) * n))))) : 0;
+    const int want = min(n, kMost);
     const float least = n > 0 ? threshold(x, n, want, m) : 0.0f;
     int taken = 0;
     for (int c0 = 0; c0 < chunks; c0 += kThreads) {
