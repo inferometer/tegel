@@ -395,8 +395,10 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   Writing with the block drafter and the lookup, UD-IQ4_XS on the RTX 3070 and RTX 2070 SUPER as a split, context 36,864, prompts of 2,104 to 2,905
   tokens, two runs a side, on d789cbfba: with the same windows on both sides (`--reproducible`) every new run was faster than every old one in all six
   texts, +1.5 to +2.5 % a text without the old program's first run, which was cold. With the default settings, three texts of 200 tokens: 116.6 to 119.0 tok/s, 144.6 to
-  149.0, 140.3 to 145.7. The GTX 1080 gains nothing that shows (every text within 0.5 %, three runs a side). The same in the expert kernel was tried
-  and not taken: nothing on the RTX 3070, 7 % slower on the RTX 2070 SUPER.
+  149.0, 140.3 to 145.7. One card alone gains nothing that shows: GTX 1080, every text within 0.5 %, three runs a side; RTX A4000 with 7,177 of the
+  10,240 experts on it, the same windows, four texts of 129 and 400 tokens within 0.4 %, two new runs against one old one, the cold one left out. So
+  the gain is likely the RTX 2070 SUPER's (inferred from the product times above; neither card of the pair was timed alone). The same in the expert
+  kernel was tried and not taken: nothing on the RTX 3070, 7 % slower on the RTX 2070 SUPER.
 
 ### 37 Written rows in 16 bits
 - **What:** most of an FP32 product with weights of the types IQ1 to IQ3 is turning their table entries into floats. The entries stay signed bytes
