@@ -30,7 +30,7 @@ constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 // the layout before this one had no number (and all convolution inputs before all rings), so its size differs.
 constexpr uint64_t kStateLayout = 2;
 
-const char* kv_name(Kv kv) { return kv == Kv::Int8 ? "int8" : "fp16"; }
+constexpr int kZhaCells = 3;          // the format number of --kv zha's rows in a stored chat, beside Kv's
 
 /// Every (layer, expert), the profile's order first, then the core's: its layers run several times a token.
 bool rank_experts(const std::string& profile, const Geometry& g, std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
@@ -109,8 +109,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (!map) return fail(err_);
     map_ = std::move(*map);
 
+    zha_ = req.kv == "zha";
     const std::vector<model::GpuCards::Card>& cards = req.gpus.cards;
     const bool two = cards.size() > 1, choose = two && req.gpus.mode == program::GpuMode::Auto;
+    if (zha_ && two && (req.gpus.mode == program::GpuMode::Split || req.gpus.diag_cut > 0 || !req.gpus.given.empty()))
+        return {model::Status::Refused, "inkling2: --kv zha does not run with the layers divided between two cards yet: --gpu-mode peer lets the second one compute experts"};
     if (two && req.gpus.mode == program::GpuMode::Peer && !req.gpus.given.empty()) return fail("--gpu-share divides a split's layers; a helper card takes the experts its link brings");
     if (req.gpus.diag_cut >= g.n_layers) return fail("--diag-gpu-cut " + std::to_string(req.gpus.diag_cut) + ": the model has " + std::to_string(g.n_layers) + " layers");
     Stage::Setup s;
@@ -119,7 +122,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.device = cards.empty() ? 0 : cards.front().device;
     s.last = g.n_layers;
     s.context = context_;
-    s.kv = kv_ = req.kv == "int8" ? Kv::Int8 : Kv::Fp16;
+    s.kv = kv_ = req.kv == "int8" ? Kv::Int8 : Kv::Fp16, s.zha = zha_;
     // a chunk's uploads do not grow with its rows, so a long prompt goes in longer ones where the context holds more
     s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(kLongChunk, context_));
     s.cpu_share = req.prefill_cpu_share;
@@ -135,6 +138,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     int cut = 0;
     double links[2] = {0.0, 0.0};   // the cards', where the rates were timed
     std::string why;
+    if (choose && zha_) ways = {Way::Helper, Way::One}, why = "--kv zha does not divide the layers yet";
     if (two && ways.front() == Way::Split && req.gpus.diag_cut > 0) {
         cut = req.gpus.diag_cut, why = "--diag-gpu-cut sets the cut";
     } else if (two && ways.front() == Way::Split && req.gpus.given.size() == 2) {   // the layers divide as the shares do
@@ -216,7 +220,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         const std::string layers = split ? std::to_string(t->layers()) + " layers, " : std::string();
         basalt::log::info("basalt inkling2", "card %d: %sexperts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, %s KV %.2f GiB", t->device(), layers.c_str(),
                           static_cast<long long>(experts.slots()), static_cast<long long>(experts.total()), static_cast<double>(experts.bytes()) / kGiB,
-                          static_cast<double>(experts.held_bytes()) / kGiB, static_cast<long long>(context_), kv_name(kv_), static_cast<double>(t->kv_bytes()) / kGiB);
+                          static_cast<double>(experts.held_bytes()) / kGiB, static_cast<long long>(context_), kv_name(), static_cast<double>(t->kv_bytes()) / kGiB);
         if (t->most_kv_bytes() > t->kv_bytes())
             basalt::log::info("basalt inkling2", "card %d: the K/V grows with the chat, %.2f GiB at %lld tokens, where %lld experts stay", t->device(),
                               static_cast<double>(t->most_kv_bytes()) / kGiB, static_cast<long long>(context_), static_cast<long long>(experts.steady()));
@@ -227,6 +231,9 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
             basalt::log::info("basalt inkling2", "card %d: its upload ring has %d parts, not %d, beside the K/V of %lld tokens: %lld experts have a place", t->device(), ring, usual,
                               static_cast<long long>(context_), static_cast<long long>(experts.slots()));
     }
+    if (zha_)
+        basalt::log::info("basalt inkling2", "--kv zha (experimental): the full layers' keys and values lie in RAM in 4 bits, %.2f GiB, and a token reads the parts of the chat an index ranks best: "
+                          "answers change more than with int8", static_cast<double>(zha::Index::ram_bytes(first_->index().shape())) / kGiB);
     if (way == Way::Helper)
         for (const auto& side : first_->experts().sides())
             basalt::log::info("basalt inkling2", "card %d%s: %lld experts, %.0f%% of a prompt's uploads", side->device(), side->helper() ? " (experts only)" : "",
@@ -236,7 +243,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
 
 model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (stages_.empty()) return {model::Status::Error, "inkling2: the model is not planned"};
-    sessions.push_back(model::make_conversation_session(*this, kv_name(kv_)));
+    sessions.push_back(model::make_conversation_session(*this, kv_name()));
     return {};
 }
 
@@ -326,6 +333,15 @@ void Model::running_state(core::RunningState& s) const {
 std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
     // in the visits' order, wherever the cards divide the layers
     std::vector<std::pair<int, model::ConversationCells>> found;
+    if (zha_) {   // RAM is their place
+        const zha::Index& index = first_->index();
+        for (int l = 0; l < index.shape().layers; ++l) {
+            zha::Index::Part p[zha::Index::kParts];
+            index.parts(l, p);
+            found.emplace_back(first_->index_slots()[static_cast<size_t>(l)], basalt::oldgpu::cells_of(-1, positions, pack_.geo.n_head_kv, pack_.geo.head_dim,
+                               {{p[0].at, p[0].row_bytes}, {p[1].at, p[1].row_bytes}, {p[2].at, p[2].row_bytes}, {p[3].at, p[3].row_bytes}}, kZhaCells));
+        }
+    }
     for (const Stage* t : stages_)
         for (const Stage::Cells& c : t->full_cells())
             found.emplace_back(c.slot, basalt::oldgpu::cells_of(t->device(), positions, pack_.geo.n_head_kv, pack_.geo.head_dim, {{c.k, t->cell_bytes()}, {c.v, t->cell_bytes()}}, static_cast<int>(kv_)));
@@ -335,7 +351,21 @@ std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
     return all;
 }
 
+bool Model::move_cells(std::span<const model::CellPiece> pieces, bool to_host) {
+    // the card's kernels read and write the index's rows in RAM themselves
+    if (zha_ && !first_->drain(err_)) return false;
+    const bool done = cell_copies_.run(pieces, to_host);
+    if (zha_ && !to_host) first_->index().rows_written();
+    return done;
+}
+
 bool Model::copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
+    if (zha_ && device < 0) {
+        if (!first_->drain(err_)) return false;
+        std::memcpy(to, from, bytes);
+        if (!to_host) first_->index().rows_written();
+        return true;
+    }
     for (const Stage* t : stages_)
         if (t->device() == device) return basalt::oldgpu::copy_cells(device, t->stream(), to, from, bytes, to_host);
     return false;

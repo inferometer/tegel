@@ -78,7 +78,7 @@ public:
         return true;
     }
 
-private:
+protected:
     int64_t pos_ = 0, left_ = 0;
     bool settled_ = false;
     std::vector<int32_t> fed_;
@@ -482,6 +482,146 @@ private:
 };
 
 /// A draw takes a row's likeliest tokens alone where they decide it, and picks what the whole row gives.
+/// Windows of up to 16 copies that are read as a prompt is. A row is sure of its next token, (3 * position + 1) % 4, but at
+/// position 5, where single rows give 40, 35 and 25 % and a prompt's rows 30, 25 and 45 %.
+class Copying final : public Counting {
+public:
+    static constexpr int64_t kUnsure = 5;
+    static int32_t sure(int64_t position) { return (int32_t) ((3 * position + 1) % 4); }
+    int64_t vocab() const override { return 4; }
+    int lookup_rows() const override { return 16; }
+    bool lookup_held() const override { return true; }
+    bool feed(const int32_t* t, int n, bool prompt) override {
+        from_ = pos_;
+        wide_ = !prompt && n > window_rows();
+        return Counting::feed(t, n, prompt);
+    }
+    bool logits(int row, std::vector<float>& out) override {
+        if (row < 0 || row >= (int) fed_.size()) return false;
+        const int64_t at = pos_ - (int64_t) fed_.size() + row;
+        ++asked;
+        if (at != kUnsure) {
+            out.assign(4, -20.0f);
+            out[(size_t) sure(at)] = 0.0f;
+        } else if (wide_) {
+            out = {std::log(0.30f), std::log(0.25f), std::log(0.45f), -20.0f};
+        } else {
+            out = {std::log(0.40f), std::log(0.35f), std::log(0.25f), -20.0f};
+        }
+        return true;
+    }
+    bool keep(int64_t position) override {
+        if (position > pos_ || position <= from_) return false;
+        if (position == pos_) return true;
+        return keep_exact(position);
+    }
+    bool keep_exact(int64_t position) override {
+        if (position > pos_ || position <= from_) return false;
+        ++cuts;
+        pos_ = position;
+        fed_.assign(1, 0);
+        wide_ = false;
+        return true;
+    }
+    int cuts = 0, asked = 0;
+
+private:
+    int64_t from_ = 0;
+    bool wide_ = false;
+};
+
+/// The token behind a copy is no copy: it is drawn from its row computed again as a single row.
+static void copies_end() {
+    const auto window = [](int n, int32_t at_unsure) {
+        std::vector<int32_t> t(1, 0);
+        for (int q = 0; q + 1 < n; ++q) t.push_back(q == Copying::kUnsure ? at_unsure : Copying::sure(q));
+        return t;
+    };
+    int32_t picks[16];
+    int kept = 0;
+    const auto run = [&](Copying& c, ModelSession& s, const std::vector<int32_t>& t, int32_t next, bool wanted, const basalt::kernels::SamplerParams* p = nullptr) {
+        std::fill(picks, picks + 16, -1);
+        kept = (int) t.size();
+        DecodeRequest d;
+        d.tokens = t.data(), d.n_tokens = (int) t.size(), d.row_tokens = picks, d.copy_next = next, d.rows_wanted = wanted, d.rows_kept = &kept, d.sampling = p;
+        c.cuts = 0;
+        return s.decode_window(d).ok();
+    };
+    {
+        Copying c;
+        const auto s = make_conversation_session(c, "none");
+        check(s->max_lookup_window() == 16 && s->lookup_held(), "the session offers the copies' windows");
+        // the copy says 3 where single rows say 0 and a prompt's rows 2
+        check(run(c, *s, window(12, 3), -1, false) && c.cuts == 1 && kept == 6 && c.position() == 6 && picks[5] == 0,
+              "a copy that ends inside a window: the token behind it comes from single rows");
+        float row[4] = {};
+        check(s->copy_logits(5, row).ok() && std::abs(row[0] - std::log(0.40f)) < 1e-6f && !s->copy_logits(6, row).ok(), "and that row's logits are the single row's");
+        int32_t token = -1;
+        const uint32_t not_first = 0b1110;
+        check(s->resample_row(5, &not_first, nullptr, token).ok() && token == 1, "a guard that refuses the pick draws from the single row again");
+        const int three = 3;
+        check(s->decode_kept(nullptr, &three, 1).ok() && c.position() == 3, "a reply that ends inside the copy keeps fewer rows");
+        DecodeRequest d;
+        const int32_t one = Copying::sure(2);
+        d.tokens = &one, d.n_tokens = 1, d.pos = 3, d.next_token = &token;
+        check(s->decode_window(d).ok() && token == Copying::sure(3), "and goes on from there");
+    }
+    {
+        Copying c;
+        const auto s = make_conversation_session(c, "none");
+        std::vector<float> chances(6 * basalt::kernels::kLogprobStride);
+        int32_t token = -1;
+        check(run(c, *s, window(12, 3), -1, true) && picks[5] == 0 && s->resample_row(2, nullptr, nullptr, token).ok() && token == Copying::sure(2) &&
+                  s->row_logprobs(0, 6, picks, 2, chances.data()).ok(),
+              "the rows before it stay for a request that reads them later");
+    }
+    {
+        Copying c;
+        const auto s = make_conversation_session(c, "none");
+        check(run(c, *s, window(12, 0), -1, false) && c.cuts == 1 && kept == 6 && picks[5] == 0,
+              "a pick drawn again that is the copy's token does not bring back the rows behind it");
+    }
+    {
+        Copying c;
+        const auto s = make_conversation_session(c, "none");
+        check(run(c, *s, window(5, 0), Copying::sure(4), false) && c.cuts == 0 && kept == 5 && c.position() == 5 && picks[4] == Copying::sure(4),
+              "a window whose copy goes on is left as it is");
+        Copying e;
+        const auto t = make_conversation_session(e, "none");
+        check(run(e, *t, window(5, 0), -1, false) && e.cuts == 1 && kept == 5 && e.position() == 5 && picks[4] == Copying::sure(4),
+              "a window at the copy's end: its last pick comes from a single row too");
+        Copying f;
+        const auto u = make_conversation_session(f, "none");
+        check(run(f, *u, window(6, 0), 1, false) && f.cuts == 1 && kept == 6 && picks[5] == 0,
+              "a last pick that is not the copy's next token is drawn again, here to another token");
+    }
+    // sampled: the draw the row had, on the single row's logits, is what single rows alone draw
+    basalt::kernels::SamplerParams p;
+    p.top_k = 0, p.top_p = 1.0f;
+    int differ = 0, seen[4] = {};
+    for (p.counter = 0; p.counter < 400; ++p.counter) {
+        Copying c;
+        const auto s = make_conversation_session(c, "none");
+        if (!run(c, *s, window(12, 3), -1, false, &p)) return check(false, "a sampled copy window");
+        if (kept != 6) continue;   // an earlier row's draw left the copy first
+        const int32_t wide = picks[5];
+        Copying e;
+        const auto t = make_conversation_session(e, "none");
+        const std::vector<int32_t> w = window(6, 3);
+        int32_t alone = -1;
+        for (int q = 0; q < 6; ++q) {
+            basalt::kernels::SamplerParams one = p;
+            one.counter = p.counter + (uint64_t) q;
+            DecodeRequest d;
+            d.tokens = &w[(size_t) q], d.n_tokens = 1, d.pos = q, d.next_token = &alone, d.sampling = &one;
+            if (!t->decode_window(d).ok()) return check(false, "single rows");
+        }
+        differ += wide != alone;
+        ++seen[alone];
+    }
+    check(differ == 0 && seen[0] > 100 && seen[1] > 80 && seen[2] > 50, "a sampled request draws the token behind a copy as single rows would");
+}
+
 static void short_lists() {
     Listing c;
     const auto s = make_conversation_session(c, "none");
@@ -927,8 +1067,68 @@ static void refused_memory() {
 }
 #endif
 
+/// Reads pictures: an encoded picture is two rows of its first byte, and a feed notes which of its positions had a row.
+class Seeing : public Counting {
+public:
+    bool takes_pictures() const override { return true; }
+    int32_t picture_token() const override { return 99; }
+    bool encode_picture(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) override {
+        if (bytes == 0) return false;
+        rows.assign(2, (float) data[0]), n_rows = 2, grid = {2, 1};
+        return true;
+    }
+    void pictures_done() override { ++done; }
+    void pictures(std::span<const basalt::model::PrefillImageSpan> spans) override { spans_ = spans, ++named; }
+    bool feed(const int32_t* t, int n, bool prompt) override {
+        for (int i = 0; i < n; ++i)
+            for (const auto& sp : spans_)
+                if (position() + i >= sp.pos && position() + i < sp.pos + sp.n_rows) seen.push_back({position() + i, t[i], sp.rows[position() + i - sp.pos]});
+        return Counting::feed(t, n, prompt);
+    }
+    struct Row { int64_t at; int32_t token; float value; };
+    std::vector<Row> seen;
+    int done = 0, named = 0;
+
+private:
+    std::span<const basalt::model::PrefillImageSpan> spans_;
+};
+
+static void pictures() {
+    Counting blind;
+    const auto none = make_conversation_session(blind, "none");
+    std::vector<float> rows;
+    int n = 0;
+    basalt::model::ImageGrid grid;
+    const uint8_t file[1] = {7};
+    check(none->encode_image(file, 1, rows, n, grid).status == Status::NotImplemented, "a runtime without pictures refuses one");
+    check(none->prefill_embeddings(rows.data(), 0, 0, grid).status == Status::NotImplemented && !none->reads_patches(), "and its rows, and video");
+
+    Seeing c;
+    const auto s = make_conversation_session(c, "none");
+    check(s->encode_image(file, 1, rows, n, grid).ok() && n == 2 && grid.nx == 2 && rows[1] == 7.0f, "a picture is encoded by the runtime");
+    check(s->encode_image(file, 0, rows, n, grid).message == "counting", "and its failure carries the runtime's reason");
+    s->images_done();
+    check(c.done == 1, "the runtime hears that the pictures are encoded");
+    // a mixed read: text, the picture at 4 and 5 across two feeds of three, text
+    const std::vector<int32_t> tokens = {10, 11, 12, 13, 99, 99, 16, 17};
+    const float two[2] = {7.0f, 8.0f};
+    const basalt::model::PrefillImageSpan span{4, two, 2, {2, 1}};
+    PrefillRequest r;
+    r.tokens = tokens.data(), r.n_tokens = 8, r.images = &span, r.n_images = 1;
+    check(s->prefill_chunk(r).ok() && c.position() == 8, "a read with a picture in it runs");
+    check(c.seen.size() == 2 && c.seen[0].at == 4 && c.seen[0].value == 7.0f && c.seen[1].at == 5 && c.seen[1].value == 8.0f && c.seen[1].token == 99,
+          "each of the picture's positions finds its row");
+    check(c.named == 2, "the pictures are named for the read and no longer after it");
+    // the rows alone, at the position after: the runtime's own token stands at them
+    c.seen.clear();
+    check(s->prefill_embeddings(two, 2, 8, {2, 1}).ok() && c.position() == 10, "a picture's rows are read by themselves");
+    check(c.seen.size() == 2 && c.seen[0].at == 8 && c.seen[0].token == 99 && c.seen[1].value == 8.0f, "with the runtime's picture token at them");
+}
+
 int main() {
+    pictures();
     refusals();
+    copies_end();
     stopped_reads();
     short_lists();
     Counting c;

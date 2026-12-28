@@ -18,6 +18,7 @@ namespace basalt::models::qwen4exp {
 namespace {
 constexpr float kRelaxedDraftingDefault = 0.5f;
 constexpr int kTopK = 10;                // the routed experts per token
+constexpr float kHeadShortlistBare = 4.0f;   // --head-shortlist alone: in logits
 constexpr float kRoutePriorBare = 0.5f;  // --route-prior alone: on the log probability
 }  // namespace
 
@@ -37,6 +38,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::no_pool: o.no_pool = true; break;
     case Flag::diag_main_card_bits: diag.main_card_bits = true; break;
     case Flag::diag_fixed_experts: o.diag_fixed_experts = true; break;
+    case Flag::diag_copy_check: o.diag_copy_check = true; break;
     case Flag::diag_kv_fail: o.diag_kv_fail = (int) value.number; break;
     case Flag::stage_timing: o.stage_timing = true; break;
     case Flag::graph_only: o.graph_only = true; o.generates = false; break;
@@ -78,7 +80,20 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
             }
         }
         break;
+    case Flag::head_shortlist:   // the value is optional
+        o.head_shortlist = kHeadShortlistBare;
+        if (args.peek() != nullptr) {
+            char* e = nullptr;
+            const float v = std::strtof(args.peek(), &e);
+            if (e != args.peek() && *e == '\0') {
+                args.take();
+                if (!(v > 0.0f && v <= 64.0f)) { basalt::log::error("basalt", "--head-shortlist: MARGIN must be in (0, 64]"); { code = 2; return true; } }
+                o.head_shortlist = v;
+            }
+        }
+        break;
     case Flag::short_read: o.short_read = value.number; break;
+    case Flag::copy_window: o.copy_window = (int) value.number; break;
     case Flag::drafter: o.drafter = text; break;
     case Flag::dmtp_weights: o.dmtp_weights = text; break;
     case Flag::draft_vocab: o.draft_vocab = text; break;
@@ -184,6 +199,10 @@ std::optional<int> finish_flags(Options& o) {
     if (o.relaxed_drafting > 0.0f) {
         std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
         o.lossy.push_back({"--relaxed-drafting", effect});
+    }
+    if (o.head_shortlist > 0.0f) {
+        std::snprintf(effect, sizeof effect, "--head-shortlist %g scores only the tokens an estimate names and may miss one", (double) o.head_shortlist);
+        o.lossy.push_back({"--head-shortlist", effect});
     }
     return model::finish_route_flags(o, kTopK, kRoutePriorBare, "basalt");
 }

@@ -102,6 +102,10 @@ public:
     virtual bool lookup_held() const { return false; }
     /// Drops the tokens from `position` on, all of them of the last decoded feed() but not its first.
     virtual bool keep(int64_t position) { return position == this->position(); }
+    /// After a feed() of more than window_rows() tokens: keep(), also at the feed's end, with the last kept token computed
+    /// again in the bits of single rows. That token is then row 0 of logits(), and the rows before it are gone. The token
+    /// behind a copy is no copy: it is chosen from this row. It may be called again for an earlier position.
+    virtual bool keep_exact(int64_t position) { return keep(position); }
     /// Whether draft() has a drafter behind it.
     virtual bool drafts() const { return false; }
     /// Up to `n` tokens expected after `anchor`, the token at position(), each with its estimated chance to be right; `need`
@@ -155,6 +159,27 @@ public:
             if (!copy_cells(p.device, to_host ? p.host : p.card, to_host ? p.card : p.host, p.bytes, to_host)) return false;
         return true;
     }
+    /// Whether the runtime reads pictures: then the calls below have bodies. A call that fails leaves its reason in error().
+    virtual bool takes_pictures() const { return false; }
+    /// The token a picture's positions hold in a prompt: what a feed() finds there where no ids were given for them.
+    virtual int32_t picture_token() const { return -1; }
+    /// ModelSession::encode_image().
+    virtual bool encode_picture(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) {
+        (void) data; (void) bytes; (void) rows; (void) n_rows; (void) grid;
+        return false;
+    }
+    /// ModelSession::reads_patches() and encode_patches(), which let the server send video.
+    virtual bool reads_patches() const { return false; }
+    virtual bool encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) {
+        (void) patches; (void) w; (void) h; (void) rows;
+        return false;
+    }
+    /// A request's pictures are encoded: the encoder gives back what it borrowed.
+    virtual void pictures_done() {}
+    /// Until the next call, which names none: the prompt feed()s find these pictures' rows at their positions, ascending, and
+    /// take each row in place of its token's embedding. The rows stay where they are meanwhile. A picture stays part of the
+    /// conversation (its grid places the positions after it) until a reset() or a feed() below its start.
+    virtual void pictures(std::span<const PrefillImageSpan> spans) { (void) spans; }
     /// ModelSession::weights_in_file().
     virtual uint64_t weights_in_file() const { return 0; }
     virtual ModelSession::ExpertCounts expert_counts() const = 0;

@@ -332,7 +332,7 @@ int main(int argc, char** argv) {
         {"deepseek41", {"fp8", "fp16"}, {}},
         {"hy4flash", {"fp16", "fp8", "f32"}, {}},
 #if defined(BASALT_TEGEL_OLDGPU)
-        {"inkling2", {"fp16", "int8"}, {}},
+        {"inkling2", {"fp16", "int8", "zha"}, {"zha"}},
 #else
         {"inkling2", {"fp16", "fp8", "int8", "nvfp4"}, {}},
 #endif

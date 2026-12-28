@@ -282,10 +282,13 @@ Result check_hc_open(const RowHcOpenArgs& args, const RowHcOpenArgs& first) {
 Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
     if (args.count == 0) return {};
     if (args.count < 0 || args.count > kRowProducts || args.products == nullptr) return err("row_products: invalid count");
-    int end[kRowProducts], blocks = 0, most = 1, widest = 0;
+    int end[kRowProducts], blocks = 0, most = 1;
     int rare_end[kRowProducts], rare_blocks = 0;   // the same for the products of the rare kernels, which have no block in the others
     bool lanes[kRowProducts];
     const int few_rows = device.caps().cc_major < 7 ? kFewRowsNarrowLoads : kFewRows;
+    const bool ahead = std::any_of(args.products, args.products + args.count, [](const RowProduct& p) {
+        return p.post != RowPost::SwiGlu && p.post != RowPost::Copy && p.cols > kShortRow && !rare_dense_format(p.fmt);
+    });
     for (int i = 0; i < args.count; ++i) {
         const RowProduct& p = args.products[i];
         if (p.rows <= 0 || p.x == nullptr || p.out == nullptr) return err("row_products: invalid product");
@@ -310,15 +313,14 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
                 return err("row_products: misaligned input");
             const bool rare = rare_dense_format(p.fmt);
             lanes[i] = by_lanes(p, few_rows);
-            const int n = lanes[i] ? kLaneRows : kProductRows;
-            if (!rare) widest = std::max(widest, p.cols);
+            const int n = lanes[i] ? kLaneRows : kProductRows * weight_rows(p.tokens, ahead || rare, device.caps().cc_major < 7);
             (rare ? rare_blocks : blocks) += (p.rows + n - 1) / n;
         }
         end[i] = blocks, rare_end[i] = rare_blocks;
     }
     if (device.caps().cc_major < 7 && launch_one_format(args, (device.caps().cc_minor == 0 ? 64 : 96) << 10)) return launch_check("row_products");
     static_assert(kRowTokens == 4, "the widest kernel takes every count of tokens");
-    const bool ahead = widest > kShortRow, one = most == 1 && args.count <= kFewProducts;
+    const bool one = most == 1 && args.count <= kFewProducts;
     if (rare_blocks > 0) one ? launch_products(row_products_fn_v1_rare(), args, rare_end, lanes) : launch_products(row_products_fn_v4_rare(), args, rare_end, lanes);
     if (blocks == 0) return launch_check("row_products");
     if (one) launch_products(ahead ? row_products_fn_v1_ahead() : row_products_fn_v1(), args, end, lanes);

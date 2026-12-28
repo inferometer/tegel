@@ -36,7 +36,8 @@ struct ExpertsLayoutSummary {
     int64_t n_layers = 0;
     int64_t n_expert = 0;
     uint64_t total_bytes = 0;
-    std::vector<backend::QuantFormat> gate_up_fmt;
+    std::vector<backend::QuantFormat> gate_up_fmt;   ///< of a layer's up rows, and of its gate rows unless gate_fmt has them
+    std::vector<backend::QuantFormat> gate_fmt;
     std::vector<backend::QuantFormat> down_fmt;
     std::vector<uint64_t> blob_bytes;
     std::vector<uint64_t> offsets;   ///< of each layer in the section, each at the end of the one before
@@ -46,10 +47,11 @@ struct ExpertsLayoutSummary {
     bool uniform(backend::QuantFormat* gu = nullptr, backend::QuantFormat* down = nullptr,
                  uint64_t* blob = nullptr) const;
     uint64_t expert_count() const;
+    backend::QuantFormat gate(size_t layer) const { return gate_fmt.empty() ? gate_up_fmt[layer] : gate_fmt[layer]; }
 };
 
 /// Parses experts.layout text.  False with `err` when the header/lines are malformed, layers are not `first`, `first` + 1
-/// and so on, types are unknown, the totals disagree, or the experts of one layer or their gate and up rows differ in type.
+/// and so on, types are unknown, the totals disagree, or the experts of one layer differ in type.
 bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, std::string& err, int64_t first = 0);
 
 /// Format roles and byte census of a Qwen4 pack needed by the old-GPU planner.  Populated from a `.basalt`
@@ -107,7 +109,6 @@ struct PlanOptions {
     /// Requested KV format name (Qwen4 `--kv`); only fp16 and int8 are accepted by the old-GPU QSA v1 path.
     std::string kv = "fp16";
     bool split = false;               ///< the layers are divided over the cards, and the dense weights with them
-    bool vision_requested = false;    ///< image requests / --vision; v1 is text-only (M-RoPE deferred)
     bool drafter_requested = false;   ///< MTP/DFlash2/DMTP requested; v1 starts without drafters
     uint64_t vram_reserve_bytes = 512ull << 20;  ///< kept free on every card (desktop/driver/workspace)
     uint64_t pin_table_bytes = 0;     ///< what page-locking the experts takes on every card
@@ -135,10 +136,10 @@ inline constexpr bool dense_rows_8bit(int64_t gdn_value_heads) { return gdn_valu
 /// Whether a long prompt's GDN recurrence takes 16 rows at once on RTX cards: the 35B-A3B, for the same reason. Flash-Next
 /// keeps a row after the other until its own outputs are measured.
 inline constexpr bool gdn_in_chunks(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
-/// Whether a long prompt's attention rounds queries and softmax weights to FP16 once on RTX cards: the 35B-A3B, whose
-/// outputs it left where they were up to 60,000 tokens. Flash-Next keeps two halves: with one rounding it lost best tokens
-/// at 32,000 (docs/oldgpu/TECHNIQUES.md).
-inline constexpr bool attention_rounds_once(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
+/// Whether a long prompt's attention rounds queries and softmax weights to FP16 once on RTX cards: no model. Against the
+/// exact arithmetic the 35B-A3B held with it at 16,000 and 32,000 tokens and not at 60,000, Flash-Next not at 32,000
+/// (docs/oldgpu/TECHNIQUES.md), so both keep two halves.
+inline constexpr bool attention_rounds_once(int64_t) { return false; }
 /// Whether a long prompt's hyper-connection products run on the FP16 tensor cores of RTX cards: the 35B-A3B, whose
 /// outputs came closer to the reference with them. Flash-Next keeps the integer products until measured.
 inline constexpr bool hc_on_cores(int64_t gdn_value_heads) { return gdn_value_heads == 32; }

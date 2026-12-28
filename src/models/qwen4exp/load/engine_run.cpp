@@ -295,7 +295,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             oldgpu::PlanOptions popts;
             popts.kv = o.kv.empty() ? "fp16" : o.kv;
             popts.split = o.gpus.mode == basalt::program::GpuMode::Split;
-            popts.vision_requested = o.vision;
             popts.drafter_requested = !o.drafter.empty() && o.drafter != "none";
             // the runtime captures no graphs and allocates everything before its expert tier, so the least reserve is enough
             const int default_reserve = basalt::models::old_gpu_reserve_mib(basalt::models::kQwen4expSmallCardReserveMib, basalt::platform::gpu_memory_pages());
@@ -317,7 +316,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                                              (popts.history_ram_bytes > 0 ? " beside " + gib_text(popts.history_ram_bytes) + " GiB of conversations" : "") + ", and " + gib_text(usable) +
                                              " GiB is free with the " + gib_text(reserve) + " GiB of --ram-reserve-mib kept; without --ple-io ram the table stays on the drive");
             }
-            const oldgpu::RamRoom ram = oldgpu::ram_for_experts(o, gm, survey.experts_bytes, popts.history_ram_bytes + table_ram);
+            // with --vision the tower's weights wait page-locked
+            const uint64_t tower_ram = o.vision_in_engine ? section_bytes("vision/mmproj") : 0;
+            const oldgpu::RamRoom ram = oldgpu::ram_for_experts(o, gm, survey.experts_bytes, popts.history_ram_bytes + table_ram + tower_ram);
             popts.ram_known = ram.known;
             popts.host_ram_bytes = ram.experts;
             popts.page_cache_bytes = ram.mapped ? UINT64_MAX : ram.room;

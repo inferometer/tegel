@@ -1,73 +1,86 @@
-# Contributing to Basalt
+# Contributing to Tegel
 
-Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below exists to keep its models fast and correct on that one target.
+Tegel runs large language models on older NVIDIA cards: GTX 10 and Tesla P40/P100, GTX 16, RTX 20 and RTX 30. It is a fork of
+[Basalt](https://github.com/jesdga95/basalt), which is built for RTX 50 cards. Bug reports, speed runs, fixes, kernels and docs are all welcome.
 
-## Scope
+## Ways to help without code
 
-- **CUDA on Blackwell only: sm_120, and sm_121 on the integrated Blackwell of an Arm64 machine.** No ROCm/HIP, no AMD, no Intel/SYCL/oneAPI, no Apple/Metal, no CPU-only main path (a CPU fallback is fine where the GPU path is the default, like the experts held in RAM or `--vision cpu`). The main card is this build's Blackwell, sm_120 or sm_121 on Arm64, and split and tensor need every card the same; an older NVIDIA card (Ada, Ampere, Hopper and earlier) is accepted only in a role that computes no model layers, which is the peer card holding experts or the `--vision` sidecar encoder. Each of those roles is a build option off by default that adds its own cubins and leaves the Blackwell path unchanged (`-DPEER_ADA=ON` is the shipped example). No compatibility layers or `#if` branches for anything else, and pull requests adding a non-CUDA backend will be closed.
-- **Linux and Windows, x64 and Arm64, are all supported.** CI runs the Python and web page tests on each pull request; it compiles nothing, so build and test an engine change yourself. `.github/workflows/release.yml` compiles the x64 archives. Windows-only issues get a `windows` label, Arm64 ones (the NEON kernels, an integrated GPU's memory) are tested on the machine: a DGX Spark (GB10) or an RTX Spark laptop (N1X).
-- **Engine code is platform-neutral.** No OS or compiler names and no raw OS calls outside the platform layer; a missing seam is added there with a Linux and a Windows body. See [platforms](docs/platforms.md).
-- **Engine log lines carry their level.** A line to stderr goes through `include/basalt/log.hpp` (`basalt::log::info`, `warn` or `error`), which writes `basalt <area>: [warning: |error: ]<text>`; the server and the terminal read the level from that marker and never from the words. A warning is a fallback or a lost function, an error is a failure or a refusal, everything else is info. `tools/check_stderr_logging.sh` fails when engine code names stderr anywhere else. Lines are terse facts (what was decided, its value, at most the flag to change it), and the text of lines the server parses does not change.
-- **No run scripts are shipped.** Running, serving, benchmarking and converting go through Basalt's own executables, never a shell, `.bat` or PowerShell wrapper. Repository checks under `tools/` may be scripts.
-- **One fast path.** No per-user tuning flags or alternative kernels selected at run time. A change that wins replaces the old path; a change that doesn't win isn't merged. A/B and diagnostic flags are off by default and are not documented as settings. User-facing settings are limited to model, context, multi-GPU and serving options.
-- **No shims and no dead code.** A removed or renamed flag, option, field or code path is simply gone: no alias, no fallback, no "was retired" message. The normal unknown-flag error covers it. Code nothing uses is deleted in its own commit.
-- **Defaults are measured.** A default, or an automatic pick that replaces one, changes only after a measured run on hardware where it is picked.
-- **No environment-variable knobs.** Everything the engine reads is a command-line flag or a config entry; diagnostics (profiling, timing, logs) are flags too, off by default.
-- **Decode comes first.** A prefill gain never costs decode speed; every prefill change shows a decode number too.
+- **Report a problem** in the [issues](https://github.com/inferometer/tegel/issues): your card(s), driver, RAM, operating system, the model file,
+  the command, and the server's log. Take chats, paths and keys you do not want public out of the log first.
+- **Measure your PC:** `tegel bench --model PACK`, then upload the run to [Inferometer](https://inferometer.fyi) ([how](docs/community.md)).
+  Runs from cards we do not own help most: GTX 1080 Ti, Tesla P40 and P100, RTX 2080 Ti, 3060, 3080, 3090.
+- **Ask for a model or a quant** in an issue, with a link to the file.
 
-## Code structure
+## What belongs here
 
-- **Shared code is model-agnostic.** It sees a model only through the adapter, a model's own code stays in `src/models/<model>`, and a change for one model leaves the others' output and speed as they were. See [adding a model](docs/architecture/adding-a-model.md).
-- **Logic exists once.** What two models need lives in shared code and takes each model's numbers as parameters. Follow the existing pattern before adding a new one. On old GPUs, a new technique or a new model updates the table in [TECHNIQUES.md](docs/oldgpu/TECHNIQUES.md).
-- **One serving loop** runs every request of every model; a model plugs into it and never forks it. See [persistent serving](docs/architecture/serving.md).
-- **The engine does the work, the server serves.** Tokenizing and per-request work run in C++. `serve/` parses, routes and streams, names no model, and never repairs model output; constrained decoding (grammar) handles structure.
-- **Build structure: no slow TU.** A clean Release build must finish in under 10 minutes on 32 threads, and nvcc compiles a translation unit on one core, so the build takes as long as its slowest `.cu`. Keep every `.cu` to about a minute or two alone: a kernel that is instantiated in several variants (like `dm_peer_kernel`) gets one `.cu` per variant, behind a getter that returns its address (no relocatable device code), and shared device code goes in a header with no kernel in it. A `.cu` does not include another `.cu` (`tools/check_cu_includes.sh` fails on a new one; `tools/cu_includes.allow` lists the few that must inline). Time a new or changed `.cu` alone (`nvcc --time`) and report it with the change.
+- **Older NVIDIA cards, Linux and Windows.** Work for RTX 50 cards belongs in [Basalt](https://github.com/jesdga95/basalt). Its code for those cards
+  stays in this repository so that its changes keep merging, but Tegel does not build it: leave it as it is.
+- **No AMD, Intel or Apple backends,** and no layers that would prepare for one.
+- **Every supported card counts.** RTX 20 and RTX 30 have tensor cores and GTX 10 does not. A change for one family leaves the others' output
+  and speed as they were. If a family cannot do something, say so in a clear message instead of crashing.
+- **Not only our PCs.** Choices that depend on the machine are measured on that machine or taken from its memory sizes, never fixed to
+  one card, and the user can override them.
 
-## What every change must include
+## Where code goes
 
-1. **A parity test** for every new or changed kernel: random inputs plus the real model geometry, compared against (a) the current Basalt kernel it replaces and (b) the plain CPU reference for that operation (dequantize, then accumulate in double precision). Report the max absolute and relative error against both. A kernel meant to be bitwise-neutral must match the frozen output hashes of the current kernels. The output for a token must not depend on the batch/window width or the token's position in it; the test must check that.
-2. **A profile.** Give a microbench line for the kernel: µs per call and achieved GB/s (or TFLOP/s) against the bytes or FLOPs it must move. Give an end-to-end number from `basalt-bench`: ms per decode window and passes/s, not only tok/s, which drafting luck moves.
-3. **A quality check:**
-   - Bitwise-identical output: show the greedy-identity check against the previous build. Pin the expert tiers, since changes in GPU module size move the auto-sized tiers and change rounding.
-   - Changed numerics (new reduction order, precision, quantization): run the [quality suite](docs/precision/quality-suite.md) against the model's BF16 reference through the decode path, in its paired mode against the previous build. Report mean KLD, top-1 agreement and the PPL ratio with their error bars. Large changes need the full set, not just the smoke slice. The `docs/precision/` page that covers the change is updated in the same change, with fresh numbers where it quotes them.
-   - The bar: a default path is lossless only when mean KLD and top-1 are the same or better than the previous build's (within the suite's paired error bar). A change that costs quality is opt-in (a flag, as `--kv fp8` is) and its precision page states the measured cost.
-   - Activation precision: decode never runs 4-bit activations (W4A4); a change that does is not accepted. Prefill may run W4A4. MoE decode experts run 8-bit (q8_1) or 16-bit activations; a new NVFP4 model uses the 16-bit tensor-core tiles where an ABBA shows they are at least as fast, and keeps q8_1 where they are not.
-   - Quantize once. Weights go to their kernel format straight from the BF16 (or float) checkpoint, either stored that way in the pack or converted from stored BF16 at load. Converting an already quantized format into another one (for example Q8_0 to int8 rows) adds a second rounding and is not accepted.
-4. **Benchmark hygiene:**
-   - Speeds of a PC, a card or a model go to [Inferometer](docs/community.md), not into a pull request or an issue as text: link the run. The rules below are for comparing two builds.
-   - Every performance number states the GPU power limit it was measured at.
-   - A/B comparisons alternate the two builds in the same session (ABBA), with the expert tiers pinned to the same placement in both. Numbers taken in different sessions drift and aren't comparable.
-   - A PR making a performance claim includes verifiable ABBA evidence: the exact candidate and baseline revisions, command and configuration, the four measurements in run order, and the GPU power limit and expert placement. Include the raw output or a durable artifact link so reviewers can check the comparison without requesting it later.
-   - Numbers are cold first runs of the real engine, at a placement real users get. A gain that only exists with experts spilled to the SSD is not a headline.
-   - A claim that something can't get faster comes with a per-step breakdown against the measured hardware limit.
-   - Keep warm-up and fixture order as `basalt-bench` defines them.
+| What | Where |
+| --- | --- |
+| A model's runtime for older cards | `src/models/<model>/oldgpu/` (Qwen4 and Qwen3.8 Flash Next: `src/models/qwen4exp/oldgpu*`) |
+| Code that two or more models use | `src/oldgpu/`, `src/backend/` |
+| The server, setup and web page | `serve/` |
+| Converting GGUF files | `tools/convert/` |
+| Techniques, and which model uses which | [docs/oldgpu/TECHNIQUES.md](docs/oldgpu/TECHNIQUES.md) |
 
-## Code style
+- **Write it once.** Look for the feature in another model first. When a second model needs it, move it to shared code.
+- **A new kernel file** that our runtimes need is named in `cmake/oldgpu_kept.cmake`; otherwise it is not built.
+- **Operating system calls** stay in the platform layer ([platforms](docs/platforms.md)), and log lines go through `include/basalt/log.hpp`.
+- **Settings are flags or config entries,** never environment variables. A new flag needs a reason a user would understand.
+- **Build structure:** `nvcc` compiles a `.cu` file on one core, so keep each to a minute or two: one file per variant of a large kernel, shared device
+  code in a header without kernels, and no `.cu` that includes another (`tools/check_cu_includes.sh`).
+- **No dead code.** Whatever nothing uses any more is removed, without an alias.
 
-- Kernels are `__device__` stage functions that take their block/warp index as an argument, with thin `__global__` wrappers, so they can be fused into persistent kernels. Never use `cp.async.bulk.shared::cluster`; use `cp.async.bulk.tensor.*.shared::cta` for TMA.
-- Comments are brief and stateless: what the code does and why. No hardware names, measured numbers, dates or history in comments. Those belong in the commit message or the PR.
-- Keep adapted third-party code's license headers intact (ggml/llama.cpp is MIT).
+## Accuracy
+
+Speed is never bought silently with quality.
+
+1. **Same output:** show that the logits are identical to the previous build, for a short and a long prompt.
+2. **Slightly different output** (rounding, number formats, order of sums): measure it against exact arithmetic over whole conversations and long
+   prompts (16,000 and 32,000 tokens), and give the KL divergence, how often the likeliest token is the same, and the uncertainty
+   ([quality suite](docs/precision/quality-suite.md)). It may become the default only if it is as good as before within that uncertainty.
+3. **Measurably worse but useful:** a flag, off by default, with its price in the docs.
+
+Not accepted at any speed: leaving out experts or layers. Weights are rounded once: from the original, or as the GGUF holds them.
+
+Every new or changed kernel comes with a test that compares it with a plain CPU calculation, for the model's real sizes and for different
+numbers of rows. A row's result must not depend on how many rows are computed with it.
+
+## Speed
+
+- Compare two builds in one session, in the order old, new, new, old, with nothing else running, and leave out the first run.
+- Always give the card, the model and quant, the prompt length, how many tokens were written, whether a drafter was on, the power limit and the
+  commits. A speed without its quant and prompt length tells nobody anything.
+- Show prefill and decode, even if only one was meant to change.
+- Mark numbers that are calculated or expected, not measured.
 
 ## Commits and pull requests
 
-- Small, logical commits with the message style `area: what it does`. Each commit must build. A small change across areas is one commit.
-- No personal names or serving configurations in commit messages, comments or docs.
-- Ported or adapted work keeps its original authors as `Co-Authored-By` lines.
-- Never amend or force-push shared branches; add new commits.
-- Before opening a PR, search open PRs and issues for the same change. If one already covers it, contribute there or coordinate before opening another.
-- No notes, scratch files or generated reports in the repo.
-- Docs: no file over 300 lines; split a longer topic into a folder of files; keep docs short, stateless and free of duplication. Web UI text uses proper casing ("Basalt") and no em dashes.
-- **An agent-written PR uses the template, in full.** An AI agent that writes a PR description reads `.github/PULL_REQUEST_TEMPLATE.md` and fills every section in order. Write "n/a" and the reason in a section the change does not touch; do not delete it and do not replace the template with a summary of your own.
-- A PR description lists: what changed, the parity results, the microbench and `basalt-bench` before/after (with the power limit), and the quality-check result. Link or attach the underlying evidence; summary claims alone are not sufficient.
-- Performance evidence includes the candidate and baseline revisions, command and configuration, the ABBA measurements in run order, power limit and expert placement, plus raw output or a durable artifact link.
-- For changed numerics, include the full quality-suite results (not only `--smoke`): exact command, candidate and baseline revisions, reference name and checksum, mean KLD, top-1 agreement and PPL ratio with error bars, and raw output or a durable artifact link. The [Basalt quality dataset](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main) and [KLD bases dataset](https://huggingface.co/datasets/jesdga/basalt-kld-bases) hold the published quality data and reference bases.
+- Small commits that each build, with messages like `area: what it does`. Add commits instead of amending or force-pushing.
+- One topic per pull request. Search the open ones first, then fill in the [template](.github/PULL_REQUEST_TEMPLATE.md); "n/a" with a reason is fine.
+- No personal data, addresses, keys, scratch files or generated reports in the repository.
+- Code comments say what the code does and why, briefly. Measurements and history belong in the commit or the docs.
+- **Work done with AI tools is welcome** under the same rules. You answer for it: run it, read it, and do not claim a test you did not run.
 
-## Other ways to help
+## Using other projects' work
 
-- Cannot contribute code? Measure your PC with `tegel bench --model PACK` and upload the run to [Inferometer](https://inferometer.fyi), the official place for Tegel benchmarks ([how](docs/community.md)).
-- Any Blackwell (sm_120) machine with spare hours helps; bigger setups help most: 96 GB+ VRAM (single large cards or multi-GPU), quad- or octa-channel DDR5.
-- A few hours of remote access to a machine speeds up development.
+Ideas and code from other projects are welcome if their licence allows it. Keep the original copyright notice in the file, add the project to
+[THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES) and to the credits in the [README](README.md), and name the authors as `Co-Authored-By` in the commit.
+Something that would help Basalt's own cards too is best offered to Basalt as well.
+
+## Building and testing
+
+[Building](docs/oldgpu/BUILD.md) explains the two builds: `modern` for GTX 16, RTX 20 and RTX 30, `legacy` for GTX 10. Before a pull request, run the
+Python tests (`python -m pytest`) and the tests of what you changed. If you do not have a card of some family, say so; we can test it on ours.
 
 ## License
 
-Basalt is MIT licensed and includes code from Strata (MIT, Copyright (c) 2026 Niko1221 and the Strata contributors). By contributing you agree your contribution is licensed under the same terms. See `LICENSE` and `THIRD_PARTY_LICENSES`.
+Tegel is under the MIT license, like Basalt. By contributing you agree that your work is licensed under the same terms ([LICENSE](LICENSE)).

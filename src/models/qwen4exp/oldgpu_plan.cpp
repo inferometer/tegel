@@ -137,7 +137,7 @@ bool ExpertsLayoutSummary::uniform(QuantFormat* gu, QuantFormat* down, uint64_t*
         down_fmt.size() != static_cast<size_t>(n_layers) || blob_bytes.size() != static_cast<size_t>(n_layers))
         return false;
     for (int64_t l = 1; l < n_layers; ++l) {
-        if (gate_up_fmt[0] != gate_up_fmt[static_cast<size_t>(l)] ||
+        if (gate_up_fmt[0] != gate_up_fmt[static_cast<size_t>(l)] || gate(0) != gate(static_cast<size_t>(l)) ||
             down_fmt[0] != down_fmt[static_cast<size_t>(l)] ||
             blob_bytes[0] != blob_bytes[static_cast<size_t>(l)])
             return false;
@@ -186,7 +186,6 @@ bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, st
             err = "experts.layout has a layer line before the '# experts v5' header";
             return false;
         }
-        const auto type_name = [](int64_t type) { return std::string(backend::quant_format_name(backend::quant_format_from_type(static_cast<uint16_t>(type)))); };
         std::istringstream ls(line);
         int64_t layer = 0, gu = 0, down = 0;
         if (version == 8 && line[0] == 'e') {
@@ -218,15 +217,11 @@ bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, st
             return false;
         }
         const QuantFormat gu_fmt = backend::quant_format_from_type(static_cast<uint16_t>(gu));
+        const QuantFormat up_fmt = backend::quant_format_from_type(static_cast<uint16_t>(up));
         const QuantFormat d_fmt = backend::quant_format_from_type(static_cast<uint16_t>(down));
-        if (gu_fmt == QuantFormat::Unknown || d_fmt == QuantFormat::Unknown) {
+        if (gu_fmt == QuantFormat::Unknown || up_fmt == QuantFormat::Unknown || d_fmt == QuantFormat::Unknown) {
             err = "experts.layout layer " + std::to_string(layer) + " uses unknown ggml type ids " +
-                  std::to_string(gu) + "/" + std::to_string(down);
-            return false;
-        }
-        if (up != gu) {
-            err = "experts.layout: the gate rows of layer " + std::to_string(layer) + " are in " + type_name(gu) + " and its up rows in " + type_name(up) +
-                  "; gate and up rows of different types are not supported";
+                  std::to_string(gu) + "/" + std::to_string(up) + "/" + std::to_string(down);
             return false;
         }
         if (offset != next_offset || (blob != 0 && static_cast<uint64_t>(out.n_expert) > (UINT64_MAX - offset) / blob)) {
@@ -234,7 +229,8 @@ bool parse_experts_layout(const std::string& text, ExpertsLayoutSummary& out, st
                   std::to_string(next_offset) + ") or its bytes overflow";
             return false;
         }
-        out.gate_up_fmt.push_back(gu_fmt);
+        out.gate_fmt.push_back(gu_fmt);
+        out.gate_up_fmt.push_back(up_fmt);
         out.down_fmt.push_back(d_fmt);
         out.blob_bytes.push_back(blob);
         out.offsets.push_back(offset);
@@ -342,11 +338,6 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     std::vector<std::string> global_refusals;
 
     // ---- global request-level gates ---------------------------------------------------------------------------
-    if (options.vision_requested) {
-        add_refusal(global_refusals,
-                    "vision/image input is not implemented in the old-GPU Qwen4 v1 path (text-only; M-RoPE tables, "
-                    "vision tower and image embeddings are deferred)");
-    }
     if (options.drafter_requested) {
         add_refusal(global_refusals,
                     "MTP/DFlash2/DMTP drafters are not implemented in the old-GPU Qwen4 v1 path (start without a "
@@ -359,7 +350,7 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     if (cards.empty()) add_refusal(global_refusals, "no target GPU was provided");
     // The experts' types are row_experts' to judge, not the codec's.
     for (size_t l = 0; l < pack.experts_layout.gate_up_fmt.size(); ++l)
-        if (const std::string why = basalt::oldgpu::experts_refused(static_cast<int>(pack.experts_layout.gate_up_fmt[l]), static_cast<int>(pack.experts_layout.down_fmt[l]), true); !why.empty())
+        if (const std::string why = basalt::oldgpu::experts_refused(static_cast<int>(pack.experts_layout.gate_up_fmt[l]), static_cast<int>(pack.experts_layout.down_fmt[l]), true, static_cast<int>(pack.experts_layout.gate(l))); !why.empty())
             add_refusal(global_refusals, "experts: " + why);
 
     // ---- KV format --------------------------------------------------------------------------------------------
@@ -541,7 +532,8 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
         out << pack.geo.n_expert << " experts top-" << pack.geo.n_expert_used << ", ff " << pack.geo.n_ff
             << ", experts " << gib(total_expert_bytes) << " (" << plan.expert_count << " blobs x "
             << plan.expert_blob_bytes << " B";
-        const std::string ef = format_list(pack.experts_layout.gate_up_fmt) + " / " +
+        const bool mixed = !pack.experts_layout.gate_fmt.empty() && pack.experts_layout.gate_fmt != pack.experts_layout.gate_up_fmt;
+        const std::string ef = (mixed ? format_list(pack.experts_layout.gate_fmt) + " / " : "") + format_list(pack.experts_layout.gate_up_fmt) + " / " +
                                format_list(pack.experts_layout.down_fmt);
         if (!ef.empty() && ef != " / ") out << ", " << ef;
         out << ")";
@@ -552,7 +544,7 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     out << "  weights: dense section " << gib(pack.dense_bytes) << " + gguf dense " << gib(pack.gguf_dense_bytes())
         << " = " << gib(dense_load) << (options.split ? " divided over the cards" : " on the main card") << "; PLE table " << gib(pack.ple_table_bytes)
         << (pack.has_ple_table ? " (host n-gram table)" : " (none)");
-    if (pack.has_vision_pack) out << "; vision pack " << gib(pack.vision_bytes) << " (unused by v1)";
+    if (pack.has_vision_pack) out << "; vision pack " << gib(pack.vision_bytes);
     if (pack.has_hc8_section) out << "; hc8 copies " << gib(pack.hc8_bytes) << " (optional)";
     out << "\n";
     out << "  KV format: " << options.kv << "\n";
