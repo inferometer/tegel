@@ -198,6 +198,7 @@ public:
     /// The solo windows' policy (basalt/spec/draft_policy.hpp; the batch windows' is bpolicy): learns this machine's round
     /// times and the drafter's acceptance across requests.
     std::optional<basalt::spec::DraftPolicy> policy;
+    basalt::spec::HeldCopy held;   // the copies of a session whose wider windows take a prompt's way
     /// Prompt lookup (--suffix-draft) for a model whose sessions take copied drafts: the solo request's history.
     bool lookup_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
     std::optional<basalt::spec::SuffixDrafter> sfx;
@@ -420,6 +421,7 @@ private:
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
     std::vector<int32_t> drafts_, sbuf_;
+    std::vector<int32_t> unused_copy_;   // the lookup's proposal where the policy chose another window
     basalt::spec::WideCopy wide_copy_;   // how wide the request's copies go while it samples or a grammar holds it
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;

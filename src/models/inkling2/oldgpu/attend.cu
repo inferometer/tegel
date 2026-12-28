@@ -34,6 +34,9 @@ constexpr int AT_REL = 16;                       // the model's relative project
 // 384 or 768 threads, or 4 or 12 tokens a block, were slower than this. A cell's address is a sum, not a 64-bit product,
 // which that card computes in ten instructions; a key is read four values at a time; and the relative table's rows
 // for a tile's distances are staged, where every lane of a warp read another row of it from the card's memory.
+// The staged keys stay as the cache has them, a quarter or half of their size as numbers, so that three blocks run on
+// a GTX 10's processor where two did; and the staged table lies like the keys, a warp's reads beside each other,
+// where 16 of its lanes waited for the same bank of shared memory.
 constexpr int AT_TOKENS = 8;                     // a block's tokens
 constexpr int AT_PARTS = 2;                      // threads a dimension: each has a block's rows / AT_PARTS
 constexpr int AT_THREADS = AT_DIM * AT_PARTS;
@@ -56,14 +59,17 @@ struct AttnArgs {
     float* work;
 };
 
-// Ks holds the tile's keys in 4-value blocks, key-major ((d/4) * AT_KEYS + key) * 4 + d % 4, so a thread's four
-// consecutive dims of its own key are one 16-byte read and the warp's 32 keys are 32 neighbouring ones; Ps holds the
+// Ks holds the tile's keys as the cache has them, four values a quad, at (d/4) * AT_KEYS + key, so a thread's four
+// consecutive dims of its own key are one read and the warp's 32 keys are 32 neighbouring ones; a key that is none
+// is a quad of zero bits, which are zeros in both kinds of cell. Bs holds the table likewise. Ps holds the
 // tile's scores key-major ([KEYS][R]) so the values' pass reads a row of them at a time.  The values are not staged:
 // each is used once, and a block reads them coalesced.
 constexpr int AT_SCALES = 2 * AT_KEYS * kScales;   // the scales of a tile's keys, then of its values, for cells that have them
+template <class Cells>
 constexpr size_t attn_smem(int tq) {
     const int r = tq * AT_PER;
-    return sizeof(float) * (size_t(r) * AT_DIM + AT_KEYS * AT_DIM + size_t(r) * AT_KEYS + size_t(r) * AT_REL +
+    return AT_KEYS * (AT_DIM / 4) * sizeof(typename Cells::Quad) +
+           sizeof(float) * (size_t(r) * AT_DIM + size_t(r) * AT_KEYS + size_t(r) * AT_REL +
                             3 * r + AT_SCALES + size_t(AT_KEYS + tq - 1) * AT_REL);
 }
 
@@ -86,14 +92,14 @@ __global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
     static_assert(QUADS == WARP && AT_KEYS * QUADS % AT_THREADS == 0 && DISTS * (AT_REL / 4) <= AT_THREADS, "the threads' shares of a tile");
     extern __shared__ __align__(16) float smem[];
     float* Qs = smem;                        // [R][DIM]
-    float* Ks = Qs + R * AT_DIM;             // [DIM / 4][KEYS][4]
-    float* Ps = Ks + AT_KEYS * AT_DIM;       // [KEYS][R]
+    float* Ps = Qs + R * AT_DIM;             // [KEYS][R]
     float* Rs = Ps + R * AT_KEYS;            // [R][REL]
     float* Ms = Rs + R * AT_REL;             // [R]
     float* Ls = Ms + R;                      // [R]
     float* As = Ls + R;                      // [R]
     float* Ss = As + R;                      // [2][KEYS][kScales]
-    float* Bs = Ss + AT_SCALES;              // [DISTS][REL]: the table's rows for the distances from d0 on
+    float* Bs = Ss + AT_SCALES;              // [REL / 4][DISTS][4]: the table's rows for the distances from d0 on
+    auto* Ks = reinterpret_cast<typename Cells::Quad*>(Bs + DISTS * AT_REL);   // [DIM / 4][KEYS]
 
     const int tid = threadIdx.x, lane = tid % WARP, warp = tid / WARP;
     const int dim = tid % AT_DIM, part = tid / AT_DIM, r0 = part * MINE;
@@ -148,14 +154,15 @@ __global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
 #pragma unroll
             for (int u = 0; u < MY_QUADS; ++u) {
                 const int j = warp + u * WARPS;
-                *reinterpret_cast<float4*>(Ks + (lane * AT_KEYS + j) * 4) = live >> j & 1 ? Cells::values(k[u]) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                Ks[lane * AT_KEYS + j] = live >> j & 1 ? k[u] : typename Cells::Quad{};
             }
         }
         // the table's rows for the distances the tile has, p0 + t - (kt + key), from the smallest; what lies outside it is not read
         const long long d0 = p0 - kt - (AT_KEYS - 1);
         if (tid < DISTS * (AT_REL / 4)) {
             const long long d = d0 + tid / (AT_REL / 4);
-            if (d >= 0 && d < a.rel.extent) *reinterpret_cast<float4*>(Bs + 4 * tid) = *reinterpret_cast<const float4*>(a.rel.table + d * AT_REL + 4 * (tid % (AT_REL / 4)));
+            const int quad = tid % (AT_REL / 4);
+            if (d >= 0 && d < a.rel.extent) *reinterpret_cast<float4*>(Bs + 4 * (quad * DISTS + tid / (AT_REL / 4))) = *reinterpret_cast<const float4*>(a.rel.table + d * AT_REL + 4 * quad);
         }
         if constexpr (Cells::kScaled) {
             if (tid < AT_SCALES) {
@@ -172,7 +179,7 @@ __global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
         for (int i = 0; i < RPT; ++i) s[i] = 0.0f, scaled[i] = 0.0f;
 #pragma unroll 4
         for (int d4 = 0; d4 < AT_DIM / 4; ++d4) {
-            const float4 kv = *reinterpret_cast<const float4*>(Ks + (d4 * AT_KEYS + lane) * 4);
+            const float4 kv = Cells::values(Ks[d4 * AT_KEYS + lane]);
 #pragma unroll
             for (int i = 0; i < RPT; ++i) {
                 const int r = warp + i * WARPS;
@@ -209,10 +216,10 @@ __global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
             if (seen) {
                 float bias = 0.0f;
                 if (dist < a.rel.extent) {
-                    const float *tb = Bs + (t + AT_KEYS - 1 - lane) * AT_REL, *rr = Rs + r * AT_REL;
+                    const float *tb = Bs + 4 * (t + AT_KEYS - 1 - lane), *rr = Rs + r * AT_REL;
 #pragma unroll
                     for (int j = 0; j < AT_REL; j += 4) {
-                        const float4 x = *reinterpret_cast<const float4*>(tb + j), y = *reinterpret_cast<const float4*>(rr + j);
+                        const float4 x = *reinterpret_cast<const float4*>(tb + j * DISTS), y = *reinterpret_cast<const float4*>(rr + j);
                         bias += x.x * y.x;
                         bias += x.y * y.y;
                         bias += x.z * y.z;
@@ -768,7 +775,7 @@ void attend_cells(AttnArgs& a, const Attend& c, Way way, cudaStream_t st) {
         attn_mma_kernel<Cells><<<dim3(static_cast<unsigned>((a.rows + MMA_TOKENS - 1) / MMA_TOKENS), groups), MMA_WARPS * WARP, 0, st>>>(a);
     } else {
         constexpr int TQ = AT_TOKENS;
-        attn_kernel<Cells, TQ><<<dim3(1, groups, static_cast<unsigned>((a.rows + TQ - 1) / TQ)), AT_THREADS, attn_smem(TQ), st>>>(a);
+        attn_kernel<Cells, TQ><<<dim3(1, groups, static_cast<unsigned>((a.rows + TQ - 1) / TQ)), AT_THREADS, attn_smem<Cells>(TQ), st>>>(a);
     }
     check("inkling2 attend");
 }

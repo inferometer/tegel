@@ -1,6 +1,7 @@
 // tests/oldgpu/dflash2_test.cpp - the block drafter's context from small made-up weights: a forward that brings more rows than the
 // drafter projects at once writes nothing behind its buffer for a tap, and leaves the cells of the same rows given piece by piece.
-// With all taps from this card, and with the first ones from another. A down matrix is cut only where one product takes its parts. On every visible card; exit 77 without one.
+// With all taps from this card, and with the first ones from another. A down matrix is cut only where one product takes its parts. A ring
+// little longer than the window gives the drafts of a long one. On every visible card; exit 77 without one.
 #include "basalt/kernels/f16_bits.hpp"
 #include "oldgpu/dflash2.hpp"
 
@@ -72,6 +73,7 @@ struct Weights {
         for (int j = 0; j < kTaps; ++j) add("fc." + std::to_string(j) + ".weight", type, E * E);
         for (const char* n : {"hidden_norm.weight", "norm.weight"}) add(n, kF32, E);
         add("selector.hidden.weight", kHalf, E * kRank);
+        add("head.weight", kHalf, E * kVocab);   // the target's
         for (const char* n : {"selector.pred", "selector.succ"}) add(n, kHalf, kRank * kVocab);
         for (int i = 0; i < kLayers; ++i) {
             const std::string b = "blk." + std::to_string(i) + ".";
@@ -188,6 +190,57 @@ void down_parts(int device, int type, bool half_cores) {
     cudaStreamDestroy(stream);
 }
 
+/// A ring just longer than the window gives the drafts of a ring twice as long, also where the window lies across its end and
+/// where the last rows of a forward were dropped.
+void short_ring(int device, int type) {
+    const std::string name = std::string(type == kHalf ? "BF16" : "Q8_0") + ": ";
+    constexpr int kWindow = 2048, kStep = 128, kDropped = 3, kMost = 5120;
+    cudaStream_t stream = nullptr;
+    cu(cudaStreamCreate(&stream), "stream");
+    std::vector<float*> taps(kTaps);
+    for (float*& t : taps) {
+        const std::vector<float> x = normal(static_cast<size_t>(kMost) * E, 1.0f);
+        cu(cudaMalloc(reinterpret_cast<void**>(&t), x.size() * 4), "rows");
+        cu(cudaMemcpy(t, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "rows");
+    }
+    {
+        const Weights w(type);
+        std::string err;
+        Memory own;
+        Matrix head;
+        own.device = device;
+        Dflash2 near, far;
+        for (Dflash2* d : {&near, &far}) {
+            Dflash2::Setup s = setup(w, device, stream, 0);
+            if (d == &near) must(own.matrix(s.pack, "head.weight", kVocab, E, head, err), "the head: " + err);
+            s.shape.window = kWindow, s.context = kMost + kStep, s.chunk = d == &near ? kStep : 2 * kWindow, s.head = &head;
+            must(d->open(s, err), name + "open: " + err);
+        }
+        check(near.cells() == kWindow + 256 && far.cells() >= 2 * kWindow, name + "the rings' lengths");
+        int at = 0;
+        for (const int stop : {1000, 2048, 2304, 2310, 3000, 4351, 4608, kMost}) {
+            for (; at < stop; at = std::min(stop, at + kStep))
+                for (Dflash2* d : {&near, &far}) {
+                    const int n = std::min(kStep, stop - at);
+                    must(d->begin(n, false, nullptr, nullptr, 0, err), "begin: " + err);
+                    for (int j = 0; j < kTaps; ++j) must(d->tap(j, taps[static_cast<size_t>(j)] + static_cast<size_t>(at) * E, 0, n, false, nullptr, 0, err), "tap: " + err);
+                    must(d->commit(n, at, false, err), "commit: " + err);
+                }
+            for (const int pos : {stop, stop - kDropped}) {
+                int32_t ids[2][8] = {};
+                float chance[2][8] = {};
+                int made[2] = {};
+                must(near.draft(7, pos, 7, ids[0], chance[0], made[0], err) && far.draft(7, pos, 7, ids[1], chance[1], made[1], err), "draft: " + err);
+                check(made[0] == 7 && made[1] == 7 && std::memcmp(ids[0], ids[1], sizeof ids[0]) == 0 && std::memcmp(chance[0], chance[1], sizeof chance[0]) == 0,
+                      name + "the drafts after " + std::to_string(pos) + " rows" + (pos < stop ? ", some dropped" : ""));
+            }
+            at = stop - kDropped;   // the drafts' own cells lie on the rows from there on
+        }
+    }
+    for (float* t : taps) cudaFree(t);
+    cudaStreamDestroy(stream);
+}
+
 }  // namespace
 
 int main() {
@@ -200,6 +253,7 @@ int main() {
         cu(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, c), "card"), cu(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, c), "card");
         for (const int type : {kHalf, kQ8_0})
             for (const int crossing : {0, 2, kTaps}) long_forwards(c, type, crossing);
+        for (const int type : {kHalf, kQ8_0}) short_ring(c, type);
         for (const int type : {kHalf, kQ8_0})
             for (const bool half_cores : {false, true})
                 if (!half_cores || major >= 8 || (major == 7 && minor >= 5)) down_parts(c, type, half_cores);

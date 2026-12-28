@@ -31,6 +31,7 @@ struct Cells final : basalt::model::Conversation {
     uint8_t state[64] = {};
     std::string none;
     int format = 0;
+    std::string words;   // state_form()
     size_t row() const { return (size_t) (format == 0 ? kCellBytes : kCellBytes / 2); }
     explicit Cells(int seed) : k(kCells * kCellBytes), v(kCells * kCellBytes) {
         for (size_t i = 0; i < k.size(); ++i) k[i] = (uint8_t) (i * 31 + i / 251 + (size_t) seed), v[i] = (uint8_t) (i * 17 + i / 241 + (size_t) seed);
@@ -46,6 +47,7 @@ struct Cells final : basalt::model::Conversation {
     bool logits(int, std::vector<float>&) override { return false; }
     void running_state(basalt::core::RunningState& s) const override { s.head.assign(state, state + sizeof state); }
     void restored(int64_t) override {}
+    std::string state_form() const override { return words; }
     std::vector<ConversationCells> cells(int64_t positions) const override {
         std::vector<ConversationCells> all(1);
         all[0].shape.format = format;
@@ -87,13 +89,14 @@ struct Server {
     basalt::model::Started started;
     std::unique_ptr<SessionRuntime> rt;
 
-    Server(uint64_t budget, int64_t queue_mib, const std::string& shared = {}, int format = 0) : dir(shared), own(shared.empty()) {
+    Server(uint64_t budget, int64_t queue_mib, const std::string& shared = {}, int format = 0, const std::string& words = {}) : dir(shared), own(shared.empty()) {
         if (own) {
             dir = (std::filesystem::temp_directory_path() / ("spill_test_" + std::to_string(basalt::platform::process_id()))).string();
             std::filesystem::remove_all(dir);
             std::filesystem::create_directories(dir);
         }
         a.format = b.format = format;
+        a.words = b.words = words;
         opts.model = dir + "/model";
         opts.max_context = kCells;
         opts.batch = 2;
@@ -173,19 +176,20 @@ void a_line_waits() {
     CHECK(s.pause() == 2 && s.stats().files == 2);
 }
 
-/// Servers whose K/V has another format share a folder: neither finds, counts as stored or removes the other's.
+/// Servers whose K/V has another format, or whose state is of another form (a drafter's context), share a folder: neither finds,
+/// counts as stored or removes the other's.
 void two_formats() {
     const std::string dir = (std::filesystem::temp_directory_path() / ("spill_test_formats_" + std::to_string(basalt::platform::process_id()))).string();
     std::filesystem::create_directories(dir);
     { std::FILE* f = std::fopen((dir + "/model").c_str(), "wb"); CHECK(f != nullptr); if (f) std::fputs("a model", f), std::fclose(f); }
-    for (const int format : {0, 1}) {
-        Server f(64 << 20, 64, dir, format);
+    for (const int of : {0, 1, 2}) {
+        Server f(64 << 20, 64, dir, of == 1, of == 2 ? "drafter 1" : "");
         CHECK(f.found(0) == 0 && f.found(1) == 0 && !f.stored(0) && !f.stored(1));
         CHECK(f.pause() == 2);
         CHECK(f.stats().written == 2 && f.stats().files == 2);
     }
-    for (const int format : {0, 1}) {
-        Server f(64 << 20, 64, dir, format);
+    for (const int of : {0, 1, 2}) {
+        Server f(64 << 20, 64, dir, of == 1, of == 2 ? "drafter 1" : "");
         CHECK(f.found(0) == kTokens && f.found(1) == kTokens && f.stored(0) && f.stored(1));
         CHECK(f.stats().files == 2 && f.stats().read_bytes == 0);
     }

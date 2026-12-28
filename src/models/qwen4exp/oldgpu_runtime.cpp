@@ -65,6 +65,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/expert_heat.hpp"
 #include "basalt/core/layer_cut.hpp"
@@ -258,6 +259,9 @@ public:
     bool shortlist(int row, int n, float temperature, model::ShortList& out) override;
     void set_history(const int32_t* tokens, int64_t n) override;
     void running_state(core::RunningState& s) const override;
+    bool saving() override;
+    void restored_head(const uint8_t* head) override;
+    std::string state_form() const override;
     void restored(int64_t position) override;
     bool sets_aside() const override { return keeps_before_; }
     void aside() override { aside_next_ = true; }
@@ -833,6 +837,7 @@ private:
         int most = 0;                        // rows of a chunk that join the context, its last ones
         int64_t from = 0, at = 0;            // the context holds the positions from `from` up to `at`
         bool asked = false;                  // for a draft since the last rows came
+        bool brought = false;                // the context came with a restored state, and no row has joined it since
         /// The first position whose cells no later row took: a draft's block, the anchor and its drafts, follows the context's rows.
         int64_t oldest() const { return at + 1 + drafter.drafts() - drafter.cells(); }
         std::vector<int32_t> tokens;         // of the rows of a part of the head that is scored without a list
@@ -3095,7 +3100,7 @@ bool OldGpuQwen4Runtime::set_aside() {
     running_state(now);
     aside_state(before);
     for (size_t i = 0; i < now.regions.size(); ++i)
-        if (!copy_dev_to_dev_async(before.regions[i].dev, now.regions[i].dev, now.regions[i].bytes, "state set aside")) return false;
+        if (before.regions[i].dev != now.regions[i].dev && !copy_dev_to_dev_async(before.regions[i].dev, now.regions[i].dev, now.regions[i].bytes, "state set aside")) return false;
     return true;
 }
 
@@ -5525,7 +5530,7 @@ bool OldGpuQwen4Runtime::block_follow(int64_t pos0, int rows, bool prompt) {
     const int64_t first = pos0 + rows - n;
     if (first > b.at || first < b.from) b.from = first;   // rows are missing before these, or none is held
     else b.from = std::min(first, std::max(b.from, b.oldest()));
-    b.at = first + n;
+    b.at = first + n, b.brought = false;
     b.drafter.forget(b.from);
     if (prompt && !note_tokens(b.head, chunk_tokens_.data(), rows)) return false;
     // while drafts are asked for, the rows join behind the head at work on them, before the next draft is asked for
@@ -5554,6 +5559,7 @@ void OldGpuQwen4Runtime::forget_context(int64_t from) {
     if (next_ != nullptr) return next_->forget_context(from);
     if (block_ == nullptr) return;
     Block& b = *block_;
+    b.brought = false;
     b.from = std::max(b.from, b.oldest());
     b.at = std::min(b.at, std::max<int64_t>(from, 0));
     b.from = std::min(b.from, b.at);
@@ -5582,9 +5588,9 @@ void OldGpuQwen4Runtime::forget_rows() {
 void OldGpuQwen4Runtime::set_history(const int32_t* tokens, int64_t n) {
     const auto [mine, theirs] = std::mismatch(history_tokens_.begin(), history_tokens_.end(), tokens, tokens + n);
     forget_cells((mine - history_tokens_.begin()) - 1);
-    forget_context(mine - history_tokens_.begin());
-    history_tokens_.assign(tokens, tokens + n);
     OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
+    if (last.block_ != nullptr && !last.block_->brought) forget_context(mine - history_tokens_.begin());   // else it is these tokens' own
+    history_tokens_.assign(tokens, tokens + n);
     DraftHead* const head = last.mtp_ != nullptr ? &last.mtp_->head : last.block_ != nullptr ? &last.block_->head : nullptr;
     if (head == nullptr || n == 0) return;
     const core::OnDevice on(last.dev_index_);
@@ -5658,7 +5664,18 @@ bool OldGpuQwen4Runtime::keep_rows(int kept) {
 /// below any position the state is taken back to.
 void OldGpuQwen4Runtime::running_state(core::RunningState& s) const { state_of(s, false); }
 
-/// `aside`: as the copies set aside hold it, on every card; a card may have no copy of a kind.
+/// The block drafter's waiting rows join its context, which is a part of the state.
+bool OldGpuQwen4Runtime::saving() {
+    OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
+    if (last.block_ == nullptr) return true;
+    if (!settle()) return false;
+    if (last.block_->drafter.settle(last.err_)) return true;
+    if (&last != this) err_ = last.err_;
+    return false;
+}
+
+/// `aside`: as the copies set aside hold it, on every card; a card may have no copy of a kind. The block drafter's context has
+/// none: the next chunk's rows take its cells, so such a state says that it holds no row of it.
 void OldGpuQwen4Runtime::state_of(core::RunningState& s, bool aside) const {
     float* const ple = aside ? d_ple_before_ : ple_hist_dev_;
     float* const gdn = aside ? d_gdn_state_before_ : d_gdn_state_all_;
@@ -5671,10 +5688,17 @@ void OldGpuQwen4Runtime::state_of(core::RunningState& s, bool aside) const {
         const int64_t floats = gm_.idx_block * gm_.idx_key_dim;
         s.regions.push_back({aside ? d_index_before_ + L.qsa_slot * floats : L.qsa_ib.tail, static_cast<size_t>(floats) * sizeof(float)});
     }
+    if (block_ != nullptr) {
+        const int64_t from = aside ? std::numeric_limits<int64_t>::max() : std::max(block_->from, block_->oldest());
+        s.head.resize(sizeof from);
+        std::memcpy(s.head.data(), &from, sizeof from);
+        block_->drafter.rings(s.regions);
+    }
     if (next_ == nullptr) return;
     core::RunningState there;
     if (aside) next_->aside_state(there);
     else next_->running_state(there);
+    s.head = std::move(there.head);
     s.peer_regions = std::move(there.regions);
     s.peer_stream = there.stream;
     s.peer_device = next_->dev_index_;
@@ -5739,6 +5763,23 @@ void OldGpuQwen4Runtime::restored(int64_t position) {
         const core::OnDevice on(r->dev_index_);
         (void) r->history_.forget(err_);
     }
+}
+
+void OldGpuQwen4Runtime::restored_head(const uint8_t* head) {
+    OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
+    if (last.block_ == nullptr) return;
+    Block& b = *last.block_;
+    int64_t from = 0;
+    std::memcpy(&from, head, sizeof from);
+    b.at = position_, b.from = std::min(from, position_), b.brought = true;
+    b.drafter.drop(0);
+    b.drafter.forget(b.from);
+}
+
+/// The block drafter's context is made with its own weights: another file of the same shape cannot go on with it.
+std::string OldGpuQwen4Runtime::state_form() const {
+    const OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
+    return last.block_ != nullptr ? "drafter " + std::to_string(core::conversation_store_hash_file(o_.mtp, 1)) : std::string();
 }
 
 bool OldGpuQwen4Runtime::copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {

@@ -164,7 +164,8 @@ No difference is more than 2.2 of its errors, so no row is shown to be better th
 
 Since 28 December 2026 the attention of such a feed rounds queries and softmax weights to FP16 once instead of twice. Over the last 128
 rows of 136 conversations (17,408 rows, the same pack, card and K/V), against the exact FP32 arithmetic of short feeds: KLD +0.00017 ±
-0.00067 before and -0.00026 ± 0.00063 with it, top-1 -0.01 ± 0.11 and +0.08 ± 0.12 points.
+0.00067 before and -0.00026 ± 0.00063 with it, top-1 -0.01 ± 0.11 and +0.08 ± 0.12 points. In nine texts of 16,000 tokens (8,955 rows)
+one rounding against two: KLD -0.0015 ± 0.0012, top-1 +0.01 points.
 
 On RTX cards the GDN recurrence of such a feed also takes 16 rows at once, its products on the FP16 tensor cores with the state
 in FP32, the hyper-connections' products take rows and weights in FP16 there in place of the integer codes, and the
@@ -178,6 +179,11 @@ Flash-Next keeps 16 bits, the row form, the integer products and FP32: its outpu
 `--kv int8` against `--kv fp16` on the same pack, paired over the chat (every third conversation) and multilingual sets: KLD
 +0.0016 ± 0.0012 on chat and +0.0006 ± 0.0015 on multilingual, top-1 +0.05 ± 0.11 and +0.08 ± 0.11 points. The multilingual gap to
 BF16 comes from the NVFP4 weights, not the cache.
+
+On the old-GPU runtime (`UD-IQ4_XS`, RTX 2070, 28 December 2026) int8 was compared with fp16 against the exact FP32 arithmetic. On 136
+conversations it stays within the project's limit (KLD at most +0.002 with 95 % confidence): -0.00028 ± 0.00071 against fp16. In nine texts of 16,000
+tokens it does not: +0.0012 ± 0.0010, at most +0.0029, top-1 -0.08 points (8,955 rows). So on old cards fp16 is the setting for long chats, and
+int8 the one that saves VRAM.
 
 `--kv nvfp4` against `--kv int8` on one pack converted from RadixArk's NVFP4 checkpoint before the published pack's format
 (Q6_K and Q8_0 dense projections), over the quality suite's `qwen4-35b-a3b/` reference in

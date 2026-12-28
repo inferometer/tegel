@@ -171,6 +171,11 @@ The model has run on these cards:
   3.3-3.7 to 2.0 ms on an RTX 3070; a full layer over 8,000 keys 40.0 to 29.5 ms and 16.8-18.9 to 13.3 ms; over 32,000 keys 145 to 113 ms
   and 61.4 to 50.8 ms. A run of RTX cards alone does not use this kernel: it reads with FP16 attention on tensor cores, so its prompts do
   not change.
+- The same kernel stages a tile's keys as the cache has them and the relative table by quads. Three blocks then run on a GTX 10's
+  processor where two did, and a warp's 32 reads of the table no longer wait for two banks of shared memory. Same bits. The kernel alone,
+  512 rows, before and after: a window layer 4.68 to 3.69 ms on a GTX 1080, 4.15 to 3.01 ms on an RTX 2070 SUPER and 2.04 to 1.66 ms on an
+  RTX 3070; a full layer over 8,000 keys 30.0 to 25.7 ms, 26.6 to 21.2 ms and 13.3 to 11.8 ms. On the GTX 1080 a cold prompt of 8,190
+  tokens (`--max-context 16384`) was read in 14.5 and 14.4 s against 15.6 and 15.4 s before (567 against 529 tok/s), the same logits.
 - A long chunk's expert products read their small tables (bounds, rows, expert pointers) on the card, since commit f5190d70e, with the same
   bits. They lay in page-locked host memory, and on the GTX 1080 rounding 2,560 rows by row numbers kept there took 1.36 ms against
   0.13 ms with the numbers on the card. Every launch of every layer paid that.

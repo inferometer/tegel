@@ -101,6 +101,8 @@ public:
     /// The same for a feed() whose tokens are copies of the conversation, which need no drafter: at least window_rows(). A runtime
     /// whose further rows cost little takes more of them, and the server weighs each window's length by the times it measures.
     virtual int lookup_rows() const { return window_rows(); }
+    /// The windows above window_rows() are read as a prompt is: the server offers them only to a copy that has held.
+    virtual bool lookup_held() const { return false; }
     /// Drops the tokens from `position` on, all of them of the last decoded feed() but not its first.
     virtual bool keep(int64_t position) { return position == this->position(); }
     /// Whether draft() has a drafter behind it.
@@ -118,6 +120,12 @@ public:
     /// The recurrent state's memory; after it was written over, restored() names its position.
     virtual void running_state(core::RunningState& s) const = 0;
     virtual void restored(int64_t position) = 0;
+    /// Before running_state() is read for a save: what the runtime holds back of it joins it. False with error().
+    virtual bool saving() { return true; }
+    /// After restored(): the bytes that running_state() gave as RunningState::head for that state.
+    virtual void restored_head(const uint8_t* head) { (void) head; }
+    /// Words for what running_state() depends on beside the model and its size: a state on disk of other words is not read.
+    virtual std::string state_form() const { return {}; }
     /// Whether feed() can leave a copy of the recurrent state behind, so that a checkpoint inside a prompt need not settle():
     /// aside() asks for it at the end of the next one, and aside_state() gives it from the feed() after that on, until the
     /// next copy.

@@ -348,6 +348,10 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// The windows above max_window() take a prompt's way: for copies that have held (spec::HeldCopy), not for the policy.
+    virtual bool lookup_held() const { return false; }
+    /// The widest window the draft policy and a copy that has not held yet choose from.
+    int policy_window() const { return lookup_held() ? max_window() : max_lookup_window(); }
     /// A solo slot may take drafts from the request that drew its first token in this session.
     virtual bool draft_on_admission() const { return false; }
     /// Whether a fully verified greedy series of this width can save the next neural draft pass.

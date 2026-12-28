@@ -166,6 +166,7 @@ public:
 
     int max_window() const override { return c_.window_rows(); }
     int max_lookup_window() const override { return c_.lookup_rows(); }
+    bool lookup_held() const override { return c_.lookup_held(); }
     bool copy_drafts() const override { return c_.window_rows() > 1; }
 
     Result draft_begin(int32_t anchor, int64_t pos, int n) override {
@@ -199,12 +200,14 @@ public:
         if (save && lost_) return {Status::Error, kLost};
         if (save && pos != c_.position())
             return {Status::Refused, "the state is at position " + std::to_string(c_.position()) + ", not " + std::to_string(pos)};
+        if (save && !c_.saving()) return {Status::Error, c_.error()};
         c_.running_state(s);
         return {};
     }
-    Result running_restored(int64_t pos, const uint8_t*) override {
+    Result running_restored(int64_t pos, const uint8_t* head) override {
         c_.restored(pos);
         lost_ = false;
+        if (head != nullptr) c_.restored_head(head);
         return {};
     }
     Result set_history(const int32_t* tokens, int64_t n) override {
@@ -292,7 +295,9 @@ public:
             for (const int64_t v : {(int64_t) l.shape.format, l.shape.heads, l.shape.head_dim, l.shape.page_size, l.shape.idx_dim}) words += std::to_string(v) + ' ';
             for (const ConversationCells::Part& p : l.parts) words += std::to_string(p.bytes) + ' ';
         }
-        return words + "state " + std::to_string(running_bytes());
+        words += "state " + std::to_string(running_bytes());
+        if (const std::string of = c_.state_form(); !of.empty()) words += " " + of;
+        return words;
     }
     Result cells_source(std::vector<core::ConversationKvSource>& kv, int64_t positions) override {
         std::vector<ConversationCells> layers;
