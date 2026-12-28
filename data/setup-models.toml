@@ -23,6 +23,7 @@
 #                 `on` names the cards; the first one with the same number of cards, and with the card's arch where it names some, counts
 #   pictures      where its runtime reads pictures: the projector GGUF that is added to the finished pack for that, in files, and card-mib,
 #                 what a picture of 256 tokens and one of the most it can have (4,096) borrow of the main card while they are read
+#   chats         where its runtime writes several chats at once (`max-running`): the most, and card-mib, the card memory each further one takes
 # A size:
 #   pack-bytes    of the finished .basalt; pack: its name, where it is not that of the first file
 #   note          what else to know before it is chosen, shown behind how it fits
@@ -226,6 +227,7 @@ gguf = ["inkling2_loop", 2304, 24]
 repo = "ggml-org/Inkling-2-Mini-GGUF"
 revision = "0bdc580634ceac4c4d921f452777bf44228de9af"
 takes = { context-kib = 34, card-mib = 1230, lent-mib = 1000 }
+chats = { most = 4, card-mib = 584 }
 convert = ["--workers", "4"]
 two-cards = "auto"
 context = 1048576
