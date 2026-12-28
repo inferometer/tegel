@@ -1,0 +1,252 @@
+// src/oldgpu/staged.hpp - the one conversation of a model whose layers are stages on one card or two, handled once for
+// every runtime that is built from a `Stage`: the feeds of a prompt and of decoded windows, the second card behind the
+// first, room for the K/V before a feed, kept rows of a window, logits, the running state and the counts a server asks for.
+// A model fills in a Stage (its layers on one card) and a Model that opens its pack and lays the stages (lay.hpp); it
+// writes none of this again. The pattern is that of the Nemotron, Inkling and NemoChonk runtimes, whose Model classes each
+// carry these lines; they stay as they are.
+//
+// No CUDA here: the cards are behind `Stage` and `Second`, so tests/oldgpu/staged_test.cpp runs the whole of it on the host.
+// staged_model.hpp names the cards' Second and the copies.
+#pragma once
+
+#include "model/conversation_session.hpp"
+#include "oldgpu/window.hpp"
+
+#include <algorithm>
+#include <concepts>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace basalt::oldgpu {
+
+class HeadPart;
+
+/// What a forward's rows are. `long_prompt`: rows of a prompt piece of more than Conversation::kExactRows tokens, however
+/// few a call has: they take the rounded products, all of them. The others have the bits of single rows.
+enum class Feed : uint8_t { decoded, prompt, long_prompt };
+
+/// Where a stage's routed experts are, for the server's lines. A stage without experts gives an empty one.
+struct ExpertTally {
+    int64_t places = 0, total = 0;       ///< experts with a place on a card now; all of the stage's layers
+    int64_t hits = 0, lookups = 0;
+    uint64_t vram = 0, ram = 0, file = 0;   ///< bytes on the cards, held in RAM, read from the file
+    std::vector<model::ModelSession::CardExperts> cards;
+};
+
+/// The layers [first, last) of a model on one card: what StagedOn asks of it. `Setup` is the model's own; `Rows` is Feed.
+/// Every call makes its card current itself and leaves a failure's reason in `err`.
+template <class S>
+concept StageOfLayers = requires(S s, const S c, const typename S::Setup& setup, std::string& err, const int32_t* tokens, float* host, const float* in,
+                                 HeadPart* rest, model::ShortList& list, std::vector<core::DeviceRegion>& regions, bool& refused,
+                                 const std::function<bool()>& stop, void* to, const void* from) {
+    requires std::same_as<typename S::Rows, Feed>;
+    { S::kFewRows } -> std::convertible_to<int>;                   // model::Conversation::kExactRows: where exact and rounded part
+    { s.open(setup, err) } -> std::same_as<bool>;
+    { s.reset(err) } -> std::same_as<bool>;                        // position 0, empty state
+    { s.stop_when(stop) };                                         // Conversation::stop_when
+    { s.embed(tokens, 1, int64_t{0}, err) } -> std::same_as<bool>;  // the first stage: `rows` tokens from position pos0 begin a feed
+    { s.take_rows(in, 1, err) } -> std::same_as<bool>;             // a later stage: the residual rows the stage before gave, in host memory
+    { s.give_rows(host, 1, err) } -> std::same_as<bool>;           // after a forward: its residual rows into host memory, there when it returns
+    { s.forward(1, int64_t{0}, Feed::prompt, err) } -> std::same_as<bool>;   // its layers over the rows, the state moved past them
+    { s.drain(err) } -> std::same_as<bool>;                        // waits for the queued work
+    { s.keep(1, err) } -> std::same_as<bool>;                      // the state after the first `kept` rows of the last decoded forward
+    { s.logits(0, rest, host, err) } -> std::same_as<bool>;        // the last stage: row `row` of the last forward; `rest`: the other card's part of the output matrix, or null
+    { s.shortlist(0, rest, 1, 0.0f, list, err) } -> std::same_as<bool>;
+    { c.running_state(regions) };                                  // the recurrent state, layer by layer: its bytes do not depend on the cut
+    { c.stream() } -> std::convertible_to<void*>;
+    { c.device() } -> std::convertible_to<int>;
+    { c.kv_bytes() } -> std::convertible_to<uint64_t>;
+    { c.tally() } -> std::convertible_to<ExpertTally>;
+    { c.moves_kv(int64_t{0}, false) } -> std::same_as<bool>;       // RoutedExperts::moves_kv, false for a stage whose K/V does not grow
+    { s.hold_kv(int64_t{0}, false, refused, err) } -> std::same_as<bool>;
+    { c.copy_cells(to, from, size_t{0}, false) } -> std::same_as<bool>;   // oldgpu::copy_cells on its stream
+};
+
+/// `Second`: the stage behind the first one, as SecondStage<Stage> (second_stage.hpp): open(setup, floats, err), buffer(err),
+/// queue(rows, pos, how), settle(err) and the member `stage`.
+template <class Stage, class Second>
+class StagedOn : public model::Conversation {
+public:
+    static_assert(Stage::kFewRows == model::Conversation::kExactRows, "exact and rounded part where the kernels do");
+    static constexpr int64_t kLongAnswer = 64;   ///< tokens written after which a short chat gets back the experts' room a long one took
+
+    int64_t max_context() const override { return context_; }
+    int64_t position() const override { return pos_; }
+    int feed_rows() const override { return chunk_; }
+    int window_rows() const override { return window_; }
+    const std::string& error() const override { return err_; }
+    bool refused() const override { return refused_; }
+    bool settle() override { return !second_ || second_->settle(err_); }
+    void reading(int64_t tokens, bool rounded) override { rounded_ = rounded, read_to_ = pos_ + tokens; }
+    void restored(int64_t position) override { pos_ = position, decoded_ = last_rows_ = 0, read_to_ = 0; }
+    bool hold(int64_t positions) override { return hold_kv(positions, false); }
+    double off_card_expert_share() const override {
+        int64_t places = 0, all = 0;
+        for (const Stage* s : stages_) {
+            const ExpertTally t = s->tally();
+            places += t.places, all += t.total;
+        }
+        return all > 0 ? 1.0 - static_cast<double>(std::min(places, all)) / static_cast<double>(all) : 0.0;
+    }
+    void stop_when(std::function<bool()> stop) override {
+        for (Stage* s : stages_) s->stop_when(stop);
+    }
+
+    bool reset() override {
+        std::string dropped;   // a failed prompt's state goes with it
+        if (second_) (void) second_->settle(dropped);
+        pos_ = read_to_ = written_ = 0;
+        last_rows_ = decoded_ = 0;
+        for (Stage* s : stages_)
+            if (!s->reset(err_)) return false;
+        return true;
+    }
+
+    bool feed(const int32_t* tokens, int n, bool prompt) override {
+        if (stages_.empty()) return err_ = "the model is not open", false;
+        if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
+        if (!prompt && n > window_) return err_ = "this runtime decodes up to " + std::to_string(window_) + " tokens at a time", false;
+        if (!prompt) read_to_ = 0;
+        written_ = prompt ? 0 : written_ + n;
+        // room for the whole read before its first chunk: nothing of a feed may run beside cells on their way
+        if (!hold_kv(std::min(std::max(pos_ + n, read_to_), context_), written_ >= kLongAnswer)) return false;
+        last_rows_ = decoded_ = 0;
+        const Feed how = !prompt ? Feed::decoded : rounded_ || n > Stage::kFewRows ? Feed::long_prompt : Feed::prompt;
+        if (!advance(tokens, n, how)) {
+            // the second card may still be at an earlier chunk, and a checkpoint that comes back next must not meet its writes
+            std::string dropped;
+            if (second_ && !second_->settle(dropped) && err_ == model::kReadStopped) err_ = dropped;   // a fault there outweighs the stop here
+            return false;
+        }
+        pos_ += n;
+        last_rows_ = n;
+        decoded_ = prompt ? 0 : n;
+        return true;
+    }
+
+    bool keep(int64_t position) override {
+        if (position == pos_) return true;
+        const int kept = kept_rows(pos_, decoded_, position);
+        if (kept < 1) return err_ = "position " + std::to_string(position) + " is not in the last window, which ends at " + std::to_string(pos_), false;
+        for (Stage* s : stages_)
+            if (!s->keep(kept, err_)) return false;
+        pos_ = position;
+        last_rows_ = decoded_ = kept;
+        return true;
+    }
+
+    bool logits(int row, std::vector<float>& out) override {
+        if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
+        out.resize(static_cast<size_t>(vocab()));
+        return stages_.back()->logits(row, head_rest_, out.data(), err_);
+    }
+    bool shortlist(int row, int n, float temperature, model::ShortList& out) override {
+        if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
+        return stages_.back()->shortlist(row, head_rest_, n, temperature, out, err_);
+    }
+
+    void running_state(core::RunningState& s) const override {
+        first_->running_state(s.regions);
+        s.stream = first_->stream();
+        if (!second_) return;
+        second_->stage.running_state(s.peer_regions);
+        s.peer_stream = second_->stage.stream();
+        s.peer_device = second_->stage.device();
+    }
+
+    bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override {
+        for (const Stage* s : stages_)
+            if (s->device() == device) return s->copy_cells(to, from, bytes, to_host);
+        return false;
+    }
+
+    uint64_t weights_in_file() const override { return weight_places().experts_file; }
+    model::ModelSession::ExpertCounts expert_counts() const override {
+        model::ModelSession::ExpertCounts c;
+        for (const Stage* s : stages_) {
+            const ExpertTally t = s->tally();
+            c.hits += t.hits, c.lookups += t.lookups;
+        }
+        return c;
+    }
+    std::vector<model::ModelSession::CardExperts> card_experts() const override {
+        std::vector<model::ModelSession::CardExperts> v;
+        for (const Stage* s : stages_)
+            for (const model::ModelSession::CardExperts& c : s->tally().cards) v.push_back(c);
+        return v;
+    }
+    std::vector<model::ModelSession::CardKv> card_kv() const override {
+        std::vector<model::ModelSession::CardKv> v;
+        for (const Stage* s : stages_) v.push_back({s->device(), static_cast<uint64_t>(s->kv_bytes())});
+        return v;
+    }
+    model::WeightPlaces weight_places() const override {
+        model::WeightPlaces w;
+        for (const Stage* s : stages_) {
+            const ExpertTally t = s->tally();
+            w.experts_vram += t.vram, w.experts_ram += t.ram, w.experts_file += t.file;
+        }
+        w.trunk_host = trunk_host_;
+        return w;
+    }
+
+protected:
+    /// Opens the first stage, and `later` behind it on the second card. `across`: the floats of a chunk's rows as give_rows()
+    /// writes them: chunk * width, times the residual streams of a model that has several.
+    bool open_stages(const typename Stage::Setup& first, const typename Stage::Setup* later, size_t across, std::string& err) {
+        first_ = std::make_unique<Stage>();
+        if (!first_->open(first, err)) return false;
+        stages_ = {first_.get()};
+        if (later == nullptr) return true;
+        second_ = std::make_unique<Second>();
+        if (!second_->open(*later, across, err)) return false;
+        stages_.push_back(&second_->stage);
+        return true;
+    }
+
+    /// Room in every stage's caches for the first `positions` positions, before anything of a feed is computed.
+    bool hold_kv(int64_t positions, bool give_back) {
+        refused_ = false;
+        for (Stage* s : stages_) {
+            if (!s->moves_kv(positions, give_back)) continue;
+            if (!settle() || !s->hold_kv(positions, give_back, refused_, err_)) return false;   // a card before it may keep the cells it has grown
+        }
+        return true;
+    }
+
+    // set by the model's plan()
+    int64_t context_ = 0;
+    int chunk_ = 0;                      ///< a prompt's rows at a time
+    int window_ = 1;                     ///< rows a decoded feed may hold (--spec)
+    HeadPart* head_rest_ = nullptr;      ///< the output matrix's part on the card that does not run the last layers; the model owns it
+    uint64_t trunk_host_ = 0;            ///< bytes of the other weights that no card holds (the token table)
+    std::unique_ptr<Stage> first_;
+    std::unique_ptr<Second> second_;
+    std::vector<Stage*> stages_;
+    // the conversation
+    int64_t pos_ = 0;
+    int last_rows_ = 0;
+    int decoded_ = 0;                    ///< rows of the last feed, if it decoded them
+    int64_t read_to_ = 0;                ///< where the prompt read under way ends: its room is asked for once
+    int64_t written_ = 0;                ///< tokens decoded since the last prompt
+    bool rounded_ = false;               ///< the read under way has the long prompt's arithmetic, for all its rows
+    bool refused_ = false;               ///< the last hold_kv() lacked only room
+    std::string err_;
+
+private:
+    bool advance(const int32_t* tokens, int n, Feed how) {
+        Stage& s = *first_;
+        if (!s.embed(tokens, n, pos_, err_) || !s.forward(n, pos_, how, err_)) return false;
+        if (!second_) return true;
+        float* across = second_->buffer(err_);
+        if (across == nullptr || !s.give_rows(across, n, err_)) return false;
+        if (how != Feed::decoded) return (void) second_->queue(n, pos_, how), true;   // the first card goes on with the next chunk
+        return second_->settle(err_) && second_->stage.take_rows(across, n, err_) && second_->stage.forward(n, pos_, how, err_);
+    }
+};
+
+}  // namespace basalt::oldgpu
