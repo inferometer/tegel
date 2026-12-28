@@ -414,7 +414,8 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   launches for more than one token. Now the blocks of one launch wait for each other: a block holds its weights in registers when the step before it
   ends and takes one token after the other. RTX A4000, us for 1, 2, 3, 4 and 8 tokens, Qwen4-35B's shape: 24.2 27.6 33.6 39.0 69.1 by the steps, 17.1 20.4 23.9
   27.1 43.7 in one launch; RTX 2070 SUPER 25.0 32.7 40.8 47.9 85.2 to 18.8 22.8 25.4 29.1 42.4 (8cf923855). The GSQ-RCO files have the up matrix in
-  Q8_0 in place of Q6_K: RTX A4000 27.0 31.1 36.4 42.7 75.1 to 21.4 24.9 28.5 31.2 48.6. For Flash-Next's BF16 matrices it pays from four tokens on (67.7 to 64.6, eight 96.7 to 84.9). With it a window of
+  Q8_0 in place of Q6_K: RTX A4000 27.0 31.1 36.4 42.7 75.1 to 21.4 24.9 28.5 31.2 48.6. RTX 3070, Q6_K: 22.1 26.4 33.1 37.7 62.9 to 15.8 18.2 21.6 24.3
+  36.7. For Flash-Next's BF16 matrices it pays from four tokens on (67.7 to 64.6, eight 96.7 to 84.9). With it a window of
   4 rows takes 22.5 ms in place of 24.0, one of 8 34.8 in place of 37.3. Found by comparing traces with strata-relic, whose fused read of four tokens
   took 35 us on an RTX 3060 where these steps took 67; the kernel is Tegel's own. Not on GTX 10, which keeps the steps.
 - **One launch for runs of several lengths** (IQ1, IQ2 and IQ3 experts, `launch_together()` in `row_steps.cuh`). A window's experts ran in up to three
@@ -422,16 +423,19 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   2, together with the rest: a kernel for all three lengths needs 240 registers a thread, so that only two blocks find room on an SM, this one 128.
   Both products of a layer, us, for 7 runs of 2 and 18 of 1 (the commonest layer of a window of 4 rows), then for 1 run of 4, 7 of 2 and 14 of 1:
 
-  | Gate and up, down | RTX A4000 | RTX 2070 SUPER | GTX 1080 |
-  |---|---|---|---|
-  | IQ1_S, IQ2_XXS | 147 to 135, 164 to 122 | 168 to 155, 177 to 148 | 295 to 247, 328 to 235 |
-  | IQ1_M, IQ2_S | 157 to 144, 169 to 131 | 181 to 172, 190 to 163 | 295 to 265, 349 to 252 |
-  | IQ2_S, IQ3_XXS | 176 to 150, 189 to 139 | 192 to 181, 209 to 172 | 319 to 282, 368 to 264 |
-  | IQ3_S, IQ3_S | 195 to 169, 205 to 156 | 212 to 199, 222 to 189 | 344 to 306, 397 to 286 |
+  | Gate and up, down | RTX A4000 | RTX 3070 | RTX 2070 SUPER | GTX 1080 |
+  |---|---|---|---|---|
+  | IQ1_S, IQ2_XXS | 147 to 135, 164 to 122 | 125 to 107, 139 to 100 | 168 to 155, 177 to 148 | 295 to 247, 328 to 235 |
+  | IQ1_M, IQ2_S | 157 to 144, 169 to 131 | 129 to 115, 140 to 107 | 181 to 172, 190 to 163 | 295 to 265, 349 to 252 |
+  | IQ2_S, IQ3_XXS | 176 to 150, 189 to 139 | 142 to 119, 157 to 112 | 192 to 181, 209 to 172 | 319 to 282, 368 to 264 |
+  | IQ3_S, IQ3_S | 195 to 169, 205 to 156 | 152 to 131, 165 to 122 | 212 to 199, 222 to 189 | 344 to 306, 397 to 286 |
 
   A layer without runs of 1 keeps a launch for each length: joined, 12 runs of 4 and 8 of 2 took 2 to 7 % longer on the RTX A4000 and 6 to 10 % on the
   RTX 2070 SUPER. IQ4_XS gained nothing (197 and 199 us on the RTX A4000) and keeps its launches: with its weights in the card's cache such a launch
   still takes three quarters of its time.
+  An RTX 3060 of 12 GB (held at 100 W, Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS, block drafter, 512 tokens of code, prose and a copy, two texts each, equal in both
+  programs) wrote 105 to 111 and 116 to 124 tok/s of code, 78 to 82 and 81 to 86 of prose, 137 to 147 and 155 to 165 of the copy with the read above for
+  the GSQ-RCO files (f6a481a84 against bb1db13d7); a window of 4 rows took 28.0 ms in place of 29.9, one of 8 46.3 in place of 49.4.
 
 ### 37 Written rows in 16 bits
 - **Replaced by 40,** which is faster at every window but the widest and has one kernel family less; the code is gone (it is in
@@ -1057,3 +1061,5 @@ it. The CPU's experts in 3 use AVX2 at most.
 | Nemotron's split cut by measured rates (11): 30 + 22 layers in place of 28 + 24, RTX 3070 with RTX 2070 SUPER | cold reads 8 % faster, but a turn of 600 new tokens and 500 written in a kept chat took 4,129 ms against 4,080 at 8,000 tokens and 3,661 against 3,611 at 16,000 (two runs each) | the second card keeps fewer of its experts, and writing is most of a turn; not merged (f4c270b48) |
 | A long prompt's expert product by columns, skipping the 91 % of hidden values that round to zero (1) | 512 rows: 0.99 (RTX 3070) and 1.25 (RTX 2070 SUPER) of today's time; 2,048: 2.2 and 2.0; 4,096: 2.4 and 2.2 (kernel bench, not merged) | today's product runs on the int8 tensor cores; the scales alone cost the column product as much |
 | Four weight rows for one read of the activations in a window's dense products (15), in place of two | RTX 3070, 8,192 x 2,048, 3, 4, 5 and 8 rows, us: Q5_K 41 46 76 88 to 63 73 271 305, IQ4_XS 42 46 74 82 to 79 90 163 189; Q4_K and BF16 equal or slower (kernel bench, not merged) | likely the registers: more sums a thread leave room for fewer blocks on the card (not looked at) |
+| Other shapes of the FP32 kernel for a window's dense products (15): fewer activations held, a read ahead of its use, three blocks an SM in place of two, three or four weight rows a read | RTX 3060 at 100 W, Q5_K, 12,288 x 2,048, us: 4 rows 93 to 99, the best of ten others 106; 8 rows 149 to 176, the best of six others 174 (kernel bench, not merged) | not looked at |
+| A window's dense products with activations in 8 bits (40) on today's 8-bit row kernels | RTX 3060 at 100 W, Q5_K, 12,288 x 2,048, us for 1, 4 and 8 rows: 96, 151 to 156, 176 to 184 against 61 to 80, 93 to 99, 149 to 176 in FP32; in Qwen4 a window of 4 rows 28.0 to 28.1 ms against 27.8 to 28.0, one of 8 45.0 against 46.2 (trial build, not merged; the text changes) | those kernels read one weight row a block and are made for the wide rows of a 27B |
