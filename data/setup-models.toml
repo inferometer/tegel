@@ -64,13 +64,13 @@ measured = [
 
 [[models.sizes]]
 quant = "UD-IQ1_S"
-revision = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"   # the accuracy of the newer file, with gate rows in IQ1 and up rows in IQ2_XS, is not measured yet
-pack-bytes = 21984255228
-expert-types = [["IQ1_M", "IQ1_M", "IQ2_XXS"], ["IQ1_S", "IQ1_S", "IQ2_XXS"], ["IQ2_XXS", "IQ2_XXS", "IQ2_XS"]]
-memory = { card = 1531040256, table = 286064640, experts = 7398752256, mlp = 0, ngram = 11520258048 }
+pack = "Qwen4-35B-A3B-UD-IQ1_S-v3.5.basalt"            # a pack of the file before Unsloth Dynamic v3.5 keeps its name
+pack-bytes = 22605017107
+expert-types = [["IQ1_M", "IQ1_M", "IQ2_XXS"], ["IQ1_M", "IQ2_XS", "IQ2_XXS"], ["IQ1_S", "IQ1_S", "IQ2_XXS"], ["IQ1_S", "IQ2_XS", "IQ2_XXS"], ["IQ2_XXS", "IQ2_XXS", "IQ2_XS"]]
+memory = { card = 1674695168, table = 286064640, experts = 7876902912, mlp = 0, ngram = 11520258048 }
 files = [
-    { path = "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", bytes = 9752076384, sha256 = "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee" },
-    { path = "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+    { path = "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", to = "UD-IQ1_S-v3.5/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", bytes = 10373881952, sha256 = "defe6c22cfd4134054eb8fdd157834f01c69e6c8855b124a170f429f1496c053" },
+    { path = "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf", to = "UD-IQ1_S-v3.5/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
 ]
 
 [[models.sizes]]
@@ -91,6 +91,16 @@ memory = { card = 2075030016, table = 349634560, experts = 17448304640, mlp = 0,
 files = [
     { path = "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", bytes = 20516282464, sha256 = "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832" },
     { path = "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+]
+
+[[models.sizes]]
+quant = "UD-Q4_K_XL"
+pack-bytes = 37222167297
+expert-types = [["Q4_K", "Q4_K", "Q5_K"], ["Q4_K", "Q4_K", "Q6_K"], ["Q5_K", "Q5_K", "Q6_K"]]
+memory = { card = 2521944576, table = 540344320, experts = 21390950400, mlp = 0, ngram = 11520258048 }
+files = [
+    { path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", bytes = 25096552544, sha256 = "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce" },
+    { path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
 ]
 
 [[models.sizes]]
