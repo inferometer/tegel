@@ -96,6 +96,12 @@ its chunk of 512 tokens). The checkpoints taken on the way stay, so the same pro
 whose copy was still under way is not kept, which costs that prompt one chunk more. A read that is stopped because the machine runs short
 of RAM ends the same way, also when RAM comes back at that moment.
 
+Many clients send a model's earlier replies back without their thinking, the chat page among them. The next prompt then parts from what the
+engine holds where the thinking began, and the reply is read again. With `--read-ahead` (cards before Blackwell; `auto`: NemoChonk) the engine
+reads it half a second after the reply, once, while no request is there, and stops at the next layer when a request or a command comes. It starts
+with a chat's second reply, when the server has seen that the client drops the thinking, and not while several chats take turns. A request that
+goes on otherwise finds everything as it was. The log says `read ahead:`; the answers are the same with and without it.
+
 ### Session affinity
 
 With several slots, a request that names its session goes to the slot that session's conversation sits in, so the next turn continues
