@@ -289,6 +289,33 @@ std::vector<attention_ops::Cache> Stage::caches() const {
     return all;
 }
 
+// ---- pictures ----------------------------------------------------------------------------------------------------------
+
+uint8_t* Stage::lend(uint64_t bytes, uint64_t spare, int64_t positions) {
+    const core::OnDevice on(s_.device);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return nullptr;
+    if (uint8_t* at = lent_.plain(bytes, spare)) return at;
+    std::vector<basalt::oldgpu::Held> held;
+    const size_t used = static_cast<size_t>(std::clamp<int64_t>(positions, 0, s_.context)) * attention_ops::kDim * sizeof(uint16_t);
+    for (const attention_ops::Cache& c : caches()) {
+        held.push_back({reinterpret_cast<uint8_t*>(c.k), used});
+        held.push_back({reinterpret_cast<uint8_t*>(c.v), used});
+    }
+    const size_t cells = static_cast<size_t>(n_attention_) * attention_ops::Cache::values(s_.pack->geo.n_kv, s_.context);
+    return lent_.lend(reinterpret_cast<uint8_t*>(kv_k_), reinterpret_cast<uint8_t*>(kv_v_ + cells), bytes, held, stream_);
+}
+
+bool Stage::give_back(std::string& err) {
+    const core::OnDevice on(s_.device);
+    return lent_.give_back(stream_, err);
+}
+
+bool Stage::turns(int64_t from, int64_t end, const float* rows, std::string& err) {
+    const core::OnDevice on(s_.device);
+    const size_t row = static_cast<size_t>(attn_.rot);   // rot / 2 pairs of a cosine and a sine
+    return good(cudaMemcpyAsync(turns_ + static_cast<size_t>(from) * row, rows, static_cast<size_t>(end - from) * row * 4, cudaMemcpyHostToDevice, stream_), "the positions' angles", err);
+}
+
 // ---- the forward ------------------------------------------------------------------------------------------------------
 
 bool Stage::take(const float* host, int rows, std::string& err) {

@@ -4,16 +4,20 @@
 #include "backend/common/lowbit_decode.hpp"
 #include "backend/common/lowbit_geometry.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
+#include "basalt/vision/preprocess.hpp"
 #include "models/qwen35/meta.hpp"
 #include "oldgpu/cells.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <exception>
+#include <thread>
 #include <utility>
 
 namespace basalt::models::qwen35::oldgpu {
@@ -104,7 +108,6 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "qwen35: " + e}; };
     if (req.paths.empty()) return fail("no model path");
     if (req.sessions > 1) return {model::Status::Refused, "qwen35: one slot only on this card"};
-    if (req.vision) return {model::Status::NotImplemented, "qwen35: this card's runtime reads no images"};
     pack_.file = std::make_unique<GgufFile>(req.paths.front());
     for (const TensorInfo& t : pack_.file->tensors()) pack_.tensors[t.name] = &t;
     pack_.geo = geometry(*pack_.file, err_);
@@ -130,6 +133,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, fp16 KV %s%s", s.device, s.first, s.last - 1, s.hosted,
                           static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.window > 1 && s.last == pack_.geo.n_layers ? ", the drafter" : "");
     }
+    good_to_ = context_;
+    if (req.vision && !open_pictures(req.paths.front())) return fail(err_);
     if (split() && !behind_.open(static_cast<size_t>(chunk_) * row * (window_ > 1 ? 2 : 1), [this](const float* in, int rows, int64_t pos, std::string& err) { return read(in, rows, pos, err); }, err_))
         return fail(err_);
     return {};
@@ -147,7 +152,9 @@ bool Model::reset() {
     std::string dropped;   // a failed prompt's state goes with it
     if (split()) (void) behind_.settle(dropped);
     err_.clear();
+    if (!end_region()) return false;
     pos_ = 0, fed_rows_ = 0;
+    pics_.clear();
     for (const auto& s : stages_)
         if (!s->reset(err_)) return false;
     return true;
@@ -200,13 +207,22 @@ bool Model::catch_up(int32_t token) {
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     err_.clear();
     if (n < 1 || n > (prompt ? chunk_ : window_) || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
-    if (!prompt && !settle()) return false;
+    if (!end_region() || (!prompt && !settle())) return false;
+    if (!note_pictures(pos_, n, prompt) || !place_rows(pos_ + n)) return false;
     const size_t E = static_cast<size_t>(pack_.geo.n_embd), values = static_cast<size_t>(n) * E;
     const bool drafting = window_ > 1;
     // a prompt's later chunks leave one cell open, which read() fills
     if (drafting && !(prompt && fed_prompt_) && (!settle() || !catch_up(tokens[0]))) return false;
     Stage& s = *stages_.front();
-    if (!s.drain(err_) || !embed(tokens, n, rows_h_)) return false;   // the last chunk may still read rows_h_
+    const bool seen = prompt && !spans_.empty();
+    if (seen) {   // a picture's cells take their rows below, whatever token stands there
+        text_ids_.assign(tokens, tokens + n);
+        for (int i = 0; i < n; ++i)
+            if (picture_row(pos_ + i) != nullptr) text_ids_[static_cast<size_t>(i)] = 0;
+    }
+    if (!s.drain(err_) || !embed(seen ? text_ids_.data() : tokens, n, rows_h_)) return false;   // the last chunk may still read rows_h_
+    for (int i = 0; seen && i < n; ++i)
+        if (const float* row = picture_row(pos_ + i)) std::copy_n(row, E, rows_h_ + static_cast<size_t>(i) * E);
     if (split()) {
         if (!s.take(rows_h_, n, err_) || !s.forward(n, pos_, prompt ? how_ : Stage::Rows::window, err_)) return false;
         float* across = behind_.buffer(err_);
@@ -272,17 +288,29 @@ bool Model::draft(int32_t anchor, int n, const std::function<bool(int, int)>& ne
 }
 
 void Model::restored(int64_t position) {
+    (void) end_region();
     pos_ = position, fed_rows_ = 0;
+    drop_pictures(position);
     for (const auto& s : stages_) s->restored(position);
+}
+
+/// The state's own pictures, those that start below it.
+void Model::restored_head(const uint8_t* head) {
+    if (pictures_head() != 0) basalt::oldgpu::read_pictures(head, pos_, pics_);
 }
 
 void Model::running_state(core::RunningState& s) const {
     stages_.front()->running_state(s.regions);
     s.stream = stages_.front()->stream();
-    if (!split()) return;
-    last().running_state(s.peer_regions);
-    s.peer_stream = last().stream();
-    s.peer_device = last().device();
+    if (split()) {
+        last().running_state(s.peer_regions);
+        s.peer_stream = last().stream();
+        s.peer_device = last().device();
+    }
+    if (pictures_head() == 0) return;
+    // the conversation's pictures: a state's positions follow from them
+    s.head.resize(pictures_head());
+    basalt::oldgpu::write_pictures(pics_, s.head.data());
 }
 
 std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
@@ -295,6 +323,7 @@ std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
 }
 
 bool Model::copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) {
+    if (!end_region()) return false;
     for (const auto& s : stages_)
         if (s->device() == device) return basalt::oldgpu::copy_cells(device, s->stream(), to, from, bytes, to_host);
     return false;
@@ -305,6 +334,123 @@ model::WeightPlaces Model::weight_places() const {
     for (const auto& s : stages_) w.trunk_host += s->hosted_bytes();
     if (const TensorInfo* t = pack_.find("token_embd.weight")) w.trunk_host += tensor_payload_bytes(*t);
     return w;
+}
+
+// ---- pictures ----------------------------------------------------------------------------------------------------------
+
+bool Model::open_pictures(const std::string& path) {
+    core::ModelFile file;
+    std::string why;
+    if (!file.open(path, why)) return err_ = "--vision: " + path + " is no pack with a vision tower (" + why + "); attach one with tools/convert/convert.py --mmproj FILE --into PACK", false;
+    const core::OnDevice on(stages_.front()->device());
+    const unsigned cores = std::thread::hardware_concurrency();
+    if (!pictures_.open(file.range("vision/mmproj"), "qwen3vl_merger", pack_.geo.n_embd, core::device_tensor_cores(), static_cast<int>(std::max(1u, cores / 2)), why))
+        return err_ = "--vision: " + why, false;
+    vision_ = true;
+    basalt::log::info("basalt qwen35", "pictures: the vision tower waits in RAM (%s page-locked); a picture's encoder takes free memory of card %d or the end of its KV cache",
+                      gib(pictures_.host_bytes()).c_str(), stages_.front()->device());
+    return true;
+}
+
+bool Model::end_region() {
+    if (!lost_.empty()) return err_ = lost_, false;
+    if (stages_.empty() || !stages_.front()->lent()) return true;
+    const core::OnDevice on(stages_.front()->device());
+    pictures_.done();
+    if (stages_.front()->give_back(lost_)) return true;
+    return err_ = lost_, false;
+}
+
+bool Model::encode_canvas(const std::vector<float>& patches, vision::Size canvas, std::vector<float>& rows) {
+    err_.clear();
+    if (!pictures_.opened()) return err_ = "this engine encodes no pictures: start it with --vision", false;
+    if (!lost_.empty()) return err_ = lost_, false;
+    if (!settle()) return false;
+    Stage& s = *stages_.front();
+    const core::OnDevice on(s.device());
+    std::string why;
+    // one region for a request's pictures: a second, larger picture gives the first one's back before it asks
+    const auto room = [&](uint64_t bytes) { return end_region() ? s.lend(bytes, kSpare, pos_) : nullptr; };
+    if (pictures_.encode(patches, canvas, room, rows, why)) return true;
+    (void) end_region();
+    return err_ = why, false;
+}
+
+bool Model::encode_picture(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+    vision::Image img;
+    std::vector<uint8_t> alpha;
+    if (!vision::decode_image(data, bytes, img, err_, vision::kMaxImagePixels, &alpha)) return false;
+    vision::over_white(img, alpha);
+    const vision::Geometry geo;   // the processor's limits, as Basalt's runtime of the model takes them (dense/session_prompt.cpp)
+    const vision::Size sz = vision::fit_size(img.w, img.h, geo);
+    std::vector<float> planar, patches;
+    vision::normalize_planar(vision::to_canvas(img, sz), planar);
+    vision::patchify(planar, sz, geo, patches);
+    if (!encode_canvas(patches, sz, rows)) return false;
+    n_rows = static_cast<int>(rows.size() / static_cast<size_t>(pack_.geo.n_embd));
+    grid = {sz.w / (geo.patch * geo.merge), sz.h / (geo.patch * geo.merge)};
+    return true;
+}
+
+bool Model::encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) { return encode_canvas(patches, vision::Size{w, h}, rows); }
+
+bool Model::note_pictures(int64_t from, int n, bool prompt) {
+    drop_pictures(from);
+    if (!prompt) return true;
+    for (const model::PrefillImageSpan& sp : spans_) {
+        if (sp.pos < from || sp.pos >= from + n || sp.n_rows <= 0) continue;
+        if (static_cast<int>(pics_.size()) >= kMostPictures) return err_ = "the conversation holds " + std::to_string(kMostPictures) + " pictures already", false;
+        pics_.push_back({static_cast<int32_t>(sp.pos), sp.n_rows, sp.grid.nx, sp.grid.ny});
+    }
+    return true;
+}
+
+const float* Model::picture_row(int64_t cell) const {
+    for (const model::PrefillImageSpan& sp : spans_)
+        if (cell >= sp.pos && cell < sp.pos + sp.n_rows && sp.rows != nullptr) return sp.rows + (cell - sp.pos) * pack_.geo.n_embd;
+    return nullptr;
+}
+
+/// The rows from the first cell that another list of pictures placed otherwise are made again, a step ahead; without
+/// pictures they are a text's again. A text's row is cos and sin of position x theta^(-pair / pairs), as Stage::buffers
+/// makes it, so a cell without pictures before it gets the bits it had.
+bool Model::place_rows(int64_t to) {
+    if (pics_.empty() && table_pics_.empty()) return true;
+    size_t same = 0;
+    while (same < pics_.size() && same < table_pics_.size() && pics_[same] == table_pics_[same]) ++same;
+    if (same < pics_.size() || same < table_pics_.size()) {
+        int64_t first = context_;
+        if (same < pics_.size()) first = std::min<int64_t>(first, pics_[same].start);
+        if (same < table_pics_.size()) first = std::min<int64_t>(first, table_pics_[same].start);
+        good_to_ = std::min(good_to_, first);
+        table_pics_ = pics_;
+    }
+    // the drafter's cells lie past the window's
+    const int64_t from = good_to_, need = std::min(context_, to + Stage::kWindow + 1);
+    if (!pics_.empty() && from >= need) return true;
+    const int64_t end = pics_.empty() ? dirty_to_ : std::min(context_, need + kTableStep);
+    if (end > from) {
+        if (!settle()) return false;   // a chunk still read behind this one keeps its angles
+        const kernels::RopeSpec& rope = pack_.geo.rope;
+        const int half = rope.rot / 2;
+        turn_rows_.resize(static_cast<size_t>(end - from) * static_cast<size_t>(half) * 2);
+        std::vector<int64_t> at(static_cast<size_t>(end - from) * 3);
+        basalt::oldgpu::picture_positions(pics_, from, end, at.data());
+        for (int i = 0; i < half; ++i) {
+            const double step = std::pow(static_cast<double>(rope.theta), -static_cast<double>(i) / half);
+            const int axis = std::clamp<int>(rope.axis[i], 0, 2);
+            for (int64_t c = 0; c < end - from; ++c) {
+                const double p = static_cast<double>(std::min<int64_t>(at[static_cast<size_t>(c) * 3 + static_cast<size_t>(axis)], context_ - 1));
+                float* const out = turn_rows_.data() + (static_cast<size_t>(c) * static_cast<size_t>(half) + static_cast<size_t>(i)) * 2;
+                out[0] = static_cast<float>(std::cos(p * step)), out[1] = static_cast<float>(std::sin(p * step));
+            }
+        }
+        for (const auto& s : stages_)
+            if (!s->turns(from, end, turn_rows_.data(), err_)) return false;
+    }
+    if (pics_.empty()) good_to_ = context_, dirty_to_ = 0;
+    else good_to_ = end, dirty_to_ = std::max(dirty_to_, end);
+    return true;
 }
 
 std::vector<model::ModelSession::CardKv> Model::card_kv() const {
