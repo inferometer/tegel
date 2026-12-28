@@ -39,6 +39,10 @@ R3070, R2070, G1080, G1660 = (card(0, "RTX 3070", "8.6"), card(1, "RTX 2070 SUPE
 table_as_shipped = table.load               # the fixture `pc` puts another one in its place
 
 
+def by_id_as_shipped(name):
+    return next(m for m in table_as_shipped() if m["id"] == name)
+
+
 def by_id(name):
     return next(m for m in table.load() if m["id"] == name)
 
@@ -189,14 +193,27 @@ def test_what_the_program_does_not_run_is_not_offered():
     assert not table.runs(by_id("nemochonk/UD-Q4_K_XL"), {**rep, "expert_types": [["Q8_0"], ["NVFP4"]]})
 
 
+def test_a_replaced_file_of_a_size_gets_a_pack_and_a_place_of_its_own():
+    new, old = by_id("qwen4/UD-Q6_K"), "Qwen4-35B-A3B-UD-Q6_K.basalt"
+    assert new["pack"] != old == table.pack_name(new["source"]["files"][0]["path"]) and all(f["to"] != f["path"] for f in new["source"]["files"])
+    assert old not in {m["pack"] for m in table.load()}
+
+
+def test_the_part_for_pictures_goes_with_every_size():
+    sizes = [m for m in table.load() if m["model"] == "qwen4"]
+    assert {m["pictures"]["source"]["revision"] for m in sizes} == {by_id("qwen4/UD-IQ4_XS")["source"]["revision"]}
+    more = table.with_pictures(sizes[0])["memory"]
+    assert more["table"] - sizes[0]["memory"]["table"] == 902822144 and more["card"] == sizes[0]["memory"]["card"]
+
+
 def test_the_size_to_recommend():
     def pick(rep, name="qwen4", disk=10**12):
         sizes = [(m, table.fit(m, rep, 2 * table.download_bytes(m), disk)) for m in table.load() if m["model"] == name]
         entry, recommended = table.preselected(sizes)
         return (entry or {}).get("quant"), recommended
     assert pick(report(R3070)) == pick(report(R3070, ram=128, free=120)) == pick(report(R3070, ram=31, free=28)) == ("UD-IQ4_XS", True)     # never a larger one
-    assert pick(report(R3070, ram=15.5, free=13)) == pick(report(R3070), disk=50 * 10**9) == ("UD-IQ1_S", True)
-    assert pick(report(R3070, ram=7, free=5)) == ("UD-IQ1_S", False) and pick(report(R3070), disk=10**9) == (None, False)
+    assert pick(report(R3070), disk=50 * 10**9) == ("UD-IQ1_S", False)                         # the only one the disk has room for
+    assert pick(report(R3070, ram=7, free=5)) == ("UD-IQ3_XXS", False) and pick(report(R3070), disk=10**9) == (None, False)
     assert [table.bits(q) for q in ("UD-IQ1_S", "Q4_0, experts Q8_0", "GSQ-RCO-IQ3_XXS", "MXFP4", "Q8_0", "BF16", "model")] == [1, 4, 3, 4, 8, 99, 99]
     good, slow = {"fit": table.GOOD}, {"fit": table.SLOW}
 
@@ -205,7 +222,46 @@ def test_the_size_to_recommend():
         return entry["quant"], recommended
     assert of(IQ2_S=good, IQ4_XS=good, Q4_K_M=good, Q5_K=good) == ("IQ4_XS", True)
     assert of(IQ2_S=good, Q3_K_S=good, Q3_K_M=good, Q4_K_M=slow) == ("Q3_K_S", True)
+    assert of(IQ2_S=good, Q3_K_S=slow, Q4_K_M=slow) == ("Q3_K_S", False) and of(IQ1_S=good, IQ3_S={"fit": table.POOR}) == ("IQ3_S", False)
+    assert of(IQ1_S=slow, IQ2_S=good, IQ3_S={"fit": table.NO}) == ("IQ2_S", False)
     assert of(Q6_K=good, Q8_0=good) == ("Q6_K", False) and of(Q4_K_M=slow, Q8_0=slow) == ("Q4_K_M", False)
+
+
+CLOSE = "This is close to the limit: the start will tell for certain"
+
+
+@pytest.mark.parametrize("gib, ram, free, quant, recommended, verdict, resident", [
+    ((6,), 16, 13, "UD-IQ3_XXS", False, f"Slower: 5.1 GB are read from the SSD. {CLOSE}", None),
+    ((8,), 16, 13, "UD-IQ3_XXS", False, "Slower: 3.3 GB are read from the SSD", None),
+    ((10,), 16, 13, "UD-IQ3_XXS", False, "Slower: 1.2 GB are read from the SSD", None),
+    ((12,), 16, 13, "UD-IQ3_XXS", True, "Fits", None),
+    ((16,), 16, 13, "UD-IQ4_XS", True, "Fits", None),
+    ((8, 8), 16, 13, "UD-IQ4_XS", True, "Fits", None),
+    ((6,), 24, 20.5, "UD-IQ3_XXS", True, "Fits", 20480),
+    *[((gib,), 24, 20.5, "UD-IQ4_XS", True, "Fits", None) for gib in (8, 10, 12, 16)],
+    *[((6,), ram, free, "UD-IQ4_XS", True, "Fits", 20480) for ram, free in ((32, 27), (48, 43), (64, 58))],
+    *[((gib,), 32, 27, "UD-IQ4_XS", True, "Fits", None) for gib in (8, 10, 12, 16)]])
+def test_the_size_of_qwen4_for_each_card_and_ram(gib, ram, free, quant, recommended, verdict, resident):
+    rep = report(*(card(i, "RTX", "8.6", g) for i, g in enumerate(gib)), ram=ram, free=free)
+    entry, rec = table.preselected([(m, table.fit(m, rep)) for m in table.load() if m["model"] == "qwen4"])
+    first = table.presets(entry, rep)[0]
+    assert (entry["quant"], rec, words.verdict(first["fit"]), first["settings"].get("kv-resident")) == (quant, recommended, verdict, resident)
+    assert ("with the chat in RAM" in words.preset(first)) == bool(resident)
+
+
+def test_a_chat_goes_to_ram_where_it_would_leave_no_experts_on_the_card():
+    name, small = "qwen4/UD-IQ4_XS", report(G1660, ram=32, free=27)
+    f = table.fit(by_id(name), small)
+    assert (f["fit"], f["resident"]) == (table.GOOD, table.RESIDENT) and f["history"] == 131072 * 20 * 1024 and f["hosted"] < by_id(name)["memory"]["experts"]
+    less = table.fit(by_id(name), report(G1660, ram=24, free=20.5))                                        # no RAM for both: the chat stays on the card
+    assert (less["verdict"], less["history"]) == ("bare", 0) and "resident" not in less
+    assert "resident" not in table.fit(by_id(name), report(R3070))
+    inkling = table.fit(by_id("inkling2/IQ4_NL"), report(R3070))                                           # its program keeps all of it on the card
+    assert inkling["verdict"] == "bare" and "resident" not in inkling
+    offered = table.presets(by_id(name), small)
+    assert [p["settings"].get("kv-resident") for p in offered if p["fit"].get("resident")] == [20480] * sum("resident" in p["fit"] for p in offered)
+    left = table.confirmed(by_id(name), small, offered, {"recommended": {"fits": False, "context": 24576, "busy": 0}})
+    assert "resident" not in left[0]["fit"] and "kv-resident" not in left[0]["settings"]                   # the shorter chat has room beside experts
 
 
 def test_the_choices_of_the_settings():
@@ -231,6 +287,9 @@ def test_what_the_drafter_is_recommended_for():
     for cards, on in (([R2070], "an RTX 2070 SUPER"), ([R3070], "an RTX 3070"), ([R3070, R2070], "an RTX 3070 with an RTX 2070 SUPER")):
         uses = words.uses(table.gains(model, cards))
         assert [u["drafts"] for u in uses] == [True] * 4 and uses[0]["text"].endswith("measured on " + on)
+    uses = words.uses(table.gains(model, [G1080]))
+    assert {u["id"]: u["drafts"] for u in uses} == {"code": True, "chat": True, "stories": False, "mix": True}
+    assert next(u for u in uses if u["id"] == "stories")["text"] == "With the drafter 2 % slower, measured on a GTX 1080. So setup leaves it off"
     slower = {"on": "a card", "code": [3, 9], "chat": [-2, 3], "stories": [-5, -5]}
     assert [(u["drafts"], u["text"]) for u in words.uses(slower)[1:3]] == [
         (True, "With the drafter between 2 % slower and 3 % faster, measured on a card"),
@@ -345,9 +404,9 @@ if "--list-flags" in sys.argv:
     print({flags!r})
 elif sys.argv[1] == "doctor":
     print(open({report!r}).read())
-elif sys.argv[1] == "--gpu-plan":
+elif sys.argv[1:3] == ["--serve", "--gpu-plan"]:
     import plans
-    print(json.dumps({{"memory": plans.answer(dict(zip(sys.argv[2::2], sys.argv[3::2])))}}))
+    print(json.dumps({{"memory": plans.answer(dict(zip(sys.argv[3::2], sys.argv[4::2])))}}))
 elif sys.argv[1] == "serve":
     import http.server
     port = json.load(open(sys.argv[3]))["server"]["port"]
@@ -392,7 +451,7 @@ def pc(hub, tmp_path, monkeypatch):
     monkeypatch.setattr(guided, "CONVERTER", tmp_path / "convert.py")
     model = {**by_id("qwen4/UD-IQ4_XS"), "pack": "p.basalt", "pack-bytes": 1000, "convert": [],
              "source": {"repo": "a/b", "revision": "r", "files": [file_of(0), {**file_of(1), "role": "drafter"}]}}
-    del model["drafter"], model["disk"]         # `drafts` and `offered` put them back
+    del model["drafter"], model["disk"], model["pictures"]      # the tests that need them put them back
     monkeypatch.setattr(table, "load", lambda: [model])
     monkeypatch.setattr(guided, "SPARE", 0)
     s = guided.Setup(str(engine), tmp_path / "models", tmp_path / "basalt_config.json")
@@ -454,9 +513,9 @@ def test_a_drafter_is_downloaded_and_set_where_it_is_wanted(drafts, tmp_path):
     assert view["state"] == "use" and not folder.exists() and [u["drafts"] for u in view["uses"]] == [True, True, False, True]
     assert view["uses"][0]["text"] == "With the drafter 10 to 20 % faster, measured on a card"
     assert view["drafter"]["text"].endswith("a/d on Hugging Face. Licence: mit") and "Hugging Face" not in words.drafter(None)["text"]
-    without, with_it = view["drafter"]["downloads"]
+    (without, _), (with_it, _) = view["downloads"]
     assert without.startswith("Downloads 1 MB and makes a file of") and with_it.startswith("Downloads 3 MB and makes files of")
-    for bad in (("poems", True), ("", False)):
+    for bad in (("poems", True), ("", False), ("code", True, True)):
         with pytest.raises(guided.SetupError):
             pc.answer(*bad)
     pc.answer("stories", False)
@@ -466,7 +525,7 @@ def test_a_drafter_is_downloaded_and_set_where_it_is_wanted(drafts, tmp_path):
         pc.answer("code", True)                                             # the question is answered: only a new choice asks it again
     pc.back()
     pc.begin("qwen4/UD-IQ4_XS")                                              # the model is there now: only its drafter is still to come
-    assert pc.view()["drafter"]["downloads"][0] == "" and "1 MB" in pc.view()["drafter"]["downloads"][1]
+    assert pc.view()["downloads"][0][0] == "" and "1 MB" in pc.view()["downloads"][1][0]
     pc.answer("code", True)
     assert [line.split(" ")[0] for line in arrive(pc, "settings")["can_delete"]] == ["D/0", "D/1"]
     assert (folder / "d.basalt").read_bytes() == DATA[0]
@@ -543,6 +602,27 @@ def test_the_command_for_later_is_short(tmp_path):
     assert command(ROOT / "bin/tegel", tmp_path / "c.json")[2][3] == str(tmp_path / "c.json")
     if os.name == "posix":
         assert words.later("a b.json", "/x", ["bin/tegel", "--config", "a b.json"])["command"] == "bin/tegel --config 'a b.json'"
+
+
+@posix
+def test_a_chat_that_lies_in_ram_is_in_the_settings_file(pc, tmp_path):
+    (tmp_path / "report").write_text(json.dumps(report(G1660, ram=32, free=27)))
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models/p.basalt").write_bytes(b"ready")
+    pc.check()
+    arrive(pc, "choose")
+    pc.begin("qwen4/UD-IQ4_XS")
+    arrive(pc, "settings")
+    pc.save("recommended")
+    entry = json.loads((tmp_path / "basalt_config.json").read_text())["models"][0]
+    assert (entry["max-context"], entry["kv-resident"]) == (131072, 20480)
+
+
+@posix
+def test_a_size_says_what_else_to_know_of_it(pc, monkeypatch):
+    monkeypatch.setitem(table.load()[0], "note", by_id_as_shipped("qwen4/UD-IQ1_S")["note"])
+    pc.check()
+    assert arrive(pc, "choose")["models"][0]["sizes"][0]["verdict"] == "Fits. Clearly less accurate, for PCs where nothing larger starts"
 
 
 @posix

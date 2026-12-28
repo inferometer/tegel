@@ -8,7 +8,7 @@ from pathlib import Path
 
 from serve import setup_models as table
 
-ASKED = ("gpu", "gpu-mode", "max-context", "vram-reserve-mib", "mtp", "spec")     # the settings that the plan depends on
+ASKED = ("gpu", "gpu-mode", "max-context", "kv-resident", "vram-reserve-mib", "mtp", "spec")     # the settings that the plan depends on
 WAIT_S = 60
 
 
@@ -36,8 +36,8 @@ def _plan(engine_bin: str, model: str, settings: dict, folder: Path, held: dict[
     if held:
         words += ["--plan-reclaim-mib", ",".join(f"{card}:{n // table.MIB}" for card, n in held.items())]
     try:
-        run = subprocess.run([engine_bin, "--gpu-plan", "--model", str(folder / model), *words], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                             stdin=subprocess.DEVNULL, timeout=WAIT_S)
+        run = subprocess.run([engine_bin, "--serve", "--gpu-plan", "--model", str(folder / model), *words],        # a server's buffers are larger
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=WAIT_S)
         return json.loads(run.stdout.strip().splitlines()[-1])["memory"]
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, IndexError, TypeError):
         return None

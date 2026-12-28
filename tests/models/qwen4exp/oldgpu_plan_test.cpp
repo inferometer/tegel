@@ -427,9 +427,9 @@ void test_experts_layout_parser() {
           "parse a v6 layout with NVFP4 blobs");
     const std::string v7 = "# experts v7: layer gu_type d_type offset blob_bytes up_type (n_expert 4, total 1200)\n0 23 12 0 100 23\n";
     check(parse_experts_layout(v7 + "1 8 12 400 200 8\n", scaled, err) && scaled.n_layers == 2 && scaled.offsets[1] == 400, "parse a v7 layout whose layers have one type for gate and up");
-    check(!parse_experts_layout(v7 + "1 22 42 400 200 16\n", bad, err) &&
-              contains(err, "the gate rows of layer 1 are in IQ2_S and its up rows in IQ2_XXS; gate and up rows of different types are not supported"),
-          "gate and up rows of two types refused by their names");
+    check(parse_experts_layout(v7 + "1 19 16 400 200 17\n", scaled, err) && scaled.gate(0) == QuantFormat::IQ4_XS && scaled.gate(1) == QuantFormat::IQ1_S &&
+              scaled.gate_up_fmt[1] == QuantFormat::IQ2_XS && scaled.down_fmt[1] == QuantFormat::IQ2_XXS,
+          "parse a v7 layout with gate and up rows of two types");
     check(!parse_experts_layout("# experts v8: layer gu_type d_type offset blob_bytes up_type (n_expert 4, total 400)\n0 23 12 0 100 23\ne 0 0 23 12 23 100\n", bad, err) &&
               contains(err, "the experts of layer 0 have types of their own"),
           "a layer with experts of several types refused");
@@ -569,14 +569,7 @@ void test_planner_refusals() {
         }
     }
 
-    // 5. Request-level refusals: vision, drafter, dense OOM, host RAM overrun.
-    {
-        PlanOptions o = text_options();
-        o.vision_requested = true;
-        const OldGpuPlan p = plan_oldgpu(pack, {survey_for(*f.dev, &g_ops, free8)}, o);
-        check(!p.supported && contains(p.reason, "vision/image input is not implemented"), "vision request refused");
-        check(contains(first_line(p), "REFUSED: vision/image input"), "the first line names the request's refusal");
-    }
+    // 5. Request-level refusals: drafter, dense OOM, host RAM overrun.
     {
         PlanOptions o = text_options();
         o.drafter_requested = true;

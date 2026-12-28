@@ -81,7 +81,7 @@ public:
     program::GpuModes gpu_modes() const override { return {2, 2, 0, true, false, true}; }   // peer: the second card holds and computes experts; split: the later blocks
     void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "mistral5: no dry run for this card's runtime"; }
     int max_slots() const override { return 1; }
-    model::KvFormats kv_formats() const override { return {{"fp16"}}; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}}; }
 #else
     // one card, or the experts' blocks of layers on up to kMaxSecondCards peer cards
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 0, true}; }   // peer_ada: an older peer in a -DPEER_ADA / -DPEER_AMPERE build

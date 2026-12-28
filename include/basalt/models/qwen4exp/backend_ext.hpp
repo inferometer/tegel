@@ -695,6 +695,9 @@ struct RoutedExpertsPlan {
     backend::QuantFormat down_fmt = backend::QuantFormat::Unknown;     ///< [n_embd][n_ff], right after up
     int n_embd = 0;
     int n_ff = 0;
+    backend::QuantFormat gate_fmt = backend::QuantFormat::Unknown;     ///< of the gate rows when not gate_up_fmt
+    backend::QuantFormat gate() const { return gate_fmt == backend::QuantFormat::Unknown ? gate_up_fmt : gate_fmt; }
+    bool mixed() const { return gate() != gate_up_fmt; }
 };
 
 /// Feeds of at most this many rows keep the arithmetic every op shares with the CPU expert engine.  A longer one is read
@@ -725,11 +728,12 @@ struct PromptProductsArgs {
 /// past its end by prefill::mmq::read_past_bytes, which must be zeros.
 struct PromptExpertsArgs {
     const float* x = nullptr;                ///< device [..][n_embd]
-    const void* rounded = nullptr;           ///< device, optional: all `x_rows` rows of x as mmq::quantize() rounds them for gate_up's format; the
-    int64_t x_rows = 0;                      ///< items' rows are then copied from there
+    const void* rounded = nullptr;           ///< device, optional: all `x_rows` rows of x as mmq::quantize() rounds them for the gate's format; the
+    int64_t x_rows = 0;                      ///< items' rows are then copied from there. x may be null where the up rows round alike
     const int32_t* rows = nullptr;           ///< device [n_items]: each item's row of x
     const int32_t* bounds = nullptr;         ///< device [n_experts + 1]: expert e has items [bounds[e], bounds[e + 1])
     const void* const* gate_up = nullptr;    ///< device [n_experts]
+    const void* const* up = nullptr;         ///< device [n_experts]: the up rows, for a mixed() plan
     const void* const* down = nullptr;       ///< device [n_experts]
     float* out = nullptr;                    ///< device [n_items][n_embd]
     int n_experts = 0;

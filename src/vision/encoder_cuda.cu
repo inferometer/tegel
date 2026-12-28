@@ -34,7 +34,11 @@ namespace basalt::vision {
 
 namespace {
 __global__ void probe_kernel(int*) {}
+Products g_products;
+bool own_products() { return g_products.bf16 != nullptr; }
 }  // namespace
+
+void set_products(const Products& p) { g_products = p; }
 
 bool probe_device(std::string& err) {
     probe_kernel<<<1, 1>>>(nullptr);
@@ -116,6 +120,8 @@ struct CudaEncoder::Impl {
     // layers, two layers and the work buffers
     bool pool = false;
     size_t o_layers = 0, layer_bytes = 0;      // the layers' first byte in the image, one layer's bytes
+    bool streamed = false;                     // a build asked the same of another tower (Products::stream_layers)
+    bool slots() const { return pool || streamed; }
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t copied[2] = {}, done[2] = {};  // a slot's layer is in; the layer in a slot is spent
     int K = 2;             // patches a merged (pooled) token's side
@@ -125,6 +131,13 @@ struct CudaEncoder::Impl {
     float *stdb = nullptr, *stds = nullptr;
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
+    uint8_t* scratch = nullptr;   // the region's scratch: cuBLAS's workspace, or the build's own products'
+    size_t scratch_bytes = 0;
+    int top = 16;              // the largest biased exponent of the BF16 weights
+    void note_top(const void* w, int64_t count) {
+        const uint16_t* v = static_cast<const uint16_t*>(w);
+        for (int64_t i = 0; i < count; ++i) top = std::max(top, (v[i] >> 7) & 255);
+    }
     int device = -1;
     int image_device = -1;
     std::string err;
@@ -176,7 +189,7 @@ struct CudaEncoder::Impl {
             if (ev) cudaEventDestroy(ev);
     }
     // the weight bytes the device region holds: the pooled tower's head and two layer slots, else the whole image
-    size_t dev_weights() const { return pool ? o_layers + 2 * layer_bytes : wbytes; }
+    size_t dev_weights() const { return slots() ? o_layers + 2 * layer_bytes : wbytes; }
     void release_image() {
         if (!image) return;
         if (image_pinned) {
@@ -243,12 +256,22 @@ struct CudaEncoder::Impl {
 
     // Y[M][N] = X[M][K] . W[N][K]^T
     bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
+        if (own_products()) {
+            if (g_products.bf16(stream, (const uint16_t*) X, (const uint16_t*) W, top, Y, M, N, K, scratch, scratch_bytes, err)) return true;
+            return false;
+        }
         const float one = 1.f, zero = 0.f;
         CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         return true;
     }
+    void attend(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin, int q_end, int head_dim,
+                float scale_log2) {
+        if (g_products.attention) g_products.attention(q, k, v, out, n, q_begin, q_end, head_dim, scale_log2, stream);
+        else launch_attention(q, k, v, out, n, q_begin, q_end, head_dim, scale_log2, stream);
+    }
     bool gemm_f32(const float* X, const float* W, float* Y, int M, int N, int K) {
+        if (own_products()) return g_products.f32(stream, X, W, Y, M, N, K, err);
         const float one = 1.f, zero = 0.f;
         CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_32F, K, X, CUDA_R_32F, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
@@ -256,15 +279,15 @@ struct CudaEncoder::Impl {
     }
 
     bool create(std::string& e) {
-        if (stream && blas) return true;
+        if (stream && (blas || own_products())) return true;
         int dev = -1;
         if (cudaGetDevice(&dev) != cudaSuccess) {
             (void) cudaGetLastError();
             e = "cannot query the encoder's CUDA device";
             return false;
         }
-        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess || cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
-            cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS ||
+        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+            (!own_products() && (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS)) ||
             cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&copied[0], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&copied[1], cudaEventDisableTiming) != cudaSuccess ||
@@ -333,6 +356,7 @@ struct CudaEncoder::Impl {
         o_bm2 = take((size_t) proj * 4);
         o_wm0 = take((size_t) 4 * E * 4 * E * 2);
         o_wm2 = take((size_t) 4 * E * proj * 2);
+        o_layers = cur;
         LO.assign(layers, {});
         for (LayerOff& y : LO) {
             y.ln1w = take(E * 4); y.ln1b = take(E * 4); y.ln2w = take(E * 4); y.ln2b = take(E * 4);
@@ -340,6 +364,8 @@ struct CudaEncoder::Impl {
             y.wqkv = take((size_t) 3 * E * E * 2); y.wo = take((size_t) E * E * 2);
             y.wup = take((size_t) F * E * 2); y.wdown = take((size_t) E * F * 2);
         }
+        layer_bytes = (cur - o_layers) / (size_t) layers;
+        streamed = g_products.stream_layers;
         wbytes = cur;
         if (!alloc_image(pinned, e)) return false;
         std::memset(image, 0, wbytes);
@@ -349,6 +375,7 @@ struct CudaEncoder::Impl {
             const auto* t = m.need(n, type, count, er);
             if (!t) { ok = false; return; }
             std::memcpy(image + off, t->data, (size_t) count * esize);
+            if (type == 30) note_top(t->data, count);
         };
         auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
         auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
@@ -452,12 +479,14 @@ struct CudaEncoder::Impl {
             const auto* t = m.need(n, type, count, er);
             if (!t) { ok = false; return; }
             std::memcpy(image + off, t->data, (size_t) count * esize);
+            if (type == 30) note_top(t->data, count);
         };
         auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
         auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
         if (const auto* w = m.need("v.patch_embd.weight", 0, (int64_t) E * PV, er)) {   // [E][3][patch][patch]: channel, row, column
             uint16_t* d = (uint16_t*) (image + o_wpatch16);
             for (int64_t i = 0; i < (int64_t) E * PV; ++i) d[i] = hy4::bf16_of(((const float*) w->data)[i]);
+            note_top(d, (int64_t) E * PV);
         } else ok = false;
         f32(o_pos, "v.position_embd.weight", (int64_t) E * edge * edge);
         {
@@ -532,12 +561,14 @@ struct CudaEncoder::Impl {
             const auto* t = m.need(n, type, count, er);
             if (!t) { ok = false; return; }
             std::memcpy(image + off, t->data, (size_t) count * esize);
+            if (type == 30) note_top(t->data, count);
         };
         auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
         auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
         if (const auto* w = m.need("v.patch_embd.weight", 0, (int64_t) E * PV, er)) {   // [E][3][patch][patch]: channel, row, column
             uint16_t* d = (uint16_t*) (image + o_wpatch16);
             for (int64_t i = 0; i < (int64_t) E * PV; ++i) d[i] = hy4::bf16_of(((const float*) w->data)[i]);
+            note_top(d, (int64_t) E * PV);
         } else ok = false;
         f32(o_pos, "v.position_embd.weight", (int64_t) 2 * tables * E);
         f32(o_stdb, "v.std_bias", E);
@@ -596,11 +627,12 @@ struct CudaEncoder::Impl {
         wm0 = (__nv_bfloat16*) at(o_wm0); wm2 = (__nv_bfloat16*) at(o_wm2);
         wpatch16 = (__nv_bfloat16*) at(o_wpatch16); clsrow = (float*) at(o_cls);
         stdb = (float*) at(o_stdb); stds = (float*) at(o_stds);
-        L.resize(pool ? 2 : layers);   // the pooled tower's two slots, laid out as its first layer
+        L.resize(slots() ? 2 : layers);   // the two slots of layers that stream, laid out as the first layer
         for (int l = 0; l < (int) L.size(); ++l) {
-            LayerOff o = LO[pool ? 0 : l];
-            if (pool)
-                for (size_t* f : {&o.ln1w, &o.apost, &o.ln2w, &o.fpost, &o.qn, &o.kn, &o.wqkv, &o.wo, &o.wup, &o.wdown})
+            LayerOff o = LO[slots() ? 0 : l];
+            if (slots())
+                for (size_t* f : {&o.ln1w, &o.ln1b, &o.ln2w, &o.ln2b, &o.bqkv, &o.bo, &o.bup, &o.bdown, &o.apost, &o.fpost, &o.qn, &o.kn,
+                                  &o.wqkv, &o.wo, &o.wup, &o.wdown})
                     *f += (size_t) l * layer_bytes;
             Layer& y = L[l];
             y.ln1w = (float*) at(o.ln1w); y.ln1b = (float*) at(o.ln1b); y.ln2w = (float*) at(o.ln2w); y.ln2b = (float*) at(o.ln2b);
@@ -616,9 +648,9 @@ struct CudaEncoder::Impl {
         act = (__nv_bfloat16*) next(w.act); rope = (float*) next(w.rope);
         qh = (__half*) next(w.q); kh = (__half*) next(w.k); vh = (__half*) next(w.v);
         d_out = (float*) next(w.out);
-        uint8_t* ws = next(w.blas);
-        CB(cublasSetWorkspace(blas, ws, w.blas));
-        CK(cudaMemcpyAsync(arena, image, pool ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
+        scratch = next(w.blas), scratch_bytes = w.blas;
+        if (blas) CB(cublasSetWorkspace(blas, scratch, scratch_bytes));
+        CK(cudaMemcpyAsync(arena, image, slots() ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
         // the padding columns of q, k, v stay zero for good: the kernels write columns 0..71 only
         if (DP != D) {
             CK(cudaMemsetAsync(qh, 0, (size_t) H * nmax * DP * sizeof(__half), stream));
@@ -712,13 +744,24 @@ struct CudaEncoder::Impl {
         if (!hy4) launch_rope_table(rope, n, gx, stream);
         if (!host_tap("embed", x, (size_t) n * E, false)) return false;
         const float scale_log2 = (1.0f / sqrtf((float) D)) * 1.4426950408889634f;
+        // streamed: layer l into slot l % 2 once the layer before it there is spent
+        auto issue = [&](int l) {
+            const int sl = l & 1;
+            CK(cudaStreamWaitEvent(copy_stream, done[sl], 0));
+            CK(cudaMemcpyAsync(L[sl].ln1w, image + o_layers + (size_t) l * layer_bytes, layer_bytes, cudaMemcpyHostToDevice, copy_stream));
+            CK(cudaEventRecord(copied[sl], copy_stream));
+            return true;
+        };
+        for (int l = 0; streamed && l < std::min(layers, 2); ++l)
+            if (!issue(l)) return false;
         for (int l = 0; l < layers; ++l) {
-            const Layer& y = L[l];
+            const Layer& y = L[streamed ? l & 1 : l];
+            if (streamed) CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
             launch_layernorm(x, y.ln1w, y.ln1b, act, n, E, eps, stream);
             if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
             if (hy4) launch_qkv_plain(g, y.bqkv, qh, kh, vh, n, stream);
             else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, stream);
-            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
+            attend(qh, kh, vh, act, n, 0, n, D, scale_log2);
             if (!gemm_bf16(act, y.wo, g, n, E, E)) return false;
             launch_bias_residual(x, g, y.bo, n, E, stream);
             if (!host_tap("ffn_inp." + std::to_string(l), x, (size_t) n * E, false)) return false;
@@ -727,6 +770,10 @@ struct CudaEncoder::Impl {
             launch_bias_gelu(g, y.bup, act, n, F, stream);
             if (!gemm_bf16(act, y.wdown, g, n, E, F)) return false;
             launch_bias_residual(x, g, y.bdown, n, E, stream);
+            if (streamed) {
+                CK(cudaEventRecord(done[l & 1], stream));
+                if (l + 2 < layers && !issue(l + 2)) return false;
+            }
             if (!host_tap("layer_out." + std::to_string(l), x, (size_t) n * E, false)) return false;
         }
         if (hy4) launch_rmsnorm(x, postw, act, n, eps, stream);
@@ -798,7 +845,7 @@ struct CudaEncoder::Impl {
             for (int r0 = 0; r0 < T; r0 += kChunkRows) {
                 const int c = std::min(kChunkRows, T - r0);
                 float* xr = x + (size_t) r0 * E;
-                launch_attention(qh, kh, vh, act, T, r0, r0 + c, D, scale_log2, stream);
+                attend(qh, kh, vh, act, T, r0, r0 + c, D, scale_log2);
                 if (!gemm_bf16(act, y.wo, g, c, E, E)) return false;
                 launch_bias_scale_residual(xr, g, y.bo, y.ls1, c, E, stream);
                 launch_layernorm(xr, y.ln2w, y.ln2b, act, c, E, eps, stream);
@@ -873,7 +920,7 @@ struct CudaEncoder::Impl {
             launch_rmsnorm(x, y.ln1w, act, n, eps, stream);
             if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
             launch_qkv_normed(g, y.qn, y.kn, rope, qh, kh, vh, n, eps, stream);
-            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
+            attend(qh, kh, vh, act, n, 0, n, D, scale_log2);
             if (!gemm_bf16(act, y.wo, g, n, E, E)) return false;
             launch_norm_residual(x, g, y.apost, n, eps, stream);
             launch_rmsnorm(x, y.ln2w, act, n, eps, stream);

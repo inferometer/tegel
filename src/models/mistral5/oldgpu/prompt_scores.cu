@@ -1,6 +1,7 @@
 // src/models/mistral5/oldgpu/prompt_scores.cu - a prompt's indexer scores on FP16 tensor cores. Queries and keys are E4M3
 // codes, exact as halves, and the sums are FP32: against kernels.cu's idx_scores only the order of the sums differs.
 #include "models/mistral5/oldgpu/attend_part.hpp"
+#include "models/mistral5/oldgpu/kv_rows.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -13,11 +14,6 @@ constexpr int kRows = 16, kQueries = kRows * kIdxHeads;   ///< a block's
 constexpr int kWarpKeys = 32, kBlockKeys = 2 * kWarps * kWarpKeys;
 constexpr int kLd = kIdxDim + 8;   ///< eight neighbouring queries reach different banks
 
-/// Two E4M3 codes as halves over 2^8, exact.
-__device__ __forceinline__ uint32_t halves(uint32_t c) {
-    c = (c & 0xffu) | ((c & 0xff00u) << 8);
-    return ((c & 0x00800080u) << 8) | ((c & 0x007f007fu) << 7);
-}
 // Without tensor cores these are empty, and the kernel over them is never launched.
 __device__ __forceinline__ void load4(uint32_t (&r)[4], const void* p) {
 #if __CUDA_ARCH__ >= 750
@@ -79,7 +75,7 @@ __global__ void __launch_bounds__(kThreads) prompt_scores_kernel(const float* __
             for (int g = 0; g < 2; ++g)
 #pragma unroll
                 for (int i = 0; i < 4; ++i)
-                    a[g][i] = halves(*reinterpret_cast<const uint16_t*>(key[2 * g + (i & 1)] + c + 8 * (i >> 1) + 2 * lid));
+                    a[g][i] = e4m3_halves(*reinterpret_cast<const uint16_t*>(key[2 * g + (i & 1)] + c + 8 * (i >> 1) + 2 * lid));
 #pragma unroll
             for (int j = 0; j < kQueries / 8; j += 2) {
                 uint32_t b[4];   // queries 8 j .. 8 j + 15, a half of the sixteen columns each

@@ -31,7 +31,7 @@ CONTEXT_MIN = 2048                          # what a person can type
 KV_BYTES = {"fp16": 2.0, "int8": 1 + 2 / 64, "fp8": 1 + 2 / 64}
 SHORTEST, STEP = 8 << 10, 4 << 10           # the shortest longest chat that is offered at all, and the steps in which it is looked for
 RESIDENT = 20480                            # tokens of a history in RAM that stay on the card (KV streaming's smallest window)
-CLASS = 4                                   # bits: no file above this class is recommended
+CLASS, LEAST = 4, 3                         # bits: no file above or below these classes is recommended
 
 
 @functools.cache
@@ -45,6 +45,8 @@ def _entry(model: dict, size: dict) -> dict:
     source = _source(model | size)
     if "files" in (drafter := out.get("drafter", {})):
         out["drafter"] = {**drafter, "source": _source(drafter), "on": {"mtp": drafter["pack"]}, "off": {}}
+    if pictures := out.get("pictures"):
+        out["pictures"] = {**pictures, "source": _source(model | pictures)}
     return {"pack": pack_name(source["files"][0]["path"]), **out, "id": f"{model['id']}/{size['quant']}", "model": model["id"], "source": source}
 
 
@@ -57,6 +59,17 @@ def pack_name(path: str) -> str:
     return re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", path.rsplit("/", 1)[-1]) + ".basalt"
 
 
+def asks(model: dict) -> bool:
+    """Whether there is something to ask about the model before it is downloaded."""
+    return "drafter" in model or "pictures" in model
+
+
+def with_pictures(model: dict) -> dict:
+    """The entry with the part for pictures in it, which waits in RAM."""
+    held = model["memory"]
+    return {**model, "memory": {**held, "table": held["table"] + download_bytes(model["pictures"])}}
+
+
 def bits(quant: str) -> int:
     """The class of a quant by its name: 4 for IQ4_XS, Q4_K_M and MXFP4. A name that tells nothing counts as a large one."""
     m = re.search(r"(?:Q|FP)(\d)", quant, re.I)
@@ -65,12 +78,13 @@ def bits(quant: str) -> int:
 
 def preselected(sizes: list[tuple[dict, dict]]) -> tuple[dict | None, bool]:
     """The size to preselect and whether to recommend it, of (entry, what fit() says) from the smallest to the largest. Recommended is a
-    4-bit file, the smallest of them, else one of the next class below that fits. Larger files write slower and are the person's own
-    choice. Where nothing can be recommended: the smallest that runs, with long chats if one does."""
-    good = [m for m, f in sizes if f["fit"] == GOOD]
-    if small := [m for m in good if bits(m["quant"]) <= CLASS]:
+    4-bit file, the smallest of them, else a 3-bit one that fits. Larger files write slower and are the person's own choice. Where nothing
+    can be recommended: the smallest that runs, with long chats if one does. A file under 3 bits loses too much: it is preselected only
+    where no larger one runs."""
+    if small := [m for m, f in sizes if f["fit"] == GOOD and LEAST <= bits(m["quant"]) <= CLASS]:
         return max(small, key=lambda m: bits(m["quant"])), True         # the first of the highest class
-    return next(iter(good), None) or next((m for how in (SLOW, POOR) for m, f in sizes if f["fit"] == how), None), False
+    order = [(m, f) for tiny in (False, True) for how in (GOOD, SLOW, POOR) for m, f in sizes if f["fit"] == how and (bits(m["quant"]) < LEAST) == tiny]
+    return order[0][0] if order else None, False
 
 
 def runs(model: dict, report: dict) -> bool:
@@ -81,10 +95,8 @@ def runs(model: dict, report: dict) -> bool:
 def experts_refused(types: list[list[str]], groups: list[list[str]]) -> str:
     """What the program does not read of the experts, by doctor's `expert_types`; empty when it reads all."""
     for gate, up, down in types:
-        if gate != up:
-            return f"one of its layers has the experts' gate rows in {gate} and their up rows in {up}, and Tegel reads only layers where both are the same"
-        if not any(up in g and down in g for g in groups):
-            return f"Tegel does not read experts in {up}" + (f" with {down}" if down != up else "")
+        if not any({gate, up, down} <= set(g) for g in groups):
+            return "Tegel does not read experts in " + " with ".join(dict.fromkeys((gate, up, down)))
     return ""
 
 
@@ -137,11 +149,11 @@ def stored(model: dict, report: dict) -> dict:
     return {**model, "takes": {**takes, **less}}
 
 
-def placed(model: dict, cards: list[dict], context: int, spare: int = 0) -> tuple[float, float]:
-    """Card memory as vram() has it, and the RAM of a history that the program keeps there since the cards cannot hold it. `spare`: bytes of
-    each card to be left free."""
+def placed(model: dict, cards: list[dict], context: int, spare: int = 0, move: bool = False) -> tuple[float, float]:
+    """Card memory as vram() has it, and the RAM of a history that the program keeps there: by itself where the cards cannot hold it, else
+    where `move` asks for it (kv-resident). `spare`: bytes of each card to be left free."""
     need, history = vram(model, cards, context), model["takes"].get("history-kib", 0) * 1024
-    if not history or context <= RESIDENT or need <= sum(map(free_vram, cards)) - spare * len(cards):
+    if not history or context <= RESIDENT or not move and need <= sum(map(free_vram, cards)) - spare * len(cards):
         return need, 0
     return need - (context - RESIDENT) * history, context * history
 
@@ -170,7 +182,15 @@ def fits(model: dict, report: dict, disk_needed: int, disk_free: int | None, con
     """What the size takes on this PC with `context` tokens (else the recommended ones), in bytes, and how that fits: {"fit", "verdict",
     "vram", "ram", "over", ...}. `over` is what lies outside the memory it should lie in, `hosted` what the CPU has a part in.
     `near`: close to what the program refuses. `disk_needed`: bytes still to be written, `keep`: bytes of each card to be left free. Too
-    little RAM for the experts is never a no: the others are read from the SSD."""
+    little RAM for the experts is never a no: the others are read from the SSD. `resident`: the tokens of a chat that stay on the card when
+    the settings have to send the rest to RAM, where a full chat would leave no experts on the card and RAM has room for both."""
+    out = _fits(model, report, disk_needed, disk_free, context, keep)
+    if out["verdict"] == "bare" and not out["history"] and (moved := _fits(model, report, disk_needed, disk_free, context, keep, True))["fit"] == GOOD:
+        return moved | {"resident": RESIDENT}
+    return out
+
+
+def _fits(model: dict, report: dict, disk_needed: int, disk_free: int | None, context: int, keep: int, move: bool = False) -> dict:
     cards, ram_free = cards_for(model, report), ((report.get("ram") or {}).get("available_mib") or 0) * MIB
     room = sum(map(free_vram, cards)) - keep * len(cards)
     model = stored(model, report)
@@ -185,7 +205,7 @@ def fits(model: dict, report: dict, disk_needed: int, disk_free: int | None, con
         total = download_bytes(model) + PROGRAM
         return answer(*((SLOW, "together") if total > room + ram_free else (GOOD, "fits")), total=total, free=room + ram_free)
     held = model["memory"]
-    need, history = placed(model, cards, context, keep)
+    need, history = placed(model, cards, context, keep, move)
     if held["experts"]:
         spare = room - need - len(cards) * model["takes"]["lent-mib"] * MIB     # card memory that spares RAM the experts in it
         outside = max(0, held["experts"] - max(0, spare))
@@ -233,7 +253,13 @@ def presets(model: dict, report: dict) -> list[dict]:
     spare = roomy["fit"] != NO                              # else only the pause frees memory
     out.append({"id": "roomy", "title": "Leave room for other programs", "spare": spare, "fit": roomy if spare else out[0]["fit"],
                 "settings": {**base, **({"vram-reserve-mib": 1024} if spare else {}), "idle-unload": 600}})
-    return out
+    return [{**p, "settings": resident(p["settings"], p["fit"])} for p in out]
+
+
+def resident(settings: dict, f: dict) -> dict:
+    """The settings with the part of a chat that `f`, their fit, leaves on the card, if it sends the rest to RAM."""
+    rest = {k: v for k, v in settings.items() if k != "kv-resident"}
+    return {**rest, "kv-resident": f["resident"]} if "resident" in f else rest
 
 
 def confirmed(model: dict, report: dict, offered: list[dict], answers: dict[str, dict]) -> list[dict]:
@@ -250,7 +276,7 @@ def confirmed(model: dict, report: dict, offered: list[dict], answers: dict[str,
             if (context := a["context"] // STEP * STEP) < SHORTEST:
                 return []
             f = shortened(fit(model, report, context=context), p["fit"].get("wanted", p["fit"]["context"]))
-            p = {**p, "title": SHORT_TITLE, "settings": {**p["settings"], "max-context": context}, "fit": f, "busy": a["busy"]}
+            p = {**p, "title": SHORT_TITLE, "settings": resident({**p["settings"], "max-context": context}, f), "fit": f, "busy": a["busy"]}
         out.append(p)
     return out
 

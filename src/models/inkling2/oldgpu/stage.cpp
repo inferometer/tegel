@@ -1,11 +1,14 @@
 // src/models/inkling2/oldgpu/stage.cpp - see stage.hpp.
 #include "models/inkling2/oldgpu/stage.hpp"
+#include "models/inkling2/oldgpu/zha_refs.hpp"
 
 #include "backend/common/weight_memory.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 #include "oldgpu/attend.hpp"
 #include "oldgpu/chunk_buffers.hpp"
 #include "oldgpu/fit.hpp"
@@ -177,6 +180,28 @@ bool Stage::load(std::string& err) {
                                      matrix("output.weight", g_.n_vocab, E, head_, err));
 }
 
+zha::Shape Stage::index_shape(int64_t context) const {
+    zha::Shape s;
+    s.kv_heads = g_.n_head_kv, s.context = context, s.rows = std::min(s_.chunk, kPiece), s.n_rel = g_.rel, s.extent = g_.extent;
+    s.cores = chunk_way_ == Way::Cores;
+    for (const Visit& v : g_.visits) s.layers += !g_.swa[static_cast<size_t>(v.layer)];
+    return s;
+}
+
+bool Stage::open_index(std::string& err) {
+    const zha::Shape s = index_shape(s_.context);
+    if (err = zha::Index::refused(s); !err.empty()) return err = "--kv zha does not take " + err, false;
+    std::vector<Visit> visits;
+    std::vector<float> refs;
+    if (!zha_refs(g_, visits, refs, err)) return false;
+    const uint64_t need = zha::Index::ram_bytes(s) + platform::ram_reserve();
+    if (const uint64_t have = platform::pinnable_memory(); have > 0 && have < need)
+        return err = "--kv zha keeps the keys and values of " + std::to_string(s.context) + " tokens in RAM, " + std::to_string(zha::Index::ram_bytes(s) >> 20) + " MiB beside the " +
+                     std::to_string(platform::ram_reserve() >> 20) + " MiB left free, and " + std::to_string(have >> 20) + " MiB are free: a smaller --max-context takes less", false;
+    for (const Visit& v : visits) index_slots_.push_back(v.slot);
+    return index_.open(s, refs.data(), s_.device, stream_, err);
+}
+
 bool Stage::buffers(std::string& err) {
     const size_t R = static_cast<size_t>(s_.chunk), P = std::min(R, static_cast<size_t>(kPiece)), E = static_cast<size_t>(g_.n_embd);
     const size_t kv = static_cast<size_t>(g_.n_head_kv) * g_.head_dim, qd = static_cast<size_t>(g_.n_head) * g_.head_dim, k = static_cast<size_t>(g_.n_used);
@@ -193,18 +218,27 @@ bool Stage::buffers(std::string& err) {
         else runs_.emplace_back(static_cast<int>(i), static_cast<int>(i) + 1);
     }
     const size_t rings = 2 * ring * cell_bytes();   // a window's keys and values
-    state_bytes_ = (full + window) * conv * 4 + window * rings;
+    const size_t recent = s_.zha ? static_cast<size_t>(zha::Index::ring_bytes(index_shape(s_.context))) : 0;   // a full layer's in the index
+    state_bytes_ = (full + window) * conv * 4 + window * rings + full * recent;
     if (!take(state_, state_bytes_, "the conversation's state", err)) return false;
-    rings_bytes_ = window * rings;
+    rings_bytes_ = window * rings + full * recent;
     kv_positions_ = s_.context + basalt::oldgpu::kKvPast;
     slots_.resize(g_.visits.size());
-    uint8_t* state = state_;
+    uint8_t *state = state_, *piece = nullptr;
+    if (s_.zha && (!open_index(err) || !take(piece, 2 * P * cell_bytes(), "a piece's keys and values", err))) return false;
+    int indexed = 0;
     const auto place = [&](const Visit& v) {
         Slot& s = slots_[static_cast<size_t>(v.slot)];
         auto* c = reinterpret_cast<float*>(state);
         s.k_conv = c, s.v_conv = c + kv * (kTaps - 1), s.out_conv = s.v_conv + kv * (kTaps - 1), s.ffn_conv = s.out_conv + E * (kTaps - 1);
         state += conv * 4;
         const bool swa = g_.swa[static_cast<size_t>(v.layer)];
+        if (!swa && s_.zha) {
+            s.k = piece, s.v = piece + P * cell_bytes(), s.ring = static_cast<int>(P), s.index = indexed++;
+            index_.place_ring(s.index, state);
+            state += recent;
+            return true;
+        }
         if (!swa) {
             for (uint8_t** c : {&s.k, &s.v})
                 if ((*c = static_cast<uint8_t*>(kv_.add(cell_bytes(), kv_positions_, err))) == nullptr) return false;
@@ -271,8 +305,22 @@ void Stage::use_rows(const ChunkRows& c) {
 bool Stage::ready(int rows, std::string& err) {
     if (!lends_ || (rows > kPiece) == (chunk_rows_ > kPiece)) return true;
     if (!experts_.ready(rows, err)) return false;
-    use_rows(rows > kPiece ? chunk_rows(experts_.lent(), s_.chunk) : chunk_rows(own_rows_, kPiece));
+    const ChunkRows c = rows > kPiece ? chunk_rows(experts_.lent(), s_.chunk) : chunk_rows(own_rows_, kPiece);
+    use_rows(c);
+    if (index_.on()) index_.lend(rows > kPiece ? experts_.lent() + c.bytes : nullptr);
     return true;
+}
+
+uint8_t* Stage::lend_pictures(uint64_t bytes, std::string& err) {
+    const core::OnDevice on(s_.device);
+    if (!good(cudaStreamSynchronize(stream_), "the stage's work", err)) return nullptr;
+    return experts_.lend_pictures(bytes, err);
+}
+
+bool Stage::end_pictures(std::string& err) {
+    const core::OnDevice on(s_.device);
+    // as ready() left them: a long chunk's buffers borrowed, or none
+    return good(cudaStreamSynchronize(stream_), "the stage's work", err) && experts_.ready(lends_ && chunk_rows_ > kPiece ? chunk_rows_ : 1, err);
 }
 
 bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
@@ -280,11 +328,11 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     shape.n_in = g_.n_embd, shape.n_ff = g_.n_ff_exp, shape.n_expert = g_.n_expert, shape.n_used = g_.n_used, shape.gated = true;
     for (int i = s_.first; i < s_.last; ++i) {
         const inkling2::ExpertLayer& p = s_.pack->experts[static_cast<size_t>(i)];
-        if (err = basalt::oldgpu::experts_refused(p.gu_type, p.d_type, true); !err.empty()) return err = "layer " + std::to_string(i) + "'s experts: " + err, false;
-        const uint64_t up = prefill::mmq::matrix_bytes(p.gu_type, g_.n_ff_exp, g_.n_embd), down = prefill::mmq::matrix_bytes(p.d_type, g_.n_embd, g_.n_ff_exp);
-        if (const uint64_t want = 2 * up + down + basalt::oldgpu::scale_tail(p.gu_type, p.d_type); p.blob_bytes != want)
+        if (err = basalt::oldgpu::experts_refused(p.up_type, p.d_type, true, p.gu_type); !err.empty()) return err = "layer " + std::to_string(i) + "'s experts: " + err, false;
+        const uint64_t gate = prefill::mmq::matrix_bytes(p.gu_type, g_.n_ff_exp, g_.n_embd), up = prefill::mmq::matrix_bytes(p.up_type, g_.n_ff_exp, g_.n_embd), down = prefill::mmq::matrix_bytes(p.d_type, g_.n_embd, g_.n_ff_exp);
+        if (const uint64_t want = gate + up + down + basalt::oldgpu::scale_tail(p.up_type, p.d_type); p.blob_bytes != want)
             return err = "layer " + std::to_string(i) + "'s experts have " + std::to_string(p.blob_bytes) + " bytes, their types take " + std::to_string(want), false;
-        shape.layers.push_back({p.gu_type, p.d_type, p.offset, p.blob_bytes, up, 2 * up, prefill::mmq::read_past_bytes(p.d_type, g_.n_ff_exp)});
+        shape.layers.push_back({p.up_type, p.d_type, p.offset, p.blob_bytes, gate, gate + up, prefill::mmq::read_past_bytes(p.d_type, g_.n_ff_exp), p.gu_type});
     }
     expert_model_ = std::make_unique<RowExperts>(std::move(shape), basalt::oldgpu::ExpertActivation{g_.gate_softcap, g_.up_softcap}, "inkling2",
                                                   chunk_way_ == Way::Cores);
@@ -319,6 +367,7 @@ bool Stage::open(const Setup& s, std::string& err) {
             if (m->w != nullptr) dense_.load(*m);
     RoutedExperts::Setup e;
     e.later_bytes = state_bytes_;   // the server's own copy of the state, which a checkpoint leaves by
+    e.picture_bytes = s.picture_bytes;
     if (!experts_setup(e, err)) return false;
     if (!kv_.empty()) e.kv = &kv_, e.kv_pool = &kv_pool_, e.kv_positions = kv_positions_;
     // Beside the K/V of the whole context the stage needs rows of its own for a piece, a long chunk's in places the experts
@@ -328,17 +377,27 @@ bool Stage::open(const Setup& s, std::string& err) {
     if (!good(cudaMemGetInfo(&room, &all), "free memory", err)) return false;
     const int own = std::min(kPiece, s_.chunk);
     const uint64_t whole = kv_.growth(kv_positions_);
+    uint64_t staged = index_.on() ? zha::Index::staged_bytes(index_.shape()) : 0;   // the chunks a long read brings from RAM
     const auto needs = [&](int rows, int parts, uint64_t grown) {
-        e.ring = parts, e.max_rows = rows, e.own_rows = own, e.lent_bytes = rows > own ? chunk_rows(nullptr, rows).bytes : 0, e.full_chunks = s.context > rows;
+        e.ring = parts, e.max_rows = rows, e.own_rows = own, e.lent_bytes = rows > own ? chunk_rows(nullptr, rows).bytes + staged : 0, e.full_chunks = s.context > rows;
         return chunk_rows(nullptr, own).bytes + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0) + e.later_bytes + grown + kRounding + s.keep_free;
     };
     constexpr int kLeast = RoutedExperts::kRing / 2;
+    if (index_.on()) {
+        const uint64_t mine = zha::Index::card_bytes(index_.shape()) + index_slots_.size() * zha::Index::ring_bytes(index_.shape()), kept = std::exchange(staged, 0);
+        if (needs(s_.chunk, RoutedExperts::kRing, 2 * index_slots_.size() * kv_array_bytes(g_, Kv::Int8, s.context)) <= room + mine)
+            basalt::log::warn("basalt inkling2", "--kv zha is for chats too long for the card: --kv int8 also fits %lld tokens on it and changes answers less", static_cast<long long>(s.context));
+        staged = kept;
+    }
     const basalt::oldgpu::ChunkFit fit =
         basalt::oldgpu::chunk_to_fit(s_.chunk, kPiece, {RoutedExperts::kLongRing, RoutedExperts::kRing, kLeast}, [&](int rows, int parts) { return needs(rows, parts, whole) <= room; });
     if (fit.rows > 0) s_.chunk = fit.rows;
     if (const uint64_t need = fit.rows > 0 ? needs(fit.rows, fit.parts, whole) : needs(own, kLeast, whole); need > room) {
         // what the message names is counted as this start was
         const uint64_t past = need - room;
+        if (index_.on())
+            return err = "card " + std::to_string(s.device) + " lacks " + std::to_string((past + (1u << 20) - 1) >> 20) + " MiB beside --kv zha's index of " + std::to_string(s.context) + " tokens (" +
+                         std::to_string(kv_bytes() >> 20) + " MiB): a smaller --max-context takes less", false;
         const int64_t fits = basalt::oldgpu::largest_to_fit(basalt::oldgpu::kKvStep, s.context, [&](int64_t context) { return needs(own, kLeast, kv_.growth(context + basalt::oldgpu::kKvPast)) <= room; });
         const bool int8 = s.kv == Kv::Fp16 && needs(own, kLeast, 2 * full_cells().size() * kv_array_bytes(g_, Kv::Int8, s.context)) <= room;
         return err = "card " + std::to_string(s.device) + " lacks " + std::to_string((past + (1u << 20) - 1) >> 20) + " MiB for the K/V of " + std::to_string(s.context) + " tokens (" +
@@ -428,7 +487,13 @@ int Stage::most_across(const Geometry& g, int cut) {
     return most;
 }
 
-bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
+const float* Stage::picture_row(int64_t cell) const {
+    for (const model::PrefillImageSpan& sp : spans_)
+        if (cell >= sp.pos && cell < sp.pos + sp.n_rows && sp.rows != nullptr) return sp.rows + (cell - sp.pos) * g_.n_embd;
+    return nullptr;
+}
+
+bool Stage::embed(const int32_t* tokens, int rows, int64_t pos0, std::string& err) {
     const TensorRef* t = s_.pack->find("token_embd.weight");
     const int E = g_.n_embd;
     const uint64_t row = t != nullptr ? basalt::oldgpu::matrix_bytes(t->type, 1, E) : 0;
@@ -438,7 +503,9 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
         if (tokens[r] < 0 || tokens[r] >= g_.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
         const uint8_t* from = s_.file + t->offset + static_cast<uint64_t>(tokens[r]) * row;
         float* to = emb_h_ + static_cast<size_t>(r) * E;
-        if (t->type == basalt::oldgpu::kQ8)
+        if (const float* seen = picture_row(pos0 + r))
+            std::memcpy(to, seen, static_cast<size_t>(E) * sizeof(float));
+        else if (t->type == basalt::oldgpu::kQ8)
             for (int i = 0; i < E; i += 32, from += 34) dequantize_q8_0(from, to + i);
         else
             for (int i = 0; i < E; ++i, from += 2) to[i] = bf16_to_fp32(read_u16(from));
@@ -446,6 +513,14 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
     if (!good(cudaMemcpyAsync(ffn_in_, emb_h_, static_cast<size_t>(rows) * E * 4, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;
     const Norm n{ffn_in_, embed_norm_, cur()};
     norm_rows(&n, 1, rows, E, g_.rms_eps, stream_);
+    // a picture's rows as they came, over what the norm made of them
+    for (int r = 0, end = 0; r < rows; r = end) {
+        end = r + 1;
+        if (picture_row(pos0 + r) == nullptr) continue;
+        while (end < rows && picture_row(pos0 + end) != nullptr) ++end;
+        const size_t at = static_cast<size_t>(r) * E;
+        if (!good(cudaMemcpyAsync(cur() + at, ffn_in_ + at, static_cast<size_t>(end - r) * E * 4, cudaMemcpyDeviceToDevice, stream_), "a picture's rows", err)) return false;
+    }
     return true;
 }
 
@@ -493,6 +568,11 @@ bool Stage::project(const Layer& w, const Visit& v, int rows, bool cores, std::s
            dense_.run(stream_, w.v, xv, o.v, rows, cores, err, !apart) && (!w.full || dense_.run(stream_, w.v_taps, xv, o.v_taps, rows, cores, err, true));
 }
 
+int Stage::piece_rows(int64_t pos, int left, int rows) const {
+    if (!index_.on() || rows <= kPiece) return std::min(kPiece, left);
+    return std::min(kPiece - static_cast<int>(pos % zha::kTile), left);
+}
+
 bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, Conv* tail, std::string& err) {
     const int E = g_.n_embd, heads = g_.n_head, kv = g_.n_head_kv, qd = heads * g_.head_dim;
     const Slot& slot = slots_[static_cast<size_t>(v.slot)];
@@ -524,7 +604,15 @@ bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64
     s.limit = g_.qk_clip, s.eps = g_.rms_eps;
     store_kv(s, a, clips, pos0, rows, stream_);
     const RelBias rel{p.rel, w.rel_table, g_.rel, g_.extent};
-    for (int r = 0, n = 0; r < rows; r += n) {
+    if (slot.index >= 0) {
+        zha::Feed f;
+        f.k = reinterpret_cast<const uint16_t*>(slot.k), f.v = reinterpret_cast<const uint16_t*>(slot.v), f.cells = slot.ring;
+        f.q = p.q, f.rel = p.rel, f.table = w.rel_table, f.sinks = p.sink, f.out = heads_;
+        f.pos = pos0, f.rows = rows, f.prompt = cores, f.goes_on = at > 0;
+        index_.attend(slot.index, f);
+        gate_rows(heads_, p.gate, static_cast<int64_t>(rows) * qd, stream_);
+    }
+    for (int r = 0, n = 0; slot.index < 0 && r < rows; r += n) {
         n = cores ? rows : std::min(kAttendRows, rows - r);
         const size_t h = static_cast<size_t>(r) * qd;
         attend(a, p.q + h, {p.rel + static_cast<size_t>(r) * heads * g_.rel, rel.table, rel.n_rel, rel.extent}, p.sink + static_cast<size_t>(r) * heads, p.gate + h, pos0 + r, n,
@@ -615,7 +703,7 @@ bool Stage::forward(int rows, int64_t pos0, const Rows& how, std::string& err) t
     if (from == 0) {
         t = {};
         t.cur = t.fresh();
-        if (!embed(how.tokens, rows, err)) return false;
+        if (!embed(how.tokens, rows, pos0, err)) return false;
         t.wrote(t.cur, s_.part);
     } else if (!land(rows, err)) {
         return false;
@@ -630,8 +718,8 @@ bool Stage::forward(int rows, int64_t pos0, const Rows& how, std::string& err) t
         if (how.prompt && !experts_.read_ahead(v.layer - s_.first, rows, err)) return false;
         const int to = w.boundary ? t.fresh() : t.cur;
         Conv tail;
-        for (int r = 0; r < rows; r += kPiece)
-            if (!attention(w, v, stream_at(to), std::min(kPiece, rows - r), pos0 + r, static_cast<size_t>(r) * g_.n_embd, how.cores, rows <= kPiece ? &tail : nullptr, err)) return false;
+        for (int r = 0, m = 0; r < rows; r += m)
+            if (m = piece_rows(pos0 + r, rows - r, rows); !attention(w, v, stream_at(to), m, pos0 + r, static_cast<size_t>(r) * g_.n_embd, how.cores, rows <= kPiece ? &tail : nullptr, err)) return false;
         t.wrote(to, s_.part);
         t.attended(w.boundary, to);
         if (!moe(w, v, rows, how.prompt, how.cores, tail, err)) return false;

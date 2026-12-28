@@ -105,6 +105,7 @@ struct LoadRequest {
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
+    bool image_full_size = false;     ///< --image-full-size: a picture larger than the card encodes is not scaled down
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
@@ -155,6 +156,14 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    /// A window of more than max_window() tokens, whose rows 1 .. n_tokens-1 are copies of the conversation: the token the
+    /// copy has after the window, or -1 when it ends there. The pick behind the last row that holds is drawn from that
+    /// row computed again as a single row; the rows past it are dropped, and row_tokens ends with that pick.
+    int32_t copy_next = -1;
+    /// Such a window's rows before that one are asked for again later (their log probabilities, a guard's second draw).
+    bool rows_wanted = false;
+    /// Optional, for such a window: written with the rows that are left when some were dropped.
+    int* rows_kept = nullptr;
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).

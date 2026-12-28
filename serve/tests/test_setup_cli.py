@@ -128,6 +128,21 @@ def test_what_it_is_for_is_asked_before_the_yes(drafts, tmp_path, monkeypatch, c
 
 
 @posix
+def test_pictures_are_asked_for_and_off_by_itself(pc, monkeypatch, capsys):
+    from serve.tests.test_setup import file_of, table
+    monkeypatch.setitem(table.load()[0], "pictures", {"card-mib": [10, 20], "source": {"repo": "a/b", "revision": "r", "files": [file_of(1)]}})
+    said = []
+
+    def answer(question, answers=iter(["", "", "", "", "", "", "n"])):
+        said.append(question)
+        return next(answers)
+    monkeypatch.setattr(setup_cli, "ask", answer)
+    setup_cli.run(pc)
+    assert said[1:3] == ["Read pictures too? [y/N]", "Start the download? [Y/n]"] and "adds the part for pictures" not in capsys.readouterr().out
+    assert "vision" not in json.loads(pc.config.read_text())["models"][0]
+
+
+@posix
 def test_a_model_with_short_chats_only_is_asked_for_once(pc, monkeypatch, capsys):
     from serve.tests.test_setup import table
     entry = table.load()[0]

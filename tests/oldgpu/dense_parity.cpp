@@ -211,7 +211,7 @@ void host_mlps() {
         basalt::oldgpu::share_with_cpu(m);
         mlps.push_back(m);
         place = std::max(place, HostMlps::bytes(m));
-        ok = ok && host.add(m, err);
+        ok = ok && host.add(m, err, i % 2 == 0);   // every second one as if the driver locked no more memory
     }
     ok = ok && d.open(room, err) && host.open(d, place, err);
     const std::vector<float> x = normal(static_cast<size_t>(rows) * E);

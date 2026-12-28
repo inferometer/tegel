@@ -60,5 +60,11 @@ int main() {
     expect(before(pair) == 0 && f.parts > 0 && f.rows > kPiece, "135 MiB too few for 512 rows and 16 parts: " + std::to_string(f.rows) + " rows and " + std::to_string(f.parts) + " parts");
     expect(plan(needs(kKv, kPiece, 4) - 1).rows == 0, "less than the shortest chunk and ring need is refused");
     expect(plan(needs(kKv, kChunk, 16), 300).rows == 300 && plan(0, 300).rows == 0, "a chunk below a piece is taken whole or not at all");
+    // a shorter context that keeps the faster mode: named from half of the asked one on, never when the asked one fits
+    const auto names = [](int64_t asked, int64_t room) { return shorter_context(1024, asked, [&](int64_t c) { return c <= room; }); };
+    expect(names(262144, 157000) == 153 * 1024 && names(262144, 262143) == 255 * 1024, "the longest whole step that fits is named");
+    expect(names(262144, 131072) == 131072 && names(262144, 131071) == 0, "from half of the asked context on, not below");
+    expect(names(262144, 262144) == 0 && names(262144, 0) == 0, "nothing is named when the asked context fits or none does");
+    expect(names(3000, 2999) == 2048 && names(1000, 999) == 0, "a context that is no multiple of the step");
     return std::printf(failures ? "%d FAILED\n" : "all passed\n", failures), failures > 0;
 }

@@ -69,6 +69,36 @@ scales) is the format the model was trained in.
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
 
+## Old-GPU build: `--kv fp8` against `fp16`
+
+An old-GPU build holds the K/V in `fp16` unless told otherwise. `--kv fp8` was scored against it with NemoChonk Nano 95B-A7B UD-Q4_K_XL (dense
+matrices in Q8_0) on an RTX 3070 with an RTX 2070 SUPER as a split (42a40f19c; the short texts 6d9ecf0d0). Limits, set beforehand: the loss on the real next
+token rises by less than 0.002 nats (upper bound, 95 %, texts resampled), and KLD(fp16 ‖ fp8) at depth is at most twice its value on the short texts,
+0.00504. At each depth the last 2,000 tokens of every text count.
+
+| Tokens before the end | Texts, rows | Loss, fp8 minus fp16 | Its upper bound (t interval) | KLD | Same top token | Limits |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| up to 5,120 | 60, 62,088 | +0.00048 | +0.00102 | 0.00252 | 98.35% | held |
+| 16,000 | 8, 15,992 | -0.00046 | +0.00106 (+0.00136) | 0.00198 | 98.84% | held |
+| 32,000 | 7, 13,993 | +0.00033 | +0.00160 (+0.00196) | 0.00488 | 98.50% | held, the KLD narrowly |
+| 60,000 | 7, 13,993 | -0.00144 | +0.00044 (+0.00092) | **0.00602** | 98.36% | **KLD limit missed** |
+
+**The KLD limit was missed at 60,000 tokens, so `fp8` is an option and not the default.** The loss limit held at every depth. One text, a row of chats,
+carries most of the KLD: 0.0225 at 32,000 and 0.0289 at 60,000; without it the means are 0.0019 and 0.0022.
+
+As a yardstick, `fp16` was scored against itself, the same rows read as a prompt (rounded activations) and as decode windows (exact). At 32,000 tokens
+over the 7 texts: loss +0.00041, upper bound +0.00162, KLD 0.00254, the same top token in 99.08%. The row of chats has a KLD of 0.0124 there and 0.0161 at
+60,000. So it is sensitive to `fp16`'s own rounding too, and `fp8` differs from `fp16` about twice as much as that rounding does.
+
+120,000 tokens were seen on two texts only, which shows no more than a tendency (± from blocks of 100 rows):
+
+| Text | Loss, fp8 minus fp16 | KLD | Same top token |
+| --- | ---: | ---: | ---: |
+| chats | +0.0057 ± 0.0090 | 0.0134 | 97.45% |
+| code | +0.0027 ± 0.0019 | 0.0019 | 98.60% |
+
+The loss was higher with `fp8` in both. Whether that is chance, two texts cannot say. Nothing beyond 120,000 tokens was measured.
+
 ## Reproduce
 
 ```sh

@@ -322,7 +322,8 @@ void routed_experts() {
     expect(again && same(back.host(), 0, out.host(), 0, static_cast<size_t>(rows) * n_in), "packed int8 results moved back have the same bits " + err);
 }
 
-void sparse_attention() {
+void sparse_attention(bool fp8) {
+    const std::string rows_of = fp8 ? " (FP8 rows)" : " (FP16 rows)";
     const int n = 5000, top_k = 2048, heads = 16, dim = kSdsaHeadDim, H = 4, rows = 11;
     const size_t ld = static_cast<size_t>(heads + 2) * dim;
     const std::vector<float> kv = normal(static_cast<size_t>(n) * 2 * dim), q = normal(rows * ld);
@@ -330,10 +331,35 @@ void sparse_attention() {
     const std::vector<float> kn = normal(kIdxDim), kb = normal(kIdxDim, 0.1f);
     Dev<float> dkv(kv), dq(q), dkw(kw), diq(iq), dkn(kn), dkb(kb);
     Dev<float> any(static_cast<size_t>(n) * H * kIdxDim), anyw(static_cast<size_t>(n) * H);
-    Dev<uint16_t> ckv(static_cast<size_t>(n) * 2 * dim);
+    Dev<uint8_t> ckv(static_cast<size_t>(n) * oldgpu::kv_row_bytes(fp8));
     Dev<uint8_t> cidx(static_cast<size_t>(n) * kIdxRowBytes);
-    const oldgpu::Cache c{ckv.p, cidx.p};
+    const oldgpu::Cache c{ckv.p, cidx.p, fp8};
     oldgpu::kv_store(dkv.p, dkv.p + dim, 2 * dim, 0, n, c, nullptr);
+    std::vector<float> held = kv;   // what the attention reads
+    if (fp8) {
+        const std::vector<uint8_t> row = ckv.host();
+        double worst = 0;
+        bool powers = true;
+        for (size_t r = 0; r < static_cast<size_t>(n); ++r) {
+            const uint8_t* at = row.data() + r * oldgpu::kv_row_bytes(true);
+            for (int g = 0; g < 4; ++g) {
+                float scale, most = 0;
+                std::memcpy(&scale, at + 2 * dim + 4 * g, 4);
+                int e;
+                powers &= std::frexp(scale, &e) == 0.5f;
+                for (int i = g * dim / 2; i < (g + 1) * dim / 2; ++i) {
+                    const float x = kv[r * 2 * dim + i];
+                    held[r * 2 * dim + i] = static_cast<float>(e4m3(at[i])) * scale;
+                    most = std::max(most, std::fabs(x));
+                    // half a step of three bits of mantissa, or of the smallest code
+                    worst = std::max<double>(worst, std::fabs(held[r * 2 * dim + i] - x) / std::max(std::fabs(x) / 16.0, std::ldexp(static_cast<double>(scale), -10)));
+                }
+                powers &= most <= 448.0f * scale && most > 224.0f * scale;
+            }
+        }
+        expect(powers, "FP8 K/V: the smallest power of two that holds each 128 values");
+        expect(worst <= 1.0 + 1e-6, "FP8 K/V: each value to the nearest code, " + num(worst) + " of half a step");
+    }
     oldgpu::idx_prepare(any.p, dkw.p, 144, dkw.p + kIdxDim, 144, dkn.p, dkb.p, 1e-6f, 0, n, 0, 0.0f, c, any.p, anyw.p, nullptr);
 
     // the queries: rows at the last positions, one early
@@ -449,29 +475,29 @@ void sparse_attention() {
             std::vector<double> s(nk);
             const auto key_of = [&](int i) { return static_cast<size_t>(pos[r] >= top_k ? picked[static_cast<size_t>(r) * top_k + i] : i); };
             for (int i = 0; i < nk; ++i)
-                for (int d = 0; d < dim; ++d) s[i] += scale * q[r * ld + h * dim + d] * kv[key_of(i) * 2 * dim + d];
+                for (int d = 0; d < dim; ++d) s[i] += scale * q[r * ld + h * dim + d] * held[key_of(i) * 2 * dim + d];
             const double m = *std::max_element(s.begin(), s.end());
             double l = 0;
             double* o = &att[(static_cast<size_t>(r) * heads + h) * dim];
             for (int i = 0; i < nk; ++i) {
                 const double p = std::exp(s[i] - m);
                 l += p;
-                for (int d = 0; d < dim; ++d) o[d] += p * kv[key_of(i) * 2 * dim + dim + d];
+                for (int d = 0; d < dim; ++d) o[d] += p * held[key_of(i) * 2 * dim + dim + d];
             }
             for (int d = 0; d < dim; ++d) o[d] /= l;
         }
     }
     const std::vector<float> batch = out.host();
     const double e = row_error(batch, att, dim);
-    expect(e < 2e-3, "attention error " + num(e));   // the FP16 cache rows
+    expect(e < (fp8 ? 1e-5 : 2e-3), "attention error " + num(e) + rows_of);   // an FP16 row's rounding is in it, an FP8 row's is not
     oldgpu::attend(dq.p + 5 * ld, static_cast<int64_t>(ld), dpos.p + 5, sel.p + 5 * top_k, 1, top_k, scale, c, pos[5] + 1, scr.p, out1.p, false, nullptr);
-    expect(same(out1.host(), 0, batch, static_cast<size_t>(5) * heads * dim, static_cast<size_t>(heads) * dim), "attention: a row alone has the same bits");
+    expect(same(out1.host(), 0, batch, static_cast<size_t>(5) * heads * dim, static_cast<size_t>(heads) * dim), "attention: a row alone has the same bits" + rows_of);
     oldgpu::attend(dq.p, static_cast<int64_t>(ld), dpos.p, sel.p, rows, top_k, scale, c, n, scr.p, out.p, true, nullptr);
     const std::vector<float> prompt = out.host();
     const double p = row_error(prompt, std::vector<double>(batch.begin(), batch.end()), dim);
-    expect(p < 1e-5, "a prompt's attention against the FP32 one: " + num(p));
+    expect(p < 1e-5, "a prompt's attention against the FP32 one: " + num(p) + rows_of);
     oldgpu::attend(dq.p + 5 * ld, static_cast<int64_t>(ld), dpos.p + 5, sel.p + 5 * top_k, 1, top_k, scale, c, pos[5] + 1, scr.p, out1.p, true, nullptr);
-    expect(same(out1.host(), 0, prompt, static_cast<size_t>(5) * heads * dim, static_cast<size_t>(heads) * dim), "a prompt's attention: a row alone has the same bits");
+    expect(same(out1.host(), 0, prompt, static_cast<size_t>(5) * heads * dim, static_cast<size_t>(heads) * dim), "a prompt's attention: a row alone has the same bits" + rows_of);
 }
 
 /// A decoded window as Stage runs it: its rows' outputs against rows fed one by one, and the state after the first rows
@@ -614,6 +640,16 @@ void token_rows() {
             for (size_t s = 0; s < static_cast<size_t>(kStreams); ++s) equal &= same(got, (r * kStreams + s) * width, want, r * width, width);
         expect(equal, std::string("token rows in ") + (q8 ? "Q8_0" : "BF16") + " have the host's bits in every stream");
     }
+    // a picture's rows
+    const std::vector<float> want = normal(static_cast<size_t>(rows) * width, 2.0f);
+    Dev<float> d(want);
+    Dev<float> out(want.size() * kStreams);
+    oldgpu::embed_rows(d.p, rows, width, out.p, nullptr);
+    const std::vector<float> got = out.host();
+    bool equal = true;
+    for (size_t r = 0; r < static_cast<size_t>(rows); ++r)
+        for (size_t s = 0; s < static_cast<size_t>(kStreams); ++s) equal &= same(got, (r * kStreams + s) * width, want, r * width, width);
+    expect(equal, "rows given in FP32 are the same bits in every stream");
 }
 
 void layernorm_rows() {
@@ -646,7 +682,7 @@ int main() {
         dense_products();
         q8_products();
         routed_experts();
-        sparse_attention();
+        for (const bool fp8 : {false, true}) sparse_attention(fp8);
         recurrence();
         window_state();
         expert_sum();

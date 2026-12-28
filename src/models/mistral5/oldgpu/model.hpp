@@ -1,10 +1,16 @@
 // src/models/mistral5/oldgpu/model.hpp - the model on cards without FP8 tensor cores: the pack mapped in host memory, a
 // stage of blocks per card, and the one conversation they hold.
+//
+// With --vision the release's image tower (the public projector file as the pack's vision/mmproj section) waits in RAM: a
+// picture is encoded on the first card in the experts' last places, or on the CPU when they are too few, and its block of
+// rows ([IMG] rows the encoder's, [IMG_BREAK] after a line and [IMG_END] after the last from the token rows) stands in for
+// the token rows of its cells. The cells are placed as a text's, so a state names no picture.
 #pragma once
 
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
+#include "models/mistral5/oldgpu/pictures.hpp"
 #include "models/mistral5/oldgpu/stage.hpp"
 #include "oldgpu/cell_copies.hpp"
 
@@ -67,11 +73,13 @@ private:
     bool reset() override;
     int feed_rows() const override { return chunk_; }
     static_assert(Stage::kFewRows == model::Conversation::kExactRows, "exact and rounded part where the kernels do");
-    void reading(int64_t tokens, bool rounded) override { reading_ = tokens, rounded_ = rounded; }
+    void reading(int64_t tokens, bool rounded) override { reading_ = tokens, rounded_ = rounded, read_to_ = pos_ + tokens; }
     void stop_when(std::function<bool()> stop) override {
         for (Stage* s : stages_) s->stop_when(stop);
     }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
+    /// Room in every card's K/V for the first `positions` positions; `give_back`: a short chat gives the experts what a long one took.
+    bool hold_kv(int64_t positions, bool give_back);
     /// feed()'s work; the position stays.
     bool advance(const int32_t* tokens, int n, bool prompt);
     bool settle() override { return !second_ || second_->settle(err_); }
@@ -81,7 +89,9 @@ private:
     bool keep(int64_t position) override;
     double off_card_expert_share() const override;
     void running_state(core::RunningState& s) const override;
-    void restored(int64_t position) override { pos_ = position, last_rows_ = decoded_ = 0; }
+    void restored(int64_t position) override { pos_ = position, last_rows_ = decoded_ = 0, read_to_ = 0; }
+    bool hold(int64_t positions) override { return hold_kv(positions, false); }
+    bool refused() const override { return refused_; }
     /// On two cards a checkpoint inside a prompt would wait for the second one, which runs a chunk behind: each card copies
     /// its state at that chunk's end instead, and the first goes on.
     bool sets_aside() const override { return aside_copies() > 0; }
@@ -99,8 +109,16 @@ private:
     std::vector<model::ModelSession::CardKv> card_kv() const override;
     model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
+    bool takes_pictures() const override { return pictures_.opened(); }
+    int32_t picture_token() const override { return pack_.geo.img_token; }
+    bool encode_picture(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
+    void pictures_done() override { (void) end_pictures(); }
+    void pictures(std::span<const model::PrefillImageSpan> spans) override { first_->pictures(spans); }
+    /// The encoder's places are the experts' again.
+    bool end_pictures();
 
     static constexpr int kChunk = 4096, kLongChunk = 8192;   ///< a prompt's rows at a time; the longer where the context holds more
+    static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gives back what a long one took
     static constexpr int kWindow = 8;    ///< rows a decoded feed has at most
 
     Pack pack_;
@@ -116,11 +134,16 @@ private:
     std::unique_ptr<HeadPart> head_rest_;   ///< on the card that does not run the last block; it reads and writes the last stage's host memory
     std::vector<Stage*> stages_;         ///< first_ and the second card's
     int64_t pos_ = 0;
+    int64_t read_to_ = 0;              ///< where the read under way ends: its room is asked for once, before its first chunk
+    int64_t written_ = 0;              ///< tokens decoded since the last prompt
+    bool refused_ = false;             ///< the last hold_kv() lacked only room
     int last_rows_ = 0;
     int decoded_ = 0;                  ///< rows of the last feed, if it decoded them
     int aside_next_ = -1;              ///< the copy the next prompt feed leaves of the state at its end
     int64_t aside_job_[2] = {-1, -1};  ///< by copy, the second card's chunk that leaves it
     basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
+    Pictures pictures_;                        ///< the encoder, with --vision
+    bool picture_loan_ = false;                ///< it may have the experts' last places
     std::string err_;
 };
 

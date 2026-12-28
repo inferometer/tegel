@@ -85,16 +85,21 @@
         bar(button("Start the download", () => post("begin", { model: m.id })), button("Choose another model", () => post("back"), true))];
     },
     use(v) {
-      const m = v.chosen, tick = el("input", { type: "checkbox" }), text = el("p");
-      const go = button("", () => post("answer", { use: ticked.use, drafts: tick.checked }));
-      const say = () => { text.textContent = v.drafter.downloads[+tick.checked]; go.textContent = text.textContent ? "Start the download" : "Go on"; };
-      const list = choice("use", v.uses.map(u => ({ id: u.id, title: u.title, below: lines(u.text ? [u.text] : []) })), v.uses[v.uses.length - 1].id);
-      const advise = () => { tick.checked = v.uses.find(u => u.id === ticked.use).drafts; say(); };
-      list.addEventListener("change", advise);
-      tick.onchange = say;
-      advise();
-      return [el("p", {}, el("b", { textContent: m.name }), " \u00b7 " + m.title), ...lines([v.drafter.text]), list,
-        el("label", { className: "tick" }, tick, el("span", { textContent: v.drafter.title })), text,
+      const m = v.chosen, text = el("p"), drafts = el("input", { type: "checkbox" }), pictures = el("input", { type: "checkbox" }), out = [];
+      const go = button("", () => post("answer", { use: v.uses ? ticked.use : "mix", drafts: drafts.checked, pictures: pictures.checked }));
+      const say = () => { text.textContent = v.downloads[+drafts.checked][+pictures.checked]; go.textContent = text.textContent ? "Start the download" : "Go on"; };
+      const tick = (box, title) => el("label", { className: "tick" }, box, el("span", { textContent: title }));
+      if (v.drafter) {
+        const list = choice("use", v.uses.map(u => ({ id: u.id, title: u.title, below: lines(u.text ? [u.text] : []) })), v.uses[v.uses.length - 1].id);
+        const advise = () => { drafts.checked = v.uses.find(u => u.id === ticked.use).drafts; say(); };
+        list.addEventListener("change", advise);
+        advise();
+        out.push(...lines([v.drafter.text]), list, tick(drafts, v.drafter.title));
+      }
+      if (v.pictures) out.push(...lines([v.pictures.text]), tick(pictures, v.pictures.title));
+      drafts.onchange = pictures.onchange = say;
+      say();
+      return [el("p", {}, el("b", { textContent: m.name }), " \u00b7 " + m.title), ...out, text,
         bar(go, button("Choose another model", () => post("back"), true))];
     },
     settings(v) {

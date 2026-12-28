@@ -9,6 +9,7 @@
 #include "models/mistral5/pack.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/experts.hpp"
+#include "oldgpu/growing_kv.hpp"
 #include "oldgpu/read_stop.hpp"
 #include "oldgpu/routing.hpp"
 #include "oldgpu/row_experts.hpp"
@@ -17,10 +18,12 @@
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/model/adapter.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -45,10 +48,12 @@ public:
         int helper = -1;                   ///< a card that computes routed experts for this one
         int first = 0, last = 0;           ///< blocks [first, last)
         int64_t context = 0;
+        bool fp8_kv = false;               ///< the K/V in the release's FP8 rows, else FP16
         int chunk = 0;                     ///< rows a prompt chunk has at most
         int window = 1;                    ///< rows a decoded forward has at most; keep() drops all but the first
         uint64_t keep_free = 0;
         double cpu_share = -1.0;           ///< RoutedExperts::Setup's
+        uint64_t picture_bytes = 0;        ///< RoutedExperts::Setup's: what a picture encoder may borrow of this card
         bool lends = false;                ///< chunks over kPiece rows borrow places of experts; open() decides it
         bool half_cores = true;            ///< every card of the run has FP16 tensor cores, so its long prompts may use them
         int64_t head_rows = 0;             ///< of the output matrix, the first ones; 0: all
@@ -67,7 +72,15 @@ public:
     bool reset(std::string& err);
 
     /// The rows' streams from their tokens, or as the stage before left them (host memory). They begin a chunk.
-    bool embed(const int32_t* tokens, int rows, std::string& err);
+    bool embed(const int32_t* tokens, int rows, int64_t pos0, std::string& err);
+    /// Conversation::pictures(): embed() takes a picture's rows in place of the token rows of its cells.
+    void pictures(std::span<const model::PrefillImageSpan> spans) { spans_ = spans; }
+    /// With no feed under way: the experts' last places for a picture encoder (RoutedExperts::lend_pictures), until
+    /// end_pictures() gives them back and the chunk's buffers are where they were.
+    uint8_t* lend_pictures(uint64_t bytes, std::string& err);
+    bool end_pictures(std::string& err);
+    /// Token `id`'s embedding as the pack stores it, in FP32.
+    bool token_row(int32_t id, float* out, std::string& err) const;
     bool take_streams(const float* host, int rows, std::string& err);
     bool give_streams(float* host, int rows, std::string& err);
     /// Waits for the queued work.
@@ -97,12 +110,16 @@ public:
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
     int blocks() const { return s_.last - s_.first; }
-    uint64_t kv_bytes() const { return kv_bytes_; }
+    /// What the K/V has on the card now, and at the full context.
+    uint64_t kv_bytes() const { return kv_.backing(); }
+    uint64_t most_kv_bytes() const { return kv_.backing() + kv_.growth(kv_positions()); }
+    /// Room in the K/V for the first `positions` positions (RoutedExperts::hold_kv), with nothing of the stage under way;
+    /// moves_kv(): whether anything has to move for it.
+    bool moves_kv(int64_t positions, bool give_back) const { return experts_.moves_kv(positions, give_back); }
+    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err);
+    bool fp8_kv() const { return s_.fp8_kv; }
     /// A sparse-attention layer's cache, 0 to n_caches() - 1.
-    Cache cache(int layer) const {
-        const size_t rows = static_cast<size_t>(layer) * static_cast<size_t>(s_.context);
-        return {kv_ + rows * 2 * kSdsaHeadDim, idx_ + rows * kIdxRowBytes};
-    }
+    Cache cache(int layer) const { return caches_[static_cast<size_t>(layer)]; }
     int n_caches() const { return n_sdsa_; }
     const RoutedExperts& experts() const { return experts_; }
 
@@ -188,6 +205,9 @@ private:
     bool gdp_out(const Block& b, const Piece& p, float* out, int rows, bool cores, std::string& err);
     /// Copies the recurrent state to `before_`, or back.
     bool copy_state(bool back, std::string& err);
+    int64_t kv_positions() const { return s_.context + basalt::oldgpu::kKvPast; }
+    /// The caches, with room for the first positions; a count takes that of the whole context.
+    bool caches(std::string& err);
     bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
     bool route_rows(const Block& b, int rows, bool cores, std::string& err);
     bool experts_done(const Block& b, int rows, bool prompt, bool cores, std::string& err);
@@ -197,6 +217,7 @@ private:
     bool counting_ = false;              ///< take() counts and gives nothing (need)
     backend::WeightMemory::Count counted_;
     basalt::oldgpu::ReadStop stop_;
+    std::span<const model::PrefillImageSpan> spans_;   ///< of the read under way
     cudaStream_t stream_ = nullptr;
     cudaStream_t beside_ = nullptr;      ///< a long chunk's recurrence and its routes on the way to the host
     cudaStream_t expert_stream_ = nullptr;   ///< the routed experts' products on this card
@@ -213,14 +234,14 @@ private:
     uint8_t* spare_[2] = {};              ///< room for an MLP's second matrix and a shared expert's (lay_downs)
     const float *readout_ = nullptr, *output_norm_ = nullptr;
     std::unique_ptr<basalt::oldgpu::RowExperts> expert_model_;
+    core::SharedKvPool kv_pool_;
+    core::PooledKv kv_;                  ///< the attention layers' caches, which take the experts' last places as they grow
+    std::vector<Cache> caches_;          ///< by layer
     RoutedExperts experts_;
 
     // the conversation
     float* gdp_state_ = nullptr;
     StateLayout state_at_;
-    uint16_t* kv_ = nullptr;
-    uint8_t* idx_ = nullptr;
-    uint64_t kv_bytes_ = 0;
     // a decoded window: the state before it and, by mixer, the window's rows of what its recurrence read (keep)
     uint8_t* before_ = nullptr;
     uint8_t* aside_ = nullptr;           ///< set_aside()'s second copy

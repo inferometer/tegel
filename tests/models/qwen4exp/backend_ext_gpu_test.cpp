@@ -613,6 +613,77 @@ void test_norm_rope() {
     free_all();
 }
 
+/// The prompt attention at a chunk's own shape, timed alone: a piece of 2,048 rows at the end of 8,192 cells, each row with the
+/// 512 blocks its scores choose.  `spread`: how far a row's scores are its own (0: every row of a tile chooses the same blocks).
+void bench_prompt_qsa_chunk(ext::QsaKvMode mode, bool once, float spread) {
+    const int64_t H = 16, KV = 2, D = 256, PS = 256, pages = 32, cap = 2051;
+    const int rows = 2048, chosen = 512, cells = static_cast<int>(pages * PS), blocks = cells / 4;
+    ext::cuda::prompt_arithmetic(true);
+    const size_t n = static_cast<size_t>(pages * KV * PS * D);
+    std::vector<int32_t> table(static_cast<size_t>(pages));
+    for (int64_t i = 0; i < pages; ++i) table[static_cast<size_t>(i)] = static_cast<int32_t>((i * 5 + 3) % pages);
+    std::vector<uint16_t> k16(n), v16(n), ks(n / 64, math::f32_to_fp16(0.03f)), vs(n / 64, math::f32_to_fp16(0.02f));
+    std::vector<int8_t> k8(n), v8(n);
+    {
+        const std::vector<float> rk = randn(n), rv = randn(n);
+        for (size_t i = 0; i < n; ++i) {
+            k16[i] = math::f32_to_fp16(rk[i] * 0.25f), v16[i] = math::f32_to_fp16(rv[i]);
+            k8[i] = static_cast<int8_t>(std::max(-127.0f, std::min(127.0f, rk[i] * 8.0f)));
+            v8[i] = static_cast<int8_t>(std::max(-127.0f, std::min(127.0f, rv[i] * 32.0f)));
+        }
+    }
+    const size_t nq = static_cast<size_t>(rows * H * D);
+    std::vector<int32_t> ids(static_cast<size_t>(rows * cap), -1), steps(static_cast<size_t>(rows * ext::kQsaStepCount));
+    const std::vector<float> shared = randn(static_cast<size_t>(blocks));
+    std::vector<float> score(static_cast<size_t>(blocks));
+    std::vector<int32_t> order(static_cast<size_t>(blocks));
+    int64_t union_blocks = 0;
+    std::vector<uint8_t> in_tile(static_cast<size_t>(blocks));
+    for (int r = 0; r < rows; ++r) {
+        const int pos = cells - rows + r, mine = pos / 4;   // whole blocks before the row's own
+        int32_t* st = steps.data() + r * ext::kQsaStepCount;
+        st[ext::kQsaStepPos] = pos, st[ext::kQsaStepNKv] = pos + 1, st[ext::kQsaStepNBid] = (pos + 1) / 4, st[ext::kQsaStepWidth] = chosen * 4;
+        const std::vector<float> own = randn(static_cast<size_t>(mine));
+        for (int b = 0; b < mine; ++b) score[static_cast<size_t>(b)] = shared[static_cast<size_t>(b)] + spread * own[static_cast<size_t>(b)], order[static_cast<size_t>(b)] = b;
+        std::nth_element(order.begin(), order.begin() + chosen, order.begin() + mine, [&](int32_t x, int32_t y) { return score[static_cast<size_t>(x)] > score[static_cast<size_t>(y)]; });
+        std::sort(order.begin(), order.begin() + chosen);
+        if (r % 8 == 0) std::fill(in_tile.begin(), in_tile.end(), uint8_t{0});
+        for (int j = 0; j < chosen; ++j) {
+            const int b = order[static_cast<size_t>(j)];
+            union_blocks += in_tile[static_cast<size_t>(b)] == 0, in_tile[static_cast<size_t>(b)] = 1;
+            for (int c = 0; c < 4; ++c) ids[static_cast<size_t>(r) * cap + j * 4 + c] = b * 4 + c;
+        }
+    }
+    ext::QsaAttnPlan plan;
+    plan.shape.n_head = H, plan.shape.n_head_kv = KV, plan.shape.head_dim = D, plan.shape.page_size = PS;
+    plan.kv_mode = mode, plan.one_rounding = once;
+    ext::QsaAttnArgs d;
+    d.pools = {mode, dev(k16), dev(v16), dev(k8), dev(v8), dev(ks), dev(vs), dev(table)};
+    d.q = dev(randn(nq)), d.q_full = dev(randn(2 * nq)), d.ids = dev(ids), d.steps = dev(steps), d.cap = cap, d.rows = rows;
+    d.new_k = dev(randn(static_cast<size_t>(rows * KV * D))), d.new_v = dev(randn(static_cast<size_t>(rows * KV * D)));
+    d.attn = dev_zero<float>(nq), d.attn_gated = dev_zero<float>(nq);
+    const uint64_t sb = ext::qsa_attn_scratch_bytes(rows, plan.shape, cap);
+    d.scratch = {dev_zero<uint8_t>(sb), sb};
+    d.stream = bstream();
+    run(ops->qsa_prompt_attn(*device, plan, d), "qsa_prompt_attn");
+    cu(cudaStreamSynchronize(stream), "bench");
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 10; ++i) ops->qsa_prompt_attn(*device, plan, d);
+    cu(cudaStreamSynchronize(stream), "bench");
+    const double micros = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 10;
+    const std::vector<float> got = fetch(d.attn, nq);
+    uint64_t hash = 1469598103934665603ull;
+    for (const float v : got) {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        hash = (hash ^ u) * 1099511628211ull;
+    }
+    std::printf("  bench prompt qsa chunk %s %s, 2048 rows at 8192 cells, %.0f blocks a tile of 8 rows: %.1f us, bits %016llx\n",
+                mode == ext::QsaKvMode::F16 ? "F16" : "INT8", once ? "one rounding" : "two halves", static_cast<double>(union_blocks) / (rows / 8),
+                micros, static_cast<unsigned long long>(hash));
+    free_all();
+}
+
 /// Attention over selected cells: rows of very different widths, a masked page, both pool formats.
 /// A row alone has the same bits, but not in the prompt arithmetic, which is close to it for any number of rows.
 /// `exact`: queries a half holds, so that the prompt arithmetic rounds the softmax weights alone.
@@ -854,8 +925,10 @@ void row_experts(QuantFormat gu, QuantFormat down, int N, int F, const std::vect
 }
 
 struct ExpertShape {
-    QuantFormat gu, down;
+    QuantFormat gu, down;   ///< gu: of the up rows, and of the gate rows unless `other`
     int N, F;
+    QuantFormat other = QuantFormat::Unknown;
+    QuantFormat gate() const { return other == QuantFormat::Unknown ? gu : other; }
 };
 /// `some`, and every type an expert may have for which `reads` holds, on both sides; prints which `what` runs.
 std::vector<ExpertShape> with_every_type(std::vector<ExpertShape> some, const char* what, const std::function<bool(QuantFormat)>& reads) {
@@ -1283,16 +1356,20 @@ void test_prompt_products(bool coarse) {
         {QuantFormat::IQ3_XXS, QuantFormat::IQ4_NL, 2560, 640}, {QuantFormat::IQ3_S, QuantFormat::Q2_0, 2560, 640},
         {QuantFormat::NVFP4, QuantFormat::NVFP4, 2560, 640}},
         "prompt experts", [](QuantFormat f) { return ext::cuda::prompt_experts_cover({f, f, 2048, 512}, core::device_tensor_cores()); });   // the others run as in test_routed_experts
+    // gate rows of another type: with the up rows' rounded input, and with their own
+    for (const QuantFormat gate : {QuantFormat::IQ1_M, QuantFormat::IQ1_S}) shapes.push_back({QuantFormat::IQ2_XS, QuantFormat::IQ2_XXS, 2048, 512, gate});
+    shapes.push_back({QuantFormat::IQ4_XS, QuantFormat::Q4_K, 2048, 512, QuantFormat::Q5_K});
     if (core::device_tensor_cores())   // MXFP8 rows and integer products in one expert
         shapes.insert(shapes.end(), {{QuantFormat::MXFP8, QuantFormat::MXFP8, 2560, 640}, {QuantFormat::MXFP8, QuantFormat::Q8_0, 2048, 512}, {QuantFormat::IQ4_XS, QuantFormat::MXFP8, 2048, 512}});
     for (const ExpertShape& sh : shapes) {
         const int n_expert = 7, top_k = 2;
-        const int64_t gb = oldgpu_test::row_bytes(sh.gu, sh.N) * 2 * sh.F, db = oldgpu_test::row_bytes(sh.down, sh.F) * sh.N;
+        const int64_t up_at = oldgpu_test::row_bytes(sh.gate(), sh.N) * sh.F, gb = up_at + oldgpu_test::row_bytes(sh.gu, sh.N) * sh.F, db = oldgpu_test::row_bytes(sh.down, sh.F) * sh.N;
         const int64_t step = gb + db + 256;   // zeros after each down matrix
         std::vector<uint8_t> blobs(static_cast<size_t>(step * n_expert));
         for (int e = 0; e < n_expert; ++e) {
             const auto g = expert_rows(sh.gu, 2 * sh.F, sh.N), d = expert_rows(sh.down, sh.N, sh.F);
-            std::memcpy(blobs.data() + e * step, g.data(), static_cast<size_t>(gb));
+            std::memcpy(blobs.data() + e * step, sh.gate() == sh.gu ? g.data() : expert_rows(sh.gate(), sh.F, sh.N).data(), static_cast<size_t>(up_at));
+            std::memcpy(blobs.data() + e * step + up_at, g.data() + (g.size() - static_cast<size_t>(gb - up_at)), static_cast<size_t>(gb - up_at));
             std::memcpy(blobs.data() + e * step + gb, d.data(), static_cast<size_t>(db));
             expert_tail(sh, e, blobs.data() + e * step + gb + db);
         }
@@ -1306,7 +1383,7 @@ void test_prompt_products(bool coarse) {
         cp.n_embd = sh.N;
         cp.n_ff = sh.F;
         cp.n_expert = n_expert;
-        cp.gate_up_fmt = sh.gu;
+        cp.gate_up_fmt = sh.gu, cp.gate_fmt = sh.other;
         cp.down_fmt = sh.down;
         cp.gate_up_weights = blobs.data();
         cp.down_weights = blobs.data() + gb;
@@ -1325,7 +1402,7 @@ void test_prompt_products(bool coarse) {
 
         const uint8_t* dblobs = dev(blobs);
         std::vector<int32_t> item_rows, bounds{0};
-        std::vector<const void*> gate_up, down;
+        std::vector<const void*> gate_up, up, down;
         std::vector<float> want;
         int64_t max_rows = 0;
         for (int e = 0; e < n_expert; ++e) {
@@ -1339,6 +1416,7 @@ void test_prompt_products(bool coarse) {
             max_rows = std::max<int64_t>(max_rows, end - bounds.back());
             bounds.push_back(end);
             gate_up.push_back(dblobs + e * step);
+            up.push_back(dblobs + e * step + up_at);
             down.push_back(dblobs + e * step + gb);
         }
         ext::PromptExpertsArgs a;
@@ -1346,6 +1424,7 @@ void test_prompt_products(bool coarse) {
         a.rows = dev(item_rows);
         a.bounds = dev(bounds);
         a.gate_up = dev(gate_up);
+        a.up = dev(up);
         a.down = dev(down);
         a.out = dev_zero<float>(want.size());
         a.n_experts = static_cast<int>(gate_up.size());
@@ -1366,9 +1445,9 @@ void test_prompt_products(bool coarse) {
             }
         };
         with_parts(a, 0, a.n_experts);
-        const ext::RoutedExpertsPlan p{sh.gu, sh.down, sh.N, sh.F};
+        const ext::RoutedExpertsPlan p{sh.gu, sh.down, sh.N, sh.F, sh.other};
         run(ops->prompt_experts(*device, p, a), "prompt_experts");
-        const std::string name = std::string("prompt experts ") + backend::quant_format_name(sh.gu) + "/" + backend::quant_format_name(sh.down);
+        const std::string name = std::string("prompt experts ") + (p.mixed() ? backend::quant_format_name(sh.other) + std::string("+") : "") + backend::quant_format_name(sh.gu) + "/" + backend::quant_format_name(sh.down);
         const std::vector<float> all = fetch(a.out, want.size());
         compare_rounded(name, all, want, sh.gu == QuantFormat::MXFP8 && sh.down == QuantFormat::MXFP8 ? 1e-4 : 1e-3, 0.03);   // FP16 rounds less than 8 bits
         for (int e = 0; e < a.n_experts; ++e) {   // each expert in a launch of its own
@@ -1377,6 +1456,7 @@ void test_prompt_products(bool coarse) {
             one.rows = a.rows + from;
             one.bounds = dev(std::vector<int32_t>{0, n});
             one.gate_up = a.gate_up + e;
+            one.up = a.up + e;
             one.down = a.down + e;
             one.out = a.out + static_cast<int64_t>(from) * sh.N;
             one.n_experts = 1;
@@ -1388,8 +1468,9 @@ void test_prompt_products(bool coarse) {
         if (sh.gu != QuantFormat::MXFP8) {   // the rows rounded once, then copied for each item
             ext::PromptExpertsArgs once = a;
             void* rounded = dev_zero<uint8_t>(prefill::mmq::q8_bytes(rows, sh.N));
-            prefill::mmq::quantize(a.x, nullptr, rounded, static_cast<int>(sh.gu), sh.N, sh.N, rows, stream);
-            once.x = nullptr, once.rounded = rounded, once.x_rows = rows, once.out = dev_zero<float>(want.size());
+            prefill::mmq::quantize(a.x, nullptr, rounded, static_cast<int>(p.gate()), sh.N, sh.N, rows, stream);
+            if (!p.mixed()) once.x = nullptr;
+            once.rounded = rounded, once.x_rows = rows, once.out = dev_zero<float>(want.size());
             run(ops->prompt_experts(*device, p, once), "prompt_experts of rounded rows");
             same(name + ", rounded once", fetch(once.out, want.size()), all);
         }
@@ -2243,6 +2324,12 @@ int main(int argc, char** argv) {
     device = d.get();
     ops = ext::extension_ops();
     std::printf("device %d: %s sm_%d%d\n", ordinal, d->caps().name.c_str(), d->caps().cc_major, d->caps().cc_minor);
+    if (argc > 2 && std::string(argv[2]) == "prompt-qsa") {   // the prompt attention alone, at a chunk's shape
+        for (const float spread : {0.0f, 0.1f, 0.3f})
+            for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8})
+                for (const bool once : {true, false}) bench_prompt_qsa_chunk(mode, once, spread);
+        return 0;
+    }
     test_linear();
     test_hc();
     test_hc_as_bf16();

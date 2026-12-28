@@ -44,6 +44,7 @@ constexpr int kReadAhead = 4;   ///< blocks of a row product read while the ones
 /// is the weight.
 struct Mxfp8Four {
     static constexpr int kBytes = kMxfp8Bytes;
+    static constexpr int kTailValues = 128;   ///< a row is whole 128s
     uint32_t c, s;
     __device__ __forceinline__ void read(const uint8_t* p, int lane) {
         const uint32_t* u = reinterpret_cast<const uint32_t*>(p);
@@ -58,6 +59,7 @@ struct Mxfp8Four {
 };
 struct Q8Four {
     static constexpr int kBytes = 128 / kQ8Values * kQ8Bytes;
+    static constexpr int kTailValues = kQ8Values;   ///< a row may end with 32, 64 or 96 values
     uint16_t lo, hi, s;
     __device__ __forceinline__ void read(const uint8_t* p, int lane) {
         const uint16_t* block = reinterpret_cast<const uint16_t*>(p + (lane >> 3) * kQ8Bytes);
@@ -69,7 +71,8 @@ struct Q8Four {
     __device__ __forceinline__ float scale(int) const { return __half2float(__ushort_as_half(s)); }
 };
 
-/// Lane l reads the four neighbours 4l..4l+3 of every 128 values, with kReadAhead.
+/// Lane l reads the four neighbours 4l..4l+3 of every 128 values, with kReadAhead. A row that ends with fewer than 128
+/// values (whole blocks of W::kTailValues) gives them to its first lanes; the others add nothing for that step.
 template <class W>
 struct FourLane {
     float4 x;
@@ -81,7 +84,8 @@ __global__ void fours_kernel(const uint8_t* __restrict__ w, int n_out, int n_in,
     constexpr int M = kRowsPerWarp;
     const int o = (blockIdx.x * (kRowThreads / 32) + (threadIdx.x >> 5)) * M, lane = threadIdx.x & 31, blocks = n_in / 128;
     if (o >= n_out) return;
-    const size_t rb = static_cast<size_t>(blocks) * W::kBytes;
+    const int tail = n_in - blocks * 128;
+    const size_t rb = static_cast<size_t>(blocks) * W::kBytes + static_cast<size_t>(tail / W::kTailValues) * (W::kBytes * W::kTailValues / 128);
     const uint8_t* row[M];
     float acc[M];
 #pragma unroll
@@ -119,6 +123,11 @@ __global__ void fours_kernel(const uint8_t* __restrict__ w, int n_out, int n_in,
     for (; b < blocks; ++b) {
         FourLane<W> l;
         read(l, b);
+        sum(l);
+    }
+    if (4 * lane < tail) {
+        FourLane<W> l;
+        read(l, blocks);
         sum(l);
     }
 #pragma unroll

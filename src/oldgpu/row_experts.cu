@@ -6,18 +6,9 @@ namespace {
 
 constexpr int kNvfp4 = static_cast<int>(QuantFormat::NVFP4);
 
-/// Values and bytes of a row's smallest part.
-std::pair<int, int> block_of(QuantFormat f) {
-    if (f == QuantFormat::F32) return {1, 4};
-    if (f == QuantFormat::F16 || f == QuantFormat::BF16) return {1, 2};
-    return {backend::lowbit::block_elems(f), backend::lowbit::block_bytes(f)};
-}
-
 bool launch(int type, cudaStream_t s, Step p, const mx::Runs& r) {
     const auto f = backend::quant_format_from_type(static_cast<uint16_t>(type));
-    const auto [elems, bytes] = block_of(f);
-    if (elems == 0 || p.cols % std::max(elems, 32) != 0) return false;
-    p.row_bytes = static_cast<int64_t>(p.cols / elems) * bytes;
+    if (!sized(f, p)) return false;
     switch (f) {
 #define LAUNCH(F) \
     case QuantFormat::F: return launch<QuantFormat::F>(s, p, r), true;
@@ -25,6 +16,17 @@ bool launch(int type, cudaStream_t s, Step p, const mx::Runs& r) {
 #undef LAUNCH
         default: return launch_fp(f, s, p, r);
     }
+}
+
+/// The gate rows' step `p`, and the up rows' behind it.
+bool launch_both(const ExpertLayer& l, cudaStream_t s, const Step& p, const mx::Runs& r) {
+    for (const bool up : {false, true}) {
+        ApartStep a{p, up};
+        const auto f = backend::quant_format_from_type(static_cast<uint16_t>(up ? l.up_type : l.gate_type));
+        a.up_from_gate = 0, a.at = up ? l.up_at : 0;
+        if (!sized(f, a) || !launch_apart(f, s, a, r)) return false;
+    }
+    return true;
 }
 
 __global__ void relu2_kernel(float* x, int64_t n, float cap) {
@@ -50,7 +52,7 @@ namespace {
 bool hidden(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const mx::Item* items, mx::Item* on_card, const mx::Runs& runs,
             const float* x, float* h, Step& p, std::string& err) {
     const int n = runs.items();
-    if (err = experts_refused(l.up_type, l.down_type, e.gated); !err.empty()) return false;
+    if (err = experts_refused(l.up_type, l.down_type, e.gated, l.gate_type); !err.empty()) return false;
     p.act = act;
     if (n <= kItemsInLaunch) {
         std::copy_n(items, n, p.few);
@@ -62,7 +64,7 @@ bool hidden(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertAc
     }
     p.scales = l.down_at + static_cast<size_t>(e.n_in) * (e.n_ff / backend::lowbit::block_elems(QuantFormat::NVFP4)) * backend::lowbit::block_bytes(QuantFormat::NVFP4);
     p.up_from_gate = e.gated ? l.up_at : 0, p.at = e.gated ? 0 : l.up_at, p.cols = e.n_in, p.n_out = e.n_ff, p.x = x, p.out = h;
-    if (runs.n8 != 0 || !launch(l.up_type, s, p, runs)) return err = "experts of type " + std::to_string(l.up_type) + " or this width have no FP32 product", false;
+    if (runs.n8 != 0 || !(l.mixed() ? launch_both(l, s, p, runs) : launch(l.up_type, s, p, runs))) return err = "experts of type " + std::to_string(l.up_type) + " or this width have no FP32 product", false;
     return true;
 }
 
