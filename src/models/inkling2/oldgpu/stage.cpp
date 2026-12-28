@@ -609,9 +609,8 @@ int Stage::piece_rows(int64_t pos, int left, int rows) const {
     return std::min(kPiece - static_cast<int>(pos % zha::kTile), left);
 }
 
-bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, Conv* tail, float* mixed, std::string& err) {
-    const int E = g_.n_embd, heads = g_.n_head, kv = g_.n_head_kv, qd = heads * g_.head_dim;
-    const Slot& slot = slots_[static_cast<size_t>(v.slot)];
+bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, Conv* tail, std::span<const Piece> pieces, std::string& err) {
+    const int E = g_.n_embd;
     // the inputs of Q, K and V: one row over depth for all three, or in a full layer one each
     const float* x[3] = {cur() + at, cur() + at, cur() + at};
     if (w.mix != nullptr) {
@@ -630,35 +629,58 @@ bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64
     }
     if (!project(w, v, rows, cores, err)) return false;
     const Projected& p = rows == 1 && !cores ? of_row_ : of_rows_;
+    // each conversation's rows into its caches and over them; the projections before and the output after are of all rows
+    if (pieces.empty()) attend_rows(w, v, p, 0, rows, pos0, cores, at > 0);
+    for (int r = 0; const Piece& piece : pieces) {
+        select(piece.chat);
+        attend_rows(w, v, p, r, piece.rows, piece.pos, false, false);
+        r += piece.rows;
+    }
+    if (!dense_.run(stream_, w.out, heads_, mixed_, rows, cores, err)) return false;
+    for (int r = 0; const Piece& piece : pieces) {   // each conversation's convolution, which the layer's mix runs
+        select(piece.chat);
+        const size_t from = static_cast<size_t>(r) * E;
+        *tail++ = {mixed_ + from, w.out_conv, slots_[static_cast<size_t>(v.slot)].out_conv, w.boundary, to + from};
+        r += piece.rows;
+    }
+    if (!pieces.empty()) return true;
+    const Conv c{mixed_, w.out_conv, slots_[static_cast<size_t>(v.slot)].out_conv, w.boundary, to + at};
+    if (tail != nullptr) *tail = c;
+    else conv_rows(c, rows, E, stream_);
+    return true;
+}
+
+void Stage::attend_rows(const Layer& w, const Visit& v, const Projected& p, int row0, int rows, int64_t pos0, bool cores, bool goes_on) {
+    const int heads = g_.n_head, kv = g_.n_head_kv, qd = heads * g_.head_dim;
+    const Slot& slot = slots_[static_cast<size_t>(v.slot)];
+    const size_t first = static_cast<size_t>(row0);
+    float *const q = p.q + first * qd, *const rel_rows = p.rel + first * heads * g_.rel;
+    const float *const sink = p.sink + first * heads, *const gate = p.gate + first * qd;
+    float* const out = heads_ + first * qd;
     const float alpha = w.full ? g_.log_alpha : 0.0f, floor = w.full ? g_.log_floor : 0.0f;
-    const Clip clips[2] = {{p.q, w.q_clip, g_.head_dim, heads, g_.qk_clip, alpha, floor}, {p.rel, w.rel_clip, g_.rel, heads, g_.rel_clip, alpha, floor}};
+    const Clip clips[2] = {{q, w.q_clip, g_.head_dim, heads, g_.qk_clip, alpha, floor}, {rel_rows, w.rel_clip, g_.rel, heads, g_.rel_clip, alpha, floor}};
     Attend a;
     a.k = slot.k, a.v = slot.v, a.kv = s_.kv, a.n_head = heads, a.kv_heads = kv, a.window = w.full ? 0 : g_.window, a.ring = slot.ring;
     KvStore s;
-    s.k = p.k, s.v = p.v, s.k_conv = w.k_conv, s.v_conv = w.v_conv, s.k_state = slot.k_conv, s.v_state = slot.v_conv;
-    if (w.full) s.k_taps = p.k_taps, s.v_taps = p.v_taps;
+    s.k = p.k + first * w.k.n_out, s.v = p.v + first * w.v.n_out, s.k_conv = w.k_conv, s.v_conv = w.v_conv, s.k_state = slot.k_conv, s.v_state = slot.v_conv;
+    if (w.full) s.k_taps = p.k_taps + first * w.k_taps.n_out, s.v_taps = p.v_taps + first * w.v_taps.n_out;
     s.limit = g_.qk_clip, s.eps = g_.rms_eps;
     store_kv(s, a, clips, pos0, rows, stream_);
-    const RelBias rel{p.rel, w.rel_table, g_.rel, g_.extent};
+    const RelBias rel{rel_rows, w.rel_table, g_.rel, g_.extent};
     if (slot.index >= 0) {
         zha::Feed f;
         f.k = reinterpret_cast<const uint16_t*>(slot.k), f.v = reinterpret_cast<const uint16_t*>(slot.v), f.cells = slot.ring;
-        f.q = p.q, f.rel = p.rel, f.table = w.rel_table, f.sinks = p.sink, f.out = heads_;
-        f.pos = pos0, f.rows = rows, f.prompt = cores, f.goes_on = at > 0;
+        f.q = q, f.rel = rel_rows, f.table = w.rel_table, f.sinks = sink, f.out = out;
+        f.pos = pos0, f.rows = rows, f.prompt = cores, f.goes_on = goes_on;
         index_.attend(slot.index, f);
-        gate_rows(heads_, p.gate, static_cast<int64_t>(rows) * qd, stream_);
+        gate_rows(out, gate, static_cast<int64_t>(rows) * qd, stream_);
     }
     for (int r = 0, n = 0; slot.index < 0 && r < rows; r += n) {
         n = cores ? rows : std::min(kAttendRows, rows - r);
         const size_t h = static_cast<size_t>(r) * qd;
-        attend(a, p.q + h, {p.rel + static_cast<size_t>(r) * heads * g_.rel, rel.table, rel.n_rel, rel.extent}, p.sink + static_cast<size_t>(r) * heads, p.gate + h, pos0 + r, n,
-               heads_ + h, attend_work_, cores ? chunk_way_ : Way::Rows, stream_);
+        attend(a, q + h, {rel_rows + static_cast<size_t>(r) * heads * g_.rel, rel.table, rel.n_rel, rel.extent}, sink + static_cast<size_t>(r) * heads, gate + h, pos0 + r, n,
+               out + h, attend_work_, cores ? chunk_way_ : Way::Rows, stream_);
     }
-    if (!dense_.run(stream_, w.out, heads_, mixed, rows, cores, err)) return false;
-    const Conv c{mixed, w.out_conv, slot.out_conv, w.boundary, to + at};
-    if (tail != nullptr) *tail = c;
-    else conv_rows(c, rows, E, stream_);
-    return true;
 }
 
 bool Stage::moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, std::span<const Conv> tails, std::span<const Piece> pieces, std::string& err) {
@@ -771,13 +793,8 @@ bool Stage::forward(int rows, int64_t pos0, const Rows& how, std::string& err) t
         const int to = w.boundary ? t.fresh() : t.cur;
         tails_.assign(std::max<size_t>(1, how.pieces.size()), Conv{});
         for (int r = 0, m = 0; how.pieces.empty() && r < rows; r += m)
-            if (m = piece_rows(pos0 + r, rows - r, rows); !attention(w, v, stream_at(to), m, pos0 + r, static_cast<size_t>(r) * g_.n_embd, how.cores, rows <= kPiece ? &tails_[0] : nullptr, mixed_, err)) return false;
-        for (size_t p = 0, r = 0; p < how.pieces.size(); r += static_cast<size_t>(how.pieces[p++].rows)) {
-            const Piece& piece = how.pieces[p];
-            select(piece.chat);
-            msg_at_ = r * g_.n_embd;
-            if (!attention(w, v, stream_at(to), piece.rows, piece.pos, r * g_.n_embd, false, &tails_[p], mixed_ + r * g_.n_embd, err)) return false;
-        }
+            if (m = piece_rows(pos0 + r, rows - r, rows); !attention(w, v, stream_at(to), m, pos0 + r, static_cast<size_t>(r) * g_.n_embd, how.cores, rows <= kPiece ? &tails_[0] : nullptr, {}, err)) return false;
+        if (!how.pieces.empty() && !attention(w, v, stream_at(to), rows, 0, 0, false, tails_.data(), how.pieces, err)) return false;
         t.wrote(to, s_.part);
         t.attended(w.boundary, to);
         if (!moe(w, v, rows, how.prompt, how.cores, tails_, how.pieces, err)) return false;

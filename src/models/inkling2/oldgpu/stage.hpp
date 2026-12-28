@@ -207,8 +207,9 @@ private:
     /// One piece's rows; `tail`: leaves its last convolution there, for moe() to do.
     /// The rows of the piece at position `pos`, of `left`: a long read's pieces end where the index's tiles do.
     int piece_rows(int64_t pos, int left, int rows) const;
-    /// `mixed`: where the rows' attention output lies until `tail` is run; of several pieces each has its own.
-    bool attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, Conv* tail, float* mixed, std::string& err);
+    /// With `pieces` the rows are those of several conversations: projected together, each attending over its own caches,
+    /// and `tail` has a convolution for each of them.
+    bool attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, Conv* tail, std::span<const Piece> pieces, std::string& err);
     /// `tails`: the attention's convolution left to the mix, one for all rows or one a piece of `pieces`.
     bool moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, std::span<const Conv> tails, std::span<const Piece> pieces, std::string& err);
     /// A chunk's rows, for `rows` of them, from `at` on; from null it only counts.
@@ -284,6 +285,9 @@ private:
     struct Projected {
         float *q = nullptr, *gate = nullptr, *rel = nullptr, *sink = nullptr, *k = nullptr, *k_taps = nullptr, *v = nullptr, *v_taps = nullptr;
     };
+    /// Rows [row0, row0 + rows) of the projections `p`, at positions from `pos0`, into the caches of the conversation the
+    /// stage works on and attended over them.
+    void attend_rows(const Layer& w, const Visit& v, const Projected& p, int row0, int rows, int64_t pos0, bool cores, bool goes_on);
     Projected of_rows_, of_row_;         ///< of a piece; of a single row, one after the other as the matrices lie
     float *heads_ = nullptr, *mixed_ = nullptr, *attend_work_ = nullptr;
     size_t msg_at_ = 0;         ///< the float at which the piece under way has its messages: a layer's mix reads what its attention left
