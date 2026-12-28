@@ -15,6 +15,7 @@
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "../common/card_below.hpp"
 #include "../common/failed_checks.hpp"
 
 #include <cuda_runtime.h>
@@ -452,12 +453,13 @@ int main(int argc, char** argv) {
         check(cudaMalloc(&db, blk.size()), "q8 blk");
         check(cudaMalloc(&dq, 64 * 2), "q8 out");
         check(cudaMemcpy(db, blk.data(), blk.size(), cudaMemcpyHostToDevice), "q8 cblk");
-        basalt::kernels::dequant_bf16(8, db, 0, 2, 32, dq, nullptr);
+        const bool dequant = !basalt::test::card_below(8, 0, "dequant_bf16");
+        if (dequant) basalt::kernels::dequant_bf16(8, db, 0, 2, 32, dq, nullptr);
         check(cudaDeviceSynchronize(), "dequant_bf16");
         std::vector<uint16_t> q(64);
         check(cudaMemcpy(q.data(), dq, 64 * 2, cudaMemcpyDeviceToHost), "q8 cout");
         int dq_wrong = 0;
-        for (int j = 0; j < 32; ++j) {
+        for (int j = 0; dequant && j < 32; ++j) {
             if (!((q[(size_t) j] & 0x7FFFu) > 0x7F80u)) ++dq_wrong;           // row 0: NaN scale -> NaN
             const float v = (float) (3 * j - 50);                                // row 1: d = 1.0 -> the integer
             uint32_t vb;

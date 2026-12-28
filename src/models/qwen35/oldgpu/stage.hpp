@@ -12,6 +12,7 @@
 #include "oldgpu/dense.hpp"
 #include "oldgpu/gdn.hpp"
 #include "oldgpu/host_mlp.hpp"
+#include "oldgpu/read_stop.hpp"
 
 #include <cuda_runtime.h>
 
@@ -53,6 +54,8 @@ public:
     ~Stage();
     Stage(const Stage&) = delete;
     Stage& operator=(const Stage&) = delete;
+    /// See Conversation::stop_when.
+    void stop_when(const std::function<bool()>& stop) { stop_.when(stop); }
     bool open(const Setup& s, std::string& err);
     /// Device bytes open() takes; 0 with `err`.
     static uint64_t need(const Setup& s, std::string& err);
@@ -145,6 +148,7 @@ private:
     uint8_t* arena_ = nullptr;               ///< every weight and buffer room() gives
     size_t arena_bytes_ = 0, used_ = 0;
     uint64_t beside_ = 0;                    ///< device bytes the parts below take themselves
+    basalt::oldgpu::ReadStop stop_;
     cudaStream_t stream_ = nullptr;
     std::vector<void*> owned_host_;
     std::vector<Layer> layers_;

@@ -64,8 +64,9 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   a forecast: they came out 19 to 38 % under the measured reads.
   An idle card runs slower for its first 0.2 s (its clock rises after that: an RTX 3070 by 10 %, an RTX 2070 SUPER by 19 %), so the cards
   work for 0.3 s before they are timed, both at once, and a cut whose time is within 2 % of the best one's gives way to the next higher
-  cut, so that the choice stays the same from start to start. The RTX 2070 SUPER's rate still read 8,927 once against 9,712 G weights a
-  second; the cut stayed at 15.
+  cut. That makes the choice steadier, not fixed: the RTX 2070 SUPER's rate read 8,927 once against 9,712 G weights a second and the cut
+  stayed at 15, but at a context of 16,384 two starts cut at 14 and at 15, near the 2 % border. The start prints the free memory and the
+  times of the two best cuts. To compare two programs on a split, give both the same cut with `--diag-gpu-cut N`.
 - **`--gpu-mode auto`** chooses among the three by a plain rule, with no estimate of speed: one card where it holds every expert (a second
   one then adds only its link); else the split, where a cut leaves both cards room for their layers; else the helper. If the chosen way
   does not start, it takes the next. The log says which and why (`gpu-mode auto: split: one card lacks room for the experts, and both take
@@ -99,9 +100,14 @@ The 8 visits of the full-attention layers keep every position: 32 KiB a token wi
   on two cards it grows on each. The logits do not change.
 - **The start refuses** a context whose K/V can never fit beside the weights, and names the longest that does.
 - **A prompt's chunks** are 4,096 tokens long, and shorter where the K/V of the whole context leaves too little room for their
-  rows beside it. The log says so (`a prompt is read N tokens at a time`). They read slower, with the same logits.
+  rows beside it, first with fewer parts of the experts' upload ring. The log says so (`a prompt is read N tokens at a time`, `its upload
+  ring has N parts`). Shorter chunks read slower, with the same logits.
 - **`--kv int8`** stores codes of 8 bits with an FP16 scale for every 64 values of a head, in the windows too, as the upstream runtime
-  does. It changes the output a little.
+  does. **It costs accuracy, so fp16 is the default.** Against exact arithmetic (the mean KL divergence of the last 512 rows of a text, RTX 2070
+  SUPER, b7956fb2a and later with the same kernels): 0.0078 for int8 and 0.0049 for fp16 at 8,192 tokens (three texts), 0.0080 and 0.0054
+  at 32,768 (two texts). The likeliest token stays the same in 96.7 % and 97.7 % of the rows at 8,192, and in 98.4 % and 98.5 % at 32,768.
+  In three chats int8 stayed nearer to fp16 than on texts, 0.001 against 0.004 ([figures](../precision/inkling2.md#int8-in-chats-on-older-cards)).
+  A chat stored on disk with one format is read again by a server with the other.
 - **Not in RAM:** a token's attention reads the whole cache. At 131,072 tokens int8 that is 2.3 GB, about 0.18 s for each
   token over a link of 13 GB/s (calculated).
 
@@ -125,13 +131,51 @@ The model has run on these cards:
 | Cards | Longest prompt, tokens |
 |---|---|
 | One RTX 2080 Ti | 8,200 |
-| One RTX 2070 SUPER | 8,200 |
-| RTX 3070, with an RTX 2070 SUPER for experts | 8,200 |
+| One RTX 2070 SUPER | 32,000 |
+| RTX 3070, with an RTX 2070 SUPER for experts | 130,899 |
 | One RTX 3060 | 8,200 |
 | Two RTX 3060, the second for experts | 8,200 |
-| One GTX 1080 | 3,319 |
+| One GTX 1080 | 32,767 |
 | One GTX 1080 Ti | 1,984 |
 | One RTX 3070 | 300 with the generated ones |
+
+### A longer chat than the card holds
+
+`--kv zha` (experimental, off by default) is a trade for chats of 100,000 tokens and more on a small card, for one who accepts the loss it
+brings, most of all in dialogue. **int8 stays the recommendation** wherever it fits; the start says so.
+
+- **What it does:** the full layers' keys and values lie in RAM in 4 bits, and the card holds the last 1,024 to 1,087 of them in 8 bits and four
+  summaries of every 64. A token reads the recent ones, the first 64 and up to 256 of the other chunks of 64, those that their summaries rank
+  best: all of them in a chat of up to about 17,000 tokens, a sixth at 100,000. Every other chunk counts as its best summary. The windows stay
+  in fp16.
+- **Memory (calculated):** RAM 1.1 GiB at 131,072 tokens and 2.3 GiB at 262,144. On the card about 0.5 and 0.6 GiB, where int8 takes 2.1 and 4.2.
+- **Accuracy in the long chats it is meant for (measured):** 3 times as far from fp16 as int8 in a coding agent's chat and 15 times in a
+  dialogue between people, and the replies' likelihood gets measurably worse in both. Up to about 38,000 tokens it is 1.5 to 2.7 times as far,
+  without a measurable loss. KL divergence from fp16 on an RTX A4000 (3dfa94465; int8 of the first four rows 1bd090a43), +- 95 % bounds:
+
+  | Read | int8 | zha | Same likeliest token, int8 | zha | Negative log likelihood, zha |
+  |---|---|---|---|---|---|
+  | Four texts, 32,000 tokens | 0.0034 +- 0.0033 | 0.0058 +- 0.0062 | 98.3 % | 97.9 % | +0.002 +- 0.003 |
+  | A coding agent, 34,911 tokens | 0.0009 +- 0.0006 | 0.0015 +- 0.0008 | 99.3 % | 99.3 % | -0.002 +- 0.004 |
+  | A coding agent, 38,243 tokens | 0.0012 +- 0.0007 | 0.0019 +- 0.0007 | 99.4 % | 98.2 % | +0.002 +- 0.008 |
+  | Two people over many days, 23,303 tokens | 0.0008 +- 0.0001 | 0.0021 +- 0.0009 | 98.6 % | 97.5 % | -0.001 +- 0.004 |
+  | The second agent, at 91,600 to 123,900 tokens | 0.0009 +- 0.0003 | 0.0029 +- 0.0010 | 99.4 % | 98.5 % | +0.009 +- 0.008 |
+  | The two people, at 96,000 to 115,300 tokens | 0.0011 +- 0.0002 | 0.0163 +- 0.0020 | 98.6 % | 92.4 % | +0.022 +- 0.015 |
+
+  Chats: public ones that grew turn by turn, the first 48 tokens of 19 to 45 replies; the last two rows are the same replies behind other
+  chats of the same kind. Texts: the last 512 rows of a cold read. Ten access codes in 130,700 tokens, at 5 to 95 % depth, were all found.
+- **Limits:** three chats and four texts, with replies by another model or by people; fp16 is not exact itself.
+- **The published method also stops at 16 % of the chunks,** which binds up to about 103,000 tokens; beyond, the two are the same. It was further
+  off in the three short chats (0.0081, 0.0111 and 0.0207) and the texts (0.0148). Reading up to 256 costs 7 % of the reading speed and 3 to 4 %
+  of the writing speed (24,000 and 60,000 tokens, 128 written, RTX A4000, both programs twice).
+- **Speed (measured on an RTX A4000, 16 GB, where int8 fits too):** `--max-context 131072`, 128 tokens written, 3dfa94465, int8 / zha / zha /
+  int8. After 100,000 tokens read cold zha wrote 40.0 and 40.1 tok/s and int8 33.4 and 36.1, and it read 1,434 and 1,437 against 1,306 and 1,313.
+  After 8,000 it was slower: 47.0 and 42.8 against 49.3 and 47.8, read 1,726 and 1,722 against 1,853 and 1,875. An 8 GB card: not measured yet.
+- **Not yet:** more than one chat at a time and layers divided between two cards (both stop the start). A second card can compute experts.
+
+The method is CrownedSilverFox's (PolyStrata [#336](https://github.com/simplexai-labs/PolyStrata/pull/336), MIT, after
+[arXiv 2610.42112](https://arxiv.org/abs/2610.42112)): most kernels are adapted from it. New here: a choice that does not depend on
+the order threads finish in, so that a chat gives the same logits after a restore and however its prompt is cut into chunks.
 
 ### When to use split
 
@@ -184,6 +228,23 @@ The model has run on these cards:
   was read 4.0 % faster (6,586 and 6,584 ms before, 6,307 and 6,355 ms after) and one of 8,191 tokens 4.0 % faster (27.3 and 27.6 s before,
   26.4 and 26.4 s after), with the same tokens and logits and the same speed of writing. On an RTX 3070 alone (PCIe 4.0 x8, Ryzen 5 3600XT,
   `--max-context 16384`) the 8,191 tokens were read 13.5 % faster: 4,823 and 4,895 ms before, 4,284 and 4,280 ms after, same tokens.
+- That FP32 attention computes a cache cell's address by sums and stages the relative table's rows, since commit 855325e68, with the same
+  bits over FP16 and over int8 cells. A 64-bit product for an address costs a GTX 10 ten instructions, and the bias read the table from the
+  card's memory for every row and key. The kernel alone, 512 rows, before and after: a window layer 8.6-10.0 to 4.6 ms on a GTX 1080 and
+  3.3-3.7 to 2.0 ms on an RTX 3070; a full layer over 8,000 keys 40.0 to 29.5 ms and 16.8-18.9 to 13.3 ms; over 32,000 keys 145 to 113 ms
+  and 61.4 to 50.8 ms. A run of RTX cards alone does not use this kernel: it reads with FP16 attention on tensor cores, so its prompts do
+  not change.
+- The same kernel stages a tile's keys as the cache has them and the relative table by quads. Three blocks then run on a GTX 10's
+  processor where two did, and a warp's 32 reads of the table no longer wait for two banks of shared memory. Same bits. The kernel alone,
+  512 rows, before and after: a window layer 4.68 to 3.69 ms on a GTX 1080, 4.15 to 3.01 ms on an RTX 2070 SUPER and 2.04 to 1.66 ms on an
+  RTX 3070; a full layer over 8,000 keys 30.0 to 25.7 ms, 26.6 to 21.2 ms and 13.3 to 11.8 ms. On the GTX 1080 a cold prompt of 8,190
+  tokens (`--max-context 16384`) was read in 14.5 and 14.4 s against 15.6 and 15.4 s before (567 against 529 tok/s), the same logits.
+- A long chunk's expert products read their small tables (bounds, rows, expert pointers) on the card, since commit f5190d70e, with the same
+  bits. They lay in page-locked host memory, and on the GTX 1080 rounding 2,560 rows by row numbers kept there took 1.36 ms against
+  0.13 ms with the numbers on the card. Every launch of every layer paid that.
+- The two together on the GTX 1080 above, `--max-context 16384`, a cold prompt of 8,190 tokens: 24.5, 24.6 and 24.6 s before (383574e71,
+  333 tok/s), 15.4 s after (531 tok/s), the same logits and tokens. With 32,000 tokens (`--max-context 36864`) 131.1 s at 6ef65dda2 and
+  83.2 s at d9da715c9, the same logits.
 - Where a prompt is cut into chunks, how many experts lie in VRAM, and a second card do not change the output. The first five rows of the
   table above gave the same tokens and the same probabilities for the same requests.
 
@@ -202,6 +263,36 @@ allows 170 W and ran at the limit it had. The RTX 2070 SUPER ran commit 88bc0a08
 
 A GTX 1080 Ti (250 W, PCIe 3.0 x16, Core i5-8500 with 5.76 CPUs for the container) held 1,493 of the 3,072 experts with `--max-context 8192`.
 It read prompts of 1,984 tokens at 351 and 374 tok/s and wrote 128 tokens at 28.5 and 28.0 tok/s, at commit d7e754749 through the server.
+
+### Against other engines on a GTX 1080
+
+The same file for all, `Inkling-2-Mini-UD-Q4_K_XL`, on a GTX 1080 (8 GB, 180 W, PCIe 3.0 x8, Ryzen 5 2600, 45 GiB RAM): a cold prompt, 128
+tokens written, a context of 36,864, drafting off, every expert computed. The engines ran one after the other and then in reverse order,
+so each figure has two runs, both shown.
+
+| Engine | Read 2,048 tokens, tok/s | Read 8,192 | Read 16,384 | Written, tok/s | Experts in VRAM |
+|---|---|---|---|---|---|
+| Tegel f5190d70e, the IQ4_NL file | 526 and 509 | 531 and 527 | 471 and 469 | 23.5 to 24.1 | 1,154 of 3,072 |
+| Tegel f5190d70e | 490 and 491 | 488 and 487 | 436 and 436 | 23.5 to 25.4 | 1,154 of 3,072 |
+| Tegel a4937b85d (c) | 240 | 245 and 245 | 229 | 23.8 to 25.4 | 1,154 of 3,072 |
+| Tegel 6ef65dda2 | 236 (a) | 244 and 245 | 228 and 228 | 22.0 to 24.2 | 921 of 3,072 |
+| RustingStrata 1.9.1 | 284 and 282 | 240 and 237 | 203 and 205 | 12.6 to 18.5 | none kept (its log) |
+| PolyStrata 1d358f5 | 170 and 171 | 180 and 180 | 178 and 177 | 9.9 to 10.4 | 1,357 of 3,072 |
+| llama.cpp b13708 | 116 and 117 | 117 (b) | 116 (b) | 11.9 to 12.5 | not in its log |
+
+(a) Its other run, the first of the whole series, gave 214. (b) One run: the longer prompts were left out of the reverse order for time.
+(c) A second series an hour later, against d9da715c9 (f5190d70e merged with it), which read 490, 485 and 486, and 435 tok/s there; one run
+at 2,048 and 16,384 tokens. With the IQ4_NL file at 8,192 tokens: 321 tok/s against 529.
+
+- Tegel: the command line with a token file, K/V in FP16. f5190d70e lets the K/V grow with the chat (0.30 GiB at the start); 6ef65dda2 takes
+  1.36 GiB for the whole context at the start and so holds fewer experts. It counts 2,047, 8,191 and 16,383 prompt tokens.
+- RustingStrata: `bench` on its CUDA backend, `--kv f16 --mtp 0 --spec-type none --tail-skip 0`.
+- PolyStrata: `strata-poly` with the flags its setup writes for this card, `--attn-requant q5_k --loop-bf16`, without the setup's
+  `--tail-skip 4`, and with `--no-draft --window 1 --lookup 0`. The two setup flags change its output a little.
+- llama.cpp: `llama-completion -fa on -fitt 700 -t 6`, the same text as a prompt.
+- What separates the Tegel rows: a4937b85d has the K/V that grows with the chat and so 233 more experts in VRAM than 6ef65dda2, and reads
+  no faster for it. The step to f5190d70e is the two changes above: the attention's addresses and the tables on the card.
+- Limits: one series on one day; two runs a figure; the outputs of the engines were not compared with each other.
 
 ## Checked against llama.cpp
 
@@ -228,6 +319,36 @@ another text.
 Not compared with llama.cpp: other texts, long contexts (nothing past token 300, so the 1,024-token windows never filled), prompts of
 more than one chunk, the second card. The second card gives the same output as one card alone.
 
+## Pictures
+
+The release reads images, no video. The pack needs the release's projector (`mmproj-Inkling-2-Mini-BF16.gguf` of ggml-org's
+page, 642 MB), which a pack made without it takes afterwards, byte for byte; the converter refuses a projector of another model:
+
+```sh
+.venv/bin/python tools/convert/convert.py --mmproj models/mmproj-Inkling-2-Mini-BF16.gguf --into models/Inkling-2-Mini-IQ4_NL.basalt --undo-dir models/undo
+```
+
+Start with `--vision dynamic`. The encoder's weights (0.6 GB) wait in RAM. For a picture the encoder runs on the main card in
+memory that the experts' last places lend, as a long chunk's buffers do, and the places are filled again before the prompt is read;
+the experts of those places keep a copy in RAM, which is what `--vision` costs at rest, and no VRAM (2,494 instead of 2,496 experts
+stayed on a 16 GB card). A picture's rows take the place of its cells' token rows as they are, without the embedding norm, as
+upstream does. A pack without the projector, or a start without `--vision`, refuses a picture and reads text with the same bits as
+before.
+
+**The limit is 4,096 cells** of 40 pixels, 2,560 x 2,560 pixels for example. Up to there the card encodes: it borrows 671 MiB for a
+picture of 196 cells, 792 MiB for 1,024 and 1,052 MiB for 4,096. A larger picture, or a card with too few expert places to lend, is
+encoded on the CPU, which never fails for memory but is far slower: 208 s for a picture of 4,480 cells (Core i7-13700), against about
+a second on the card for 4,096. Keep pictures below the limit.
+
+Measured on one RTX A4000 and on two (split layers and helper), IQ4_NL, commit 1e879bedd: three drawn pictures with known answers
+were all answered right in every mode (three red circles and two blue squares; a number and a code word read from the picture; the
+tallest of four bars), with the same tokens on one card and on two; a picture of 192 cells was encoded in 0.1 s with 792 MiB
+borrowed; and a text's logits had the same bits without the projector, with it, and with `--vision`. That commit's encoder used
+cuBLAS for its products. Since then the products are the engine's own, on every card and without cuBLAS (FP16 tensor cores on RTX
+cards, FP32 rows and FP32 attention on GTX 10): on an RTX 3070 their rows differ from the CPU encoder's by 0.9 and 1.0 % of the rows'
+norm for pictures of 196 and 1,024 cells, encoded in 30 and 167 ms. The answers were not asked again with these products, and no
+picture has been read on a GTX 10 or RTX 20 card yet.
+
 ## Not there yet
 
-At most four conversations at a time, which take turns ([several chats](#several-chats-at-once)); no images, no drafting, `--kv` fp16 or int8 only.
+At most four conversations at a time, which take turns ([several chats](#several-chats-at-once)); no video, no drafting, `--kv` fp16, int8 or zha only.

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <numeric>
@@ -24,15 +25,32 @@ public:
     Session(Conversation& c, std::string kv) : c_(c), kv_(std::move(kv)) {}
 
     Result prefill_chunk(const PrefillRequest& r) override {
-        const Result read = read_chunk(r);
+        // the first yes stands for this read: a layer that heard it has stopped, whatever the caller answers next
+        std::atomic<bool> told{false};
+        const std::function<bool()> stop = [&] { return told || (r.stop && r.stop() && (told = true)); };
+        if (r.stop) c_.stop_when(stop);
+        Result read = read_chunk(r, stop);
+        const bool ended = read.status == Status::Error && told;   // (a refused read has moved nothing)
+        if (ended) lost_ = true;   // whatever else was found: it may be inside a chunk
+        if (ended && c_.error() == kReadStopped) {   // as at a chunk's end: the caller sees its own stop
+            read = c_.settle() || c_.error() == kReadStopped ? Result{} : Result{Status::Error, c_.error()};   // a card's own fault stays one
+        }
+        if (!read.ok()) (void) c_.settle();   // another card may still be asking
+        if (r.stop) c_.stop_when(nullptr);
         c_.coming({});
         aside_at_[0] = aside_at_[1] = -1;   // whichever way the read ended, its copies are not checkpoints of the next one
         return read;
     }
 
-    Result read_chunk(const PrefillRequest& r) {
-        if (r.n_images > 0) return {Status::NotImplemented, "this runtime takes no images"};
+    Result read_chunk(const PrefillRequest& r, const std::function<bool()>& stop) {
+        if (r.n_images > 0 && !c_.takes_pictures()) return {Status::NotImplemented, "this runtime takes no images"};
         if (Result s = seek(r.pos, r.n_tokens); !s.ok()) return s;
+        // the read's pictures, until it returns whichever way
+        struct Named {
+            Conversation& c;
+            ~Named() { c.pictures({}); }
+        } named{c_};
+        if (r.n_images > 0) c_.pictures({r.images, static_cast<size_t>(r.n_images)});
         const auto hand_aside = [&] {   // the states set aside go to their checkpoints, the earlier first
             bool taken = true;
             for (const int i : aside_at_[0] <= aside_at_[1] ? std::array<int, 2>{0, 1} : std::array<int, 2>{1, 0}) {
@@ -44,10 +62,10 @@ public:
         const int copies = std::clamp(c_.aside_copies(), 1, 2);
         static constexpr const char* kNotTaken = "a checkpoint inside the prompt was not taken";
         auto keep = r.keep.begin();
-        c_.reading(r.n_tokens);
+        c_.reading(r.n_tokens, std::max<int64_t>(r.n_tokens, r.piece_tokens) > Conversation::kExactRows);
         c_.coming({r.tokens, static_cast<size_t>(r.n_tokens)});
         for (int at = 0; at < r.n_tokens;) {
-            if (r.stop && r.stop()) break;
+            if (stop()) break;
             const int n = c_.next_rows(r.n_tokens - at);
             const int64_t end = r.pos + at + n;
             // a copy for each: with one, a position reached while the last one leaves waits for the next chunk
@@ -56,6 +74,7 @@ public:
                               !(c_.sets_aside() && copies < 2 && better_next(r, keep, at + n));
             while (here && keep != r.keep.end() && *keep <= end) ++keep;
             if (here && c_.sets_aside()) c_.aside(copy);
+            as_kept_ = std::min(as_kept_, r.pos + at);
             if (!c_.feed(r.tokens + at, n, true)) return {Status::Error, c_.error()};
             if (!hand_aside()) return {Status::Error, kNotTaken};
             if (here && c_.sets_aside()) {
@@ -90,6 +109,33 @@ public:
         return ends % 2 == 1;
     }
 
+    Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) override {
+        if (!c_.takes_pictures()) return {Status::NotImplemented, "this runtime takes no images"};
+        return c_.encode_picture(data, bytes, rows, n_rows, grid) ? Result{} : Result{Status::Error, c_.error()};
+    }
+    bool reads_patches() const override { return c_.takes_pictures() && c_.reads_patches(); }
+    Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override {
+        if (!reads_patches()) return {Status::NotImplemented, "this model reads no video"};
+        return c_.encode_patches(patches, w, h, rows) ? Result{} : Result{Status::Error, c_.error()};
+    }
+    void images_done() override { c_.pictures_done(); }
+    /// A picture's rows alone: a read of its positions, which hold the picture's token.
+    Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid, const PrefillCallbacks& calls) override {
+        if (!c_.takes_pictures()) return {Status::NotImplemented, "this runtime takes no images"};
+        const std::vector<int32_t> pads(static_cast<size_t>(std::max(n_rows, 0)), c_.picture_token());
+        const PrefillImageSpan span{pos, rows, n_rows, grid};
+        PrefillRequest r;
+        static_cast<PrefillCallbacks&>(r) = calls;
+        r.tokens = pads.data();
+        r.n_tokens = n_rows;
+        r.pos = pos;
+        r.total_tokens = n_rows;
+        r.more = true;
+        r.images = &span;
+        r.n_images = 1;
+        return prefill_chunk(r);
+    }
+
     bool checkpoints_in_read() const override { return true; }
     uint64_t weights_in_file() const override { return c_.weights_in_file(); }
     bool prefill_row_logits() const override { return true; }
@@ -98,9 +144,11 @@ public:
         if (r.n_tokens < 1 || r.n_tokens > c_.lookup_rows())
             return {Status::NotImplemented, "this runtime decodes up to " + std::to_string(c_.lookup_rows()) + " tokens at a time"};
         if (Result s = seek(r.pos, r.n_tokens); !s.ok()) return s;
+        as_kept_ = std::min(as_kept_, r.pos);
         if (!c_.feed(r.tokens, r.n_tokens, false)) return {Status::Error, c_.error()};
         window_from_ = r.pos;
-        rows_.resize(static_cast<size_t>(r.n_tokens));
+        again_ = -1;
+        rows_.assign(static_cast<size_t>(r.n_tokens), {});
         params_ = r.sampling != nullptr ? *r.sampling : greedy();
         history_.clear();
         history_len_ = r.history != nullptr ? r.history_len : 0;
@@ -111,7 +159,27 @@ public:
             if (r.next_token != nullptr) *r.next_token = token;
             if (r.row_tokens != nullptr) r.row_tokens[row] = token;
         }
-        return r.logits != nullptr ? copy_logits(r.n_tokens - 1, r.logits) : Result{};
+        if (c_.lookup_held() && r.n_tokens > c_.window_rows() && r.row_tokens != nullptr)
+            if (Result s = end_of_copy(r); !s.ok()) return s;
+        return r.logits != nullptr ? copy_logits(static_cast<int>(rows_.size()) - 1, r.logits) : Result{};
+    }
+
+    /// A window read as a prompt verifies copies; the token behind the last copy that holds is none. Its row is computed
+    /// again as a single row and the pick drawn again from it, with the draw it had.
+    Result end_of_copy(const DecodeRequest& r) {
+        int held = 0;
+        while (held < r.n_tokens - 1 && r.tokens[held + 1] == r.row_tokens[held]) ++held;
+        if (held == r.n_tokens - 1 && r.copy_next >= 0 && r.row_tokens[held] == r.copy_next) return {};
+        for (int row = 0; r.rows_wanted && row < held; ++row)
+            if (row_logits(row) == nullptr) return {Status::Error, c_.error()};
+        if (!c_.keep_exact(r.pos + held + 1)) return {Status::Error, c_.error()};
+        rows_.resize(static_cast<size_t>(held) + 1);
+        rows_.back().clear();
+        again_ = held;
+        if (r.rows_kept != nullptr) *r.rows_kept = held + 1;
+        Result drawn = draw(held, nullptr, bias_.empty() ? nullptr : bias_.data(), r.row_tokens[held]);
+        if (r.next_token != nullptr) *r.next_token = r.row_tokens[held];
+        return drawn;
     }
 
     std::string sampling_refusal(const kernels::SamplerParams& p) const override {
@@ -152,6 +220,7 @@ public:
 
     int max_window() const override { return c_.window_rows(); }
     int max_lookup_window() const override { return c_.lookup_rows(); }
+    bool lookup_held() const override { return c_.lookup_held(); }
     bool copy_drafts() const override { return c_.window_rows() > 1; }
 
     Result draft_begin(int32_t anchor, int64_t pos, int n) override {
@@ -182,13 +251,17 @@ public:
                 c_.aside_state(i, s);
                 return {};
             }
+        if (save && lost_) return {Status::Error, kLost};
         if (save && pos != c_.position())
             return {Status::Refused, "the state is at position " + std::to_string(c_.position()) + ", not " + std::to_string(pos)};
+        if (save && !c_.saving()) return {Status::Error, c_.error()};
         c_.running_state(s);
         return {};
     }
-    Result running_restored(int64_t pos, const uint8_t*) override {
+    Result running_restored(int64_t pos, const uint8_t* head) override {
         c_.restored(pos);
+        lost_ = false;
+        if (head != nullptr) c_.restored_head(head);
         return {};
     }
     Result set_history(const int32_t* tokens, int64_t n) override {
@@ -255,7 +328,10 @@ public:
         for (size_t i = 0; i < layers.size(); ++i)
             for (size_t j = 0; j < layers[i].parts.size(); ++j)
                 add_pieces(pieces, layers[i], j, *parts_of(kv[i])[j], 0);
-        return c_.move_cells(pieces, false) ? Result{} : no_copy();
+        as_kept_ = 0;
+        if (!c_.move_cells(pieces, false)) return no_copy();
+        as_kept_ = positions;
+        return {};
     }
     /// The cells of a request's positions, asked before its read and before each of its windows: a runtime that lacks the
     /// room refuses the request and keeps what it held.
@@ -266,6 +342,18 @@ public:
     void kv_trim(int64_t positions) override { c_.trim(positions); }
     bool streams_cells() const override { return !c_.cells(1).empty(); }
     int64_t disk_row_cells() const override { return c_.pooled_cells(); }
+    int64_t prompt_block_rows() const override { return c_.block_rows(); }
+    int64_t prompt_exact_tokens() const override { return Conversation::kExactRows; }
+    std::string stored_form() const override {
+        std::string words;
+        for (const ConversationCells& l : c_.cells(std::max<int64_t>(1, c_.pooled_cells()))) {
+            for (const int64_t v : {(int64_t) l.shape.format, l.shape.heads, l.shape.head_dim, l.shape.page_size, l.shape.idx_dim}) words += std::to_string(v) + ' ';
+            for (const ConversationCells::Part& p : l.parts) words += std::to_string(p.bytes) + ' ';
+        }
+        words += "state " + std::to_string(running_bytes());
+        if (const std::string of = c_.state_form(); !of.empty()) words += " " + of;
+        return words;
+    }
     Result cells_source(std::vector<core::ConversationKvSource>& kv, int64_t positions) override {
         std::vector<ConversationCells> layers;
         if (Result r = settled_cells(positions, layers); !r.ok()) return r;
@@ -300,7 +388,10 @@ public:
         const auto sink = [&](size_t layer, int part, uint64_t at, const uint8_t* p, uint64_t n) {
             return c_.copy_cells(layers[layer].device, layers[layer].parts[static_cast<size_t>(part)].at + at, p, n, false);
         };
-        return kv.read(sink, err) ? Result{} : Result{Status::Error, err.empty() ? no_copy().message : err};
+        as_kept_ = 0;
+        if (!kv.read(sink, err)) return {Status::Error, err.empty() ? no_copy().message : err};
+        as_kept_ = positions;
+        return {};
     }
 
     ExpertCounts expert_counts() const override { return c_.expert_counts(); }
@@ -312,7 +403,8 @@ public:
         const WeightPlaces w = c_.weight_places();
         return "kv=" + kv_ + " chunk=" + std::to_string(c_.feed_rows()) + " experts_vram_bytes=" + std::to_string(w.experts_vram) +
                " experts_ram_bytes=" + std::to_string(w.experts_ram) + " experts_file_bytes=" + std::to_string(w.experts_file) +
-               " trunk_host_bytes=" + std::to_string(w.trunk_host) + kHostSamplerLacks;
+               " trunk_host_bytes=" + std::to_string(w.trunk_host) +
+               (c_.two_cards().empty() ? "" : " two_cards=" + c_.two_cards()) + kHostSamplerLacks;
     }
 
 private:
@@ -371,10 +463,11 @@ private:
         std::vector<CellPiece> pieces;
         kv.clear();
         const bool given = start != nullptr && *start;
-        if (given && (again || !continues(**start, layers, positions))) {
+        if (given && (again || !continues(**start, layers, positions) || (*start)->tokens() > as_kept_)) {   // written below it since: another chat's cells
             if (!again || !begins_with(held, **start)) start->reset();
         } else if (start != nullptr && !*start && !again && root != nullptr && static_cast<int64_t>(root->ids.size()) <= positions) {
             *start = new_start(*root, layers, pieces);
+            as_kept_ = std::max(as_kept_, (*start)->tokens());
         }
         for (size_t i = 0; i < layers.size(); ++i) {
             core::ConversationKv& to = kv.emplace_back(std::move(layers[i].shape));
@@ -449,12 +542,16 @@ private:
         if (layers.empty()) return {Status::NotImplemented, "this runtime's conversations cannot be parked"};
         return c_.settle() ? Result{} : Result{Status::Error, c_.error()};
     }
-    bool has_row(int row) const { return row >= 0 && row < static_cast<int>(rows_.size()); }
+    /// The rows before a copy's end have only the logits fetched before it was computed again.
+    bool has_row(int row) const {
+        return row >= 0 && row < static_cast<int>(rows_.size()) && (again_ < 0 || row == again_ || !rows_[static_cast<size_t>(row)].empty());
+    }
 
     /// A row's logits, fetched when first asked for; null on an error.
     const std::vector<float>* row_logits(int row) {
         std::vector<float>& l = rows_[static_cast<size_t>(row)];
-        return !l.empty() || c_.logits(row, l) ? &l : nullptr;
+        if (!l.empty()) return &l;
+        return c_.logits(again_ >= 0 ? 0 : row, l) ? &l : nullptr;
     }
 
     Result seek(int64_t pos, int64_t n) {
@@ -462,10 +559,11 @@ private:
             return {Status::Refused, "the request runs past the context of " + std::to_string(c_.max_context()) + " tokens"};
         rows_.clear();
         const int64_t at = c_.position();
-        if (pos == at) return {};
+        if (lost_ && pos != 0) return {Status::Error, kLost};
+        if (pos == at && !lost_) return {};
         if (pos > window_from_ && pos < at)   // the last window's tokens past it were dropped
             return c_.keep(pos) ? Result{} : Result{Status::Error, c_.error()};
-        if (pos == 0) return c_.reset() ? Result{} : Result{Status::Error, c_.error()};
+        if (pos == 0) return lost_ = false, c_.reset() ? Result{} : Result{Status::Error, c_.error()};
         return {Status::Error, "the request starts at position " + std::to_string(pos) + " but the state is at " + std::to_string(at)};
     }
 
@@ -480,8 +578,11 @@ private:
         kernels::SamplerParams p = params_;
         p.counter = (p.counter + static_cast<uint64_t>(row)) ^ apart;
         std::string err;
-        if (!draw_short(c_, row, p, d, token, err)) return {Status::Error, err};
-        if (token >= 0) return {};
+        token = -1;
+        if (again_ < 0 || row == again_) {   // the rows before a copy's end have their logits here, if any
+            if (!draw_short(c_, again_ >= 0 ? 0 : row, p, d, token, err)) return {Status::Error, err};
+            if (token >= 0) return {};
+        }
         const std::vector<float>* l = row_logits(row);
         if (l == nullptr) return {Status::Error, c_.error()};
         if (!sample_host(l->data(), static_cast<int>(c_.vocab()), p, d, token, err)) return {Status::Error, err};
@@ -495,7 +596,11 @@ private:
     std::vector<int32_t> lowered_;           // the ids bias_ lowers,
     bool only_lowers_ = false;               // if it raises none
     std::vector<std::vector<float>> rows_;   // the last window's logits, each empty until asked for
+    int again_ = -1;                         // the row of a copy window that was computed again alone, the conversation's row 0
     int64_t window_from_ = 0;                // where the last window starts
+    static constexpr const char* kLost = "the state was lost when a read was stopped, and no checkpoint has been restored";
+    bool lost_ = false;                      // a read was stopped inside a chunk: its position says nothing about the state
+    int64_t as_kept_ = 0;                    // the cells below it are those of the last restore, or of the start made since
     std::vector<int32_t> history_;           // of every row of the window
     int history_len_ = 0;
     int32_t anchor_ = -1;                    // what draft_end() drafts from

@@ -13,7 +13,7 @@ target_link_libraries(artifact INTERFACE platform warnings)
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps
 # shared code from including src/models and models from including each other.
-add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp src/model/host_sampler.cpp src/model/conversation_session.cpp src/model/conversation_slots.cpp)
+add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/oldgpu_flags.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp src/model/host_sampler.cpp src/model/conversation_session.cpp src/model/conversation_slots.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model PUBLIC core artifact warnings)
@@ -152,6 +152,13 @@ if(_qwen4exp_cuobjdump)
     core kernels kernels_tile window_gemm fp8_tma mmq
     prefill_i8 prefill_q8 prefill_fp4 prefill_mxfp8 vision_cuda
     model_qwen4exp_kernels model_qwen4exp_hc_fp8_mix model_qwen4exp_prefill model_qwen4exp_moe_fused)
+  set(_qwen4exp_stack_least 0)
+  # TEGEL-BEGIN: the last two hold no kernel here (oldgpu_kept.cmake); the limit stays what it was with all of Basalt's kernels
+  if(BASALT_TEGEL_OLDGPU)
+    list(REMOVE_ITEM _qwen4exp_kernel_archives model_qwen4exp_prefill model_qwen4exp_moe_fused)
+    set(_qwen4exp_stack_least 1248)
+  endif()
+  # TEGEL-END
   set(_qwen4exp_stack_inputs)
   foreach(_archive IN LISTS _qwen4exp_kernel_archives)
     list(APPEND _qwen4exp_stack_inputs "$<TARGET_FILE:${_archive}>")
@@ -161,7 +168,7 @@ if(_qwen4exp_cuobjdump)
   set(_qwen4exp_stack_script "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_kernel_stack.cmake")
   add_custom_command(OUTPUT "${_qwen4exp_stack_header}"
     COMMAND "${CMAKE_COMMAND}" "-DCUOBJDUMP=${_qwen4exp_cuobjdump}"
-      "-DINPUTS=${_qwen4exp_stack_inputs}" "-DOUTPUT=${_qwen4exp_stack_header}" -P "${_qwen4exp_stack_script}"
+      "-DINPUTS=${_qwen4exp_stack_inputs}" "-DOUTPUT=${_qwen4exp_stack_header}" "-DLEAST=${_qwen4exp_stack_least}" -P "${_qwen4exp_stack_script}"
     DEPENDS ${_qwen4exp_kernel_archives} "${_qwen4exp_stack_script}" "${_qwen4exp_cuobjdump}"
     COMMENT "Measuring qwen4exp kernel stack sizes"
     VERBATIM)
@@ -520,7 +527,8 @@ if(BASALT_TEGEL_OLDGPU)   # the model on cards without FP8 tensor cores
   target_include_directories(inkling2_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(inkling2_oldgpu PUBLIC ${_gpu_runtime_target})
   set_target_properties(inkling2_oldgpu PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
-  target_sources(model_inkling2 PRIVATE src/models/inkling2/oldgpu/model.cpp src/models/inkling2/oldgpu/stage.cpp)
+  target_sources(model_inkling2 PRIVATE src/models/inkling2/oldgpu/model.cpp src/models/inkling2/oldgpu/stage.cpp
+    src/models/inkling2/oldgpu/zha_refs.cpp)
   target_link_libraries(model_inkling2 PUBLIC inkling2_oldgpu tegel_oldgpu)
   if(BUILD_TESTING)
     add_executable(inkling2_oldgpu_parity src/models/inkling2/oldgpu/kernels_parity.cpp)

@@ -18,6 +18,7 @@ void SessionRequest::decode_state_begin() {
     sbuf_.assign((size_t) max_lookup_window(), 0);
     wide_copy_ = basalt::spec::WideCopy();
     if (rt_.policy) rt_.policy->new_reply();
+    rt_.held.new_reply();
     if (rt_.sfx && (!in_slot || solo_req) && !sfx_sync_.consume_synced(ids32.size()))
         rt_.sfx->sync(ids32.data(), ids32.size());
 }
@@ -51,9 +52,11 @@ int64_t SessionRequest::most_rows() const {
 // a lookup proposal takes the window when its first token is the drafter's (or the drafter has none) and the policy
 // expects more tokens per ms from it
 void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
+    unused_copy_.clear();
+    copied_n_ = 0;
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
     const int64_t room = most_rows();
-    const int neural = (int) std::min<int64_t>(max_window(), room), widest = max_lookup_window();
+    const int neural = (int) std::min<int64_t>(max_window(), room), widest = rt_.session().policy_window();
     const int64_t available = std::min<int64_t>(room, max_new - produced_n);
     const bool constrained = ppl != nullptr || (gguard && gguard->on());
     // sampled or constrained: as wide as this request's own copies have earned (a replay keeps its verifier's width)
@@ -84,10 +87,17 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const bool sampled = sampled_copies();
     const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match, sampled)
                                                     : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match, sampled);
-    if (pk.lookup) {
-        T = std::min(pk.t, most);
-        from_sfx = true;
+    if (!pk.lookup) {
+        unused_copy_.assign(sbuf_.begin(), sbuf_.begin() + k);
+        return;
     }
+    T = std::min(pk.t, most);
+    from_sfx = true;
+    // a copy that has held, in a session whose wider windows take a prompt's way
+    if (!rt_.session().lookup_held() || constrained || available <= T) return;
+    const int held = rt_.sfx->propose((int) std::min<int64_t>(max_lookup_window(), available) - 1, sbuf_.data());
+    T = std::max(T, rt_.held.width(T, held + 1));
+    copied_n_ = held;
 }
 
 void SessionRequest::fill_drafts(int T, bool from_sfx) {
@@ -153,6 +163,12 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     req_sp.counter = window_counter(draws_, e0);
     tree_acc_ = -1;
     if (T > 1 && e0 == 0 && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
+    kept_rows_ = T;
+    if (!own_drafts_ && copied_n_ > 0 && T > max_window()) {   // read as a prompt: the token behind the copy comes from an exact row
+        d.copy_next = copied_n_ >= T ? sbuf_[(size_t) T - 1] : -1;
+        d.rows_wanted = req_logprobs >= 0 || script_guard.on;
+        d.rows_kept = &kept_rows_;
+    }
     const basalt::model::Result r = rt_.session().decode_window(d);
     if (r.ok() && tree_acc_ >= 0)
         for (int i = 1; i <= tree_acc_; ++i) window[(size_t) i] = outv[(size_t) i - 1];
@@ -165,7 +181,7 @@ bool SessionRequest::run_window(int T, int e0, int&) {
 int SessionRequest::accept_drafts(int T) {
     if (tree_acc_ >= 0) return tree_acc_;
     int a = 0;
-    while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+    while (a < std::min(T, kept_rows_) - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
     return a;
 }
 
@@ -212,13 +228,18 @@ void SessionRequest::window_timing(int T, int a, bool from_sfx, Clock::time_poin
 void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0) {
     if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
     if (!req_sp.greedy || (gguard && gguard->on()))
-        wide_copy_.observe(max_window(), max_lookup_window(), from_sfx, sfx_match, T, a);
+        wide_copy_.observe(max_window(), rt_.session().policy_window(), from_sfx, sfx_match, T, a);
     const basalt::model::ModelSession& s = rt_.session();
     const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
+    if (s.lookup_held()) {
+        rt_.held.observe(from_sfx && !from_grammar, max_window(), T, a, ms);
+        if (T > max_window()) return;   // its time is a prompt's, not a window's
+    }
     if (!from_grammar) rt_.policy->observe_round(drafter_before_ && !from_sfx, drafter_after_, T, a + 1, ms);
     if (!from_grammar) {
         if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms, sampled_copies());
         else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
+        rt_.policy->observe_unused(unused_copy_.data(), (int) unused_copy_.size(), outv.data(), a + 1, sfx_match, sampled_copies());
     } else {
         if (T <= basalt::spec::DraftPolicy::kMaxT) rt_.policy->observe_cost(T, ms);   // a longer series says nothing about its cost
         if (!from_sfx && n_neural > 0 && (int) window_conf_.size() >= n_neural)
@@ -307,6 +328,7 @@ Flow SessionRequest::restore_image() {
         // back to the cache for a later turn instead of being lost.
         if (r.status == basalt::model::Status::Refused && incoming && !incoming_kv) {
             repark_refused(*rt_.conversations, incoming, rt_.bs.size());
+            rt_.store_spilled();
         } else {
             drop_incoming();
         }

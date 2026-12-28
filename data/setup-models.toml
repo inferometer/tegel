@@ -1,0 +1,309 @@
+# The models `tegel setup` offers, in the order it shows them. Only models that the docs say run on cards before RTX 40 stand here, each with
+# the download and the convert arguments of its page (`doc`). Read by serve/setup_models.py. A [[models]] holds what its sizes share, a
+# [[models.sizes]] what is its own; a size may set any key of its model again.
+#
+# A model:
+#   about         who made it, its size and what it is for
+#   arch          the program's name for the architecture, as `tegel doctor` lists it
+#   gguf          architecture, width (embedding_length) and layers (block_count) in its GGUF header: a model from a Hugging Face link
+#                 of this architecture takes these arguments
+#   repo, revision, licence   on Hugging Face; licence as its page names it, left out where it names none
+#   takes         card memory beside the tensors: context-kib for a token of the context, with the chat in fp16; history-kib: the part of
+#                 it that the program keeps in RAM when the cards cannot hold all of it; card-mib on every card, for the buffers and the
+#                 default reserve;
+#                 lent-mib on every card, places of experts that a long prompt borrows, so that RAM holds those experts too
+#   disk          where its runtime was seen to restore a chat from disk after a restart: state-mib of one of the states that are saved with a
+#                 chat. Without it setup does not offer chats on disk
+#   convert       arguments of tools/convert/convert.py after the files
+#   two-cards     the gpu-mode for two cards, left out where one card is used
+#   context       the longest one of the model, in tokens
+#   drafter       where the model has one: on, off: the settings with and without it. One that is not part of the pack has files of its own:
+#                 repo, revision, licence, files as below, pack, pack-bytes and convert; `on` then gets `mtp`, the pack's name
+#                 measured: what it changed, in percent of the tokens written a second, from .. to, for each use the setup asks for;
+#                 `on` names the cards; the first one with the same number of cards, and with the card's arch where it names some, counts
+#   pictures      where its runtime reads pictures: the projector GGUF that is added to the finished pack for that, in files, and card-mib,
+#                 the least and the most that a picture borrows of the main card while it is read
+# A size:
+#   pack-bytes    of the finished .basalt; pack: its name, where it is not that of the first file
+#   note          what else to know before it is chosen, shown behind how it fits
+#   expert-types, memory   as `convert.py --headers-only` plans them from the files' headers
+#   speed         of a dense model that does not fit in VRAM, where it was measured: write, tokens a second on such cards; `on` names them,
+#                 cards, arch and vram-gib are what must be the same
+#   files         GGUF files, pinned by the repository's revision and their SHA-256
+
+[[models]]
+id = "qwen4"
+name = "Qwen4-35B-A3B"
+doc = "docs/models/qwen4-35b-a3b.md"
+about = "By Alibaba, 35B, for chat, code and agents"
+arch = "qwen4exp"
+gguf = ["qwen4exp", 2048, 41]
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+revision = "b068eeccbecff93347583944ec4d42bca763b8ce"
+licence = "apache-2.0"
+takes = { context-kib = 21.9, history-kib = 20, card-mib = 584, lent-mib = 410 }
+disk = { state-mib = 63 }
+convert = ["--compat-bf16", "--no-vision", "--name", "Qwen4-35B-A3B"]
+two-cards = "split"
+context = 1048576
+
+[models.drafter]
+repo = "dari-ai/Qwen4-35B-A3B-DFlash2-Agent"
+revision = "3c4b6387b3e90fd0bf0cf4b1fbb0a6ae4d26d8f9"
+licence = "apache-2.0"
+pack = "Qwen4-35B-A3B-DFlash2-Agent.basalt"
+pack-bytes = 425732272
+convert = ["--name", "Qwen4-35B-A3B DFlash 2 Agent"]
+files = [
+    { path = "config.json", to = "dari-ai--Qwen4-35B-A3B-DFlash2-Agent/config.json", bytes = 2071, sha256 = "a4c2da2f9d899b8c67761200f10ec2bd51e571e10bd1734207c6fa411cdc1288" },
+    { path = "model.safetensors", to = "dari-ai--Qwen4-35B-A3B-DFlash2-Agent/model.safetensors", bytes = 790326328, sha256 = "c2f9f5cf51477acd210f79da64de2cba8053b784979bc8e3d4995cefc96e8b39" },
+]
+measured = [
+    { on = "a GTX 1080", cards = 1, arch = ["6.0", "6.1"], code = [14, 14], chat = [8, 8], stories = [-2, -2] },
+    { on = "an RTX 2070 SUPER", cards = 1, arch = ["7.0", "7.5"], code = [23, 25], chat = [7, 8], stories = [1, 3] },
+    { on = "an RTX 3070", cards = 1, code = [31, 33], chat = [18, 20], stories = [6, 7] },
+    { on = "an RTX 3070 with an RTX 2070 SUPER", cards = 2, code = [18, 28], chat = [12, 13], stories = [0, 3] },
+]
+
+[models.pictures]
+card-mib = [211, 339]
+files = [
+    { path = "mmproj-BF16.gguf", to = "Qwen4-35B-A3B-mmproj-BF16.gguf", bytes = 902822144, sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e" },
+]
+
+[[models.sizes]]
+quant = "UD-IQ1_S"
+note = "Clearly less accurate, for PCs where nothing larger starts"
+pack = "Qwen4-35B-A3B-UD-IQ1_S-v3.5.basalt"            # a pack of the file before Unsloth Dynamic v3.5 keeps its name
+pack-bytes = 22605017107
+expert-types = [["IQ1_M", "IQ1_M", "IQ2_XXS"], ["IQ1_M", "IQ2_XS", "IQ2_XXS"], ["IQ1_S", "IQ1_S", "IQ2_XXS"], ["IQ1_S", "IQ2_XS", "IQ2_XXS"], ["IQ2_XXS", "IQ2_XXS", "IQ2_XS"]]
+memory = { card = 1674695168, table = 286064640, experts = 7876902912, mlp = 0, ngram = 11520258048 }
+files = [
+    { path = "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", to = "UD-IQ1_S-v3.5/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", bytes = 10373881952, sha256 = "defe6c22cfd4134054eb8fdd157834f01c69e6c8855b124a170f429f1496c053" },
+    { path = "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf", to = "UD-IQ1_S-v3.5/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+]
+
+[[models.sizes]]
+quant = "UD-IQ3_XXS"
+pack-bytes = 29534008148
+expert-types = [["IQ3_S", "IQ3_S", "IQ3_S"], ["IQ3_S", "IQ3_S", "IQ4_XS"], ["IQ3_S", "IQ3_S", "Q4_K"], ["IQ3_XXS", "IQ3_XXS", "IQ3_S"]]
+memory = { card = 2054713856, table = 349634560, experts = 14361296896, mlp = 0, ngram = 11520258048 }
+files = [
+    { path = "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", bytes = 17301864544, sha256 = "0a55bfdb706aef740d138c4d1c4c0ac19ca4d715eaf5c37523bb0a028edc20e4" },
+    { path = "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+]
+
+[[models.sizes]]
+quant = "UD-IQ4_XS"
+pack-bytes = 32641986638
+expert-types = [["IQ4_XS", "IQ4_XS", "Q4_K"]]
+memory = { card = 2075030016, table = 349634560, experts = 17448304640, mlp = 0, ngram = 11520258048 }
+files = [
+    { path = "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", bytes = 20516282464, sha256 = "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832" },
+    { path = "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+]
+
+[[models.sizes]]
+quant = "UD-Q4_K_XL"
+pack-bytes = 37222167297
+expert-types = [["Q4_K", "Q4_K", "Q5_K"], ["Q4_K", "Q4_K", "Q6_K"], ["Q5_K", "Q5_K", "Q6_K"]]
+memory = { card = 2521944576, table = 540344320, experts = 21390950400, mlp = 0, ngram = 11520258048 }
+files = [
+    { path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", bytes = 25096552544, sha256 = "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce" },
+    { path = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", bytes = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+]
+
+[[models.sizes]]
+quant = "UD-Q6_K"
+pack = "Qwen4-35B-A3B-UD-Q6_K-v3.5.basalt"             # a pack of the file before Unsloth Dynamic v3.5 keeps its name
+pack-bytes = 51231141527
+expert-types = [["Q5_K", "Q5_K", "Q6_K"], ["Q6_K", "Q6_K", "Q6_K"]]
+memory = { card = 2521944576, table = 417177600, experts = 25283264512, mlp = 0, ngram = 21760487424 }
+files = [
+    { path = "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", to = "UD-Q6_K-v3.5/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", bytes = 29186981984, sha256 = "803fa804febe849e9a649f688b158fd1aeaf2a47e4a2a73379987f08e8948745" },
+    { path = "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf", to = "UD-Q6_K-v3.5/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf", bytes = 21760487616, sha256 = "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e" },
+]
+
+[[models.sizes]]
+quant = "Q8_0"
+pack-bytes = 60242603480
+expert-types = [["Q8_0", "Q8_0", "Q8_0"]]
+memory = { card = 2506215936, table = 540344320, experts = 34225520640, mlp = 0, ngram = 21760487424 }
+files = [
+    { path = "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", bytes = 38232743776, sha256 = "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04" },
+    { path = "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", bytes = 21760487616, sha256 = "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e" },
+]
+
+[[models]]
+id = "flash-next"
+name = "Qwen3.8-Flash-Next"
+doc = "docs/models/qwen38-flash-next.md"
+about = "By Alibaba, 125B"
+arch = "qwen4exp"
+gguf = ["qwen4exp", 2560, 48]
+repo = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
+revision = "c3e6af47c7b11706ce9e81bf93044468c696c2aa"
+licence = "apache-2.0"
+takes = { context-kib = 25.9, history-kib = 24, card-mib = 666, lent-mib = 1640 }
+convert = ["--compat-bf16", "--no-vision"]
+two-cards = "split"
+context = 262144
+
+[[models.sizes]]
+quant = "GSQ-RCO-IQ3_XXS"
+pack-bytes = 78093451755
+expert-types = [["IQ2_S", "IQ2_S", "IQ4_NL"], ["IQ2_S", "IQ2_S", "Q2_0"], ["IQ2_XS", "IQ2_XS", "IQ4_NL"], ["IQ2_XS", "IQ2_XS", "Q2_0"], ["IQ2_XXS", "IQ2_XXS", "IQ4_NL"], ["IQ2_XXS", "IQ2_XXS", "Q2_0"], ["IQ3_S", "IQ3_S", "IQ4_NL"], ["IQ3_S", "IQ3_S", "Q2_0"], ["IQ3_XXS", "IQ3_XXS", "IQ4_NL"], ["IQ3_XXS", "IQ3_XXS", "Q2_0"]]
+memory = { card = 3842711040, table = 273152000, experts = 42912972800, mlp = 0, ngram = 28800138240 }
+files = [
+    { path = "IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", bytes = 47039860096, sha256 = "219ea929900dfa9ef091f3aa473fdba6874b65fcb36526d7d851ac9e95856d15" },
+    { path = "IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", bytes = 28800138432, sha256 = "316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113" },
+]
+
+[[models]]
+id = "nemochonk"
+name = "NemoChonk Nano"
+doc = "docs/models/mistral5.md"
+about = "By Mistral, 95B, for chat, code and long documents"
+arch = "mistral5"
+gguf = ["nemochonk", 3072, 40]
+repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+revision = "230bd63684ec5070de38c6feecec8ce2767de429"
+licence = "mistral-5-ecosystem-open-weight-license"
+takes = { context-kib = 9, card-mib = 1280, lent-mib = 1380 }
+disk = { state-mib = 14 }
+convert = []
+two-cards = "auto"
+context = 1048576
+
+[[models.sizes]]
+quant = "UD-Q4_K_XL"
+pack = "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-q8dense-mistral5.basalt"
+pack-bytes = 53319344947
+expert-types = [["MXFP4", "MXFP4", "MXFP4"]]
+memory = { card = 4503921532, table = 855638016, experts = 47915728896, mlp = 0, ngram = 0 }
+files = [
+    { path = "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf", bytes = 49524185280, sha256 = "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d" },
+    { path = "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf", bytes = 3858659584, sha256 = "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4" },
+]
+
+[[models]]
+id = "nemotron"
+name = "Nemotron Cascade 3"
+doc = "docs/models/nemotron-cascade3.md"
+about = "By NVIDIA, 30B, for coding agents"
+arch = "nemotronh"
+gguf = ["nemotron_h_moe", 2688, 52]
+repo = "Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"
+revision = "9f05e941b64ea074ffef4bc4db71739ec5228a4d"
+licence = "openmdw-1.1"
+takes = { context-kib = 6.1, card-mib = 1120, lent-mib = 893 }
+convert = ["--name", "Nemotron Cascade 3"]
+two-cards = "split"
+context = 1048576
+
+[[models.sizes]]
+quant = "Q4_0, experts Q8_0"
+pack-bytes = 18953420371
+expert-types = [["Q4_0", "Q4_0", "Q4_0"]]
+memory = { card = 1992524544, table = 374341632, experts = 16523329536, mlp = 0, ngram = 0 }
+files = [
+    { path = "cascade-3-Q4_0-experts-Q8_0.gguf", bytes = 18898091424, sha256 = "7c339b1f80e0087f77f35e75eaf4479d0970d4ee775e9390a2b93e7483548b48" },
+]
+
+[[models]]
+id = "inkling2"
+name = "Inkling 2 Mini"
+doc = "docs/oldgpu/INKLING2.md"
+about = "By Thinking Machines, for chat, code and tools"
+arch = "inkling2"
+gguf = ["inkling2_loop", 2304, 24]
+repo = "ggml-org/Inkling-2-Mini-GGUF"
+revision = "0bdc580634ceac4c4d921f452777bf44228de9af"
+takes = { context-kib = 34, card-mib = 1230, lent-mib = 1000 }
+convert = ["--workers", "4"]
+two-cards = "auto"
+context = 1048576
+
+[[models.sizes]]
+quant = "IQ4_NL"
+pack-bytes = 17599390540
+expert-types = [["IQ4_NL", "IQ4_NL", "IQ4_NL"], ["Q8_0", "Q8_0", "Q8_0"]]
+memory = { card = 1269387264, table = 492106752, experts = 15797846016, mlp = 0, ngram = 0 }
+files = [
+    { path = "Inkling-2-Mini-IQ4_NL.gguf", bytes = 17627940768, sha256 = "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4" },
+]
+
+[[models]]
+id = "qwen38-27b"
+name = "Qwen3.8-27B"
+doc = "docs/oldgpu/QWEN38_27B.md"
+about = "By Alibaba, 27B"
+arch = "qwen35"
+gguf = ["qwen35", 5120, 65]
+repo = "unsloth/Qwen3.8-27B-GGUF"
+revision = "4af51b3542f775b0a8e4b310bfb3f17e01c306c9"
+licence = "apache-2.0"
+takes = { context-kib = 68, card-mib = 1100, lent-mib = 0 }
+convert = ["--preserve-dense-quants", "--compat-bf16"]
+two-cards = "split"
+context = 262144
+
+[models.drafter]
+on = {}
+off = { spec = 0 }
+measured = [
+    { on = "an RTX 3070 with an RTX 2070 SUPER", cards = 2, code = [35, 38], chat = [18, 23], stories = [10, 21] },
+]
+
+[[models.sizes]]
+quant = "UD-IQ3_XXS"
+pack-bytes = 13100681623
+expert-types = []
+memory = { card = 10528804864, table = 2542796800, experts = 0, mlp = 6454886400, ngram = 0 }
+files = [
+    { path = "Qwen3.8-27B-UD-IQ3_XXS.gguf", bytes = 10934860704, sha256 = "c0b7c3038681ed2e3040456c1dd45f9858b6c2290bed172c70388a94874f3eee" },
+]
+
+[[models.sizes]]
+quant = "UD-Q3_K_XL"
+pack-bytes = 15183153270
+expert-types = []
+memory = { card = 12611211264, table = 2542796800, experts = 0, mlp = 7797391360, ngram = 0 }
+files = [
+    { path = "Qwen3.8-27B-UD-Q3_K_XL.gguf", bytes = 13146393504, sha256 = "7b20f0679da6f5c6ec7971e241630f44fe1e123e5c99bfea90c433268b355723" },
+]
+
+[[models]]
+id = "muse"
+name = "Muse Glimmer 1.5"
+doc = "docs/models/museglimmer.md"
+about = "By Meta, 30B, for coding and agents"
+arch = "museglimmer"
+gguf = ["muse-glimmer", 6656, 52]
+repo = "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF"
+revision = "910b6e20c9764098ef08b708df2e2be98a3c8394"
+licence = "apache-2.0"
+takes = { context-kib = 14, card-mib = 1330, lent-mib = 0 }
+convert = ["--name", "Muse Glimmer 1.5 30B GSQ-RCO IQ3_S"]
+two-cards = "split"
+context = 1048576
+
+[models.drafter]
+on = { spec = 16 }
+off = { spec = 0 }
+measured = [
+    { on = "an RTX 3070", cards = 1, code = [41, 45], chat = [34, 40], stories = [18, 34] },
+    { on = "an RTX 3070 with an RTX 2070 SUPER", cards = 2, code = [35, 35], chat = [39, 39], stories = [18, 29] },
+]
+
+[[models.sizes]]
+quant = "GSQ-RCO-IQ3_S"
+pack = "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt"
+pack-bytes = 15333466364
+expert-types = []
+memory = { card = 12610478080, table = 2689662976, experts = 0, mlp = 8184164352, ngram = 0 }
+speed = [{ on = "a GTX 1080", cards = 1, arch = ["6.0", "6.1"], vram-gib = 8, write = 3.2 }]   # prompts of 2,048 and 8,192, max-context 16,896
+files = [
+    { path = "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf", bytes = 13442362880, sha256 = "646f88d3fc5837a5d1c2a5e698c26669c800ca3a693ad069301708849ea984a5" },
+    { path = "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf", bytes = 1883988992, sha256 = "0293c28e24edb27727b0609e0bcf26a19dc1b9b3d19bdf5f34274e08a0be1745", role = "drafter" },
+]

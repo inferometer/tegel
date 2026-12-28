@@ -53,6 +53,9 @@ void advise_hugepages(void* p, uint64_t bytes);
 /// The opposite hint: base pages for [p, p + bytes) whatever the system default (MADV_NOHUGEPAGE on Linux; no-op on
 /// Windows).
 void advise_no_hugepages(void* p, uint64_t bytes);
+/// Backs whole pages [p, p + bytes) with memory now, as a first write to each would, and leaves their bytes alone. False
+/// where the system has no call for it (Linux before 5.14, Windows) or has no memory left.
+bool fault_in(void* p, uint64_t bytes);
 
 /// Whether a block of 2 MiB or more can ask for transparent huge pages here: Linux with the kernel's mode "always" or
 /// "madvise". Never on Windows or macOS, or with the mode "never". Read once, so the answer is the same for the life of the

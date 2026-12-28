@@ -882,7 +882,7 @@ class GgufStemTest(unittest.TestCase):
 
 
 class DryRunCliGuardTest(unittest.TestCase):
-    """--dry-run is rejected before mutating files on every non-GGUF mode, --verify, and inkling2 GGUF."""
+    """--dry-run is rejected before mutating files on every non-GGUF mode and --verify."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -951,7 +951,6 @@ class DryRunCliGuardTest(unittest.TestCase):
             ("exl3", ["--exl3", c, "--sections-from", p, "--out", o, "--force", "--dry-run"]),
             ("sections-from-checkpoint", ["--sections-from", p, "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
             ("checkpoint", ["--checkpoint", c, "--out", o, "--force", "--dry-run"]),
-            ("inkling2-gguf", ["--gguf", ig, "--out", o, "--force", "--dry-run"]),
         ]
         for label, argv in cases:
             with self.subTest(case=label):
@@ -960,22 +959,27 @@ class DryRunCliGuardTest(unittest.TestCase):
                 self.assertTrue("--dry-run" in stderr or "takes" in stderr, stderr)
                 self._assert_untouched()
 
-    def test_rollback_and_inkling2_cli_subprocesses_do_not_truncate_or_overwrite(self):
+    def test_a_rollback_in_a_process_of_its_own_does_not_truncate_or_overwrite(self):
         script = str(Path(convert.__file__))
         for argv in (
             ["--into", str(self.pack), "--undo-dir", str(self.undo), "--roll-back", "--dry-run"],
-            ["--gguf", str(self.inkling_gguf), "--out", str(self.out), "--force", "--dry-run"],
         ):
             r = subprocess.run([sys.executable, script, *argv], capture_output=True, text=True)
             self.assertEqual(r.returncode, 2, r.stderr)
             self.assertIn("--dry-run", r.stderr)
             self._assert_untouched()
 
-    def test_inkling2_build_direct_rejects_dry_run(self):
-        import inkling2_gguf as IG
-        args = type("A", (), {"dry_run": True, "out": str(self.out), "force": True, "gguf": [str(self.inkling_gguf)]})()
-        with self.assertRaisesRegex(SystemExit, "dry-run"):
-            IG.build(args, convert.Job, convert.source_paths, convert.export_tokenizer, convert.fingerprint, convert.die)
+    def test_an_inkling2_dry_run_over_a_pack_writes_nothing(self):
+        from test_inkling2_gguf import _write_synthetic_inkling2_gguf
+        _write_synthetic_inkling2_gguf(self.inkling_gguf)
+        def files():
+            return {str(p.relative_to(self.t)): (p.read_bytes(), p.stat().st_mtime_ns) for p in self.t.rglob("*") if p.is_file()}
+        before = files()
+        r = subprocess.run([sys.executable, str(Path(convert.__file__)), "--gguf", str(self.inkling_gguf), "--out", str(self.pack),
+                            "--force", "--dry-run"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("dry run:", r.stdout)
+        self.assertEqual(files(), before)
         self._assert_untouched()
 
     def test_valid_gguf_dry_run_reaches_planners(self):

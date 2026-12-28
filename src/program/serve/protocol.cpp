@@ -2,6 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/protocol.hpp"
+#include "stall_watch.hpp"
 #include "state.hpp"
 #include "basalt_git.h"
 #include "basalt_version.h"
@@ -287,6 +288,7 @@ int Runtime::next_line_within(std::string& out, int ms) {
 
 bool Runtime::halted() {
     if (stop_req.load() || stdin_lost.load()) return true;
+    if (ram_stopped()) return true;   // until this request has ended, also when RAM is back: a read that was told so has stopped inside a chunk
     if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Critical) return false;
     std::lock_guard<std::mutex> lock(ram_stop_mu);
     if (!ram_stop_reason.empty()) return true;
@@ -612,14 +614,15 @@ int Runtime::announce() {
         if (limit > 0)
             std::thread([limit] {
                 basalt::core::Progress& p = basalt::core::progress();
-                uint64_t last = p.beats.load(), ticks_at = p.ticks.load();
-                auto since = std::chrono::steady_clock::now();
+                uint64_t ticks_at = p.ticks.load();
+                StallWatch watch(std::chrono::seconds(limit), p.beats.load(), StallWatch::Clock::now());
                 for (;;) {
                     std::this_thread::sleep_for(std::chrono::seconds(1));
-                    const auto now = std::chrono::steady_clock::now();
-                    const uint64_t b = p.beats.load();
-                    if (!p.busy.load() || b != last) { last = b; ticks_at = p.ticks.load(); since = now; continue; }
-                    if (now - since < std::chrono::seconds(limit)) continue;
+                    const bool stuck = watch.look(p.busy.load(), p.beats.load(), StallWatch::Clock::now());
+                    if (watch.moved()) ticks_at = p.ticks.load();
+                    if (!stuck) continue;
+                    basalt::platform::arm_hard_exit_deadline(basalt::core::kStallExit,
+                                                             basalt::core::kStallHardDeadlineMs);
                     basalt::log::error("basalt serve", "no progress for %d s during a request (%s) - stopping "
                                          "the engine so the server starts it again (--stall-seconds)",
                                  limit, stage_text().c_str());

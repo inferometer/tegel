@@ -152,14 +152,19 @@ int run_prompt_parts_test() {
     check(root_boundary(chat, n - 1, kTurn, kReply, 0) == -1, "a minimum of 0: never a root");
 
     using basalt::program::serve::start_boundary;
-    check(start_boundary(39000, 0, 0, 60000, 2048) == 39000, "nothing kept begins alike: the end of the system prompt");
-    check(start_boundary(39000, 0, 39000, 60000, 2048) == 39000, "the whole system prompt is alike: its end");
-    check(start_boundary(39000, 0, 12345, 60000, 2048) == 12345, "it parts inside: there");
-    check(start_boundary(39000, 0, 2000, 60000, 2048) == 39000, "it parts before a start is worth it: the end");
-    check(start_boundary(-1, 0, 12345, 60000, 2048) == -1, "no system prompt: no start");
-    check(start_boundary(39000, 32768, 12345, 60000, 2048) == 32768, "the user's place goes first");
-    check(start_boundary(-1, 32768, 0, 60000, 2048) == 32768, "also without a system prompt");
-    check(start_boundary(9000, 32768, 0, 20000, 2048) == 9000, "a prompt shorter than that has its own");
+    check(start_boundary(39000, 0, 0, 60000, 2048, 1) == 39000, "nothing kept begins alike: the end of the system prompt");
+    check(start_boundary(39000, 0, 39000, 60000, 2048, 1) == 39000, "the whole system prompt is alike: its end");
+    check(start_boundary(39000, 0, 12345, 60000, 2048, 1) == 12345, "it parts inside: there");
+    check(start_boundary(39000, 0, 2000, 60000, 2048, 1) == 39000, "it parts before a start is worth it: the end");
+    check(start_boundary(-1, 0, 12345, 60000, 2048, 1) == -1, "no system prompt: no start");
+    check(start_boundary(39000, 32768, 12345, 60000, 2048, 1) == 32768, "the user's place goes first");
+    check(start_boundary(-1, 32768, 0, 60000, 2048, 1) == 32768, "also without a system prompt");
+    check(start_boundary(9000, 32768, 0, 20000, 2048, 1) == 9000, "a prompt shorter than that has its own");
+    check(start_boundary(39000, 0, 12345, 60000, 2048, 16) == 12336, "rows computed in blocks: it ends at the last whole one, where it parts");
+    check(start_boundary(39000, 0, 39000, 60000, 2048, 16) == 38992, "and at the end of the system prompt");
+    check(start_boundary(39000, 32771, 0, 60000, 2048, 16) == 32768, "and at the user's place");
+    check(start_boundary(-1, 0, 0, 60000, 2048, 16) == -1, "no start stays none");
+    check(start_boundary(39000, 7, 0, 60000, 2048, 16) == 38992, "a place inside the first block is none");
 
     std::vector<int64_t> lone;   // a user turn and the reply's header, no system turn
     turn(lone, kUser, 5000);

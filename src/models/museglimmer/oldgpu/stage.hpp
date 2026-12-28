@@ -8,6 +8,7 @@
 #include "oldgpu/dense.hpp"
 #include "oldgpu/memory.hpp"
 #include "oldgpu/host_mlp.hpp"
+#include "oldgpu/read_stop.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
 
@@ -38,9 +39,6 @@ class Stage {
 public:
     /// Rows of a chunk that go through a layer's products at once.
     static constexpr int kPiece = Dense::kPiece;
-    /// A prompt read of more tokens than this takes the prompt arithmetic, in all its forwards; every other row has the bits
-    /// it has alone.
-    static constexpr int kFewRows = 64;
     /// Called when layer l has ended: its residual rows on the stage's card and stream.
     using Tap = std::function<bool(int l, const float* x, int rows, std::string& err)>;
 
@@ -55,16 +53,20 @@ public:
         int hosted = 0;                    ///< of its layers, spread over them, keep their MLP in host memory
         int threads = 0;                   ///< for those (0: as many as the CPU has cores)
         bool half_cores = false;           ///< every card of the model has FP16 tensor cores: the prompt arithmetic uses them
+        bool few_codes = false;            ///< the other rows meet weights of the types IQ1 to IQ3 in 8 bits (Dense::Room::few), on every card
     };
     ~Stage();
     /// Device bytes open() takes, and the server for its copy of the rings.
     static bool need(const Setup& s, uint64_t& bytes, std::string& err);
+    /// See Conversation::stop_when.
+    void stop_when(const std::function<bool()>& stop) { stop_.when(stop); }
     bool open(const Setup& s, std::string& err);
 
     /// The rows' residual and their first layer's input: the tokens' embeddings, normed, or as the stage before left both
-    /// (`from` in host memory, once `after` has happened): one kernel makes a layer's input wherever the cards' cut is.
+    /// (`from` in host memory, once `after` has happened, the first of `given` rows): one kernel makes a layer's input
+    /// wherever the cards' cut is.
     bool embed(const int32_t* tokens, int rows, std::string& err);
-    bool take(const float* from, int rows, cudaEvent_t after, std::string& err);
+    bool take(const float* from, int rows, int given, cudaEvent_t after, std::string& err);
     /// The residual and the next layer's input to host memory, 2 * rows * n_embd values; `done` marks their end.
     bool give(float* to, int rows, cudaEvent_t done, std::string& err);
     /// The layers over `rows` rows from position pos0; `cores`: in the prompt arithmetic.
@@ -111,6 +113,7 @@ private:
     Geometry g_;
     basalt::oldgpu::Tensors pack_;
     Memory mem_;
+    basalt::oldgpu::ReadStop stop_;
     cudaStream_t stream_ = nullptr;
     std::vector<Layer> layers_;
     basalt::oldgpu::HostMlps host_;

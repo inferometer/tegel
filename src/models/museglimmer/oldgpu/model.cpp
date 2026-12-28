@@ -9,6 +9,7 @@
 #include "oldgpu/pack_form.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -62,6 +63,7 @@ std::vector<Stage::Setup> Model::stages_of(const Cut& cut, const model::LoadRequ
     s.chunk = static_cast<int>(std::min<int64_t>(cut.hosted > 0 ? kLongChunk : kChunk, context_));
     s.threads = req.pool_workers;
     s.half_cores = half_cores_;
+    s.few_codes = half_cores_ && cut.hosted == 0;   // the CPU's rows are FP32, and an MLP's arithmetic must not hang on where it lies
     s.window = cut.draft && req.spec > 1 ? std::max(std::min(req.spec, kRows), static_cast<int>(std::min<int64_t>(kLookup, s.chunk))) : 1;
     std::vector<Stage::Setup> v;
     for (int first = 0; first < pack_.geo.n_layers; first = s.last) {
@@ -173,6 +175,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s", s.device, s.first, s.last - 1, hosted.c_str(),
                           s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str());
     }
+    if (stages_.size() > 1) two_cards_ = "split:" + std::to_string(cut.first) + "/" + std::to_string(g.n_layers);
     if (stages_.size() > 1)
         for (Crossing& c : crossing_) {
             if (!good(cudaHostAlloc(reinterpret_cast<void**>(&c.rows), static_cast<size_t>(chunk_) * static_cast<size_t>(g.n_embd) * 8, cudaHostAllocPortable), "the cards' exchange", err_)) return fail(err_);
@@ -184,6 +187,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (cut.draft) {
         drafter_ = std::make_unique<basalt::oldgpu::Dflash2>();
         if (!drafter_->open(drafter(chunk_, stages_.back().get()), err_)) return fail(err_);
+        works_ahead_ = stages_.size() > 1 && cut.hosted == 0;   // the CPU's part of a forward would hold up the window
         basalt::log::info("basalt museglimmer", "drafter: DFlash 2 on card %d, %d layers, blocks of %d, %s", stages_.back()->device(), g.draft.layers, g.draft.block, gib(drafter_->bytes()).c_str());
     }
     return {};
@@ -203,6 +207,7 @@ bool Model::reset() {
 
 void Model::restored(int64_t position) {
     pos_ = position, last_rows_ = head_rows_ = 0;
+    block_ = {}, ahead_ = {};
 }
 
 bool Model::keep(int64_t position) {
@@ -219,37 +224,81 @@ bool Model::settle() {
     return true;
 }
 
+Stage::Tap Model::taps(const Stage& s, bool cores, int slot) {
+    if (!drafter_) return {};
+    return [this, cores, slot, from = &s == stages_.back().get() ? nullptr : s.stream()](int l, const float* x, int rows, std::string& err) {
+        const int* at = std::find(std::begin(kTapLayers), std::end(kTapLayers), l);
+        return at == std::end(kTapLayers) || drafter_->tap(static_cast<int>(at - kTapLayers), x, 0, rows, cores, from, slot, err);
+    };
+}
+
+bool Model::first_part(const int32_t* tokens, int n, int64_t pos, bool cores, int slot, bool timed) {
+    Stage& a = *stages_.front();
+    Crossing& c = crossing_[slot];
+    if (!a.embed(tokens, n, err_) || !good(cudaEventSynchronize(c.taken), "the second card's work", err_)) return false;
+    const core::OnDevice on(a.device());
+    if (timed && !good(clocks_[0].begin(a.stream()), "a window's time", err_)) return false;
+    if (!a.forward(n, pos, cores, taps(a, cores, slot), err_)) return false;
+    return (!timed || good(clocks_[0].end(a.stream(), 0, n), "a window's time", err_)) && a.give(c.rows, n, c.given, err_);
+}
+
 // Every step only queues work, so the second card reads one chunk while the first reads the next.
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_ || (!prompt && n > lookup_)) return err_ = "a feed outside the chunk or the context", false;
     Stage &a = *stages_.front(), &b = *stages_.back();
-    const bool cores = prompt && long_;
-    const int slot = static_cast<int>(crossed_ % 2);   // of the drafter's rows on their way between the cards
-    const auto tap = [&](const Stage& s) {
-        if (!drafter_) return Stage::Tap();
-        return Stage::Tap([&](int l, const float* x, int rows, std::string& err) {
-            const int* at = std::find(std::begin(kTapLayers), std::end(kTapLayers), l);
-            return at == std::end(kTapLayers) || drafter_->tap(static_cast<int>(at - kTapLayers), x, 0, rows, cores, &s == &b ? nullptr : s.stream(), slot, err);
-        });
-    };
-    if (!a.embed(tokens, n, err_)) return false;
+    const bool cores = prompt && long_, window = works_ahead_ && !prompt && n <= basalt::oldgpu::WorkAhead::kRows;
+    if (window) judge(tokens[0]);
+    const Ahead ready = std::exchange(ahead_, {});
+    const bool done = window && ready.pos == pos_ && static_cast<size_t>(n) <= ready.tokens.size() && std::equal(tokens, tokens + n, ready.tokens.begin());
+    const int slot = done ? ready.slot : static_cast<int>(crossed_++ % 2);   // of the rows on their way between the cards
     if (&a != &b) {
-        Crossing& c = crossing_[crossed_++ % 2];
-        if (!good(cudaEventSynchronize(c.taken), "the second card's work", err_) || !a.forward(n, pos_, cores, tap(a), err_) || !a.give(c.rows, n, c.given, err_) ||
-            (drafter_ && !drafter_->begin(n, cores, c.given, b.spare_rows(), slot, err_)) || !b.take(c.rows, n, c.given, err_))
-            return false;
+        Crossing& c = crossing_[slot];
+        if (!done && !first_part(tokens, n, pos_, cores, slot, window)) return false;
         const core::OnDevice on(b.device());
-        if (!good(cudaEventRecord(c.taken, b.stream()), "the second card's work", err_)) return false;
-    } else if (drafter_ && !drafter_->begin(n, cores, nullptr, nullptr, slot, err_)) {
+        if (!good(cudaStreamWaitEvent(b.stream(), c.given, 0), "the residual", err_) || (window && !good(clocks_[1].begin(b.stream()), "a window's time", err_)) ||
+            (drafter_ && !drafter_->begin(n, cores, c.given, b.spare_rows(), slot, err_)) ||
+            !b.take(c.rows, n, done ? static_cast<int>(ready.tokens.size()) : n, c.given, err_) || !good(cudaEventRecord(c.taken, b.stream()), "the second card's work", err_))
+            return false;
+    } else if (!a.embed(tokens, n, err_) || (drafter_ && !drafter_->begin(n, cores, nullptr, nullptr, slot, err_))) {
         return false;
     }
-    if (!b.forward(n, pos_, cores, tap(b), err_) || (drafter_ && !drafter_->commit(n, pos_, cores, err_))) return false;
+    if (!b.forward(n, pos_, cores, taps(b, cores, slot), err_) || (drafter_ && !drafter_->commit(n, pos_, cores, err_))) return false;
+    const bool from_block = window && block_.has(tokens, n, pos_);
+    if (!from_block) block_ = {};
     pos_ += n;
     last_rows_ = n;
     head_row_ = head_rows_ = 0;
     if (prompt) return true;
     head_rows_ = n;
-    return b.head(0, n, err_);
+    if (!b.head(0, n, err_)) return false;
+    if (window) {
+        const core::OnDevice on(b.device());
+        if (!good(clocks_[1].end(b.stream(), 0, n), "a window's time", err_)) return false;
+    }
+    return !from_block || go_ahead(n, done);
+}
+
+bool Model::go_ahead(int n, bool done) {
+    const size_t next = static_cast<size_t>(pos_ - block_.pos), first = next - static_cast<size_t>(n);   // in the block
+    const int rows = static_cast<int>(std::min<int64_t>(
+        plan_.ahead(block_.chance.data() + first + 1, static_cast<int>(block_.tokens.size() - first) - 1, n, done), context_ - pos_));
+    if (rows < 1) return true;
+    ahead_.pos = pos_, ahead_.slot = static_cast<int>(crossed_++ % 2);
+    ahead_.tokens.assign(block_.tokens.begin() + static_cast<std::ptrdiff_t>(next), block_.tokens.begin() + static_cast<std::ptrdiff_t>(next) + rows);
+    return first_part(ahead_.tokens.data(), rows, pos_, false, ahead_.slot, false);
+}
+
+void Model::judge(int32_t token) {
+    // the last window has ended: its times are there
+    for (int card = 0; card < 2; ++card)
+        clocks_[card].read([&](int64_t, int64_t rows, double us) { plan_.took(static_cast<basalt::oldgpu::WorkAhead::Card>(card), static_cast<int>(rows), us / 1e3); });
+    const size_t at = static_cast<size_t>(std::max<int64_t>(pos_ - block_.pos, 0));
+    while (block_.judged < at && block_.judged + 1 < block_.tokens.size()) {
+        const size_t i = ++block_.judged;
+        const bool held = i < at || token == block_.tokens[i];   // the window's drafts before pos_ were kept
+        plan_.judged(block_.chance[i], held);
+        if (!held) block_ = {};
+    }
 }
 
 bool Model::have_head(int row) {
@@ -267,7 +316,27 @@ bool Model::logits(int row, std::vector<float>& out) {
 bool Model::likeliest(int row, int32_t& token) { return have_head(row) && stages_.back()->likeliest(row - head_row_, token, err_); }
 
 bool Model::draft(int32_t anchor, int n, const std::function<bool(int, int)>&, int32_t* ids, float* chance, int& made) {
-    return drafter_->draft(anchor, pos_, static_cast<int>(std::min<int64_t>(n, context_ - pos_ - 1)), ids, chance, made, err_);
+    const int room = static_cast<int>(std::clamp<int64_t>(context_ - pos_ - 1, 0, drafter_->drafts()));
+    n = std::clamp(n, 0, room);
+    if (!works_ahead_) return drafter_->draft(anchor, pos_, n, ids, chance, made, err_);
+    judge(anchor);
+    made = 0;
+    if (ahead_.pos == pos_ && !ahead_.tokens.empty() && ahead_.tokens[0] == anchor) {   // the first card has the next window's rows
+        made = std::min(n, static_cast<int>(ahead_.tokens.size()) - 1);
+    } else {
+        const int all = std::min(room, n + basalt::oldgpu::WorkAhead::kAhead);
+        block_ = {pos_, std::vector<int32_t>(static_cast<size_t>(all) + 1, anchor), std::vector<float>(static_cast<size_t>(all) + 1, 1.0f), 0};
+        const auto from = std::chrono::steady_clock::now();
+        int got = 0;
+        if (!drafter_->draft(anchor, pos_, all, block_.tokens.data() + 1, block_.chance.data() + 1, got, err_)) return false;
+        if (got > 0) plan_.drafting_took(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
+        block_.tokens.resize(static_cast<size_t>(got) + 1), block_.chance.resize(static_cast<size_t>(got) + 1);
+        made = std::min(n, plan_.choose(block_.chance.data() + 1, got, n + 1).window - 1);
+    }
+    const auto at = static_cast<std::ptrdiff_t>(pos_ - block_.pos) + 1;
+    std::copy_n(block_.tokens.begin() + at, made, ids);
+    std::copy_n(block_.chance.begin() + at, made, chance);
+    return true;
 }
 
 void Model::running_state(core::RunningState& s) const {

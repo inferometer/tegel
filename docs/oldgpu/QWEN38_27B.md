@@ -34,7 +34,7 @@ measured.
 - **Two cards:** `--gpu 0,1 --gpu-mode split`. The first card holds the first layers and the second the rest with the output head and
   the drafter. The cut leaves both cards about the same free memory. `--gpu-share` sets it by hand; leave it out unless you have measured
   a better one. While the second card reads one chunk of a prompt, the first already works on the next.
-- **One card that is too small:** the MLPs that do not fit stay in page-locked RAM. While tokens are generated the CPU
+- **One card that is too small:** the MLPs that do not fit stay in RAM, page-locked as far as the driver allows. While tokens are generated the CPU
   computes some of them and the card the others, which are copied to it ahead of the layers, so that the CPU and the link work at once; for a
   prompt all are copied to the card chunk by chunk (2,048 tokens instead of 512). An MLP in BF16 cannot stay there.
 - The log line `card N: layers A to B, M of their MLPs in host memory` says what was chosen. No flag is needed.

@@ -15,7 +15,7 @@
 #define MMQ_NWARPS               8
 
 typedef void (*ggml_cuda_mmq_load_tiles_t)(const char * __restrict__ x, int * x_tile, const int kbx0, const int i_max, const int stride);
-typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, const int * __restrict__ y_low, float * __restrict__ sum, const int k00);
+typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, const int * __restrict__ y_low, bool wide, float * __restrict__ sum, const int k00);
 typedef void (*ggml_cuda_mmq_write_back_t)(const float * __restrict__ sum, const int32_t * __restrict__ get_rows_to_sorted,
     float * __restrict__ dst, const int stride, const int i_max, const int j_max);
 
@@ -206,16 +206,21 @@ static constexpr __host__ __device__ int ggml_cuda_mmq_get_nbytes_shared_x(const
 #include "mmq_vec_dot.cuh"
 #include "mmq_dp4a.cuh"
 
-// A card without int8 tensor cores takes the dots of mmq_dp4a.cuh, two tiles an SM: every one before sm_75, and an sm_75 one that
-// has none (core::device_tensor_cores). For the latter the library mmq_dots compiles the instances again with MMQ_DOTS, in
-// modules of their own: no other card loads them.
+// A card without int8 tensor cores takes the dots of mmq_dp4a.cuh: every one before sm_75, two tiles an SM, and an sm_75 one
+// that has none (core::device_tensor_cores). For the latter the library mmq_dots compiles the instances again with MMQ_DOTS,
+// in modules of their own: no other card loads them. An sm_75 SM has 64 KiB of shared memory, of which a tile's x alone
+// takes 39: one tile an SM there, so that a thread has the registers for its sums (128 held them only on the stack).
 #if defined(MMQ_DOTS) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750)
 static constexpr bool mmq_on_dp4a = true;
 #else
 static constexpr bool mmq_on_dp4a = false;
 #endif
 static constexpr __host__ __device__ int mmq_blocks_per_sm(ggml_type type, int J, bool fallback) {
+#if defined(MMQ_DOTS)
+    return 1;
+#else
     return mmq_on_dp4a ? 2 : ggml_cuda_mmq_get_occupancy(type, J, fallback);
+#endif
 }
 
 // Before sm_70 a block has 48 KiB of shared memory, where 16-bit codes would leave room for the narrowest tiles only: there
@@ -494,7 +499,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
                 __syncthreads();
 
-                vec_dot(tile_x, tile_y, wide ? tile_y + ny : nullptr, sum + part * nsum, half * MMQ_TILE_NE_K);
+                vec_dot(tile_x, tile_y, tile_y + ny, wide, sum + part * nsum, half * MMQ_TILE_NE_K);
 
                 __syncthreads();
             }
@@ -644,6 +649,8 @@ static __global__ void mul_mat_q(
     if (has_x_ptrs && gridDim.y > 1) {
         // The compact grid owns whole tiles. Expert e starts at slot e + floor(bounds[e]/J).
         const int slot = blockIdx.y;
+        // A lane an expert: the launch has a warp in x, and takes this grid for no more experts than a warp has lanes.
+        static_assert(warp_size == 32);
         const int lane = threadIdx.x;
         const int n = nchannels_y.z;
         const int end = lane < n ? expert_bounds[lane + 1] : 0;

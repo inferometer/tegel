@@ -18,14 +18,16 @@ TYPES = {
 }
 FLAG_KEYS = {
     "engine": {"value", "form", "eq", "parts", "type", "choices", "limit", "min", "min_models", "default", "error", "area",
-               "models", "except", "label", "short", "command"},
+               "models", "except", "label", "short", "command", "path"},
     "bench": {"value", "form", "eq", "type", "choices", "default", "error", "forward", "section"},
     "launcher": {"value", "eq", "type", "path", "forward"},
     "server": {"value", "type", "action", "const", "choices", "max", "default", "default_none", "scope", "path",
                "hidden", "forward"},
 }
 FORMS = {"optional", "two", "list"}
-TYPES["measure"], FLAG_KEYS["measure"] = TYPES["server"], FLAG_KEYS["server"]     # both are read by argparse
+ARGPARSE = ("server", "measure", "setup", "tune")
+for _s in ARGPARSE[1:]:
+    TYPES[_s], FLAG_KEYS[_s] = TYPES["server"], FLAG_KEYS["server"]
 SCOPES = {"server", "entry", "model-entry", "command-line"}
 ACTIONS = {"switch", "append", "on-off", "optional"}
 DOC_KEYS = {"where", "binary", "type", "default", "text"}
@@ -55,9 +57,9 @@ def problems(table: dict, models: list[str]) -> list[str]:
                 out.append(f"{where}: flag.{k} is not a fact of a {section} flag")
             kind = flag.get("type")
             if "value" in flag:
-                if section not in ("server", "measure") and kind is None:
+                if section not in ARGPARSE and kind is None:
                     out.append(f"{where}: a flag with a value needs a type")
-            elif kind is not None and section not in ("server", "measure"):   # the server's value is its metavar; argparse needs none
+            elif kind is not None and section not in ARGPARSE:   # the server's value is its metavar; argparse needs none
                 out.append(f"{where}: a switch has no type")
             if kind is not None and kind not in TYPES[section]:
                 out.append(f"{where}: type {kind} is not one of {', '.join(sorted(TYPES[section]))}")

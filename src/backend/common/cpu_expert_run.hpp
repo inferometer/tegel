@@ -26,6 +26,8 @@ Result run_cpu_swiglu(const CpuMatrix& gate, const CpuMatrix& up, const CpuMatri
 int cpu_pool_threads(int cores, double quota);
 /// The threads run_cpu_tasks() has for `n_threads`.
 int cpu_task_threads(int n_threads);
+/// --pool-workers: what a call without a number of its own takes from now on; 0: cpu_pool_threads().
+void set_cpu_threads(int n);
 
 /// task(i) for every i below `n`, each once, on the threads that compute experts (`n_threads` of them, 0: the default);
 /// returns when all are done.  They are taken in the order of their numbers, so the longest go first.  A task neither

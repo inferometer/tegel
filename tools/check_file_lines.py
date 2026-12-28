@@ -20,7 +20,7 @@ LIMIT = 1000
 SOURCE = frozenset({".c", ".h", ".cpp", ".hpp", ".cu", ".cuh", ".inc", ".in", ".py", ".js", ".cjs", ".css", ".html",
                     ".sh", ".cmake", ".yml", ".toml", ".jinja", ".manifest"})
 SOURCE_NAMES = frozenset({"CMakeLists.txt", "Dockerfile", "pytest.ini"})
-DATA = frozenset({".json", ".md", ".txt", ".ids", ".prof", ".tsv", ".allow", ".lock",  # documents, fixtures, lists
+DATA = frozenset({".json", ".md", ".txt", ".ids", ".prof", ".tsv", ".allow", ".lock", ".desktop",  # documents, fixtures, lists
                   ".svg", ".png", ".webp", ".gif", ".woff2", ".mp4", ".webm"})         # images, fonts, video
 DATA_NAMES = frozenset({"LICENSE", "THIRD_PARTY_LICENSES", ".gitignore", ".gitattributes", ".dockerignore"})
 

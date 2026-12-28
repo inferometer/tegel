@@ -1,0 +1,395 @@
+"""`tegel tune`: what it tries on which PC, when it changes a setting, and that the settings file is safe. No model is loaded."""
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from serve import bench, setup_models as table, tune
+from serve.tests.test_setup import ENGINE, G1080, R2070, R3070, posix, report
+from serve.util import vram
+
+QWEN, NEMO, MUSE = (next(m for m in table.load() if m["id"].startswith(name)) for name in ("qwen4/UD-IQ4_XS", "nemochonk", "muse"))
+CORES = {"cores": 6, "performance_cores": 6, "l3_cores": [3, 3], "expert_threads": 6}
+
+
+@pytest.fixture
+def pc(tmp_path, monkeypatch):
+    """A settings file with Qwen4 and its drafter on two cards. `times` maps an entry and the number of the start to seconds of a turn."""
+    from serve.config import ENGINE_FLAGS
+    monkeypatch.setattr(vram, "processes", lambda index: [])
+    (tmp_path / "report").write_text(json.dumps(report(R3070, R2070, free=20) | {"cpu": CORES}))       # no room for the table in RAM
+    engine = tmp_path / "tegel"
+    engine.write_text(ENGINE.format(python=sys.executable, report=str(tmp_path / "report"), flags="\n".join("--" + k for k in ENGINE_FLAGS)))
+    engine.chmod(0o755)
+    (tmp_path / "models").mkdir()
+    for name in (QWEN["pack"], QWEN["drafter"]["pack"]):
+        (tmp_path / "models" / name).write_bytes(b"")
+    config = tmp_path / "basalt_config.json"
+    config.write_text(json.dumps({"version": 2, "server": {"port": 9}, "models": [
+        {"model": f"models/{QWEN['pack']}", "alias": "qwen", "gpu": "0,1", "gpu-mode": "split", "mtp": f"models/{QWEN['drafter']['pack']}"}]}))
+
+    class Pc:
+        path, engine_bin, tried = config, str(engine), []
+
+        @staticmethod
+        def times(seconds):
+            def measure(_self, entry, title=""):
+                Pc.tried.append(seen(entry))
+                return {"read": 1.0, "write": seconds(entry, len(Pc.tried)), "turns": [{}], "state": state(entry)}
+            monkeypatch.setattr(tune.Tune, "measure", measure)
+
+        @staticmethod
+        def tune(*words):
+            return tune.main(["--engine-bin", str(engine), "--config", str(config), *words])
+    return Pc
+
+
+def state(entry):
+    """What a server would say of the entry: a cut after 20 of 48 layers where nothing is set."""
+    first = entry.get("gpu-share", "20,28").split(",")[0]
+    return {"two_cards": f"split:{first}/48" if "," in entry["gpu"] else None, "lookup": entry.get("suffix-draft", 3),
+            "drafter": entry.get("mtp")}
+
+
+def seen(entry):
+    return " ".join([entry["gpu"], *(["cut " + entry["gpu-share"]] if "gpu-share" in entry else []), *(["drafter"] if "mtp" in entry else []),
+                     *(["lookup"] if state(entry)["lookup"] else [])])
+
+
+def runs(*seconds):
+    return [{"read": 0.0, "write": s} for s in seconds]
+
+
+def test_a_setting_changes_only_when_both_runs_are_clearly_better():
+    def pick(a, b):
+        found = tune.decide([runs(*a), runs(*b)])
+        return found["pick"], found["decided"]
+    assert pick((10, 10.1), (9, 9.1)) == (1, True)
+    assert pick((9, 9.1), (10, 10.1)) == (0, True)              # the present one is better
+    assert pick((10, 10.1), (9.8, 9.8)) == (0, False)           # by 2.5 %
+    assert pick((10, 12), (9, 9.5)) == (0, False)               # by less than the runs differ
+    assert pick((10, 11), (9, 10.5)) == (0, False)              # one run is not better
+    assert pick((10,), (5,)) == (0, False)                      # the time was up
+    assert pick((10,), (10.1,)) == (0, False) and pick((10,), (11,)) == (0, True)       # it cannot win any more
+
+
+def tried(model, entry, tmp_path, *cards, cpu=CORES, state=None, **ram):
+    """What there is to try for each setting: the choices beside the present one, or why there is none."""
+    made = {title: make(model, entry, report(*cards, **ram) | {"cpu": cpu}, tmp_path, state) for title, make in tune.SETTINGS.items()}
+    return {title: c if isinstance(c, str) else [label for label, _ in c.others] or c.text for title, c in made.items()}
+
+
+def test_the_cards_are_tried_where_there_is_a_choice(tmp_path):
+    muse, nemo = ({"model": m["pack"], "gpu": "0,1", "gpu-mode": m["two-cards"]} for m in (MUSE, NEMO))
+    one = tried(NEMO, {"model": NEMO["pack"]}, tmp_path, G1080)
+    assert (one["Cards"], one["First card"], one["Second card"], one["Layer cut"]) == ("there is one card", *["one card is used"] * 3)
+    assert tried(NEMO, {"model": NEMO["pack"], "gpu": 0}, tmp_path, R3070, R2070)["Cards"] == ["RTX 3070 and RTX 2070 SUPER"]
+    two = tried(MUSE, muse, tmp_path, R3070, R2070)
+    assert two["First card"] == ["RTX 2070 SUPER"] and "less of the model" in two["Cards"] and "one way" in two["Second card"]
+    assert "one kind" in tried(MUSE, muse, tmp_path, R3070, {**R3070, "index": 1})["First card"]
+    assert "helps with" in tried(NEMO, nemo, tmp_path, R3070, R2070)["Second card"]
+    split, peer = (tried(NEMO, nemo, tmp_path, R3070, R2070, state={"two_cards": s}) for s in ("split:9/12", "peer"))
+    assert (split["Second card"], split["Layer cut"]) == (["helps with the experts"], ["11 of 12", "7 of 12"])
+    assert peer["Second card"] == ["takes a part of the layers"] and "do not share" in peer["Layer cut"]
+    assert tried(NEMO, nemo, tmp_path, R3070, R2070, state={"two_cards": "split:11/12"})["Layer cut"] == ["9 of 12"]
+
+
+def test_drafter_and_lookup_are_tried_alone_and_together(tmp_path):
+    drafter = QWEN["drafter"]["pack"]
+    on = {"model": QWEN["pack"], "mtp": drafter}
+    (tmp_path / drafter).write_bytes(b"")
+    both, alone = {"lookup": 3}, {"lookup": 0}
+    assert tried(QWEN, on, tmp_path, G1080, state=both)["Drafting"] == ["repeats from the chat alone", "the drafter alone"]
+    assert tried(QWEN, on, tmp_path, G1080, state=alone)["Drafting"] == ["the drafter and repeats from the chat", "repeats from the chat alone"]
+    choice = tune.drafting(QWEN, on, {}, tmp_path, both)
+    assert [entry for _, entry in choice.others] == [{"model": QWEN["pack"], "suffix-draft": 3}, {**on, "suffix-draft": 0}]
+    (tmp_path / drafter).unlink()
+    assert tried(QWEN, {"model": QWEN["pack"]}, tmp_path, G1080, state=both)["Drafting"] == ["none"]
+    assert tried(MUSE, {"model": MUSE["pack"]}, tmp_path, R3070, state=alone)["Drafting"] == ["none"]
+    assert tried(MUSE, {"model": MUSE["pack"], "spec": 0}, tmp_path, R3070, state=alone)["Drafting"] == ["the drafter alone"]
+
+
+def test_the_threads_are_tried_on_a_cpu_with_unlike_cores(tmp_path):
+    def of(cpu, **more):
+        return tried(QWEN, {"model": QWEN["pack"], **more}, tmp_path, R3070, cpu=cpu)["CPU threads"]
+    assert of(CORES) == "its 6 cores are alike" and "not known" in of(None)
+    assert of({**CORES, "cores": 14, "performance_cores": 6, "l3_cores": [14], "expert_threads": 14}) == ["6"]
+    assert of({**CORES, "cores": 16, "performance_cores": 16, "l3_cores": [8, 8], "expert_threads": 16}) == ["8"]
+    assert "quota" in of({**CORES, "cores": 16, "performance_cores": 16, "l3_cores": [16], "expert_threads": 5})
+    assert of(CORES, **{"pool-workers": 4}) == ["6"]                                            # the engine's own number
+    small = {**QWEN, "memory": {**QWEN["memory"], "experts": 10 << 20}}
+    assert "whole model" in tried(small, {"model": "x", "max-context": 8192}, tmp_path, R3070, cpu={**CORES, "performance_cores": 4})["CPU threads"]
+
+
+def test_the_table_is_tried_in_ram_where_it_has_room(tmp_path, monkeypatch):
+    entry = {"model": QWEN["pack"]}
+    assert tried(NEMO, entry, tmp_path, R3070)["N-gram table"] == "the model has none"
+    if hasattr(tune.os, "posix_fadvise"):
+        assert "RAM lacks" in tried(QWEN, entry, tmp_path, R3070, free=25)["N-gram table"]
+        assert tried(QWEN, entry, tmp_path, R3070, free=40)["N-gram table"][0].startswith("in RAM, where it keeps 11 GB")
+        assert tried(QWEN, {**entry, "ple-io": "ram"}, tmp_path, R3070, free=5)["N-gram table"] == ["on the drive"]
+    monkeypatch.delattr(tune.os, "posix_fadvise", raising=False)
+    assert "Linux" in tried(QWEN, entry, tmp_path, R3070, free=40)["N-gram table"]
+
+
+def test_long_chats_are_tried_in_ram_where_vram_holds_them(tmp_path):
+    def of(cards, context=131072, model=QWEN, **more):
+        entry = {"model": model["pack"], "gpu": ",".join(str(c["index"]) for c in cards), "max-context": context}
+        return tried(model, entry, tmp_path, *cards, **more)["Long chats"]
+    assert of([R3070, R2070]) == ["in RAM"]
+    assert "already" in of([R3070], 262144) and "too short" in of([R3070, R2070], 65536) and "no room" in of([R3070, R2070], free=14)
+    assert "in VRAM" in of([R3070, R2070], model=NEMO)
+
+
+@posix
+def test_the_faster_settings_are_written_and_can_be_undone(pc, capsys):
+    before = pc.path.read_text()
+    pc.times(lambda entry, n: 9 - ("mtp" not in entry) - {"20": 0, "22": 1, "24": 2}.get(state(entry)["two_cards"][6:8], 0)
+             if "," in entry["gpu"] else 12)
+    assert pc.tune("--for", "stories") == 0
+    assert pc.tried == [
+        "0,1 drafter lookup", "0 drafter lookup",                                   # one card cannot win any more after one start
+        "1,0 drafter lookup",                                                       # against the start that is known
+        "0,1 lookup", "0,1 lookup", "0,1 drafter lookup", "0,1 drafter",
+        "0,1 cut 22,26 lookup", "0,1 cut 22,26 lookup", "0,1 lookup",               # it wins, so one step more that way
+        "0,1 cut 24,24 lookup", "0,1 cut 24,24 lookup", "0,1 cut 22,26 lookup"]
+    shown = " ".join(capsys.readouterr().out.split())
+    assert "Measured on this PC" in shown and "Not CPU threads: its 6 cores are alike" in shown and "Not Long chats: only with --full" in shown
+    assert ("Drafting: now repeats from the chat alone. A turn took 9.00 s, and 10.00 s with the drafter and repeats from the chat. "
+            "Reading 1.00 against 1.00 s") in shown
+    entry = json.loads(pc.path.read_text())["models"][0]
+    assert "mtp" not in entry and entry["gpu-share"] == "24,24" and "measured" not in pc.path.read_text()
+    note = json.loads(tune.note_path(pc.path).read_text())
+    assert note["what"].startswith("measured on this PC") and note["model"] == "qwen" and note["date"] and note["for"] == "stories"
+    assert (pc.path.parent / note["before"]).read_text() == before
+    assert pc.tune("--undo") == 0 and pc.path.read_text() == before
+    assert pc.tune("--undo") == 1 and "nothing to undo" in capsys.readouterr().err
+
+
+@posix
+def test_without_a_clear_winner_nothing_changes(pc, capsys):
+    before = pc.path.read_text()
+    pc.times(lambda _entry, n: 5 - (n == 2) + (n == 3))
+    assert pc.tune("--for", "mix") == 0
+    assert pc.path.read_text() == before and "too close to decide" in " ".join(capsys.readouterr().out.split())
+    assert not list(pc.path.parent.glob("basalt_config-*.json"))
+
+
+@posix
+def test_a_second_run_that_loses_is_no_lack_of_time(pc, capsys):
+    pc.times(lambda _entry, n: {2: 9, 3: 11}.get(n, 10))
+    assert pc.tune("--for", "mix", "--full") == 0
+    shown = " ".join(capsys.readouterr().out.split())
+    assert "too close to decide" in shown and "the time was up" not in shown
+
+
+@posix
+def test_a_stop_changes_nothing(pc, capsys):
+    before = pc.path.read_text()
+
+    def stop(entry, n):
+        if n == 6:
+            raise KeyboardInterrupt
+        return 5 + (entry["gpu"] == "0,1")                      # one card has won by then
+    pc.times(stop)
+    assert pc.tune("--for", "mix") == 130
+    assert pc.path.read_text() == before and not tune.note_path(pc.path).exists() and "as they were" in capsys.readouterr().out
+
+
+@posix
+def test_a_choice_the_pc_cannot_run_or_that_changes_nothing_loses(pc, monkeypatch, capsys):
+    def seconds(entry, _n):
+        if entry["gpu"] == "0":
+            raise bench.BenchError("no room")
+        return 1.0 + len(entry)
+    pc.times(seconds)
+    monkeypatch.setitem(globals(), "state", lambda entry: {"two_cards": "split:20/48", "lookup": 3, "drafter": entry.get("mtp")})
+    assert pc.tune("--for", "mix") == 0
+    shown = " ".join(capsys.readouterr().out.split())
+    assert "RTX 3070 alone: does not start" in shown and "The drafter alone: changes nothing here" in shown
+
+
+@posix
+def test_no_start_begins_that_ends_after_the_time(pc, monkeypatch, capsys):
+    clock = [0.0]
+    monkeypatch.setattr(tune.time, "monotonic", lambda: clock[0])
+
+    def slow(*_):
+        clock[0] += 40
+        return 5
+    pc.times(slow)
+    assert pc.tune("--for", "mix") == 0
+    assert len(pc.tried) == 5                                   # a choice can take three starts, and the last would then end at 320 s
+    shown = " ".join(capsys.readouterr().out.split())
+    assert "A start takes 40 s here, so 5 minutes at most are enough for: Cards, First card. These follow only if time is left: Drafting," in shown
+    note = json.loads(tune.note_path(pc.path).read_text())
+    assert "was not measured: the time was up" in note["results"][-1]["text"]
+    pc.tried.clear()
+    assert pc.tune("--for", "coding", "--full") == 0 and len(pc.tried) > 5
+
+
+@posix
+def test_slow_starts_still_decide_the_first_setting(pc, monkeypatch, capsys):
+    clock = [0.0]
+    monkeypatch.setattr(tune.time, "monotonic", lambda: clock[0])
+
+    def slow(entry, _n):
+        clock[0] += 100
+        return 5 + (entry["gpu"] == "0,1")
+    pc.times(slow)
+    assert pc.tune("--for", "mix") == 0
+    assert pc.tried == ["0,1 drafter lookup", "0 drafter lookup", "0 drafter lookup", "0,1 drafter lookup"]
+    assert "so 8 minutes at most are enough for: Cards." in " ".join(capsys.readouterr().out.split())
+    assert json.loads(pc.path.read_text())["models"][0]["gpu"] == "0"
+
+
+@posix
+def test_an_undo_leaves_later_settings_alone(pc, capsys):
+    pc.times(lambda entry, _n: 5 + (entry["gpu"] == "0,1"))
+    assert pc.tune("--for", "mix") == 0
+    doc = json.loads(pc.path.read_text())
+    doc["models"][0]["model"] = "models/another.basalt"
+    pc.path.write_text(json.dumps(doc))
+    assert pc.tune("--undo") == 1 and "changed after the tune" in capsys.readouterr().err
+    assert json.loads(pc.path.read_text()) == doc
+
+
+@posix
+def test_it_refuses_beside_a_running_server_and_without_an_answer(pc, monkeypatch, capsys):
+    pc.times(lambda *_: 1)
+    assert pc.tune() == 1 and "--for" in capsys.readouterr().err
+    monkeypatch.setattr(bench, "get", lambda *_: {"loaded": False})
+    assert pc.tune("--for", "mix") == 1 and "stop it" in capsys.readouterr().err
+    assert pc.tried == []
+
+
+@posix
+def test_nothing_left_is_one_line(pc, monkeypatch, capsys):
+    monkeypatch.setitem(tune.SETTINGS, "Drafting", lambda *_: "the model has no drafter")
+    (pc.path.parent / "report").write_text(json.dumps(report(R3070, free=20)))
+    doc = json.loads(pc.path.read_text())
+    doc["models"][0] = {"model": doc["models"][0]["model"]}
+    pc.path.write_text(json.dumps(doc))
+    (pc.path.parent / "models" / QWEN["drafter"]["pack"]).unlink()
+    assert pc.tune() == 0
+    out = capsys.readouterr().out
+    assert "nothing is left to tune" in out and "Drafting: the model has no drafter" in " ".join(out.split())
+
+
+def test_a_model_is_named_by_its_alias_or_file():
+    doc = {"models": [{"model": "models/a.basalt", "alias": "one"}, {"model": "b.basalt"}]}
+    assert [tune.pick_model(doc, w) for w in ("one", "/some/where/b", "b.basalt")] == [0, 1, 1]
+    for wanted in (None, "c"):
+        with pytest.raises(tune.TuneError, match="one, b.basalt"):
+            tune.pick_model(doc, wanted)
+
+
+def test_a_start_is_timed_with_the_text_of_the_use(tmp_path, monkeypatch):
+    asked, given = [], {}
+
+    class Server(bench.OwnServer):
+        def __init__(self, engine, words, log, tell):
+            super().__init__(engine, words, log, tell)
+            given.update(json.loads(Path(words[1]).read_text()), words=words)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            pass
+
+    def request(_base, chat, count):
+        nonlocal asked
+        asked.append((chat, count))
+        return {"read": 1.0, "write": 1.0, "prompt": 9, "kept": 0, "written": min(count, 16)}
+    monkeypatch.setattr(bench, "OwnServer", Server)
+    monkeypatch.setattr(tune, "request", request)
+    entry = {"model": "m.basalt", "conversation-cache-disk-mib": 100, "mtp": "d.basalt"}
+    monkeypatch.setattr(tune, "state_of", lambda _base: {"lookup": 3})
+    found = tune.Tune("tegel", tmp_path / "c.json", "mix", 300, {}, 131072).measure(entry)
+    assert (found["read"], found["write"]) == (3.0, 3.0) and list(tmp_path.iterdir()) == []
+    assert given["models"] == [{"model": "m.basalt", "mtp": "d.basalt"}] and given["words"][2:] == ["--totals-file", "none"]
+    assert [n for _, n in asked[:4]] == [16, 106, 106, 106]      # the first start of all answers them once before
+    asked = asked[4:]
+    kept = asked[0][0]
+    assert all(chat[:1] == kept and len(chat) == 3 for chat, _ in asked[1:]) and [n for _, n in asked] == [16, 106, 106, 106]
+    asked = []
+    tune.Tune("tegel", tmp_path / "c.json", "stories", 300, {}, 131072).measure(entry)
+    assert "lighthouse" in asked[3][0][0]["content"] and [n for _, n in asked] == [16, 256, 16, 256] and asked[1][0] != asked[3][0]
+    asked = []
+    tune.Tune("tegel", tmp_path / "c.json", "code", 300, {}, 131072, full=True).measure(entry, "N-gram table")
+    assert [n for _, n in asked] == [1, 16, 480, 16, 480]         # other text first
+
+
+@pytest.mark.parametrize("context, full, kept, new", [(131072, False, 16000, 4000), (131072, True, 60000, 12000), (32768, True, 16000, 4000),
+                                                      (8192, False, 4096, 1024)])
+def test_a_follow_up_has_the_shape_of_work_on_code(context, full, kept, new):
+    first, turn = tune.text_of("code", context, full)
+    sizes = [len(chat[-1]["content"]) / tune.CHARS for chat in (first, turn)]
+    assert sizes == pytest.approx([kept, new], abs=60) and turn[0] == first[0] and turn[-1]["content"][:400] not in first[0]["content"]
+
+
+@posix
+def test_a_choice_whose_server_fails_in_a_question_loses(pc, capsys):
+    def seconds(entry, _n):
+        if "," not in entry["gpu"]:
+            raise tune.TuneError("the server did not answer a question: gone")
+        return 10 - (entry["gpu"] == "1,0")                 # the setting after it is still measured, and changed
+    pc.times(seconds)
+    assert pc.tune("--for", "coding") == 0
+    shown = " ".join(capsys.readouterr().out.split())
+    assert "Cards: RTX 3070 alone: its server failed in a question" in shown and "First card: now RTX 2070 SUPER" in shown
+    assert json.loads(pc.path.read_text())["models"][0]["gpu"] == "1,0"
+
+
+@posix
+def test_the_present_choice_that_fails_later_keeps_its_place(pc, capsys):
+    def seconds(entry, n):
+        if n == 4:                                          # its second start, after two faster ones of the other choice
+            raise bench.BenchError("no")
+        return 10 if "," in entry["gpu"] else 9
+    pc.times(seconds)
+    assert pc.tune("--for", "coding") == 0
+    assert "RTX 3070 alone: not decided, since the present choice did not work again" in " ".join(capsys.readouterr().out.split())
+    assert "," in json.loads(pc.path.read_text())["models"][0]["gpu"]
+
+
+@posix
+@pytest.mark.parametrize("held, whole, said", [([(7, 6 << 30)], 0, "6.0 GB of the RTX 2070 SUPER by a server"), ([(7, None)], 5 << 30, "5.0 GB of the RTX 2070 SUPER"),
+                                               ([(7, None)], 1 << 30, ""), ([(7, 200 << 20)], 5 << 30, "")])
+def test_cards_that_another_program_uses_stop_it_before_a_start(pc, monkeypatch, capsys, held, whole, said):
+    monkeypatch.setattr(vram, "processes", lambda index: held if index == 1 else [])
+    monkeypatch.setattr(vram, "used", lambda index: whole)
+    monkeypatch.setattr(vram, "command", lambda pid: "a server")
+    pc.times(lambda *_: 10)
+    before = pc.path.read_bytes()
+    assert pc.tune("--for", "coding") == bool(said) and bool(pc.tried) != bool(said)
+    if said:
+        assert f"The cards are in use: {said}. " in capsys.readouterr().err and pc.path.read_bytes() == before
+
+
+def test_a_card_that_nothing_is_measured_on_may_be_in_use(pc, monkeypatch):
+    monkeypatch.setattr(vram, "processes", lambda index: [(7, 6 << 30)] if index == 5 else [])
+    tuning = tune.Tuning(pc.engine_bin, pc.path)
+    tuning.report["gpus"].append({**G1080, "index": 5})
+    tuning.free_cards()
+
+
+@posix
+def test_a_load_has_a_time_limit_by_the_size_of_the_file(tmp_path):
+    model, config = tmp_path / "m.basalt", tmp_path / "c.json"
+    with open(model, "wb") as f:
+        f.truncate(30 * 10**9)
+    config.write_text(json.dumps({"version": 2, "models": [{"model": "m.basalt"}]}))
+    assert bench.model_bytes(["--config", str(config)]) == bench.model_bytes(["--model", str(model)]) == 30 * 10**9
+    assert bench.model_bytes([]) == bench.model_bytes(["--model", str(tmp_path / "none")]) == bench.UNKNOWN
+    assert bench.OwnServer("x", ["--model", str(model)], tmp_path / "log").limit == pytest.approx(600 + 1000)
+    engine = tmp_path / "tegel"
+    engine.write_text("#!/bin/sh\necho reading the model\nexec sleep 60\n")
+    engine.chmod(0o755)
+    server = bench.OwnServer(str(engine), ["--config", str(config)], tmp_path / "log", lambda _text: None)
+    server.limit = 0.5
+    with pytest.raises(bench.BenchError, match="(?s)was not loaded after 0 minutes, so the server was stopped.*reading the model"):
+        server.__enter__()
+    assert server.proc.poll() is not None

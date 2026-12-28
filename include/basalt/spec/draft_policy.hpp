@@ -36,6 +36,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 
 namespace basalt::spec {
 
@@ -65,6 +66,12 @@ public:
     void new_reply();
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
     void observe(bool lookup, int t, int accepted, int match, double round_ms, bool sampled = false);
+
+    /// A lookup proposal the drafter's window was preferred to: its `k` tokens beside the `n` that window committed, up to
+    /// the first that differs. A rate that learned from the lookup's own windows alone would stand still after a miss: the
+    /// drafter then runs before every window, and its drafts, as good in a copy, keep the lookup out. Not for a proposal
+    /// whose first token was not the drafter's: the policy was not asked about it.
+    void observe_unused(const int32_t* copy, int k, const int32_t* kept, int n, int match, bool sampled = false);
 
     /// A drafter with stated chances: the window (1 + up to `n` drafts) with the most expected tokens per ms.
     int window(const float* chance, int n) const;
@@ -166,6 +173,34 @@ private:
     int wide_cap_ = 0;        // the width reached so far (0: the neural one)
     int wide_cooldown_ = 0;   // rounds left at the neural width
     int series_misses_ = 0;
+};
+
+/// How wide a copy goes in a session whose windows above the drafter's take a prompt's way (ModelSession::lookup_held): such a
+/// window costs a fixed time and little more with each row, and one that breaks off is read twice, its kept rows again.
+///
+/// A copy that has held for s tokens is taken to hold for W more with the chance s / (s + W). The widths s / 2, s and 2 s are
+/// weighed by the tokens they are expected to commit per millisecond, a break charged with the kept rows' second read, against
+/// the measured rate of the copies in regular windows. The cost of a width is the line through the wide windows measured on
+/// this machine; before two widths are measured it is taken as flat, and the first wide window is tried when the copy has held
+/// for a quarter of the widest, twice as long after each one that broke off. A drafter's window whose drafts all held leaves
+/// the streak as it is. The streak is the reply's own; the times outlive it.
+class HeldCopy {
+public:
+    /// The rows of the next copy window: `regular`, the window the policy chose, or a wider one up to `widest`.
+    int width(int regular, int widest) const;
+    /// After a round: whether its drafts were a copy, its rows `t` (wide above `regular`), the drafts accepted and its time
+    /// (0: not timed, which widens nothing).
+    void observe(bool copied, int regular, int t, int accepted, double round_ms);
+    void new_reply() { streak_ = 0; }
+
+    int streak() const { return streak_; }
+    double cost_ms(int rows) const;   // of a wide window that holds; 0 before one was measured
+
+private:
+    int streak_ = 0;                       // copied tokens accepted in a row
+    int tried_ = 0;                        // wide windows that broke off before one was measured
+    double tok_ = 0.0, ms_ = 0.0;          // regular copy rounds: decayed sums of their tokens and time
+    double n_ = 0.0, w_ = 0.0, t_ = 0.0, ww_ = 0.0, wt_ = 0.0;   // wide windows that held: decayed sums for the line
 };
 
 }  // namespace basalt::spec

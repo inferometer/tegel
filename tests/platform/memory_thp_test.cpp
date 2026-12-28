@@ -2,6 +2,7 @@
 // platform_memory_test (CPU only, no GPU, no model).
 #include "memory_test_fixture.hpp"
 
+#include "basalt/core/pages_ahead.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/working_set.hpp"
 
@@ -64,6 +65,8 @@ int hugepages_hint_cases() {
     buf[kBytes - 1] = 0xc3;
     advise_hugepages(buf, kBytes);
     advise_hugepages(buf + 123, kHuge);
+    { const basalt::core::PagesAhead pages({{buf, kHuge}, {buf + kHuge, kHuge}}); }   // stopped at once: any part of it may have run
+    (void) fault_in(buf, kBytes);
     bool intact = buf[kBytes - 1] == 0xc3;
     for (uint64_t i = 0; i < kBytes; i += 4096)
         intact &= buf[i] == (uint8_t) ((i >> 12) * 17u + 3u);

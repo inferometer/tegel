@@ -155,6 +155,14 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    /// A window of more than max_window() tokens, whose rows 1 .. n_tokens-1 are copies of the conversation: the token the
+    /// copy has after the window, or -1 when it ends there. The pick behind the last row that holds is drawn from that
+    /// row computed again as a single row; the rows past it are dropped, and row_tokens ends with that pick.
+    int32_t copy_next = -1;
+    /// Such a window's rows before that one are asked for again later (their log probabilities, a guard's second draw).
+    bool rows_wanted = false;
+    /// Optional, for such a window: written with the rows that are left when some were dropped.
+    int* rows_kept = nullptr;
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
@@ -174,7 +182,7 @@ struct PrefillImageSpan {
 struct PrefillCallbacks {
     std::function<void(int)> progress;   ///< called at the end of each chunk
     std::function<void(int)> live;       ///< an estimate from a driver thread inside a chunk
-    std::function<bool()> stop;          ///< true ends the read at a chunk's end
+    std::function<bool()> stop;          ///< true ends the read, at a chunk's end or inside one; from then on it stays true until the call returns
 };
 
 struct PrefillRequest : PrefillCallbacks {
@@ -184,6 +192,9 @@ struct PrefillRequest : PrefillCallbacks {
     /// Positions between these tokens and the read's stop, -1 unknown. State is saved or resumed only at that stop: a model
     /// may leave rows further back short of its last layers.
     int64_t rows_after = -1;
+    /// Tokens of the piece of the prompt that these are a part of, 0: they are one of their own. A model that computes short
+    /// pieces otherwise than long ones goes by it, so that a cut inside a piece changes no bit.
+    int piece_tokens = 0;
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
     PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
@@ -345,6 +356,10 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// The windows above max_window() take a prompt's way: for copies that have held (spec::HeldCopy), not for the policy.
+    virtual bool lookup_held() const { return false; }
+    /// The widest window the draft policy and a copy that has not held yet choose from.
+    int policy_window() const { return lookup_held() ? max_window() : max_lookup_window(); }
     /// A solo slot may take drafts from the request that drew its first token in this session.
     virtual bool draft_on_admission() const { return false; }
     /// Whether a fully verified greedy series of this width can save the next neural draft pass.
@@ -368,6 +383,11 @@ public:
     virtual int64_t prompt_fold_turn_limit() const { return 0; }
     /// Whether a prompt read can keep checkpoints on its way (PrefillRequest::keep).
     virtual bool checkpoints_in_read() const { return false; }
+    /// A prompt may be read in parts that end at multiples of so many tokens without a change of its bits; the server ends the
+    /// start that chats share at one.
+    virtual int64_t prompt_block_rows() const { return 1; }
+    /// A piece of a prompt of at most so many tokens is computed otherwise than a longer one (0: no difference).
+    virtual int64_t prompt_exact_tokens() const { return 0; }
     /// The most rows a prompt read may run past a checkpoint position before the checkpoint is saved there: the model's
     /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
     /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
@@ -496,6 +516,9 @@ public:
     virtual int64_t disk_min_tokens() const { return 8192; }
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).
     virtual int64_t disk_row_cells() const { return 1; }
+    /// How a conversation's K/V rows and running state are laid out here, as words. The disk store keeps the conversations
+    /// of another layout apart as those of another model (empty: every session of this model lays them out alike).
+    virtual std::string stored_form() const { return {}; }
     /// The routed experts of decode so far: `lookups` the main card or the CPU served, `hits` the main card's share of
     /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups`
     /// read from the file.
@@ -652,6 +675,7 @@ struct TokenNames {
 
 class FlagArgs;
 struct FlagRow;     // flag_table.hpp
+enum class Flag : int;
 struct MemoryAsk;   // memory_plan.hpp
 struct MemoryPlan;
 struct FlagValue;
@@ -725,6 +749,9 @@ public:
     /// Whether this build has the model's kernels for cards before sm_80 too (GTX 10, GTX 16, RTX 20). A build for older cards
     /// compiles upstream's for sm_80 and sm_86 only, so just a model with a runtime of its own there says yes.
     virtual bool before_sm80() const { return false; }
+    /// The flags the model takes that its runtime for older cards does not read, beside those that no such runtime reads
+    /// (no_effect_here): the start says of each one given that it has no effect.
+    virtual std::vector<Flag> unread_flags() const { return {}; }
     virtual TokenNames token_names() const = 0;
     /// The pre-tokenizer's name in the pack's tokenizer.json and its rule. `ignore_merges`: a piece that is itself a
     /// vocabulary entry is that token, not merged from its bytes (Hugging Face BPE's ignore_merges; llama.cpp ties it to

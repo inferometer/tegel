@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Tegel
+Comment=Language models on this PC
+Exec=sh -c "'@DIR@/bin/tegel' open || { echo 'Press Enter to close.'; read -r _; }"
+Icon=@DIR@/serve/web/mark.svg
+Terminal=true
+Categories=Utility;

@@ -39,6 +39,13 @@ bool SessionRuntime::shares_starts() {
     return bs.size() <= 1 && cvec_cached && conversations->enabled() && session().shares_starts();
 }
 
+/// The checkpoint a new start of this conversation would end at: its root, unless the cells below it are smaller than the running
+/// state. A start holds a copy of that state, so sharing them would take more RAM than it saves.
+const ConvCheckpoint* SessionRuntime::start_root() {
+    const ConvCheckpoint* const root = root_of(checks);
+    return root != nullptr && session().cells_bytes((int64_t) root->ids.size()) >= root->bytes() ? root : nullptr;
+}
+
 /// The session's conversation as an image: its running state and its positional state by layer.
 bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
              const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
@@ -75,7 +82,7 @@ bool SessionRuntime::capture_image(basalt::core::SavedConversation& image, const
         const bool shares = !pool && reuse_restored && shares_starts();
         if (shares) image.start = conversations->origin();
         r = pool ? session().save_park_cells(image.kv, positions, pool)
-                 : shares ? session().save_sharing_cells(image.kv, positions, reuse, &reused, root_of(checks), image.start)
+                 : shares ? session().save_sharing_cells(image.kv, positions, reuse, &reused, start_root(), image.start)
                  : reuse_restored ? session().save_reusing_cells(image.kv, positions, reuse, &reused)
                                   : session().save_cells(image.kv, positions);
         if (r.ok() && shares) conversations->set_origin(image.start);   // the cells in the session are the stored ones
@@ -262,7 +269,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
     if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
     const bool ram_on = conversations->enabled();
-    const bool handoff = bs.size() == 1 && live_imgs.empty() && req_imgs.empty() &&
+    const bool handoff = bs.size() <= 1 && live_imgs.empty() && req_imgs.empty() &&
                          can_handoff_checkpoints(checks, kept);
     if (!ram_on && !disk.enabled()) return park_untiered(handoff);
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
@@ -298,12 +305,13 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     if (const auto& start = conversations->origin(); start && !conversations->peek_reuse(&session()))
         cell_peak -= std::min(cell_peak, start->cell_bytes());
-    else if (const ConvCheckpoint* root = !start && !conversations->peek_reuse(&session()) && shares_starts() ? root_of(checks) : nullptr)
+    else if (const ConvCheckpoint* root = !start && !conversations->peek_reuse(&session()) && shares_starts() ? start_root() : nullptr)
         cell_peak += root->bytes();   // the start made of this conversation has a copy
     const size_t base = session().running_bytes() + cell_peak +
                         live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
     const auto chain = park_checkpoint_bytes(checks, handoff);
     const size_t estimate = base + chain.image, allocation = base + chain.allocation;
+    const size_t in_file = estimate + (conversations->origin() ? conversations->origin()->cell_bytes() : 0);   // a file shares no start
     size_t warm_extra = o.conversation_cache_prefault_mib > 0
         ? conversations->prefault_bytes() - warm_credit : 0;
     // Discard the optional reserve before it could displace a useful park.
@@ -352,14 +360,14 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const bool ram_room = !to_disk && conversations->make_room(estimate, held, warm_credit);
     release_park_heap();
     if (!to_disk && !ram_room && disk_wants) to_disk = true;
-    size_t disk_estimate = estimate + (o.conversation_cache_prefault_mib > 0
+    size_t disk_estimate = in_file + (o.conversation_cache_prefault_mib > 0
         ? conversations->segment_pool().bytes() - warm_credit : 0);
-    if (to_disk && disk_estimate > estimate &&
+    if (to_disk && disk_estimate > in_file &&
         (!disk.fits(disk_estimate, disk_queue_cap()) || !disk.takes(disk_estimate, disk_queue_cap()))) {
         // Optional unused warm buffers must not prevent a useful disk capture.
         shed_park_pool();
         warm_credit = 0;
-        disk_estimate = estimate;
+        disk_estimate = in_file;
     }
     // no copy off the card that the writer drops: the check it fails is named, with the backlog behind it, because a
     // park that reaches neither tier is gone and the one line that says so is worth its bytes
@@ -376,7 +384,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (to_disk && !disk.takes(disk_estimate, disk_queue_cap())) {
         basalt::log::warn("basalt serve", "conversation cache: the outgoing conversation of %zu tokens (%llu MiB) is "
                           "not written to disk: %llu MiB still wait for the writer, whose queue holds %lld MiB "
-                          "(--conversation-cache-disk-queue-mib)", live.size(), (unsigned long long) (estimate >> 20),
+                          "(--conversation-cache-disk-queue-mib)", live.size(), (unsigned long long) (disk_estimate >> 20),
                           (unsigned long long) (disk.queued_bytes() >> 20),
                           (long long) o.conversation_cache_disk_queue_mib);
         return true;
@@ -392,8 +400,8 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     const size_t need = capture_need();
     // RAM short for the RAM tier: the disk tier takes it, its image held only until the writer has it (pool_park)
-    if (!to_disk && disk_wants && !capture_admit(need, floor) && disk.fits(estimate, disk_queue_cap()) &&
-        disk.takes(estimate, disk_queue_cap()) && capture_admit(need, guard))
+    if (!to_disk && disk_wants && !capture_admit(need, floor) && disk.fits(in_file, disk_queue_cap()) &&
+        disk.takes(in_file, disk_queue_cap()) && capture_admit(need, guard))
         to_disk = true;
     // The outgoing conversation arrives at a full RAM tier: shed the parked conversations that fit least before
     // refusing it. Without this the physical-RAM gate closes on every new park while every old one keeps its

@@ -9,12 +9,25 @@ from serve import frontend
 
 CHAT_PROTOCOL_KEY = "tokenizer.chat_protocol"      # the pack's gguf_kv key naming the protocol its chat is written in
 PROTOCOL_PRETOKENIZERS = {"qwen4": "qwen4"}         # a pre-tokenizer only one chat protocol's models use -> that protocol
+QWEN4EXP_NAMES = {2560: "Qwen3.8-Flash-Next", 2048: "Qwen4-35B-A3B"}   # by hidden size, as in src/models/registry_table.cpp
 
 
 def chat_protocol(kv: dict) -> str | None:
     """The protocol a pack's chat is written in, from its gguf_kv: CHAT_PROTOCOL_KEY, else the one its pre-tokenizer
     implies (a pack converted without the key: Qwen4's tokenizer is only Qwen4's)."""
     return kv.get(CHAT_PROTOCOL_KEY) or PROTOCOL_PRETOKENIZERS.get(kv.get("tokenizer.ggml.pre"))
+
+
+def pack_name(meta: dict) -> str | None:
+    """The model's name in its pack. The two models of the architecture qwen4exp are told apart by their width: the
+    converter used to call every GGUF of it Flash-Next."""
+    kv, name = meta.get("gguf_kv") or {}, meta.get("name")
+    if kv.get("general.architecture") == "qwen4exp" and name:
+        own = QWEN4EXP_NAMES.get(kv.get("qwen4exp.embedding_length"))
+        for other in QWEN4EXP_NAMES.values():
+            if own and other != own and str(name).startswith(other):
+                return own + str(name)[len(other):]
+    return name
 
 
 class Dialect:

@@ -4,6 +4,8 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
+#include <span>
+
 namespace basalt::program::serve {
 
 // ---- where this request starts reading: the live session, or a checkpoint, whose tokens and pictures are
@@ -27,7 +29,7 @@ bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<Img
 void Request::respell_prompt() {
     if (geni || ppl != nullptr || !runtime_.text_tokenizer_note.empty()) return;
     const auto bytes = [this](int32_t id) { return runtime_.token_bytes(id); };
-    const std::vector<int32_t>* best = nullptr;
+    std::span<const int32_t> best;
     HeldMeet meet;
     std::string from;
     const int64_t first_image = runtime_.req_imgs.empty() ? -1 : runtime_.req_imgs.front().start;
@@ -37,7 +39,7 @@ void Request::respell_prompt() {
     int64_t longest_shared = -1;
     HeldMeet left;            // the longest spelling the cells alone left
     std::string left_from;
-    const auto offer = [&](const std::vector<int32_t>& held, const auto& name) {
+    const auto offer = [&](std::span<const int32_t> held, const auto& name) {
         if ((int64_t) held.size() <= meet.held) return false;
         int64_t shared;
         const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes, &shared);
@@ -49,7 +51,7 @@ void Request::respell_prompt() {
         }
         if (refusal != RespellRefusal::Eligible) return false;
         respell_offer(m, n, want, ctx, req_clip, first_image, runtime_.admit_backed, meet, best_cap);   // Eligible past the check above: commits meet and best_cap
-        best = &held;
+        best = held;
         from = name();
         return true;
     };
@@ -74,38 +76,73 @@ void Request::respell_prompt() {
         offer(held, [] { return std::string("a conversation parked in RAM"); });
     });
     std::vector<int32_t> stored;
-    if (runtime_.disk.enabled())
-        runtime_.disk.each_live_ids(want_cvec, [&](const std::vector<int32_t>& held) {
-            if (offer(held, [] { return std::string("a conversation on disk"); })) {
-                stored = held;
-                best = &stored;
-            }
-        });
+    const auto offer_disk = [&](std::span<const int32_t> held) {
+        if (offer(held, [] { return std::string("a conversation on disk"); })) {
+            stored.assign(held.begin(), held.end());
+            best = stored;
+        }
+    };
+    if (runtime_.disk.enabled()) runtime_.disk.each_live_ids(want_cvec, offer_disk);
     runtime_.conversations->each_checkpoint_ids(want_cvec, [&](const std::vector<int32_t>& held) {
         offer(held, [] { return std::string("a checkpoint parked in RAM"); });
     });
+    if (runtime_.disk.enabled()) runtime_.disk.each_checkpoint_ids(want_cvec, offer_disk);
     if (left.held > meet.held)
         basalt::log::info("basalt serve",
                           "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "
                           "past the %lld the admission backed",
                           left_from.c_str(), (long long) respell_grown(left, n), (long long) runtime_.admit_backed);
     if (first_token_timing) {
-        const char* outcome = best ? (meet.exact ? "exact" : "same bytes") :
+        const char* outcome = !best.empty() ? (meet.exact ? "exact" : "same bytes") :
                               longest_shared < 0 ? "no candidate" : "no eligible continuation";
         basalt::log::info("basalt serve", "prompt continuation: %s, longest shared ID prefix %lld, "
                           "eligible held tokens %lld", outcome, (long long) std::max<int64_t>(0, longest_shared),
                           (long long) meet.held);
     }
-    if (best == nullptr || !respell_before_media(meet, first_image)) return;
+    if (best.empty() || !respell_before_media(meet, first_image)) return;
     const int64_t grown = respell_grown(meet, n);
     want = best_cap;
-    const int64_t at = std::mismatch(best->begin(), best->begin() + std::min<int64_t>((int64_t) best->size(), n), ids32.begin()).first - best->begin();
-    splice_held(best->data(), meet, ids32.data(), n, ids);
+    const int64_t at = std::mismatch(best.begin(), best.begin() + std::min<int64_t>((int64_t) best.size(), n), ids32.begin()).first - best.begin();
+    splice_held(best.data(), meet, ids32.data(), n, ids);
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());
     runtime_.cur = ids;
     basalt::log::info("basalt serve", "prompt kept the ids of %s from token %lld on: the same bytes in other pieces "
                       "(%+lld tokens)", from.c_str(), (long long) at, (long long) (grown - n));
     n = grown;
+}
+
+/// The most tokens this prompt has once respell_prompt() has put held ids in it: what the admission backs cells for. It asks
+/// every conversation the respell may take, before the restore has chosen the slot, so it may name more than is needed.
+int64_t Request::respelled_length() {
+    if (runtime_.o.prompt_cache <= 0 || geni || ppl != nullptr || !runtime_.text_tokenizer_note.empty()) return n;
+    const bool cvec = cvec_wanted();
+    const std::vector<int32_t> prompt(ids.begin(), ids.end());
+    const auto bytes = [this](int32_t id) { return runtime_.token_bytes(id); };
+    const int64_t first_image = runtime_.req_imgs.empty() ? -1 : runtime_.req_imgs.front().start;
+    const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
+    const int64_t want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;
+    int64_t most = n;
+    const auto offer = [&](std::span<const int32_t> held) {
+        const HeldMeet m = meet_held(prompt.data(), n, held.data(), (int64_t) held.size(), true, bytes);
+        if (respell_refusal(m, HeldMeet{}, n, want, ctx, req_clip, first_image, INT64_MAX) == RespellRefusal::Eligible)
+            most = std::max(most, respell_grown(m, n));
+    };
+    const auto chain = [&](const std::vector<ConvCheckpoint>& checks) {
+        for (const ConvCheckpoint& c : checks) if (c.imgs.empty()) offer(c.ids);
+    };
+    if (runtime_.cvec_cached == cvec) {
+        if (runtime_.live_ok && runtime_.live_imgs.empty()) offer(runtime_.live);
+        chain(runtime_.checks);
+    }
+    for (const BSlot& sl : runtime_.bs) {
+        if (sl.active || !sl.cached || sl.cvec != cvec) continue;
+        if (sl.imgs.empty()) offer(sl.ids);
+        chain(sl.checks);
+    }
+    runtime_.conversations->each_live_ids(cvec, offer);
+    runtime_.conversations->each_checkpoint_ids(cvec, offer);
+    if (runtime_.disk.enabled()) runtime_.disk.each_live_ids(cvec, offer), runtime_.disk.each_checkpoint_ids(cvec, offer);
+    return most;
 }
 
 Flow Request::restore() {
@@ -255,8 +292,10 @@ Flow Request::restore() {
     mark_first_phase(FirstTokenTiming::Match);
     const basalt::platform::RamLevel ram_at_start = basalt::platform::ram_guard_level();
     if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
-    if (!runtime_.batch_on() && (ram_at_start != basalt::platform::RamLevel::Ok || basalt::platform::ram_guard_commit_low()))
+    if (!runtime_.batch_on() && (ram_at_start != basalt::platform::RamLevel::Ok || basalt::platform::ram_guard_commit_low())) {
+        if (from_disk) runtime_.disk.touch(on_disk);   // shedding can spill other conversations to disk
         runtime_.shed_if_low();
+    }
     if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) {
         if (runtime_.ram_low_steady) {
             uint64_t avail = 0, floor = 0;
@@ -288,6 +327,7 @@ Flow Request::restore() {
             if ((runtime_.stop_req.load() || runtime_.stdin_lost.load()) && !in_slot && runtime_.admit_slot < 0) {
                 if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
                 else if (incoming) (void) runtime_.conversations->put(std::move(*incoming));
+                runtime_.store_spilled();
                 runtime_.release_park_heap();
                 basalt::log::info("basalt serve", "RAM wait: the request was stopped after %.1f s",
                                   waited() / 1000.0);
@@ -511,6 +551,7 @@ Flow Request::restore() {
                 runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size(), recycle_limit);
             }
         } else (void) runtime_.conversations->put(std::move(*incoming));
+        runtime_.store_spilled();   // what its return pushed out
     } else if (incoming) {
         runtime_.live = std::move(incoming->live.ids);
         runtime_.live_imgs = std::move(incoming->live.imgs);

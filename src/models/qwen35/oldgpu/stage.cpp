@@ -361,6 +361,7 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
     const size_t E = static_cast<size_t>(g.n_embd);
     bool any = false;
     for (const Layer& l : layers_) {
+        if (how != Rows::window && !stop_.go_on(stream_, err)) return false;
         for (int r = 0; r < rows; r += kPiece) {
             const int n = std::min(kPiece, rows - r);
             float *x = x_ + static_cast<size_t>(r) * E, *update = update_ + static_cast<size_t>(r) * E;

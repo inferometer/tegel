@@ -25,7 +25,7 @@ SessionRuntime::Spilled SessionRuntime::spill_to_disk(bool at_exit, size_t limit
                 if (disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) return;
                 disk.flush();   // each alone in the writer's queue, so none is lost to the ones ahead of it
                 std::string e;
-                const bool queued = s.bytes() <= disk_queue_cap() || !s.stage_images.empty();
+                const bool queued = s.whole_bytes() <= disk_queue_cap() || !s.stage_images.empty();
                 if (queued ? disk.put(std::move(s), disk_queue_cap())
                            : disk.write(basalt::core::conversation_image_source(s), e, [] { basalt::core::progress_beat(); })) ++written;
                 else out.refused = true;

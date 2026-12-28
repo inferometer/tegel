@@ -113,7 +113,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
         image.live.state_d = {};
         image.live.state_e = {};
     }
-    const uint64_t bytes = image.bytes();
+    const uint64_t bytes = image.whole_bytes();
     if (!within_budget(bytes) || !within_queue(bytes, queue_cap)) return false;
     DirLock dl(*this);   // before mu_: the eviction below runs under the directory's lock, without waiting on it
     std::unique_lock<std::mutex> lk(mu_);

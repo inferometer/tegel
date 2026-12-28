@@ -94,7 +94,8 @@ void load_prompt(const Products& p) {
     }
     for (const RoutedExpertsPlan& e : a.experts) {
         if (!prompt_experts_cover(e, false)) continue;   // the FP16 products of MXFP8 load at their first launch
-        tiles(e.gate_up_fmt, 2 * e.n_ff, true);
+        if (e.mixed()) tiles(e.gate(), e.n_ff, true);
+        tiles(e.gate_up_fmt, e.mixed() ? e.n_ff : 2 * e.n_ff, true);
         tiles(e.down_fmt, e.n_embd, true);
     }
     load_block_kernels();
@@ -102,7 +103,7 @@ void load_prompt(const Products& p) {
     if (p.hc_cores) load_hc_chunk();
     if (p.bf16_cores) load_bf16_cores();
     load_qsa_kernels(a.kv_mode);
-    load_prompt_qsa(a.kv_mode, core::device_tensor_cores() && !a.fp32);
+    load_prompt_qsa(a.kv_mode, core::device_tensor_cores() && !a.fp32, a.one_rounding);
 }
 
 }  // namespace
@@ -211,7 +212,9 @@ bool prompt_experts_cover(const RoutedExpertsPlan& plan, bool half_cores) {
     const auto takes = [&](QuantFormat f, int64_t rows, int64_t cols, int64_t step) {
         return f == QuantFormat::MXFP8 ? half_cores && cols % 128 == 0 : packed(f, step) && mmq::fits(static_cast<int>(f), rows);
     };
-    return takes(plan.gate_up_fmt, 2 * plan.n_ff, plan.n_embd, plan.n_embd) && takes(plan.down_fmt, plan.n_embd, plan.n_ff, 256);
+    // two types are two products, in integers both
+    if (plan.mixed() && (plan.gate_up_fmt == QuantFormat::MXFP8 || !packed(plan.gate(), plan.n_embd) || !mmq::fits(static_cast<int>(plan.gate()), plan.n_ff))) return false;
+    return takes(plan.gate_up_fmt, plan.mixed() ? plan.n_ff : 2 * plan.n_ff, plan.n_embd, plan.n_embd) && takes(plan.down_fmt, plan.n_embd, plan.n_ff, 256);
 }
 
 Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const PromptExpertsArgs& args) {
@@ -225,7 +228,7 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
         args.max_rows <= 0)
         return backend::error("qwen4exp extension: prompt_experts: invalid sizes");
     if (args.x == nullptr || args.rows == nullptr || args.bounds == nullptr || args.gate_up == nullptr ||
-        args.down == nullptr || args.out == nullptr || args.scratch.data == nullptr || (gu_half && args.gate_up_parts == nullptr) || (down_half && args.down_parts == nullptr) ||
+        args.down == nullptr || args.out == nullptr || args.scratch.data == nullptr || (plan.mixed() && args.up == nullptr) || (gu_half && args.gate_up_parts == nullptr) || (down_half && args.down_parts == nullptr) ||
         args.scratch.bytes < static_cast<uint64_t>(args.n_items * 2 * F) * sizeof(float))
         return backend::error("qwen4exp extension: prompt_experts: null argument or scratch too small");
     const auto stream = static_cast<cudaStream_t>(args.stream.handle);
@@ -249,15 +252,23 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
     if (gu_half) {
         if (!mx::to_half(stream, args.x, args.rows, half, items, static_cast<int>(N), err) || !parts(args.gate_up_parts, 2 * F, N, gu)) return backend::error("qwen4exp extension: " + err);
     } else {
-        mmq::quantize(args.x, args.rows, p->activations, gu_type, N, N, args.n_items, stream);
-        m.type = gu_type;
-        m.w_rows = 2 * F;
+        m.w_rows = plan.mixed() ? F : 2 * F;
         m.w_cols = N;
-        m.expert_bytes = mmq::matrix_bytes(gu_type, 2 * F, N);
-        m.w_ptrs = args.gate_up;
-        m.dst = gu;
         m.ld_dst = 2 * F;
-        p->context->run(m, stream);
+        const auto product = [&](int type, const void* const* w, float* out) {
+            m.type = type;
+            m.expert_bytes = mmq::matrix_bytes(type, m.w_rows, N);
+            m.w_ptrs = w;
+            m.dst = out;
+            p->context->run(m, stream);
+        };
+        const int gate_type = static_cast<int>(plan.gate());
+        mmq::quantize(args.x, args.rows, p->activations, gate_type, N, N, args.n_items, stream);
+        product(gate_type, args.gate_up, gu);
+        if (plan.mixed()) {
+            if (mmq::activation_layout(gate_type) != mmq::activation_layout(gu_type)) mmq::quantize(args.x, args.rows, p->activations, gu_type, N, N, args.n_items, stream);
+            product(gu_type, args.up, gu + F);
+        }
     }
     if (down_half) {
         if (!mx::swiglu_to_half(stream, gu, half, items, static_cast<int>(F), err) || !parts(args.down_parts, N, F, args.out)) return backend::error("qwen4exp extension: " + err);

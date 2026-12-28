@@ -15,7 +15,7 @@ struct ToolForm {
     std::string fn_close_empty;
     std::string param_open, param_mid_text, param_mid_value, param_close;   ///< param_open NAME param_mid_* VALUE param_close
     std::string param_close_text;                     ///< optional close for text/string parameters (defaults to param_close)
-    std::string param_sep;                            ///< optional separator between parameters (e.g. "," for Gemma 4)
+    std::string param_sep;                            ///< optional separator between parameters (e.g. ",")
     std::string text_end;                             ///< what ends a parameter's free text
     /// Optional: text no parameter's free text holds beside text_end, the start of a closing tag as the model misspells it. The
     /// parser would end the value there and the grammar go on in it, so the reply could not end.

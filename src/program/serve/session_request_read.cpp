@@ -11,10 +11,15 @@ namespace basalt::program::serve {
 Flow SessionRequest::admit_room() {
     const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
     const int cap = ppl != nullptr ? max_verify_window() : max_window();
-    const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
+    // a held reply may stand in the prompt in more pieces than the client's text has: cells for those too, unless they are what
+    // the memory lacks
+    int64_t want = std::min<int64_t>(respelled_length() + cap, runtime_.o.max_context);
+    const int64_t least = std::min<int64_t>(n + cap, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
     mark_first_phase(FirstTokenTiming::Other);
-    const basalt::model::Result r = batch ? rt_.pool_admit(b, want) : rt_.pool_back(b, want, b != 0);
+    const auto back = [&](int64_t positions) { return batch ? rt_.pool_admit(b, positions) : rt_.pool_back(b, positions, b != 0); };
+    basalt::model::Result r = back(want);
+    if (want > least && r.status == basalt::model::Status::Refused) r = back(want = least);
     mark_first_phase(FirstTokenTiming::Kv);
     if (r.ok()) {
         runtime_.admit_backed = want;
@@ -180,12 +185,15 @@ Flow SessionRequest::prepare_image() {
         bad = manifest ? "extra media manifest records" : "the prompt and its images do not match";
     if (ef != nullptr) std::fclose(ef);
     if (bad.empty() && is_pad(ids[(size_t) (n - 1)])) bad = "the prompt must end with text";
+    bool asks_rows = false;
     if (bad.empty() && std::any_of(blocks_.begin(), blocks_.end(), [](const Block& b) { return !b.rows; })) {
         ids32.assign(ids.begin(), ids.end());
         bad = rows_needed(held_tokens());   // asked for now: a refusal after the restore would cost the conversation
+        asks_rows = !bad.empty();
     }
     if (!bad.empty()) {
-        emit_err("%s", bad.c_str());
+        if (asks_rows) emit_rows_needed(bad);
+        else emit_err("%s", bad.c_str());
         std::fflush(stdout);
         return Flow::next;
     }
@@ -224,7 +232,7 @@ Flow SessionRequest::read_to(int64_t to) {
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
         if (const std::string need = rows_needed(at); !need.empty()) {   // what held those pictures could not be taken
             rt_.session().end_prompt();
-            emit_err("%s", need.c_str());
+            emit_rows_needed(need);
             return Flow::next;
         }
     }
@@ -397,6 +405,7 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.n_tokens = (int) (end - at);
             pr.pos = at;
             pr.total_tokens = (int) (n - 1 - at);
+            if (runtime_.req_imgs.empty()) pr.piece_tokens = (int) pieces.tokens(at);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
             if (gs.next_n > 0) {

@@ -3,12 +3,14 @@
 // residual rows.
 #pragma once
 
+#include "backend/common/weight_memory.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
 #include "models/nemotronh/oldgpu/kernels.hpp"
 #include "models/nemotronh/pack.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/experts.hpp"
 #include "oldgpu/head_part.hpp"
+#include "oldgpu/read_stop.hpp"
 #include "oldgpu/row_experts.hpp"
 #include "oldgpu/top_logits.hpp"
 
@@ -39,6 +41,8 @@ public:
         int window = 1;                    ///< rows a decoded forward has at most; keep() drops all but the first
         int64_t head_rows = 0;             ///< of the output matrix, the first ones; 0: all
         uint64_t keep_free = 0;
+        int ring = 0;                      ///< parts of the experts' upload ring at most, as RoutedExperts::Setup::ring
+        bool lends = false;                ///< chunks over kPiece rows borrow places of experts, on a card with room for both (Model::lay)
         double cpu_share = -1.0;           ///< RoutedExperts::Setup's
         bool half_cores = false;           ///< every card of the run has FP16 tensor cores, for a long prompt's attention and MXFP8 experts
         int least_cc = 0;                  ///< the lowest compute capability of the run's cards, which decides a long prompt's products
@@ -47,7 +51,20 @@ public:
     ~Stage();
     /// What the runtime lacks for this model; empty when it runs.
     static std::string refusal(const Geometry& g);
+    /// See Conversation::stop_when.
+    void stop_when(const std::function<bool()>& stop) { stop_.when(stop); }
     bool open(const Setup& s, std::string& err);
+    /// Device bytes that open() takes, without the resident experts, with Setup::lends what long chunks borrow as well: load() and buffers() with a count in the place of the memory.
+    struct Need {
+        uint64_t weights = 0, kv = 0, buffers = 0;
+        uint64_t later = 0;                ///< what the server takes afterwards
+        int64_t experts = 0;               ///< of the stage's layers
+        uint64_t expert_bytes = 0;         ///< theirs in the pack
+        uint64_t all() const { return weights + kv + buffers + later; }
+    };
+    static bool need(const Setup& s, Need& n, std::string& err);
+    /// The experts that fill() finds room for in `left` bytes beside a Need and keep_free, and their bytes there.
+    static bool residents(const Setup& s, uint64_t left, int64_t& n, uint64_t& bytes, std::string& err);
     bool reset(std::string& err);
 
     /// The rows from their tokens, or as the stage before left them (host memory). They begin a chunk.
@@ -104,6 +121,9 @@ private:
     bool matrix(const std::string& name, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, int64_t rows = 0);
     bool load(std::string& err);
     bool buffers(std::string& err);
+    Dense::Room dense_room() const;
+    /// A stage that counts: what load() and buffers() would take.
+    bool count(const Setup& s, std::string& err);
     struct ChunkRows {
         float *x = nullptr, *h = nullptr, *upd = nullptr, *routed = nullptr, *weights = nullptr, *pairs = nullptr, *rlog = nullptr;
         int32_t* ids = nullptr;
@@ -115,6 +135,7 @@ private:
     void use_rows(const ChunkRows& c);
     /// A chunk of `rows` rows comes: its buffers are the stage's own, or lent ones.
     bool ready(int rows, std::string& err);
+    RoutedExperts::Setup experts_setup();
     /// Gives the chunk's rows their memory, too: the last of the stage's own.
     bool open_experts(std::string& err);
 
@@ -130,9 +151,12 @@ private:
     /// The routed experts of the rows in h_, summed into routed_; the shared expert's rows go into upd_ while the host works.
     bool moe(const Layer& l, int rows, Rows how, std::string& err);
 
+    bool counting_ = false;                        ///< take() adds up in counted_ and gives nothing
+    backend::WeightMemory::Count counted_;
     Setup s_;
     Geometry g_;
     MambaShape shape_;
+    basalt::oldgpu::ReadStop stop_;
     cudaStream_t stream_ = nullptr;
     cudaEvent_t routed_ev_ = nullptr, normed_ev_ = nullptr;
     std::vector<void*> owned_, owned_host_;

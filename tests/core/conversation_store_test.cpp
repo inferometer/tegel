@@ -209,6 +209,34 @@ void full_while_another_writes(const std::string& dir, uint64_t id) {
     remove_dir(dir);
 }
 
+// A queued image that shares the cells of a start: its file holds them, so the budget and the queue's cap count them.
+void image_with_a_start(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids;
+    SavedConversation full = shaped(kShapes[0], ids);
+    auto start = std::make_shared<ConversationStart>();
+    start->root = full.live;
+    start->tail.resize(full.kv.size());
+    for (size_t i = 0; i < full.kv.size(); ++i) {
+        const ConversationKv& a = full.kv[i];
+        ConversationKv& t = start->tail[i];
+        t.format = a.format, t.cells = a.cells, t.heads = a.heads, t.head_dim = a.head_dim, t.page_size = a.page_size;
+        t.pooled_rows = a.pooled_rows, t.idx_dim = a.idx_dim, t.held_from = a.held_from;
+    }
+    start->kv = std::move(full.kv);
+    const std::shared_ptr<const ConversationStart> held = start;
+    const uint64_t whole = conversation_of(held).whole_bytes(), own = conversation_of(held).bytes();
+    CHECK(own < whole / 2);
+    for (const auto& [budget, cap, kept] : {std::tuple{whole - 1, whole * 2, false}, {whole * 2, whole - 1, false}, {whole * 2, whole * 2, true}}) {
+        Store s;
+        CHECK(s.open(dir, id, budget, err));
+        CHECK(s.put(conversation_of(held), cap) == kept);
+        s.flush();
+        CHECK(s.stats().files == (kept ? 1u : 0u));
+    }
+    remove_dir(dir);
+}
+
 int main() {
     const auto path = std::filesystem::temp_directory_path() /
                       ("basalt-store-test-" + std::to_string((long long) basalt::platform::process_id()));
@@ -557,6 +585,7 @@ int main() {
     read_without_buffers(dir + "-buffers", id);
     bad_block_after_its_reader_left(dir + "-reader-left", id);
     shared_by_stores(dir + "-shared", id);
+    image_with_a_start(dir + "-start", id);
     continued_by_another_store(dir + "-continued", id);
     full_of_another_stores(dir + "-full", id);
     full_while_another_writes(dir + "-writing", id);

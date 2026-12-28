@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="setup-token" content="{{token}}">
+<title>Tegel setup</title>
+<link rel="icon" href="web/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/setup.css">
+<script defer src="web/setup.js"></script>
+</head>
+<body>
+<header class="top">
+  <span class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Tegel</span></span>
+  <span class="sep"></span>
+  <ol class="stages" id="stages" aria-label="Steps"></ol>
+</header>
+<main id="setup" tabindex="-1">
+  <div class="wiz">
+    <p class="gone" id="gone" role="alert" hidden>The setup is not running any more. Start Tegel again to go on: what was downloaded stays.</p>
+    <h1 id="heading"></h1>
+    <div id="step"></div>
+    <p class="refused" id="refused" role="alert" hidden></p>
+  </div>
+</main>
+</body>
+</html>

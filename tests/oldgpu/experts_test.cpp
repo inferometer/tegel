@@ -373,7 +373,10 @@ void growing(int helper, const Named& model, const std::vector<uint8_t>& section
     const int64_t first = b.tier.slots();
     bool ok = use(), kept = true, refused = false;
     int64_t least = first;
+    const uint64_t at_once = b.kv.growth(kMost);
+    uint64_t stepped = 0;
     for (int64_t p = kKvStep; ok && p < kMost; p += kKvStep) {
+        stepped += b.kv.growth(kv_step(p, kMost));
         ok = b.tier.moves_kv(p, false) && b.tier.hold_kv(p, false, refused, b.err) && !b.tier.moves_kv(p, true) && use();
         for (uint8_t* c : b.cells) cudaMemset(c + (p - 1) * Bench::kCell, static_cast<int>(p / kKvStep), Bench::kCell);
         least = std::min(least, b.tier.slots());
@@ -385,6 +388,17 @@ void growing(int helper, const Named& model, const std::vector<uint8_t>& section
             kept &= std::all_of(row.begin(), row.end(), [&](uint8_t v) { return v == static_cast<uint8_t>(p / kKvStep); });
         }
     check(ok && kept && least < first && least == b.tier.steady(), "the K/V grew into " + std::to_string(first - least) + " of " + std::to_string(first) + " places and kept its rows " + b.err);
+    check(stepped == at_once, "its steps take " + std::to_string(stepped) + " bytes, all at once " + std::to_string(at_once));
+    // a K/V that asks for more than the last places have
+    basalt::core::PooledKv more;
+    basalt::core::ExpertCache& places = b.tier.sides()[0]->card.cache();
+    const int64_t mapped = places.mapped_bytes(), far = 64 * kMost;
+    KvMove past;
+    bool gone = false;
+    std::string why;
+    past.want = far, past.lend = [&](int64_t) { gone = true; };
+    ok = more.add(Bench::kCell, far, b.err) != nullptr && !move_kv(more, b.kv_pool, places, past, why);
+    check(ok && past.refused && !gone && places.mapped_bytes() == mapped && more.backed() == 0 && use(), "more than the last places have is refused and nothing moves " + why + " " + b.err);
     const uint64_t pages = b.kv_pool.reservoir.owned_bytes();
     ok = b.tier.hold_kv(1, true, refused, b.err) && b.tier.slots() == first && b.kv_pool.reservoir.owned_bytes() < pages && use() && use();
     check(ok, "and gave them back " + b.err);

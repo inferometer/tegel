@@ -61,6 +61,14 @@ endif()
 # Every test is registered through one of these so it carries a label: `cpu` tests run with no GPU or driver present,
 # `gpu` tests need a device. `ctest -L cpu` is what the hosted CI runs.
 function(_basalt_labelled_test label)
+  # TEGEL-BEGIN: no test of a program that cmake/oldgpu_kept.cmake leaves out
+  cmake_parse_arguments(_t "" "NAME" "COMMAND" ${ARGN})
+  list(GET _t_COMMAND 0 _program)
+  if(_program IN_LIST TEGEL_TESTS_LEFT_OUT)
+    set_property(GLOBAL APPEND PROPERTY TEGEL_NO_TESTS ${_t_NAME})
+    return()
+  endif()
+  # TEGEL-END
   add_test(${ARGN})
   cmake_parse_arguments(_t "" "NAME" "" ${ARGN})
   set_property(TEST ${_t_NAME} APPEND PROPERTY LABELS ${label})
@@ -194,6 +202,8 @@ endif()
 
 # TEGEL-BEGIN: per-arch backend libraries, registration include and host tests (fork-owned cmake/backend_targets.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/backend_targets.cmake)
+# a build for older cards leaves out what of Basalt no such card runs
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/oldgpu_kept.cmake)
 # TEGEL-END
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/model_libs.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/artifact_tools.cmake)

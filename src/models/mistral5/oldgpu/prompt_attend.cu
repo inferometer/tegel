@@ -1,7 +1,8 @@
 // src/models/mistral5/oldgpu/prompt_attend.cu - a prompt's sparse MQA on FP16 tensor cores: kernels.cu's attend, block by
-// block. Keys and values are halves already; a query, and a softmax weight, is the sum of two halves, so the products
+// block. Keys and values are halves, or FP8 codes that become some; a query, and a softmax weight, is the sum of two halves, so the products
 // lose next to nothing against the FP32 ones.
 #include "models/mistral5/oldgpu/attend_part.hpp"
+#include "models/mistral5/oldgpu/kv_rows.cuh"
 
 #include "basalt/core/device.hpp"
 
@@ -62,9 +63,10 @@ struct Smem {
     float top[kHeads], sum[kHeads];
 };
 
+template <bool kFp8>
 __global__ void __launch_bounds__(kThreads) prompt_attend_kernel(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                                                  const int32_t* __restrict__ sel, int top_k, float scale,
-                                                                 const uint16_t* __restrict__ kv, int chunks,
+                                                                 const uint8_t* __restrict__ kv, int chunks,
                                                                  AttendPart* __restrict__ parts) {
     __shared__ Smem s;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31, gid = lane >> 2, lid = lane & 3;
@@ -87,9 +89,9 @@ __global__ void __launch_bounds__(kThreads) prompt_attend_kernel(const float* __
     float acc[2][2][4] = {};   // [16 keys][8 heads]
     uint4 mine[kSlice / 8];
     const auto load_keys = [&](int step) {
-        const uint4* from = reinterpret_cast<const uint4*>(kv + static_cast<size_t>(max(key, 0)) * 2 * kDim + step * kSlice);
+        KvRow<kFp8>(kv, max(key, 0)).halves(0, step * kSlice, mine);
 #pragma unroll
-        for (int i = 0; i < kSlice / 8; ++i) mine[i] = key < 0 ? make_uint4(0u, 0u, 0u, 0u) : from[i];
+        for (int i = 0; i < kSlice / 8; ++i) mine[i] = key < 0 ? make_uint4(0u, 0u, 0u, 0u) : mine[i];
     };
     load_keys(0);
     for (int step = 0; step < kDim / kSlice; ++step) {
@@ -158,9 +160,9 @@ __global__ void __launch_bounds__(kThreads) prompt_attend_kernel(const float* __
     float o[4][4] = {};        // [16 heads][8 values]
     const auto load_values = [&](int step) {
         const int32_t from = s.at[step * kSlice + t / (kDim / kSlice)];
-        const uint4* p = reinterpret_cast<const uint4*>(kv + (static_cast<size_t>(max(from, 0)) * 2 + 1) * kDim + t % (kDim / kSlice) * kSlice);
+        KvRow<kFp8>(kv, max(from, 0)).halves(1, t % (kDim / kSlice) * kSlice, mine);
 #pragma unroll
-        for (int i = 0; i < kSlice / 8; ++i) mine[i] = from < 0 ? make_uint4(0u, 0u, 0u, 0u) : p[i];
+        for (int i = 0; i < kSlice / 8; ++i) mine[i] = from < 0 ? make_uint4(0u, 0u, 0u, 0u) : mine[i];
     };
     load_values(0);
     const int steps = (n + kSlice - 1) / kSlice;
@@ -203,9 +205,11 @@ __global__ void __launch_bounds__(kThreads) prompt_attend_kernel(const float* __
 bool has_prompt_attend() { return core::device_tensor_cores(); }
 
 void prompt_attend_parts(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int top_k, float scale,
-                         const uint16_t* kv, int chunks, AttendPart* parts, void* stream) {
-    prompt_attend_kernel<<<dim3(static_cast<unsigned>(chunks), static_cast<unsigned>(rows)), kThreads, 0, (cudaStream_t) stream>>>(
-        q, ld_q, pos, sel, top_k, scale, kv, chunks, parts);
+                         const Cache& c, int chunks, AttendPart* parts, void* stream) {
+    const dim3 grid(static_cast<unsigned>(chunks), static_cast<unsigned>(rows));
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (c.fp8) prompt_attend_kernel<true><<<grid, kThreads, 0, s>>>(q, ld_q, pos, sel, top_k, scale, c.kv, chunks, parts);
+    else prompt_attend_kernel<false><<<grid, kThreads, 0, s>>>(q, ld_q, pos, sel, top_k, scale, c.kv, chunks, parts);
 }
 
 }  // namespace basalt::models::mistral5::oldgpu

@@ -27,7 +27,8 @@ struct DoctorCard {
     int cc_major = 0, cc_minor = 0;
     unsigned long long vram_mib = 0;   ///< 0 when unknown
 };
-Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_cc);
+// TEGEL: `archs` are what an old-GPU build (build_cc 0) has kernels for, 75 for 7.5
+Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_cc, const std::vector<int>& archs = {});
 
 /// What the machine has, for the JSON report (`basalt doctor --json`). Memory is in MiB; 0 is unknown.
 struct MachineReport {
@@ -36,9 +37,18 @@ struct MachineReport {
     std::string driver_name;
     bool cards_known = false;
     std::vector<DoctorCard> cards;
+    std::vector<int> kernel_archs;      ///< TEGEL: as check_gpus takes them
+    std::vector<std::string> models;    ///< TEGEL: the architectures it runs on these cards
+    std::vector<std::string> kv;        ///< TEGEL: the format in which each of them keeps a chat where --kv does not say
+    std::vector<std::vector<std::string>> expert_types;   ///< TEGEL: as oldgpu::expert_type_groups gives them
     bool cublas_loaded = false;
     std::string cublas_path, cublas_version;
     unsigned long long ram_total_mib = 0, ram_available_mib = 0;
+    // TEGEL-BEGIN: the physical cores this process may use, those of them that are performance cores, those that share each L3 cache,
+    // and the threads that compute experts when --pool-workers is not given
+    int cores = 0, performance_cores = 0, expert_threads = 0;
+    std::vector<int> l3_cores;
+    // TEGEL-END
     std::vector<Finding> findings;      ///< each with its id
 };
 

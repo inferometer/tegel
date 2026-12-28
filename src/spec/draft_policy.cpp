@@ -343,6 +343,16 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     }
 }
 
+void DraftPolicy::observe_unused(const int32_t* copy, int k, const int32_t* kept, int n, int match, bool sampled) {
+    const int most = std::min(k, n);
+    if (match <= 0 || most <= 0) return;
+    const auto held = std::mismatch(copy, copy + most, kept).first - copy;
+    LookupCount& c = lookups_[sampled ? 1 : 0];
+    const int b = bucket(match);
+    c.ok[b] = kDecay * c.ok[b] + (double) held;
+    c.bad[b] = kDecay * c.bad[b] + (held < most ? 1.0 : 0.0);
+}
+
 bool DraftPolicy::draft_next() {
     if (!timed_) return true;
     ++regime_round_;
@@ -451,6 +461,50 @@ void WideCopy::observe(int neural, int lookup, bool copied, int match, int t, in
         return;
     }
     if (!wide && wide_cooldown_ > 0) --wide_cooldown_;
+}
+
+double HeldCopy::cost_ms(int rows) const {
+    if (n_ <= 0.0) return 0.0;
+    const double mean_w = w_ / n_, mean_t = t_ / n_, var = ww_ / n_ - mean_w * mean_w;
+    const double slope = var > 1.0 ? std::max(0.0, (wt_ / n_ - mean_w * mean_t) / var) : 0.0;
+    return std::max(mean_t + slope * (rows - mean_w), 0.25 * mean_t);
+}
+
+int HeldCopy::width(int regular, int widest) const {
+    if (widest <= regular || streak_ < 2 * regular || ms_ <= 0.0) return regular;
+    if (n_ <= 0.0) return (4 * streak_) >> std::min(tried_, 8) >= widest ? std::min(widest, streak_) : regular;
+    const double s = streak_;
+    double best = 1.03 * tok_ / ms_;
+    int best_w = regular;
+    for (const int w : {std::min(widest, streak_ / 2), std::min(widest, streak_), std::min<int>(widest, 2 * streak_)}) {
+        if (w <= regular) continue;
+        const double hold = s / (s + w);
+        const double rate = (hold * w + (1.0 - hold) * 0.5 * w) / (cost_ms(w) + (1.0 - hold) * cost_ms(w / 2));
+        if (rate > best) best = rate, best_w = w;
+    }
+    return best_w;
+}
+
+void HeldCopy::observe(bool copied, int regular, int t, int accepted, double round_ms) {
+    constexpr double kDecay = 0.9;
+    if (accepted < t - 1 || (!copied && t < 2)) {
+        if (copied && t > regular && n_ <= 0.0) ++tried_;
+        streak_ = 0;
+        return;
+    }
+    if (!copied) return;
+    streak_ += t;
+    if (round_ms <= 0.0) return;
+    if (t <= regular) {
+        tok_ = kDecay * tok_ + t;
+        ms_ = kDecay * ms_ + round_ms;
+        return;
+    }
+    n_ = kDecay * n_ + 1.0;
+    w_ = kDecay * w_ + t;
+    t_ = kDecay * t_ + round_ms;
+    ww_ = kDecay * ww_ + static_cast<double>(t) * t;
+    wt_ = kDecay * wt_ + t * round_ms;
 }
 
 }  // namespace basalt::spec

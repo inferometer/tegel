@@ -6,6 +6,7 @@
 //   - greedy redraw (temperature=0): token 1 with both counters
 #include "basalt/core/head_draws.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -33,6 +34,8 @@ int main() {
         return 77;
     }
     check_cuda(cudaSetDevice(0), "setDevice");
+    // what runs on an older card draws on the host: conversation_session_test
+    if (basalt::test::card_below(8, 0, "the device sampler")) return 77;
 
     constexpr int kVocab = 3;
     const int trials = 20000;

@@ -123,8 +123,10 @@ int main() {
         if (!r.ok()) std::printf("FAIL: qsa_index_append: %s\n", r.message.c_str());
         return r.ok();
     };
-    // chunks one after another: from cell 0, ending inside a block, starting at each place of a block, one of a single block
-    const int chunks[] = {2049, 2, 5, 1, 511, 4, 8, 3, 1030, 6, 2048, 37};
+    // chunks one after another: from cell 0, ending inside a block, starting at each place of a block (280: the third), one of
+    // a single block, the last one ending at the sequence's last cell
+    const int chunks[] = {2049, 2, 5, 1, 511, 4, 8, 3, 1030, 6, 2048, 37, 6, 280, 10};
+    static_assert(2049 + 2 + 5 + 1 + 511 + 4 + 8 + 3 + 1030 + 6 + 2048 + 37 + 6 + 280 + 10 == kCells, "the chunks fill the sequence");
     int failures = 0;
     int64_t cell = 0;
     for (const int rows : chunks) {

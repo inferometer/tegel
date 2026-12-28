@@ -51,6 +51,9 @@ RTX 3070 with an RTX 2070 SUPER, on the 27K chat:
 | An early message edited, which made 16K of its 28K tokens new, then a pause | 526 MiB |
 | A chat leaves RAM that the disk holds as it is | nothing |
 
+With another `--kv`, and for Qwen4 with another block drafter (`--mtp`) or without the one it had, a chat's file does not fit: the chat is
+read once more and saved once more, and the old file stays for a server with the old setting until the budget needs its room.
+
 One save covers all turns since the last one, however many there were. Add up your own day from these: first saves, pauses, edits.
 
 ### How much the disk keeps

@@ -1,5 +1,6 @@
-// src/oldgpu/host_mlp.hpp - SwiGLU MLPs a card has no room for. Their matrices stay in page-locked host memory: the CPU computes a
-// few rows there, and for a prompt's chunk they stream through two places on the card, the next MLP's while one is in use.
+// src/oldgpu/host_mlp.hpp - SwiGLU MLPs a card has no room for. Their matrices stay in host memory, page-locked as far as the
+// driver does it: the CPU computes a few rows there, and for a prompt's chunk they stream through two places on the card, the
+// next MLP's while one is in use.
 // A few rows use both at once: the link brings the MLPs the layers will reach only after the copy is done, the CPU computes
 // those before them, by the times both took so far. The bits are the same on either side (share_with_cpu).
 // Who has a part in a window of several rows is calculated from those times (mlp_pace.hpp).
@@ -35,8 +36,9 @@ public:
     static size_t bytes(const Mlp& m);
     /// What all of them take in host memory.
     uint64_t held() const;
-    /// Copies an MLP whose matrices lie anywhere in host memory. A chunk uses them in the order they came.
-    bool add(const Mlp& m, std::string& err);
+    /// Copies an MLP whose matrices lie anywhere in host memory. A chunk uses them in the order they came. `lock` false: into
+    /// memory as it is when the driver refuses to lock it.
+    bool add(const Mlp& m, std::string& err, bool lock = true);
     /// The places on the current card, `place_bytes` each, and what `dense` needs of the matrices.
     bool open(const Dense& dense, size_t place_bytes, std::string& err);
 
@@ -59,6 +61,7 @@ private:
         Mlp m;                           ///< its matrices' offsets in `host` as their addresses
         uint8_t* host = nullptr;
         size_t bytes = 0;
+        bool locked = true;
     };
     struct Place {
         uint8_t* p = nullptr;
@@ -68,6 +71,7 @@ private:
         bool timed = true;               ///< the copy's time is in link_byte_
         bool wanted = false;             ///< brought for a few rows that have not come by yet
     };
+    static bool take(Held& h, bool lock, std::string& err);
     bool bring(int i, int place, std::string& err);
     /// Sends the link to the first MLPs behind `i` that the layers reach after their copies are done.
     bool send_ahead(int i, int rows, bool card, double now, std::string& err);

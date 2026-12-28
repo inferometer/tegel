@@ -355,6 +355,8 @@ class ServiceStatus:
             "vram": dict(info.get("vram") or {},
                          elastic=bool(info.get("vram_elastic")),
                          **self.vram_state()),
+            "two_cards": info.get("two_cards"),           # what the engine makes of them: "peer", or "split:A/B" in the parts of gpu-share
+            "drafting": {"window": info.get("spec"), "lookup": info.get("lookup")},     # rows at once, and suffix-draft as it is in force (0: off)
             "machine": {
                 "at": int(time.time()),
                 "gpu": {"name": name, "used_mib": scaled(hw.get("mem_used"), 2 ** 20),

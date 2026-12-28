@@ -4,6 +4,7 @@
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/on_device.hpp"
 #include "oldgpu/blocks.hpp"
+#include "oldgpu/pack_form.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -35,7 +36,9 @@ bool Dflash2::load(std::string& err) {
     for (int i = 0; i < d_.layers; ++i) {
         const std::string b = "blk." + std::to_string(i) + ".";
         Layer l;
-        const int parts = d_.n_ff > kBlockColumns && d_.n_ff % kBlockColumns == 0 && d_.n_ff / kBlockColumns <= kMostParts ? d_.n_ff / kBlockColumns : 1;
+        // in parts only where one product takes them: else each row of each part would be a product of its own
+        const bool cut = d_.n_ff > kBlockColumns && d_.n_ff % kBlockColumns == 0 && d_.n_ff / kBlockColumns <= kMostParts;
+        const int parts = cut && s_.half_cores && s_.pack(b + "ffn_down.weight", one) && Dense::sums(block_type(one.type), width_) ? d_.n_ff / kBlockColumns : 1;
         std::vector<MatrixName> down;
         for (int j = 0; j < parts; ++j) down.push_back({b + "ffn_down.weight", E, j, parts});
         all.push_back({b + "attn_k.weight", kv}), all.push_back({b + "attn_v.weight", kv});
@@ -56,8 +59,8 @@ bool Dflash2::buffers(std::string& err) {
     const size_t R = static_cast<size_t>(s_.chunk), P = static_cast<size_t>(s_.piece > 0 ? s_.piece : s_.chunk), B = static_cast<size_t>(d_.block), E = static_cast<size_t>(width_);
     const size_t q = static_cast<size_t>(d_.n_head) * d_.hd, kv = static_cast<size_t>(d_.n_kv) * d_.hd, ff = static_cast<size_t>(d_.n_ff);
     const char* what = "the drafter's buffers";
-    // a chunk's rows join before any of them is read, so the ring holds the window and a chunk
-    const int64_t cap = (d_.window + std::max<int64_t>(s_.chunk, gqa::kKeys) + gqa::kKeys - 1) / gqa::kKeys * gqa::kKeys;
+    // a chunk's rows join before any of them is read; behind the window a few more cells, for windows whose last rows are dropped
+    const int64_t cap = (std::max<int64_t>(d_.window, s_.chunk) + 2 * gqa::kKeys - 1) / gqa::kKeys * gqa::kKeys;
     for (Layer& l : layers_)
         if (!mem_.cells(l.kv, cap, kv, err)) return false;
     const size_t V = static_cast<size_t>(s_.head_rows > 0 ? s_.head_rows : vocab_), parts = static_cast<size_t>(gqa::top_parts(static_cast<int64_t>(V)));

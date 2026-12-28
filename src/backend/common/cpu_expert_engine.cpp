@@ -90,7 +90,10 @@ const std::vector<int>& pool_cores() {
     return cores;
 }
 
+std::atomic<int> g_asked_threads{0};   // set_cpu_threads()
+
 int default_threads() {
+    if (const int asked = g_asked_threads.load(std::memory_order_relaxed); asked > 0) return std::min(asked, static_cast<int>(pool_cores().size()));
     static const int n = cpu_pool_threads(static_cast<int>(pool_cores().size()), kernels::cpu::cgroup_cpu_quota());
     return n;
 }
@@ -309,8 +312,8 @@ struct RunCtx {
     int n_expert = 0;
     int top_k = 0;
     int row_base = 0;
-    int64_t gu_row_bytes = 0;
-    int64_t up_matrix_bytes = 0;
+    int64_t gate_row_bytes = 0, up_row_bytes = 0;
+    int64_t gate_matrix_bytes = 0, up_matrix_bytes = 0;   ///< the gate's 0 for ungated experts
     int64_t down_row_bytes = 0;
     int64_t down_matrix_bytes = 0;
     int64_t gu_stride = 0;
@@ -361,7 +364,7 @@ inline bool slot_selected(const CpuExpertArgs& args, int global_row, int k, int 
 }
 
 inline const uint8_t* down_matrix(const RunCtx& ctx, int64_t e) {
-    return ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] + (ctx.gated ? 2 : 1) * ctx.up_matrix_bytes
+    return ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] + ctx.gate_matrix_bytes + ctx.up_matrix_bytes
                                       : ctx.down_blob + e * ctx.down_stride;
 }
 
@@ -396,8 +399,8 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
                 ctx.ff + static_cast<size_t>(slot) * static_cast<size_t>(n_ff) + static_cast<size_t>(task.r0);
         }
         const uint8_t* up = (ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] : ctx.up_blob + e * ctx.up_stride) +
-                            static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
-        expert_rows(ctx.plan->gate_up_fmt, up, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count, out_ptrs.data(),
+                            static_cast<int64_t>(task.r0) * ctx.up_row_bytes;
+        expert_rows(ctx.plan->gate_up_fmt, up, ctx.up_row_bytes, n_embd, act_ptrs.data(), count, out_ptrs.data(),
                     len);
         for (int t = 0; t < count; ++t) {
             const int slot = slots[t];
@@ -429,20 +432,20 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
     if (ctx.fused) {
         const uint8_t* gu =
             (ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] : ctx.gu_blob + e * ctx.gu_stride) +
-            static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
-        const uint8_t* up = gu + ctx.up_matrix_bytes;
-        expert_rows(ctx.plan->gate_up_fmt, gu, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count,
+            static_cast<int64_t>(task.r0) * ctx.gate_row_bytes;
+        const uint8_t* up = gu + ctx.gate_matrix_bytes + static_cast<int64_t>(task.r0) * (ctx.up_row_bytes - ctx.gate_row_bytes);
+        expert_rows(ctx.plan->gate(), gu, ctx.gate_row_bytes, n_embd, act_ptrs.data(), count,
                     gate_ptrs.data(), len);
-        expert_rows(ctx.plan->gate_up_fmt, up, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count,
+        expert_rows(ctx.plan->gate_up_fmt, up, ctx.up_row_bytes, n_embd, act_ptrs.data(), count,
                     out_ptrs.data(), len);
     } else {
         const uint8_t* gate = ctx.gate_blob + e * ctx.gate_stride +
-                              static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
+                              static_cast<int64_t>(task.r0) * ctx.gate_row_bytes;
         const uint8_t* up = ctx.up_blob + e * ctx.up_stride +
-                            static_cast<int64_t>(task.r0) * ctx.gu_row_bytes;
-        expert_rows(ctx.plan->gate_up_fmt, gate, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count,
+                            static_cast<int64_t>(task.r0) * ctx.up_row_bytes;
+        expert_rows(ctx.plan->gate(), gate, ctx.gate_row_bytes, n_embd, act_ptrs.data(), count,
                     gate_ptrs.data(), len);
-        expert_rows(ctx.plan->gate_up_fmt, up, ctx.gu_row_bytes, n_embd, act_ptrs.data(), count,
+        expert_rows(ctx.plan->gate_up_fmt, up, ctx.up_row_bytes, n_embd, act_ptrs.data(), count,
                     out_ptrs.data(), len);
     }
     float scale[3] = {1.0f, 1.0f, 1.0f};   // of gate, up and down
@@ -544,7 +547,7 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
             return fail("ungated plan must not carry gate/gate_up weights");
         }
     }
-    if (!cpu_detail::format_supported(plan->gate_up_fmt) || !cpu_detail::format_supported(plan->down_fmt)) {
+    if (!cpu_detail::format_supported(plan->gate_up_fmt) || !cpu_detail::format_supported(plan->gate()) || !cpu_detail::format_supported(plan->down_fmt)) {
         return refuse("unsupported expert quant format");
     }
     const uint32_t act_code = (plan->flags >> kActShift) & kActMask;
@@ -562,19 +565,19 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     if (plan->down_by_column && (cpu_detail::by_column_scale_bytes(plan->down_fmt) == 0 || plan->n_embd % 32 != 0 || plan->n_ff % 32 != 0))
         return refuse("down weights by column need MXFP4 or Q4_0 and multiples of 32");
     if (plan->scale_tail && !gated) return refuse("a tail of scales needs gated experts");
-    const int64_t gu_row_bytes = cpu_detail::format_row_bytes(plan->gate_up_fmt, plan->n_embd);
+    const int64_t gate_row_bytes = cpu_detail::format_row_bytes(plan->gate(), plan->n_embd), up_row_bytes = cpu_detail::format_row_bytes(plan->gate_up_fmt, plan->n_embd);
     const int64_t down_row_bytes = cpu_detail::format_row_bytes(plan->down_fmt, plan->n_ff);
-    if (gu_row_bytes <= 0 || down_row_bytes <= 0) return fail("invalid block geometry");
+    if (gate_row_bytes <= 0 || up_row_bytes <= 0 || down_row_bytes <= 0) return fail("invalid block geometry");
 
     const int n_embd = plan->n_embd;
     const int n_ff = plan->n_ff;
     const int n_expert = plan->n_expert;
     const int top_k = args.top_k;
-    const int64_t up_matrix_bytes = static_cast<int64_t>(n_ff) * gu_row_bytes;
-    const int64_t gu_expert_bytes = 2 * up_matrix_bytes;
+    const int64_t gate_matrix_bytes = gated ? static_cast<int64_t>(n_ff) * gate_row_bytes : 0, up_matrix_bytes = static_cast<int64_t>(n_ff) * up_row_bytes;
+    const int64_t gu_expert_bytes = gate_matrix_bytes + up_matrix_bytes;
     const int64_t down_expert_bytes = static_cast<int64_t>(n_embd) * down_row_bytes;
     const int64_t gu_stride = plan->gate_up_expert_stride > 0 ? plan->gate_up_expert_stride : gu_expert_bytes;
-    const int64_t gate_stride = plan->gate_expert_stride > 0 ? plan->gate_expert_stride : up_matrix_bytes;
+    const int64_t gate_stride = plan->gate_expert_stride > 0 ? plan->gate_expert_stride : gate_matrix_bytes;
     const int64_t up_stride = plan->up_expert_stride > 0 ? plan->up_expert_stride : up_matrix_bytes;
     const int64_t down_stride = plan->down_expert_stride > 0 ? plan->down_expert_stride : down_expert_bytes;
     if (plan->scale_tail && plan->blobs == nullptr && down_stride < down_expert_bytes + 16)
@@ -620,8 +623,8 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     ctx.n_ff = n_ff;
     ctx.n_expert = n_expert;
     ctx.top_k = top_k;
-    ctx.gu_row_bytes = gu_row_bytes;
-    ctx.up_matrix_bytes = up_matrix_bytes;
+    ctx.gate_row_bytes = gate_row_bytes, ctx.up_row_bytes = up_row_bytes;
+    ctx.gate_matrix_bytes = gate_matrix_bytes, ctx.up_matrix_bytes = up_matrix_bytes;
     ctx.down_row_bytes = down_row_bytes;
     ctx.down_matrix_bytes = down_expert_bytes;
     ctx.gu_stride = gu_stride;
@@ -736,6 +739,8 @@ int cpu_pool_threads(int cores, double quota) {
 }
 
 int cpu_task_threads(int n_threads) { return threads_for(n_threads); }
+
+void set_cpu_threads(int n) { g_asked_threads.store(std::max(n, 0), std::memory_order_relaxed); }
 
 void run_cpu_tasks(int n_threads, int n, const std::function<void(int)>& task) {
     parallel_for(threads_for(n_threads), n, 1, [&task](int64_t b, int64_t e) {

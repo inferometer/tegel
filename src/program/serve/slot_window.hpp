@@ -20,6 +20,7 @@ struct SlotWin {
     int n_neural = 0;            // leading drafts in win[1..n_neural] that came from the neural drafter
     int match = 0;
     std::vector<int32_t> win, out, history;
+    std::vector<int32_t> unused_copy;   // the lookup's proposal behind that match where the policy chose another window
     float chance[basalt::spec::DraftPolicy::kMaxT] = {};
     Clock::time_point round0, tw0, tw1;
     basalt::model::DecodeRequest d;

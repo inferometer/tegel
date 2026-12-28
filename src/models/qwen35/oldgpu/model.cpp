@@ -75,6 +75,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
             }
             cut(lo);
         }
+        two_cards_ = "split:" + std::to_string(setups[0].last) + "/" + std::to_string(layers);
     }
     // the fewest MLPs in host memory with which each card holds the rest
     for (size_t i = 0; i < setups.size(); ++i) {

@@ -194,7 +194,7 @@ class Plan:
                 S_ = geo.streams
                 if v.size != S_ * S_:
                     raise _err(f"{mix}: expected a {S_} x {S_} matrix, got {v.size} values")
-                m = v.astype(np.float64).reshape(S_, S_)
+                m = np.eye(S_) if self.model.headers_only else v.astype(np.float64).reshape(S_, S_)
                 if not np.isfinite(m).all():
                     raise _err(f"{mix}: non-finite retention matrix")
                 off = np.abs(m - np.diag(np.diag(m))).max()

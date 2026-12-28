@@ -1,5 +1,5 @@
 // tests/program/park_slots_test.cpp - what the server does with a chat that leaves for RAM, by its number of batch slots: a
-// model of one conversation has none (every old card's), a pooled one has one. The server's own park_current on cells in host memory.
+// model of one conversation has none (on old cards all but Qwen4 on one card), a pooled one has one. The server's own park_current on cells in host memory.
 #include "session_runtime.hpp"
 
 #include "basalt/program/flag_rules.hpp"
@@ -24,7 +24,7 @@ int g_fail = 0;
 int g_slots = 0;
 
 constexpr int64_t kTokens = 5000, kRootTokens = 3000, kCells = 8192, kCellBytes = 1024;
-constexpr size_t kState = 2 << 20;
+constexpr size_t kSharedCells = 2 * kRootTokens * kCellBytes;   // keys and values below the root
 
 /// Cells in host memory, one conversation.
 struct Cells final : basalt::model::Conversation {
@@ -79,16 +79,17 @@ std::vector<int32_t> tokens(int64_t n, int chat) {
     return t;
 }
 
-ConvCheckpoint checkpoint(int64_t at, int chat, ConvCheckpoint::Source source) {
+ConvCheckpoint checkpoint(int64_t at, int chat, ConvCheckpoint::Source source, size_t state) {
     ConvCheckpoint c;
     c.ids = tokens(at, chat);
     c.ids.shrink_to_fit();
     c.source = source;
-    c.state_a.resize(kState, (uint8_t) chat);
+    c.state_a.resize(state, (uint8_t) chat);
     return c;
 }
 
-void chats_in_turn(int slots) {
+/// Two chats with one start leave a server of `slots` slots; `state`: a checkpoint's bytes.
+void chats_in_turn(int slots, size_t state) {
     g_slots = slots;
     Cells cells;
     basalt::program::CommonOptions opts;
@@ -109,15 +110,17 @@ void chats_in_turn(int slots) {
         rt.live = tokens(kTokens, chat);
         rt.live_ok = rt.cvec_cached = true;   // steering is on when no request says otherwise
         rt.checks.clear();
-        rt.checks.push_back(checkpoint(kRootTokens, 0, ConvCheckpoint::kRoot));
-        rt.checks.push_back(checkpoint(kTokens - 1, chat, ConvCheckpoint::kTurnEnd));
+        rt.checks.push_back(checkpoint(kRootTokens, 0, ConvCheckpoint::kRoot, state));
+        rt.checks.push_back(checkpoint(kTokens - 1, chat, ConvCheckpoint::kTurnEnd, state));
         states.push_back(rt.checks.back().state_a.data());
         CHECK(rt.park_current(0, 0));
         rt.conversations->limit_reuse(kRootTokens);   // the next chat goes on from their common start, as restore() says
     }
     CHECK(rt.conversations->size() == 2);
-    if (rt.conversations->starts() != (slots <= 1 ? 1u : 0u)) std::printf("%zu starts\n", rt.conversations->starts());
-    CHECK(rt.conversations->starts() == (slots <= 1 ? 1u : 0u));   // with more slots the session's cells need not be the last chat's
+    // with more slots the session's cells need not be the last chat's; and a start with a state larger than its cells saves nothing
+    const size_t starts = slots <= 1 && state < kSharedCells ? 1 : 0;
+    if (rt.conversations->starts() != starts) std::printf("%zu starts\n", rt.conversations->starts());
+    CHECK(rt.conversations->starts() == starts);
     for (int chat = 1; chat <= 2; ++chat) {
         const auto m = rt.conversations->best(tokens(kTokens + 5, chat), {}, true);
         CHECK(m.tokens == kTokens);
@@ -127,8 +130,8 @@ void chats_in_turn(int slots) {
         bool same = s.kv[0].k.size() == (size_t) (kTokens * kCellBytes);
         (void) s.kv[0].k.visit(0, s.kv[0].k.size(), [&](const uint8_t* p, size_t n, size_t at) { return same = same && std::memcmp(p, cells.k.data() + at, n) == 0; });
         CHECK(same);
-        // handed over, a checkpoint keeps its memory
-        CHECK((s.checkpoints.back().state_a.data() == states[(size_t) chat - 1]) == (slots == 1));
+        // handed over, a checkpoint keeps its memory; a server of several slots copies it
+        CHECK((s.checkpoints.back().state_a.data() == states[(size_t) chat - 1]) == (slots <= 1));
     }
 }
 
@@ -138,7 +141,8 @@ int main() {
     // what a server is given on a model that has no pool of cells for slots, and on one that has
     CHECK(basalt::program::resolve_batch_slots(0, true, false) == 0 && basalt::program::resolve_batch_slots(1, true, false) == 0);
     CHECK(basalt::program::resolve_batch_slots(1, true, true) == 1);
-    for (const int slots : {0, 1, 2}) chats_in_turn(slots);
+    for (const int slots : {0, 1, 2}) chats_in_turn(slots, 2 << 20);
+    chats_in_turn(0, kSharedCells + (1 << 20));
     std::printf("park_slots_test: %s\n", g_fail == 0 ? "ok" : "FAILED");
     return g_fail != 0;
 }

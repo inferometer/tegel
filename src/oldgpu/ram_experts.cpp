@@ -2,6 +2,7 @@
 #include "oldgpu/ram_experts.hpp"
 
 #include "basalt/core/loader.hpp"
+#include "basalt/core/pages_ahead.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 
@@ -61,10 +62,13 @@ bool RamExperts::open(const Setup& s, std::string& err) {
                 go();
             });
             begun.acquire();   // the reader has mapped its buffers: each would have to wait for a slice
-            locked = lock([&](uint64_t end) {
-                { std::lock_guard lk(mu); through = end; }
-                more.notify_all();
-            });
+            {
+                const core::PagesAhead pages({{ram_.data(), core::ram_padded(want)}});
+                locked = lock([&](uint64_t end) {
+                    { std::lock_guard lk(mu); through = end; }
+                    more.notify_all();
+                });
+            }
             if (!locked) reader.request_stop();
             reader.join();
             if (locked && !placed) return false;

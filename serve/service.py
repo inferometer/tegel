@@ -85,6 +85,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 if 1 < len(seq) <= 4:
                     sampling["think_close_seq"] = ",".join(str(i) for i in seq)
         parser = self.dialect.parser_for_prompt(ids, self.tok, thinking, tools, stream_tools=stream_tools, grammar=spec)
+        if force and hasattr(parser, "set_forced_opening"):
+            parser.set_forced_opening(force)
         parallel = (sampling or {}).get("parallel_tool_calls") is not False
         if parallel and isinstance(spec, dict) and spec.get("parallel") is False:
             parallel = False
@@ -173,7 +175,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                               "prompt_tokens": len(ids), "started": time.time()}
         try:
             turn = contextlib.ExitStack()
-            if not (yield from self._wait_turn(cancel, wait_key, turn)):    # cancelled while queued
+            if not (yield from self._wait_turn(cancel, wait_key, turn, ids, session)):    # cancelled while queued
                 yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
                                "reasoning_tokens": 0}
                 return

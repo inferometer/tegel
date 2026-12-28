@@ -3,7 +3,9 @@
     BASALT_BIN=bin/basalt python3 -m unittest tools.test_serve_launcher
 """
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,12 +32,14 @@ class ServeLauncher(unittest.TestCase):
         self.tmp.cleanup()
 
     def served(self, *args: str) -> list[str]:
-        r = subprocess.run([str(ENGINE), "serve", *args, "--python", str(self.stub)], capture_output=True, text=True, cwd=self.dir)
+        # the mock engine: the checks before the start then ask nothing of this machine's cards
+        r = subprocess.run([str(ENGINE), "serve", *args, "--mock-engine", "--python", str(self.stub)], capture_output=True, text=True, cwd=self.dir)
         self.assertEqual(r.returncode, 0, r.stderr)
         argv = self.out.read_text().splitlines()
         self.assertEqual(argv[:2], ["-m", "serve.server"])
         self.assertEqual(argv[2], "--engine-bin")
-        return argv[4:]
+        self.assertEqual(argv[-1], "--mock-engine")
+        return argv[4:-1]
 
     def test_option_values_pass_through(self):
         self.assertEqual(self.served("--config", "c.json", "--parallel", "4"), ["--config", str(self.dir / "c.json"), "--parallel", "4"])
@@ -67,6 +71,47 @@ class ServeLauncher(unittest.TestCase):
         self.assertEqual(self.out.read_text().splitlines(), ["-m", "serve.bench", "--engine-bin", str(ENGINE), "--started-in", str(self.dir),
                                                              "--model", str(self.dir / "m.basalt"), "--gpu", "0", "--upload"])
 
+    @unittest.skipUnless(sys.platform == "linux", "another OS tells a double click in another way")
+    def test_without_arguments_from_the_desktop_and_from_a_program(self):
+        root = self.dir / "root"
+        (root / "bin").mkdir(parents=True)
+        (root / ".venv/bin").mkdir(parents=True)
+        shutil.copy2(ENGINE, root / "bin" / ENGINE.name)
+        shutil.copy2(self.stub, root / ".venv/bin/python")
+        env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+
+        def start(out, **more):
+            return subprocess.run([str(root / "bin" / ENGINE.name)], stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.PIPE, text=True,
+                                  env={**env, **more}, start_new_session=True)
+        for out, more in ((subprocess.PIPE, {"DISPLAY": ":0"}), (subprocess.DEVNULL, {})):   # a program reads it; no desktop
+            r = start(out, **more)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("setup", r.stderr + (r.stdout or ""))
+            self.assertFalse(self.out.exists())
+        start(subprocess.DEVNULL, DISPLAY=":0")
+        argv = self.out.read_text().splitlines()
+        self.assertEqual((argv[:2], argv[-1]), (["-m", "serve.setup_cli"], "--web"))
+        self.out.unlink()
+        r = subprocess.run([str(root / "bin" / ENGINE.name), "open"], capture_output=True, env=env)     # asked for by name: from anywhere
+        self.assertEqual((r.returncode, self.out.read_text().splitlines()[-1]), (0, "--web"))
+        (root / "basalt_config.json").write_text("{}")
+        self.out.unlink()
+        start(subprocess.DEVNULL, WAYLAND_DISPLAY="w")
+        self.assertIn(str(root / "basalt_config.json"), self.out.read_text())
+
+    def test_setup_starts_its_module(self):
+        r = subprocess.run([str(ENGINE), "setup", "--models-dir", "m", "--config", "new.json", "--python", str(self.stub)],
+                           capture_output=True, text=True, cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.out.read_text().splitlines(), ["-m", "serve.setup_cli", "--engine-bin", str(ENGINE), "--started-in", str(self.dir),
+                                                             "--models-dir", "m", "--config", str(self.dir / "new.json")])
+
+    def test_tune_takes_the_model_as_its_first_word(self):
+        r = subprocess.run([str(ENGINE), "tune", "qwen", "--undo", "--python", str(self.stub)], capture_output=True, text=True, cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.out.read_text().splitlines()[1:], ["serve.tune", "--engine-bin", str(ENGINE), "--started-in", str(self.dir),
+                                                                 "--model", str(self.dir / "qwen"), "--undo"])
+
     @unittest.skipUnless(os.name == "posix", "symlinks")
     def test_every_name_starts_the_same_tree(self):
         # bin/tegel, bin/basalt and a link on the PATH: the server gets the program itself, beside its tree
@@ -74,7 +119,7 @@ class ServeLauncher(unittest.TestCase):
         link.symlink_to(ENGINE)
         for name in (ENGINE, ENGINE.with_name("basalt"), link):
             with self.subTest(name=name):
-                r = subprocess.run([str(name), "serve", "m.basalt", "--python", str(self.stub)], capture_output=True, text=True, cwd=self.dir)
+                r = subprocess.run([str(name), "serve", "m.basalt", "--mock-engine", "--python", str(self.stub)], capture_output=True, text=True, cwd=self.dir)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(self.out.read_text().splitlines()[3], str(ENGINE))
 

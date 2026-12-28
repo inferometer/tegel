@@ -12,7 +12,7 @@ class _ProcInfo(ctypes.Structure):
                 ("compute_instance", ctypes.c_uint)]
 
 
-def _command(pid: int) -> str:
+def command(pid: int) -> str:
     """The first words of a process's command line, else its pid alone."""
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
@@ -42,6 +42,13 @@ def processes(index: int) -> list[tuple[int, int | None]]:
             return [(int(arr[i].pid), None if arr[i].used == _NOT_AVAILABLE else int(arr[i].used))
                     for i in range(min(n.value, 64))]
     return []
+
+
+def used(index: int) -> int:
+    """The bytes of GPU `index` that are in use, by whomever; 0 when NVML cannot say."""
+    nv = _Nvml(index)
+    m = nv.Mem()
+    return int(m.used) if nv.ok() and nv.lib.nvmlDeviceGetMemoryInfo(nv.dev, ctypes.byref(m)) == 0 else 0
 
 
 def gpu_count() -> int:
@@ -95,5 +102,5 @@ def holders(gpus: list[int] | None = None, ignore: int | None = None) -> str:
         for pid, used in processes(g):
             if pid != ignore and pid != os.getpid():
                 size = "an unreadable amount" if used is None else f"{used / 2**30:.1f} GiB"
-                rows.append(f"pid {pid} ({_command(pid)}) {size} on GPU {g}")
+                rows.append(f"pid {pid} ({command(pid)}) {size} on GPU {g}")
     return "; ".join(rows)

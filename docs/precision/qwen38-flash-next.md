@@ -81,6 +81,31 @@ Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8
 | Fused int8 kernels for every format of a native pack, against the earlier kernels (GSQ-RCO IQ3_XXS, RTX 5080, 360 W; wikitext-2 KLD against llama.cpp on the same GGUF, 4 chunks of 16,384, 8,192 prefilled, paired) | KLD +0.00003 [-0.00032, +0.00035]; top-1 -0.09 points [-0.27, +0.12]; within noise |
 | K-quant MMQ against the FP16 path | rel RMS 1.08e-2 against 5e-4 (MMQ carries int8 activation rounding); 100-chunk gate within run noise |
 
+### Old-GPU prompts
+
+On RTX 20, RTX 30 and GTX cards (the old-GPU runtime) a feed of more than 64 tokens rounds its rows for integer products: to 8 bits
+before the routed experts, to 16 bits before the dense projections. The hyper-connections' and the other BF16 matrices run in FP32.
+Against the same program with every prompt product in FP32 (pack `GSQ-RCO-IQ3_XXS`, RTX 3070 with RTX 2070 SUPER, `--kv fp16`, the
+last 128 rows of a conversation or 199 of a text, scored after a read of all before them):
+
+| Read | Rows | KLD, mean | KLD, median | Rows over 0.05 | Entropy of the next token, nats |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 58 conversations, 1,000 to 17,000 tokens | 7,424 | 0.00038 | 0.000010 | 0 | 0.39 |
+| 16,000 tokens: C++ source | 199 | 0.00518 | 0.002792 | 0 | 1.37 |
+| 16,000 tokens: prose, documentation | 199 | 0.01359 | 0.002894 | 11 | 1.34 |
+| 16,000 tokens: Python source | 199 | 0.00337 | 0.000395 | 0 | 0.53 |
+| 16,000 tokens: chat | 199 | 0.00379 | 0.000302 | 3 | 0.19 |
+| 16,000 tokens: Python reference | 199 | 0.00095 | 0.000007 | 0 | 0.12 |
+| 32,000 tokens: the same Python source | 199 | 0.00150 | 0.000196 | 0 | 0.36 |
+| 32,000 tokens: the same chat | 199 | 0.00028 | 0.000005 | 0 | 0.19 |
+| 32,000 tokens: the same Python reference | 199 | 0.00092 | 0.000009 | 0 | 0.21 |
+
+**Never compare a figure from long texts with one from conversations.** The error does not grow with depth here: the three files read
+to both depths are as close or closer to FP32 at 32,000 tokens. It goes with the text and the place in it. The two texts with the
+most open next token hold 70% of the error at 16,000 tokens. That is not all of it: the chat's rows at 16,000 tokens are as settled as
+the conversations' and ten times further off, for no known reason. Compare two builds on the same rows only, and take several
+places in each text.
+
 ## QAD checkpoint
 
 The [QAD pack](../model-file/qwen38-flash-next.md#flash-next-qad-pack) keeps the routed experts bit for bit and re-quantizes the checkpoint's

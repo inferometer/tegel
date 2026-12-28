@@ -10,10 +10,6 @@
 
 namespace mmq_dp4a {
 
-// A sum that starts here is, read as a float, kFloatZero plus its value (below 2^22 either way): no conversion is needed.
-constexpr int   kIntZero   = 0x4B400000;
-constexpr float kFloatZero = 12582912.0f;
-
 template <ggml_type type, int J, bool fallback>
 struct place {
     static_assert(ggml_cuda_mmq_get_nthreads(type, J, fallback) == 256 && ggml_cuda_mmq_get_I(type, J, fallback) == 128, "bad tile");
@@ -123,7 +119,7 @@ static __device__ __forceinline__ void dots(float (&out)[NY][NX], const int * co
 
 template <ggml_type type, int J, bool fallback>
 static __device__ __forceinline__ void vec_dot(
-        const int * __restrict__ x, const int * __restrict__ y, const int * __restrict__ y_low, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, const int * __restrict__ y_low, const bool wide, float * __restrict__ sum, const int k00) {
     using P = place<type, J, fallback>;
     constexpr int NX = P::NX, NY = P::NY;
     constexpr ggml_cuda_mmq_sram_layout layout = ggml_cuda_mmq_get_sram_layout(type, J, fallback);
@@ -138,7 +134,7 @@ static __device__ __forceinline__ void vec_dot(
 #pragma unroll
     for (int v = 0; v < NY; ++v) {
         y_at[v] = y + P::y_row(v) * MMQ_TILE_Y_K;
-        low_at[v] = y_low ? y_low + P::y_row(v) * MMQ_TILE_Y_K : nullptr;
+        low_at[v] = wide ? y_low + P::y_row(v) * MMQ_TILE_Y_K : nullptr;
     }
 
 // not unrolled: these cards' instruction cache holds one such step, not the tile's eight
@@ -147,13 +143,13 @@ static __device__ __forceinline__ void vec_dot(
         if constexpr (minimum) {   // a scale and a minimum per 32 values
             float c[NY][NX];
             float2 dx[NX];
-            dots<8>(c, x_at, y_at, low_at, y_low != nullptr, k, 4 + k);
+            dots<8>(c, x_at, y_at, low_at, wide, k, 4 + k);
 #pragma unroll
             for (int u = 0; u < NX; ++u) dx[u] = __half22float2(((const half2 *) scale_at[u])[(k00 + k) / 8]);
 #pragma unroll
             for (int v = 0; v < NY; ++v) {
                 float2 dy = __half22float2(((const half2 *) y_at[v])[k / 8]);
-                if (y_low) {
+                if (wide) {
                     dy.x *= 1.0f / 256.0f;
                     dy.y += __high2float(((const half2 *) low_at[v])[k / 8]);
                 }
@@ -165,12 +161,12 @@ static __device__ __forceinline__ void vec_dot(
             }
         } else if constexpr (layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0) {   // a scale per 32 values
             float c[NY][NX], dx[NX];
-            dots<8>(c, x_at, y_at, low_at, y_low != nullptr, k, 4 + k);
+            dots<8>(c, x_at, y_at, low_at, wide, k, 4 + k);
 #pragma unroll
             for (int u = 0; u < NX; ++u) dx[u] = ((const float *) scale_at[u])[(k00 + k) / 8];
 #pragma unroll
             for (int v = 0; v < NY; ++v) {
-                const float dy = ((const float *) (y_low ? low_at[v] : y_at[v]))[k / 8];
+                const float dy = ((const float *) (wide ? low_at[v] : y_at[v]))[k / 8];
 #pragma unroll
                 for (int u = 0; u < NX; ++u) sum[v * NX + u] = __fmaf_rn(c[v][u] * dx[u], dy, sum[v * NX + u]);
             }
@@ -178,13 +174,13 @@ static __device__ __forceinline__ void vec_dot(
             float c[2][NY][NX], dx[2][NX];
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                dots<4>(c[h], x_at, y_at, low_at, y_low != nullptr, k + 4 * h, 4 + k + 4 * h);
+                dots<4>(c[h], x_at, y_at, low_at, wide, k + 4 * h, 4 + k + 4 * h);
 #pragma unroll
                 for (int u = 0; u < NX; ++u) dx[h][u] = ((const float *) scale_at[u])[(k00 + k) / 4 + h];
             }
 #pragma unroll
             for (int v = 0; v < NY; ++v) {
-                const float dy = ((const float *) (y_low ? low_at[v] : y_at[v]))[k / 8];
+                const float dy = ((const float *) (wide ? low_at[v] : y_at[v]))[k / 8];
 #pragma unroll
                 for (int u = 0; u < NX; ++u) sum[v * NX + u] += dy * (c[0][v][u] * dx[0][u] + c[1][v][u] * dx[1][u]);
             }

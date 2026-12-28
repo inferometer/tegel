@@ -174,6 +174,7 @@ int run_conv_cache_test() {
         check(tight.checkpoints == 8 && tight.every == 49152 && tight.parked == 2 * gib - 12 * state, "little left: the checkpoints wider apart");
         check(share_ram(4 * gib, 32 * gib, state, 262144, 2 * gib).parked == 2 * gib + 9 * (state + ids) && share_ram(gib, 32 * gib, state, 262144, 2 * gib).parked == gib,
               "one conversation of a whole context fits where the RAM is there");
+        check(share_ram(48 * gib, 64 * gib, state, 65536, gib, -1, 0, 0).parked == big.parked + basalt::program::conv_cache::kSlotCheckpoints * state, "without batch slots theirs are not set aside");
         check(share_ram(0, 32 * gib, state, 65536, gib).parked == 0, "none left: nothing is parked");
         check(share_ram(0, 32 * gib, state, 65536, gib).checkpoints == 4 && share_ram(0, 32 * gib, state, 65536, gib, -1, 9).checkpoints == 9 &&
               share_ram(48 * gib, 64 * gib, state, 65536, gib, -1, 9).checkpoints == big.checkpoints, "those the load locked count when none is left");

@@ -794,8 +794,9 @@ Result shared_expert_gated_op(backend::Device&, const SharedExpertGatedPlan& pla
 // ---- a prompt's routes ---------------------------------------------------------------------------------------------
 //
 // The host took 4 ms a layer for 8,192 rows while the card waited.  A warp has a row: a lane keeps every 32nd logit.  The
-// result must be router_topk_rows()'s, whose exponentials are the host library's: the card's differ from them by an ulp or
-// two, so a row is settled here only where that cannot change a float, and left to the host otherwise.  That the card routes a
+// result must be router_topk_rows()'s, whose exponentials are the host library's: the card's may differ from them in the last
+// bits (NVIDIA lists one ulp and guarantees none; the kernel test holds them to two of the host's), so a row is settled here
+// only where a difference of up to seven ulp cannot change a float, and left to the host otherwise.  That the card routes a
 // prompt's rows is Basalt's (route_kernel, src/models/qwen4exp/prefill/kernels_body_moe.inc, Basalt-Ampere 4aaccf2ab, MIT),
 // which does it in FP32; written new for the host's bits.
 
@@ -804,10 +805,11 @@ constexpr int kRouteTop = 32;    // one chosen expert a lane
 constexpr float kRouteFinite = std::numeric_limits<float>::max();
 constexpr int kRouteNone = std::numeric_limits<int>::max();
 
-/// What two exponentials of one argument, each within an ulp of it, and a rounded product differ by at most.
+/// The margin of a chosen expert's chance: the card's exponential may be seven ulp from the host's, and the product's rounding
+/// takes the eighth.
 constexpr double kRouteExpError = 0x1p-49;
-/// The sum of a row's exponentials against the host's, which adds its own in order: both libraries' ulp and two roundings
-/// an expert are below 512 * 2^-52.
+/// The margin of the sum of a row's exponentials against the host's, which adds its own in order: 2^-42 where seven ulp an
+/// exponential and a rounding an expert in either order stay below 2^-49 + 512 * 2^-52.
 constexpr double kRouteSumError = 0x1p-42;
 
 template <class T>
@@ -828,7 +830,7 @@ __global__ void route_rows_kernel(RouteRowsArgs a) {
     const float* const l = a.logits + static_cast<int64_t>(row) * a.n_expert;
     float v[REG];
     double e[REG];
-    bool host = false;   // the row is left to the host
+    bool host = lane == a.lone_lane;   // the row is left to the host: a lane's own word until the warp asks all of them
     float most = -INFINITY;
 #pragma unroll
     for (int i = 0; i < REG; ++i) {
@@ -842,7 +844,7 @@ __global__ void route_rows_kernel(RouteRowsArgs a) {
     double sum = 0.0;
 #pragma unroll
     for (int i = 0; i < REG; ++i) {
-        e[i] = exp(static_cast<double>(v[i]) - top);
+        e[i] = math::route_exp(v[i], most);
         sum += e[i];
     }
     sum = warp_sum(sum);
@@ -883,7 +885,10 @@ __global__ void route_rows_kernel(RouteRowsArgs a) {
     for (int i = 0; i < REG; ++i) close += static_cast<int>(v[i] >= near);
 #pragma unroll
     for (int m = 16; m > 0; m >>= 1) close += __shfl_xor_sync(0xffffffffu, close, m);
-    host = host || close > k || warp_from(p, k - 1) < 1e-30f;
+    // by every lane: `host` differs between the lanes here (a lane's own rounding check), and a shuffle that some of them skip
+    // behind || is never answered: the kernel then stands still on cards from sm_70 on
+    const float last = warp_from(p, k - 1);
+    host = host || close > k || last < 1e-30f;
     host = __any_sync(0xffffffffu, static_cast<int>(host)) != 0;
 
     // in the order of p, the lower expert first among equals
@@ -906,6 +911,16 @@ __global__ void route_rows_kernel(RouteRowsArgs a) {
         s = fmax(s, 0x1p-14);
         w = static_cast<float>(static_cast<double>(w) / s);
     }
+    // `host` is the whole warp's word from here on.  The row's logits go with the routes, while there is room.
+    if (host && a.spill.count != nullptr) {
+        int slot = lane == 0 ? atomicAdd(a.spill.count, 1) : 0;
+        slot = warp_from(slot, 0);
+        if (slot < a.spill.rows) {
+            if (lane == 0) a.spill.row[slot] = row;
+#pragma unroll
+            for (int i = 0; i < REG; ++i) a.spill.logits[static_cast<int64_t>(slot) * a.n_expert + lane + i * 32] = v[i];
+        }
+    }
     if (lane >= k) return;
     a.ids[static_cast<int64_t>(row) * k + lane] = host && lane == 0 ? kRouteOnHost : id;
     a.weights[static_cast<int64_t>(row) * k + lane] = w;
@@ -915,6 +930,7 @@ Result route_rows_op(backend::Device&, const RouteRowsArgs& args) {
     if (args.rows == 0) return {};
     if (args.rows < 0 || args.n_expert <= 0 || args.top_k <= 0 || args.top_k > args.n_expert) return err("route_rows: invalid geometry");
     if (args.logits == nullptr || args.ids == nullptr || args.weights == nullptr) return err("route_rows: null argument");
+    if (args.spill.count != nullptr && (args.spill.row == nullptr || args.spill.logits == nullptr || args.spill.rows < 0)) return err("route_rows: invalid spill");
     if ((args.n_expert != 32 * 8 && args.n_expert != 32 * kRouteLane) || args.top_k > kRouteTop)
         return backend::not_implemented("qwen4exp extension: route_rows: 256 or 512 experts, others are routed on the host");
     const auto stream = static_cast<cudaStream_t>(args.stream.handle);

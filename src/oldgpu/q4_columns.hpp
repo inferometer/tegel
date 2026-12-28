@@ -1,5 +1,5 @@
 // src/oldgpu/q4_columns.hpp - a Q4_0 matrix by columns instead of rows, in the same bytes, as mxfp4_columns.hpp has an MXFP4
-// one: after a squared ReLU most of an expert's hidden values are zero (Nemotron Cascade 3: 88 %), and a product with the
+// one: after a squared ReLU most of an expert's hidden values are zero (88 % in one measured), and a product with the
 // down matrix by columns reads only the others.
 //
 // [n_out rows][n_in columns], n_out a multiple of 32 and n_in of 64, lies as

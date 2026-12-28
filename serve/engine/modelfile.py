@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from model_file import ModelFile  # noqa: E402
 from serve.benchinfo import about_model  # noqa: E402
-from serve.models import chat_protocol, dialect_for  # noqa: E402
+from serve.models import chat_protocol, dialect_for, pack_name  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
 
 VISION_EXE = "basalt-vision"
@@ -23,8 +23,6 @@ GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p
                  "general.sampling.top_k": "top_k", "general.sampling.min_p": "min_p",
                  "general.sampling.penalty_repeat": "repetition_penalty",
                  "general.sampling.penalty_last_n": "penalty_last_n"}
-
-QWEN4EXP_NAMES = {2560: "Qwen3.8-Flash-Next", 2048: "Qwen4-35B-A3B"}   # by hidden size, as in src/models/registry_table.cpp
 
 
 def cache_root() -> Path:
@@ -100,18 +98,6 @@ class ModelSpec:
     vision_exe: str | None = None
 
 
-def pack_name(meta: dict) -> str | None:
-    """The model's name in its pack. The two models of the architecture qwen4exp are told apart by their width: the
-    converter used to call every GGUF of it Flash-Next."""
-    kv, name = meta.get("gguf_kv") or {}, meta.get("name")
-    if kv.get("general.architecture") == "qwen4exp" and name:
-        own = QWEN4EXP_NAMES.get(kv.get("qwen4exp.embedding_length"))
-        for other in QWEN4EXP_NAMES.values():
-            if own and other != own and str(name).startswith(other):
-                return own + str(name)[len(other):]
-    return name
-
-
 def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     """The engine settings a model implies; its `engine_words` follow its arguments as given (the engine's parser lets
     a later flag win), its `vision` adds the sidecar or, "dynamic", the in-engine encoder (ValueError if it cannot be
@@ -141,7 +127,8 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
         if dialect.vision_layers_key:
-            if not (meta.get("gguf_kv") or {}).get(dialect.vision_layers_key):
+            # the tower among the text tensors, or, in a pack made from a GGUF for older cards, the attached projector file
+            if not (meta.get("gguf_kv") or {}).get(dialect.vision_layers_key) and "vision/mmproj" not in mf.sections:
                 raise ValueError("this model file has no image encoder; drop --vision")
         elif "vision/mmproj" not in mf.sections:
             raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")

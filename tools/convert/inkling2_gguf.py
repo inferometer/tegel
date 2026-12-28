@@ -358,8 +358,6 @@ def _target_form(dst_name: str, src_type: str, compat_bf16: bool = False) -> str
 
 
 def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
-    if getattr(a, "dry_run", False):
-        die("--dry-run is not supported for inkling2 GGUF conversions")
     out = pathlib.Path(a.out)
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
@@ -520,14 +518,22 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
         tokenizer.extract_metadata(kv, tmp_dir)
         tok_files = sorted(p for p in (tmp_dir / "tokenizer").iterdir() if p.is_file())
 
-        from convert_job import SMALL_SECTIONS_BYTES, check_room
+        from convert_job import SMALL_SECTIONS_BYTES, check_room, print_plan
         width = {"F32": 4, "BF16": 2}
-        size = sum(n_expert * (nvfp4_blob if mode in ("quant", "nvfp4") else gu_eb + dn_eb) for _, _, _, _, gu_eb, dn_eb, mode in layer_types)
-        for _, _, ti, _, form in gguf_items:
+        experts = sum(n_expert * (nvfp4_blob if mode in ("quant", "nvfp4") else gu_eb + dn_eb) for _, _, _, _, gu_eb, dn_eb, mode in layer_types)
+        tensors = {}
+        for dname, _, ti, _, form in gguf_items:
             values = math.prod(int(d) for d in ti.shape)
-            size += values * width[form] if form in width else values // int(ti.shape[0]) * _row_bytes(form, int(ti.shape[0]))
+            tensors[dname] = values * width[form] if form in width else values // int(ti.shape[0]) * _row_bytes(form, int(ti.shape[0]))
+        size = experts + sum(tensors.values())
         if mmproj or (base and "vision/mmproj" in base.sections):
             size += mmproj.stat().st_size if mmproj else base.section("vision/mmproj")[1]
+        if getattr(a, "dry_run", False):                # what the headers can refuse has been refused above
+            size += sum(p.stat().st_size for p in tok_files)
+            print(f"dry run: {size} bytes without the small sections -> {out}")
+            print_plan(size, "".join(f"{l} {gt} {dt} 0 0\n" for l, (_, _, gt, dt, _, _, _) in enumerate(layer_types)).encode(),
+                       experts, tensors)
+            return
         check_room(out, size + SMALL_SECTIONS_BYTES)
         partial, mw = S.stage_pack(out)
         try:

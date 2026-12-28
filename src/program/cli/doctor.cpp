@@ -2,6 +2,8 @@
 // test can give them any machine. What the machine is asked lives in doctor_run.cpp.
 #include "doctor.hpp"
 
+#include "basalt/program/gpu_select.hpp"
+
 #include <cstdio>
 #include <string>
 
@@ -35,6 +37,14 @@ std::string quote(const std::string& in) {
 
 std::string number_or_null(unsigned long long v) { return v ? std::to_string(v) : "null"; }
 
+// TEGEL-BEGIN
+constexpr int kNewestOld = 86;   // Ada (8.9) could load the code of 8.0, and is not a target
+
+bool runs_here(const DoctorCard& c, const std::vector<int>& archs) {
+    return c.cc_major * 10 + c.cc_minor <= kNewestOld && program::runs_code_for(c.cc_major, c.cc_minor, archs);
+}
+// TEGEL-END
+
 }  // namespace
 
 Finding check_driver(int driver_cuda, const std::string& driver_name, int need_major) {
@@ -46,59 +56,53 @@ Finding check_driver(int driver_cuda, const std::string& driver_name, int need_m
         return {true, "no NVIDIA driver was found: install the NVIDIA driver, " + release + ", from " + std::string(kDriverUrl)};
     const int major = driver_cuda / 1000, minor = (driver_cuda % 1000) / 10;
     const std::string have = "the NVIDIA driver" + named + " (CUDA " + std::to_string(major) + "." + std::to_string(minor) + ")";
+    // TEGEL-BEGIN: the program's own name
     if (major < need_major)
-        return {true, have + " is older than Basalt needs (CUDA " + std::to_string(need_major) +
+        return {true, have + " is older than Tegel needs (CUDA " + std::to_string(need_major) +
                           "): install " + release + " from " + kDriverUrl};
+    // TEGEL-END
     return {false, have};
 }
 
-Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_cc) {
+// TEGEL-BEGIN: the cards of a build by the names they are sold under
+#if defined(BASALT_TEGEL_OLDGPU)
+static std::string card_series(const std::vector<int>& archs) {
+    std::string out;
+    for (const int cc : archs) {
+        const std::string one = cc < 70 ? "GTX 10" : cc < 75 ? "Volta" : cc < 80 ? "GTX 16 and RTX 20" : "RTX 30";
+        if (out.find(one) == std::string::npos) out += (out.empty() ? "" : ", ") + one;
+    }
+    return out;
+}
+#endif
+// TEGEL-END
+
+Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_cc, const std::vector<int>& archs) {
     if (!known)
         return {true, "the NVIDIA management library (NVML) did not load, so the GPUs cannot be listed: reinstall the "
                       "NVIDIA driver from " + std::string(kDriverUrl)};
     // TEGEL-BEGIN: old-GPU multi-arch profile diagnostics (build_cc == 0; upstream passes 120/121)
 #if defined(BASALT_TEGEL_OLDGPU)
     if (build_cc == 0) {
-#if defined(BASALT_TEGEL_PROFILE_LEGACY)
-        const char* profile = "legacy";
-        const char* archs = "sm_60/61/70/72/75/80/86";
-        const char* dotted = "6.0/6.1/7.0/7.2/7.5/8.0/8.6";
-        auto supported = [](int major, int minor) {
-            const int cc = major * 10 + minor;
-            return cc == 60 || cc == 61 || cc == 70 || cc == 72 || cc == 75 || cc == 80 || cc == 86;
-        };
-#elif defined(BASALT_TEGEL_PROFILE_MODERN)
-        const char* profile = "modern";
-        const char* archs = "sm_75/80/86";
-        const char* dotted = "7.5/8.0/8.6";
-        auto supported = [](int major, int minor) {
-            const int cc = major * 10 + minor;
-            return cc == 75 || cc == 80 || cc == 86;
-        };
-#else
-        const char* profile = "unknown";
-        const char* archs = "sm_?";
-        const char* dotted = "?";
-        auto supported = [](int major, int minor) { (void) major; (void) minor; return false; };
-#endif
-        std::string found;
-        bool usable = false;
+        std::string found, names;
+        bool usable = false, other_build = false;
         for (const DoctorCard& c : cards) {
             const bool cc_known = c.cc_major > 0;
-            if (cc_known && supported(c.cc_major, c.cc_minor)) usable = true;
+            if (runs_here(c, archs)) usable = true;
+            else if (c.cc_major * 10 + c.cc_minor >= 60 && c.cc_major * 10 + c.cc_minor <= kNewestOld) other_build = true;
             if (!found.empty()) found += ", ";
             found += "GPU " + (c.number >= 0 ? std::to_string(c.number) : std::string("?")) + " " +
                      (c.name.empty() ? std::string("(unnamed)") : c.name) + " (" +
                      (cc_known ? cc_text(c.cc_major, c.cc_minor) : std::string("compute capability unknown")) + ")";
+            names += (names.empty() ? "" : ", ") + (c.name.empty() ? std::string("an unnamed card") : c.name);
         }
+        const std::string made = "this Tegel is made for " + card_series(archs) + " cards";
         if (cards.empty())
-            return {true, "no GPU is visible (CUDA_VISIBLE_DEVICES may hide them): this " + std::string(profile) +
-                              " Tegel build needs an NVIDIA GPU of compute capability " + archs + " (" + dotted + ")"};
+            return {true, "no NVIDIA card was found (CUDA_VISIBLE_DEVICES may hide it): " + made};
         if (!usable)
-            return {true, "no GPU of a supported compute capability (" + std::string(archs) + ") is visible (found " +
-                              found + "): this " + profile +
-                              " Tegel build supports Pascal through Ampere only (Ada sm_89 and Blackwell sm_120/121 "
-                              "are not targets)"};
+            return {true, made + ", and this PC has: " + names + ". " +
+                              (other_build ? "Download the Tegel for this card from https://github.com/inferometer/tegel/releases"
+                                           : "Tegel runs on GTX 10 to RTX 30 cards only")};
         return {false, found};
     }
 #endif
@@ -163,6 +167,25 @@ std::string machine_json(const MachineReport& r) {
         }
         out += "]";
     }
+    // TEGEL-BEGIN
+    out += ",\"usable_gpus\":[";
+    for (const DoctorCard& c : r.cards)
+        if (runs_here(c, r.kernel_archs)) out += (out.back() == '[' ? "" : ",") + std::to_string(c.number);
+    out += "]";
+    const auto list = [](const std::vector<std::string>& names) {
+        std::string s;
+        for (const std::string& n : names) s += (s.empty() ? "" : ",") + quote(n);
+        return "[" + s + "]";
+    };
+    out += ",\"models\":" + list(r.models) + ",\"expert_types\":[";
+    for (size_t i = 0; i < r.expert_types.size(); ++i) out += (i ? "," : "") + list(r.expert_types[i]);
+    out += "],\"kv\":{";
+    for (size_t i = 0; i < r.kv.size() && i < r.models.size(); ++i) out += (i ? "," : "") + quote(r.models[i]) + ":" + quote(r.kv[i]);
+    out += "},\"cpu\":{\"cores\":" + number_or_null(r.cores) + ",\"performance_cores\":" + number_or_null(r.performance_cores) +
+           ",\"l3_cores\":[";
+    for (size_t i = 0; i < r.l3_cores.size(); ++i) out += (i ? "," : "") + std::to_string(r.l3_cores[i]);
+    out += "],\"expert_threads\":" + number_or_null(r.expert_threads) + "}";
+    // TEGEL-END
     out += ",\"cuda\":{\"cublas\":";
     if (!r.queried) out += "null";
     else if (!r.cublas_loaded) out += "{\"found\":false,\"path\":null,\"version\":null}";

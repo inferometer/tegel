@@ -284,15 +284,25 @@ int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
 // Read-only; the same `layout_.off[i] < pos` rule `shrink` and `slots_after_shrink` select with.
 int64_t ExpertCache::seg_start_below(int64_t pos) const { return layout_.start_below(pos, mapped_segs_); }
 
+int64_t ExpertCache::segments_for(int64_t keep_bytes) const {
+    int64_t keep = 0;
+    while (keep < (int64_t) segs_.size() && layout_.off[(size_t) keep] < keep_bytes) ++keep;
+    return keep;
+}
+
+bool ExpertCache::lends_to(int64_t keep_bytes, const KvReservoir& pages) const {
+    const int64_t keep = segments_for(keep_bytes);
+    return !segs_.empty() && (keep >= mapped_segs_ || (seg_ == (int64_t) pages.granule() && layout_.off[(size_t) keep] >= head_end_));
+}
+
 bool ExpertCache::shrink(int64_t keep_bytes, std::string& err, KvReservoir* pages) {
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
     }
-    int64_t keep = 0;   // the segments [0, keep) hold the first keep_bytes
-    while (keep < (int64_t) segs_.size() && layout_.off[(size_t) keep] < keep_bytes) ++keep;
+    const int64_t keep = segments_for(keep_bytes);
     if (keep >= mapped_segs_) return true;
-    if (pages != nullptr && (seg_ != (int64_t) pages->granule() || layout_.off[(size_t) keep] < head_end_)) {
+    if (pages != nullptr && !lends_to(keep_bytes, *pages)) {
         err = "only the expert cache's elastic tail can lend its pages";
         return false;
     }

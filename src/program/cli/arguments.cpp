@@ -353,6 +353,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
 std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const model::ModelAdapter* adapter) {
     bool have_tokens = false;
     const char* arch = adapter != nullptr ? adapter->arch() : nullptr;
+    std::vector<std::string> unread;   // TEGEL: flags without effect on this card
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         model::FlagArgs args(argc, argv, i);
@@ -368,6 +369,12 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         int code = 0;
         if (!model::read_flag(*row, arch, args, value, code)) return code;
         if (const std::optional<int> done = store_flag(*row, value, a, args, o, adapter, have_tokens)) return done;
+        // TEGEL-BEGIN: flags without effect on cards before RTX 40
+        if (model::no_effect_here(row->id, arch)) {
+            basalt::log::warn("basalt", "%s has no effect on this card", row->name);
+            unread.push_back(row->name);
+        }
+        // TEGEL-END
     }
     if (!o.plan_reclaim.empty() && !o.gpu_plan) {
         basalt::log::error("basalt", "--plan-reclaim-mib: only with --gpu-plan");
@@ -391,6 +398,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         basalt::log::error("basalt", "--stall-seconds %d: a count of seconds, 0 = never", o.stall_seconds);
         return 2;
     }
+    std::erase_if(o.lossy, [&](const auto& f) { return std::find(unread.begin(), unread.end(), f.flag) != unread.end(); });   // TEGEL: what has no effect loses nothing
     if (!o.lossy.empty()) {
         basalt::log::warn("basalt", "lossy flags enabled, these flags will affect the accuracy of the served model");
         for (const auto& f : o.lossy) basalt::log::warn("basalt", "%s", f.effect.c_str());

@@ -295,7 +295,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             oldgpu::PlanOptions popts;
             popts.kv = o.kv.empty() ? "fp16" : o.kv;
             popts.split = o.gpus.mode == basalt::program::GpuMode::Split;
-            popts.vision_requested = o.vision;
             popts.drafter_requested = !o.drafter.empty() && o.drafter != "none";
             // the runtime captures no graphs and allocates everything before its expert tier, so the least reserve is enough
             const int default_reserve = basalt::models::old_gpu_reserve_mib(basalt::models::kQwen4expSmallCardReserveMib, basalt::platform::gpu_memory_pages());
@@ -309,7 +308,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             int64_t vram_context = 0;
             popts.history_ram_bytes = oldgpu::history_in_ram(survey, card_surveys, popts, vram_context);
             popts.pin_table_bytes = basalt::core::pin_mapping_bytes(survey.experts_bytes + popts.history_ram_bytes);
-            const oldgpu::RamRoom ram = oldgpu::ram_for_experts(o, gm, survey.experts_bytes, popts.history_ram_bytes);
+            const uint64_t table_ram = o.ple_io == "ram" ? survey.ple_table_bytes : 0;
+            if (basalt::platform::HostMemory hm; table_ram > 0 && basalt::platform::host_available_memory(hm)) {   // refused before any page of it is taken
+                const uint64_t reserve = basalt::platform::ram_reserve(), usable = basalt::platform::ram_usable(hm, reserve, true);
+                if (usable < table_ram + popts.history_ram_bytes)
+                    return fatal_start_error("--ple-io ram: the n-gram table takes " + gib_text(table_ram) + " GiB of RAM" +
+                                             (popts.history_ram_bytes > 0 ? " beside " + gib_text(popts.history_ram_bytes) + " GiB of conversations" : "") + ", and " + gib_text(usable) +
+                                             " GiB is free with the " + gib_text(reserve) + " GiB of --ram-reserve-mib kept; without --ple-io ram the table stays on the drive");
+            }
+            // with --vision the tower's weights wait page-locked
+            const uint64_t tower_ram = o.vision_in_engine ? section_bytes("vision/mmproj") : 0;
+            const oldgpu::RamRoom ram = oldgpu::ram_for_experts(o, gm, survey.experts_bytes, popts.history_ram_bytes + table_ram + tower_ram);
             popts.ram_known = ram.known;
             popts.host_ram_bytes = ram.experts;
             popts.page_cache_bytes = ram.mapped ? UINT64_MAX : ram.room;
@@ -321,8 +330,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             }
             basalt::log::info("basalt generate", "%s", plan.reason.c_str());
             if (!plan.warning.empty()) basalt::log::warn("basalt generate", "%s", plan.warning.c_str());
-            if (o.ple_io_given && o.ple_io == "ram")
-                basalt::log::warn("basalt generate", "--ple-io ram does nothing on this card: the n-gram table's rows are read from the file, and free RAM keeps those used last");
             for (const auto& card : o.gpus.cards) {
                 int display = 0;   // where the driver pages device memory every card has this limit, and the reserve is larger
                 if (!o.vram_reserve_given && !basalt::platform::gpu_memory_pages() && cudaDeviceGetAttribute(&display, cudaDevAttrKernelExecTimeout, card.device) == cudaSuccess && display != 0)
@@ -345,9 +352,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 uint64_t bytes = 0;
                 if (!key.empty() && basalt::platform::file_size(prof, bytes) && bytes > 0) o.expert_profile = prof;
             }
+            (void) chosen_cards, (void) ppl_base, (void) ppl_out, (void) a3b_pack;   // Basalt's engine reads them
             return oldgpu::run_oldgpu_runtime(o, model_file, gm, n_vocab, model_eps, run_cards, vram_context);
         }
-#endif
+#else   // from here on the start of Basalt's own engine, which a build for older cards leaves out (cmake/oldgpu_kept.cmake)
         // TEGEL-END
         const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
         // the DMTP drafter: the MTP proposes T1 and the pack's dmtp section drafts T2..T7 behind it; it takes precedence
@@ -429,7 +437,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         o.native_dense = !holds("attn_output.weight") && !holds("ssm_out.weight");
         o.hc_bf16 = !hc_fp8 && !holds("hc_attn_down.weight");
         basalt::core::NativeDense::set_served_elsewhere(std::move(i8_names));
+#endif
     }
+#if !defined(BASALT_TEGEL_OLDGPU)
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);
     const basalt::core::ExpertFiles expert_files = basalt::core::ExpertFiles::from(srcs);
     // the int8 projections by layer: each card holds its own layers' (the main load and each split stage place theirs)
@@ -849,6 +859,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.err = &err;
     context.main_link_gbps = &main_link_gbps;
     return basalt::models::qwen4exp::generate::model(context);
+#endif
 }
 
 }  // namespace basalt::models::qwen4exp

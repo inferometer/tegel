@@ -5,6 +5,7 @@
 #include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/load/engine_local.hpp"
 #include "models/qwen4exp/meta.hpp"
+#include "models/qwen4exp/oldgpu_unread_flags.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
@@ -39,7 +40,13 @@ public:
 
     model::KvFormats kv_formats() const override { return qwen4exp::kv_formats(); }
 
+// TEGEL-BEGIN: the dry run knows the start of cards from RTX 40 on; on older ones it refused splits that do start
+#if defined(BASALT_TEGEL_OLDGPU)
+    void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "qwen4exp: no dry run for this card's runtime"; }
+#else
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { qwen4exp::plan_memory(ask, out); }
+#endif
+// TEGEL-END
 
     int max_slots() const override { return kernels::kMaxBatchSlots; }   // a round of more slots runs several batch windows
     // The slots are state slots while the K/V backs from the elastic KV (the expert cache's tail gives way to cells as a
@@ -68,6 +75,7 @@ public:
     bool shares_prompt_experts() const override { return true; }
     program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 2, true}; }
     bool before_sm80() const override { return true; }
+    std::vector<model::Flag> unread_flags() const override { return oldgpu_unread_flags(); }
 
     // pinned tiers; without --resident-experts a pack larger than free RAM is refused
     const char* quality_flags() const override { return "--spec 5 --adapt-swaps 0 --peer-adapt-swaps 0 --resident-experts"; }

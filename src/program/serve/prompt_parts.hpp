@@ -123,10 +123,40 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
 /// Where a prompt takes the checkpoint that other chats begin from. `root`: the end of its system prompt (root_boundary);
 /// `fixed`: the place the user gave (0: none), for a prompt that is longer; `common`: how far it begins like a chat that is
 /// kept. Clients put the date or a folder into their system prompt: where two part inside it, what they share ends there.
-inline int64_t start_boundary(int64_t root, int64_t fixed, int64_t common, int64_t below, int64_t min_tokens) {
-    if (fixed > 0 && fixed < below) return fixed;
-    return root > 0 && common < root && common >= min_tokens ? common : root;
+/// It ends at a multiple of `block` tokens (ModelSession::prompt_block_rows): a prompt then has the same bits with and without
+/// this division, and read from a shared start.
+inline int64_t start_boundary(int64_t root, int64_t fixed, int64_t common, int64_t below, int64_t min_tokens, int64_t block) {
+    const auto whole = [block](int64_t at) { return at > 0 ? at - at % block : at; };
+    if (whole(fixed) > 0 && fixed < below) return whole(fixed);
+    return whole(root > 0 && common < root && common >= min_tokens ? common : root);
 }
+
+/// The pieces of a prompt whose lengths choose their arithmetic: the system prompt, the rest up to the turn's checkpoint, and
+/// the tokens after that. They follow from the prompt and from where its chat goes on, never from what other chats left: a
+/// start that chats share may divide a piece, and what is read of it then still counts as the whole piece.
+struct PromptPieces {
+    int64_t system_end = -1;   ///< a multiple of the model's block; -1: none that is long enough for a checkpoint
+    int64_t turn_at = -1;      ///< -1: none
+    int64_t last = 0;          ///< the prompt's last token, which no read has
+    int64_t from = 0;          ///< where the read begins
+    int64_t fixed = 0;         ///< the start that the user placed (0: none): a read from there has the rest of a piece
+    int64_t exact = 0;         ///< ModelSession::prompt_exact_tokens
+
+    /// The length of the piece that the token at `at` belongs to.
+    int64_t tokens(int64_t at) const {
+        if (at < system_end) return system_end;
+        const int64_t end = turn_at > at ? turn_at : last;
+        int64_t begin = std::max<int64_t>(system_end, 0);
+        if (from != fixed) begin = std::max(begin, from);
+        if (turn_at > 0 && at >= turn_at) begin = std::max(begin, turn_at);
+        return end - begin;
+    }
+    /// Where a read from `at` has to stop between the first two pieces because just one of them is short; -1: it need not.
+    int64_t seam(int64_t at) const {
+        if (system_end <= at || exact <= 0) return -1;
+        return (system_end <= exact) != (tokens(system_end) <= exact) ? system_end : -1;
+    }
+};
 
 /// The exact edge of the final projected media block, using the same pad run as prefill.
 template <class ImageKey, class Token>

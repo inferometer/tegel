@@ -3,8 +3,8 @@
 
 Run from a tree that has been built (bin/tegel is there). The archive holds one top-level directory with the
 program, the server and the Python files it imports, the converter that makes a .basalt file from a GGUF, the expert profiles, draft vocabularies and bench fixtures,
-pyproject.toml and uv.lock (`uv sync` in the unpacked folder makes the server's environment), the licences and the docs.
-No CUDA libraries and no Python environment are packed. bin/inferometer-VERSION/ is the benchmark client `tegel bench` runs, with
+pyproject.toml and uv.lock, the licences and the docs. No CUDA libraries are packed. python/ is a Python of its own with the packages
+uv.lock pins (tools/package_python.py), so the unpacked folder runs as it is. bin/inferometer-VERSION/ is the benchmark client `tegel bench` runs, with
 its helper and licences: the release INFEROMETER pins, downloaded here and checked against the pinned sum.
 
     python tools/package_release.py --tag v0.10.0-tegel.1 --platform linux-x64 --cards gtx10 [--root DIR] [--out DIR]
@@ -25,20 +25,22 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import bench_client  # noqa: E402
+from tools import package_python  # noqa: E402
 
-INFEROMETER = "0.2.5"
+INFEROMETER = "0.3.0"
 INFEROMETER_SHA256 = {                      # of the release's archives; Inferometer has none for Windows on Arm
-    "linux-x64": "a66064d599b7df5fe55920767b3694147a56729c9c5f6ea1d820e6a6c6313f7d",
-    "linux-arm64": "010230314fe32011fb8e573370cd870742f6ef8d6035705954b19b0f01a70990",
-    "windows-x64": "5e631ee71b9f5418752f8130471041432ea126f9db91e1beca3d168866bc56ec",
+    "linux-x64": "1be0a6317b32f42185fb954645e8b91ac1408fc3e1084d4ebc1af6f6472bdccd",
+    "linux-arm64": "358906844937d024d05ea2c13a133f7801aeb297e5d86225d40adafedb854aee",
+    "windows-x64": "be28d77c12987066c107dc9fda17b2001e161a53f7b5f65a5a29dfff9e95a00f",
 }
 
 EXECUTABLES = ("tegel",)                    # without the image encoder: pictures do not run on old cards yet
 CARDS = ("gtx16-rtx20-rtx30", "gtx10")      # what a build's kernels are for (release.yml)
 TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/gguf_reader.py", "tools/gguf_writer.py", "tools/ggufq.py",
-         "tools/migrations/config_v1_to_v2.py")
-FILES = ("pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "data/flags.toml")
-TREES = ("serve", "tools/convert", "data/profiles", "data/draft-vocab", "data/bench", "docs")
+         "tools/pack_plan.py", "tools/migrations/config_v1_to_v2.py")
+FILES = ("pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "data/flags.toml", "data/setup-models.toml")
+LINUX_FILES = ("data/tegel.desktop",)
+TREES = ("serve", "tools/convert", "data/profiles", "data/draft-vocab", "data/zha", "data/bench", "docs")
 SKIP_DIRS = {"__pycache__", "tests", "testdata", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
 SKIP_SUFFIXES = (".pyc",)
 
@@ -57,7 +59,7 @@ def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing; build first")
         out.append((root / rel, rel, True))
-    for rel in FILES + TOOLS:
+    for rel in FILES + TOOLS + (() if windows else LINUX_FILES):
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing")
         out.append((root / rel, rel, False))
@@ -114,7 +116,8 @@ def main() -> int:
     a.out.mkdir(parents=True, exist_ok=True)
     path = a.out / (top + (".zip" if windows else ".tar.gz"))
     fetched = tempfile.TemporaryDirectory()             # gone when the packing ends
-    files = members(a.root.resolve(), windows) + client(Path(fetched.name), a.platform)
+    root = a.root.resolve()
+    files = members(root, windows) + client(Path(fetched.name), a.platform) + package_python.make(root, Path(fetched.name), a.platform)
     if windows:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
             for src, rel, _ in files:

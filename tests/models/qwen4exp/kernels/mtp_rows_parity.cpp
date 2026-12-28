@@ -17,6 +17,7 @@
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
+#include "../../../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -467,7 +468,11 @@ cudaGraphExec_t keep_graph(bool step_end, int j, const ChainBufs& b, cudaStream_
     np.conditional.type = cudaGraphCondTypeIf;
     np.conditional.size = 1;
     cudaGraphNode_t node = nullptr;
+#if CUDART_VERSION >= 13000
     ck(cudaGraphAddNode(&node, top, &first, nullptr, 1, &np), "conditional");
+#else
+    ck(cudaGraphAddNode(&node, top, &first, 1, &np), "conditional");
+#endif
     ck(cudaStreamBeginCaptureToGraph(s, np.conditional.phGraph_out[0], nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal),
        "body capture");
     (void) k::mtp_step_end(b.ids, b.row, b.ftok, b.flag, 0, b.probs, b.fp, nullptr, 0, b.th, b.hist, s);
@@ -642,6 +647,7 @@ int main() {
         std::printf("skip: no CUDA device\n");
         return 77;
     }
+    if (basalt::test::card_below(8, 0, "the MTP layer's window kernels")) return 77;
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(1234);

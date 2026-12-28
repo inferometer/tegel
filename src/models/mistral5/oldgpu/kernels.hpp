@@ -9,16 +9,23 @@
 
 namespace basalt::models::mistral5::oldgpu {
 
-/// A cached position: key then value, 256 FP16 values each; its indexer key is kIdxRowBytes in the release's rounding
-/// (128 E4M3 codes, an FP32 power-of-two scale).
-constexpr size_t kKvRowBytes = 4 * (size_t) kSdsaHeadDim;
+/// A cached position: key then value, 256 values each, as FP16 or as the release's FP8 (mistral5::KvFmt::Fp8: E4M3 codes,
+/// then a power-of-two scale for each 128); its indexer key is kIdxRowBytes in the release's rounding (128 E4M3 codes, an
+/// FP32 power-of-two scale).
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr size_t kv_row_bytes(bool fp8) { return (fp8 ? 2 : 4) * (size_t) kSdsaHeadDim + (fp8 ? 16 : 0); }
 struct Cache {
-    uint16_t* kv = nullptr;
+    uint8_t* kv = nullptr;
     uint8_t* idx = nullptr;
+    bool fp8 = false;
 };
 
 /// Token rows as the pack stores them, Q8_0 or BF16, into every stream.
 void embed_coded(const uint8_t* coded, bool q8, int rows, int width, float* streams, void* stream);
+/// Rows that stand in for token rows (a picture's): x [rows][width] into every stream.
+void embed_rows(const float* x, int rows, int width, float* streams, void* stream);
 /// Keys and values (k, v: 256 values each at row r * ld) into positions pos0 + r.
 void kv_store(const float* k, const float* v, int64_t ld, int64_t pos0, int rows, const Cache& c, void* stream);
 /// The indexer's inputs of rows at positions pos0 + r; see mistral5::idx_prepare.

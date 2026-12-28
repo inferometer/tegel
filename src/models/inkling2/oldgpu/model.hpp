@@ -4,6 +4,10 @@
 //
 // A split's second card works behind the first. A prompt feed over 512 tokens goes in two parts, so that each card has one
 // of them while the other card has the other: with the cut inside the core a part changes cards five times.
+//
+// With --vision the release's image tower (the pack's vision/mmproj section) waits in RAM: a picture is encoded on the
+// first card in the experts' last places, or on the CPU when they are too few or the card has no encoder, and its rows
+// stand in for the embeddings of its cells. The text model places no cell by a picture, so a state names none.
 #pragma once
 
 #include "basalt/model/adapter.hpp"
@@ -12,8 +16,10 @@
 #include "model/conversation_slots.hpp"
 #include "models/inkling2/oldgpu/stage.hpp"
 #include "oldgpu/cell_copies.hpp"
+#include "oldgpu/pictures.hpp"
 #include "oldgpu/second_stage.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
@@ -34,7 +40,14 @@ private:
     int64_t position() const override { return pos_; }
     bool reset() override;
     int feed_rows() const override { return chunk_; }
-    void reading(int64_t tokens) override { long_read_ = tokens > Stage::kFewRows, read_to_ = pos_ + tokens; }
+    /// With --kv zha the rows of a tile choose together, so a read is cut only where tiles end.
+    int block_rows() const override { return zha_ ? zha::kTile : 1; }
+    int next_rows(int64_t left) const override { return static_cast<int>(std::min<int64_t>(left, chunk_ - pos_ % block_rows())); }
+    static_assert(Stage::kFewRows == model::Conversation::kExactRows, "exact and rounded part where the kernels do");
+    void reading(int64_t tokens, bool rounded) override { long_read_ = rounded, read_to_ = pos_ + tokens; }
+    void stop_when(std::function<bool()> stop) override {
+        for (Stage* s : stages_) s->stop_when(stop);
+    }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return !second_ || second_->settle(err_); }
     bool logits(int row, std::vector<float>& out) override;
@@ -45,13 +58,20 @@ private:
     void trim(int64_t positions) override;
     std::vector<model::ConversationCells> cells(int64_t positions) const override;
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
-    bool move_cells(std::span<const model::CellPiece> pieces, bool to_host) override { return cell_copies_.run(pieces, to_host); }
+    bool move_cells(std::span<const model::CellPiece> pieces, bool to_host) override;
     uint64_t weights_in_file() const override { return weight_places().experts_file; }
     model::ModelSession::ExpertCounts expert_counts() const override;
     std::vector<model::ModelSession::CardExperts> card_experts() const override;
     std::vector<model::ModelSession::CardKv> card_kv() const override;
     model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
+    bool takes_pictures() const override { return pictures_.opened(); }
+    int32_t picture_token() const override { return pack_.geo.image_token; }
+    bool encode_picture(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
+    void pictures_done() override { (void) end_pictures(); }
+    void pictures(std::span<const model::PrefillImageSpan> spans) override { first_->pictures(spans); }
+    /// The encoder's places are the experts' again.
+    bool end_pictures();
 
     /// With several slots: the conversation the calls above work on. The one before keeps its position, state and cells;
     /// the rows of its last feed are gone.
@@ -68,6 +88,7 @@ public:
     static constexpr int kMostChats = 4;  ///< conversations side by side (--max-running)
 
 private:
+    static constexpr int kPictureCells = 4096;   ///< the card encodes pictures of up to so many cells (2,560 x 2,560 pixels), the CPU larger ones
     /// One part's streams and rows.
     struct Part {
         Stage::Streams* streams = nullptr;
@@ -90,7 +111,11 @@ private:
     int64_t pos_ = 0;
     int last_rows_ = 0;
     bool long_read_ = false;   ///< the prompt read under way has the prompt arithmetic, for all its rows
+    basalt::oldgpu::PatchPictures pictures_;   ///< the encoder, with --vision
+    bool picture_loan_ = false;                ///< it may have the experts' last places
+    const char* kv_name() const { return zha_ ? "zha" : kv_ == Kv::Int8 ? "int8" : "fp16"; }
     Kv kv_ = Kv::Fp16;         ///< how the caches hold keys and values (--kv)
+    bool zha_ = false;         ///< --kv zha: the full layers have an index instead
     int64_t read_to_ = 0;      ///< where that read ends: its room is asked for once, before its first chunk
     int64_t written_ = 0;      ///< tokens decoded since the last prompt
     bool refused_ = false;     ///< the last hold_kv() lacked only room

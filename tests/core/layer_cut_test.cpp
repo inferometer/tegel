@@ -47,6 +47,7 @@ int main() {
     check(slow.uploading > slow.computing, 1, "slow links set the pace");
     const basalt::core::LayerCut quick = basalt::core::layer_cut(moe, {160.0, 1.35, 1e9}, {160.0, 1.0, 1e9}, 1, 40);
     check(quick.uploading > quick.computing, 0, "the cards' work sets the pace");
+    check(std::max(slow.here.time(), slow.there.time()) == slow.time() && slow.here.computing == slow.first / 9.0, 1, "each card's part of the times");
     // work and passes: 1.0 of each is the rule as it was, to the bit
     {
         std::vector<CutLayer> plain, ones;
@@ -114,25 +115,42 @@ int main() {
             const basalt::core::CutCard slow{1000.0, 1.0 / 1.01, 100.0}, fast{1000.0, 1.0, 100.0};
             check(basalt::core::layer_cut(all, slow, fast, 1, 40).first, 20, "the least time");
             check(basalt::core::layer_cut(all, slow, fast, 1, 40, 0.02).first, 20, "no neighbour within 2 %");
-            check(basalt::core::layer_cut(all, slow, fast, 1, 40, 0.06).first, 21, "the neighbour within 6 % is taken, the next is not");
+            const basalt::core::LayerCut near = basalt::core::layer_cut(all, slow, fast, 1, 40, 0.06);
+            check(near.first, 21, "the neighbour within 6 % is taken, the next is not");
+            check(near.other == 20 && near.other_pace < near.pace, 1, "and the quicker cut is reported beside it");
+            check(basalt::core::layer_cut(all, slow, fast, 20, 21).other, 0, "a given cut has no other");
         }
         const basalt::core::LayerCut none = basalt::core::layer_cut(std::vector<CutLayer>(4, {30.0, 10.0}), {100.0, 1.0, 1.0}, {20.0, 1.0, 1.0}, 1, 4);
         check(none.share < 0.0, 1, "a card without room for one layer: no cut fits");
         check(tight.share > 0.0 && tight.share < 1.0, 1, "a cut that fits says what part of the experts the cards hold");
     }
-    using basalt::core::chunk_count, basalt::core::longer_chunks_pay;
-    check(static_cast<int>(chunk_count(4608, 2048, 512)), 2, "the last chunk takes what is left when it fits");
-    check(static_cast<int>(chunk_count(4609, 2048, 512)), 3, "a chunk more when it does not");
-    check(static_cast<int>(chunk_count(8192, 4096, 512)), 2, "long chunks");
-    const basalt::core::LayerCut links{32, 0.91, 1.75}, work{32, 2.0, 1.0};   // seconds a chunk of 2048 rows
-    check(longer_chunks_pay(links, 4608, 2048, 4096, 512), 0, "one chunk for two saves no more than the wait may cost");
-    check(longer_chunks_pay(links, 6656, 2048, 4096, 512), 0, "one upload saved is not enough");
-    check(longer_chunks_pay(links, 6657, 2048, 4096, 512), 1, "two uploads saved pay");
-    check(longer_chunks_pay(links, 8192, 2048, 4096, 512), 1, "a prompt of 8192 tokens saves two");
-    check(longer_chunks_pay(work, 16000, 2048, 4096, 512), 0, "work that outweighs the uploads needs a longer prompt");
-    check(longer_chunks_pay(work, 20000, 2048, 4096, 512), 1, "which saves enough of them");
-    check(longer_chunks_pay(quick, 200000, 2048, 4096, 512), 0, "nothing to save without uploads");
-    check(longer_chunks_pay(links, 200000, 2048, 2048, 512), 0, "no longer chunk");
+    {
+        // two cards that compute 1 and 2 ms a row and need 4 and 5 s a chunk for its experts, whatever its rows
+        const auto card = [](double work, double upload) { return [=](int64_t rows) { return std::max(1e-3 * work * static_cast<double>(rows), upload); }; };
+        const auto plan = [&](int64_t tokens) { return basalt::core::chunk_plan(tokens, 512, 512, 8192, card(1.0, 4.0), card(2.0, 5.0)); };
+        const auto rows_of = [](const basalt::core::ChunkPlan& p, int64_t tokens) {
+            std::vector<int64_t> rows;
+            for (int64_t left = tokens; left > 0; left -= rows.back()) rows.push_back(p.next(left));
+            return rows;
+        };
+        check(rows_of(plan(300), 300) == std::vector<int64_t>{300}, 1, "a short prompt is one chunk");
+        check(rows_of(plan(4000), 4000) == std::vector<int64_t>{4000}, 1, "one chunk while a second upload costs more than the wait");
+        const auto slow_link = basalt::core::chunk_plan(12000, 512, 512, 8192, card(0.1, 4.0), card(0.1, 5.0));
+        check(static_cast<int>(rows_of(slow_link, 12000).size()), 2, "where the links set the pace, as few chunks as there can be");
+        const auto no_upload = basalt::core::chunk_plan(12000, 512, 512, 8192, card(1.0, 0.0), card(1.0, 0.0));
+        check(static_cast<int>(no_upload.rows), 512, "nothing to upload: the shortest chunks, neither card waits long");
+        const auto one = basalt::core::chunk_plan(12000, 512, 512, 8192, card(1.0, 4.0), [](int64_t) { return 0.0; });
+        check(one.seconds < 12.0 + 1e-9, 1, "one card: any chunk whose work covers its upload");
+        int others = 0;   // no plan of one size, with the rest joined or not, is faster; every token is read once; no chunk is over the most
+        for (const int64_t tokens : {1, 511, 512, 513, 4700, 8192, 8193, 12000, 22800, 150000}) {
+            int64_t sum = 0, largest = 0;
+            for (const int64_t r : rows_of(plan(tokens), tokens)) sum += r, largest = std::max(largest, r);
+            others += sum != tokens || largest > 8192;
+        }
+        check(others, 0, "a plan reads every token once, in chunks the buffers hold");
+        const auto least = basalt::core::chunk_plan(12000, 512, 2048, 8192, card(1.0, 0.0), card(1.0, 0.0));
+        check(static_cast<int>(least.rows), 2048, "no chunk size under the least");
+    }
     if (failed == 0) std::printf("layer_cut_test: ok\n");
     return failed == 0 ? 0 : 1;
 }

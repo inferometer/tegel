@@ -6,9 +6,12 @@
 #include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
 #include "models/museglimmer/oldgpu/stage.hpp"
+#include "oldgpu/card_clock.hpp"
 #include "oldgpu/cell_copies.hpp"
 #include "oldgpu/dflash2.hpp"
+#include "oldgpu/work_ahead.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
@@ -31,7 +34,12 @@ private:
     bool reset() override;
     int feed_rows() const override { return chunk_; }
     int checkpoint_rows() const override { return kLongChunk; }
-    void reading(int64_t tokens) override { long_ = tokens > Stage::kFewRows; }
+    void reading(int64_t, bool rounded) override { long_ = rounded; }
+    /// On two cards one thread queues the work of both, and would hold one up while it waits for the other's layers: a read
+    /// ends at its short chunks there.
+    void stop_when(std::function<bool()> stop) override {
+        if (stages_.size() == 1) stages_.front()->stop_when(stop);
+    }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
     bool logits(int row, std::vector<float>& out) override;
@@ -70,6 +78,16 @@ private:
     static constexpr int kChunk = 512, kLongChunk = 2048;   ///< a prompt's rows at a time; more where matrices cross the bus for each
     static constexpr int kLookup = 32;                      ///< a window of copies: the widest the server's draft policy prices, exact rows as every window
 
+    /// What the drafter takes from a stage's layers; from the first of two cards by way of `slot`.
+    Stage::Tap taps(const Stage& s, bool cores, int slot);
+    /// The first of two cards' part of a feed, left for the second one in `slot`.
+    bool first_part(const int32_t* tokens, int n, int64_t pos, bool cores, int slot, bool timed);
+    /// While the second card has the window of `n` rows that ends at pos_: the block's next rows on the first card. `done`:
+    /// the first card had computed the window ahead.
+    bool go_ahead(int n, bool done);
+    /// `token` is the text's at pos_: what became of the block's drafts up to there.
+    void judge(int32_t token);
+
     /// A chunk's rows between the cards: the residual, then the next layer's input.
     struct Crossing {
         float* rows = nullptr;
@@ -90,6 +108,26 @@ private:
     int last_rows_ = 0;
     int head_row_ = 0, head_rows_ = 0;            ///< the rows of the last feed() whose logits are there
     basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
+    // two cards and a drafter (work_ahead.hpp)
+    basalt::oldgpu::WorkAhead plan_;
+    /// The last block: its anchor at `pos`, then its drafts, each with its chance. Judged so far: `judged` of them.
+    struct Block {
+        int64_t pos = 0;
+        std::vector<int32_t> tokens;
+        std::vector<float> chance;
+        size_t judged = 0;
+        bool has(const int32_t* t, int n, int64_t at) const {
+            return at >= pos && at - pos + n <= static_cast<int64_t>(tokens.size()) && std::equal(t, t + n, tokens.begin() + (at - pos));
+        }
+    } block_;
+    /// Rows from `pos` on that the first card has computed, or is computing, for the next window.
+    struct Ahead {
+        int64_t pos = 0;
+        std::vector<int32_t> tokens;
+        int slot = 0;
+    } ahead_;
+    bool works_ahead_ = false;
+    basalt::oldgpu::CardClock clocks_[2];         ///< of the last window on each card
     std::string err_;
 };
 

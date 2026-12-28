@@ -1,31 +1,13 @@
 // core::PooledKv where the driver has no virtual memory management: the caches are whole from the start, nothing is left to grow,
-// and backing every position only says so. The vmm functions here stand in for the library's. Needs a CUDA device; skips (77)
-// without one.
+// and backing every position only says so. Needs a CUDA device; skips (77) without one.
 #include "basalt/core/pooled_kv.hpp"
-#include "basalt/core/vmm.hpp"
+#include "no_vmm.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 #include <cstdio>
 #include <string>
-
-namespace basalt::core::vmm {
-bool supported() { return false; }
-uint64_t granularity() { return 0; }
-uint64_t host_granularity() { return 0; }
-bool host_mappable(int) { return false; }
-uint8_t* alloc_host(uint64_t, uint64_t& mapped, bool) { return mapped = 0, nullptr; }
-void free_host(uint8_t*, uint64_t) {}
-uint8_t* reserve(uint64_t, uint64_t) { return nullptr; }
-bool release_range(uint8_t*, uint64_t) { return false; }
-unsigned long long map(uint8_t*, uint64_t, bool*) { return 0; }
-bool unmap(uint8_t*, uint64_t, unsigned long long) { return false; }
-unsigned long long create(uint64_t, bool*) { return 0; }
-bool map_handle(uint8_t*, uint64_t, unsigned long long) { return false; }
-bool unmap_only(uint8_t*, uint64_t) { return false; }
-bool release(unsigned long long) { return false; }
-}  // namespace basalt::core::vmm
 
 int main() {
     int n = 0, fails = 0;

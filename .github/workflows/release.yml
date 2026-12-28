@@ -74,7 +74,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      # the archive ships pyproject.toml and uv.lock, not an environment: the user's `uv sync` makes it. On Linux the C++ library is
+      # the archive gets a Python of its own when it is packed, so the build makes no environment. On Linux the C++ library is
       # linked in, so the program asks for no newer one than an Ubuntu 22.04 has
       - name: Configure
         run: >
@@ -102,6 +102,14 @@ jobs:
         run: |
           case "$GITHUB_REF" in refs/tags/*) tag=$GITHUB_REF_NAME ;; *) tag= ;; esac
           python tools/package_release.py --tag "$tag" --platform "${{ matrix.platform }}" --cards "${{ matrix.cards }}" --out dist
+
+      # the runner's Python lacks these packages, so the line can only come from the one in the archive
+      - name: The archive runs on its own Python
+        run: |
+          python -c "import glob, shutil; shutil.unpack_archive(glob.glob('dist/*')[0], 'unpacked')"
+          cd unpacked/*
+          { bin/tegel doctor || true; } 2>&1 | grep "with the packages uv.lock pins"
+          bin/tegel setup --help
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

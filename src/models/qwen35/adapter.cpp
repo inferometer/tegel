@@ -1,4 +1,5 @@
 // src/models/qwen35/adapter.cpp - the Qwen3.5-family dense hybrid (Qwen3.8-27B): registers the architecture and hands out its loader.
+#include "basalt/model/flag_table.hpp"
 #include "models/qwen35/loaded.hpp"
 #if defined(BASALT_TEGEL_OLDGPU)
 #include "models/qwen35/oldgpu/model.hpp"
@@ -44,6 +45,9 @@ public:
     // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return !own() && o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
     bool before_sm80() const override { return own(); }
+    std::vector<model::Flag> unread_flags() const override {   // one conversation at a time, and no experts
+        return {model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::expert_profile};
+    }
     // peer: one prompt stage; split: up to 8 cards
     program::GpuModes gpu_modes() const override { return own() ? program::GpuModes{0, 2, 0} : program::GpuModes{2, 8, 0}; }
 

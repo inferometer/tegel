@@ -24,8 +24,12 @@ bool move_kv(core::PooledKv& kv, core::SharedKvPool& pool, core::ExpertCache& ti
     m.refused = false;
     if (less) {
         kv.trim(m.want, pool);
+    } else if (const uint64_t growth = kv.growth(m.want); growth == 0) {   // its memory is there: arrays that are whole from the start, or pages it has
+        bool refused = false;
+        return kv.back(m.want, pool, m.stream, refused, err);
     } else {
-        const int64_t keep = tier.mapped_bytes() - static_cast<int64_t>(kv.growth(m.want));
+        const int64_t keep = tier.mapped_bytes() - static_cast<int64_t>(growth);
+        if (!tier.lends_to(keep, pages)) return m.refused = kv.usable(), err = "the experts' places that the K/V may take do not cover its step", false;
         const uint64_t had = pages.owned_pages() - pages.floor_pages();
         m.lend(places_in(tier, keep));
         ok = tier.shrink(keep, err, &pages);

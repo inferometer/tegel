@@ -3,7 +3,9 @@
 #include "oldgpu/miss_share.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <utility>
 
 using basalt::oldgpu::MissShare;
 
@@ -77,6 +79,54 @@ int main() {
     const int kept = s.to_card(2, 6, 0.0);
     s.cpu_took(2, 0, 0.0);
     check(s.to_card(2, 6, 0.0) == kept, "a report of no experts changes nothing");
+
+    // a slow spell of the CPU does not keep it out for good, and a CPU that is slow costs little
+    constexpr double kTrue = 85.0;   // microseconds an expert of 1.7 MB
+    const uint64_t blob = static_cast<uint64_t>(kTrue * MissShare::kCpuRate);
+    for (const double rate : {12000.0, 22000.0})
+        for (const int misses : {1, 2, 5}) {
+            const double send = static_cast<double>(blob) / rate;
+            // one window: the experts the CPU computed, and the time of the layer's misses
+            const auto window = [&](MissShare& l, double cpu_us) {
+                int n = l.to_card(0, misses, 0.0, 8);
+                if (n == misses && l.again(0, misses, 0.0, 8)) --n;
+                const int on_cpu = misses - n;
+                if (on_cpu > 0) l.cpu_took(0, on_cpu, on_cpu * cpu_us);
+                return std::pair<int, double>{on_cpu, std::max(on_cpu * cpu_us, n > 0 ? n * send + MissShare::kCardUs : 0.0)};
+            };
+            for (const int spell : {2, 5, 12, 200, 5000}) {
+                MissShare l;
+                l.open({blob}, rate);
+                const int usual = window(l, kTrue).first;
+                for (int i = 0; i < spell; ++i) (void) window(l, 8.0 * kTrue);
+                int back = 0;
+                while (back < 10000 && window(l, kTrue).first < usual) ++back;
+                check(usual > 0 && back <= 300, "after a slow spell the CPU has its part back within 300 windows");
+            }
+            MissShare slow;
+            slow.open({blob}, rate);
+            double us = 0.0, card = 0.0;
+            int looks = 0;
+            for (int i = 0; i < 2000; ++i) (void) window(slow, 8.0 * kTrue);
+            for (int i = 0; i < 100000; ++i) {
+                const auto [on_cpu, took] = window(slow, 8.0 * kTrue);
+                looks += on_cpu > 0, us += took + MissShare::kStagesUs, card += misses * send + MissShare::kCardUs + MissShare::kStagesUs;
+            }
+            check(misses == 5 || (looks > 0 && looks < 1000), "a CPU that stays slow is looked at now and then");
+            check(us <= 1.006 * card, "which costs the layer little");
+        }
+    {
+        MissShare l;
+        l.open({blob, blob}, 22000.0);
+        check(l.left_out().first == 0, "no layer is without the CPU at first");
+        for (int i = 0; i < 100; ++i) l.cpu_took(0, 1, 100.0 * kTrue);
+        int windows = 0;
+        while (windows < 100 && !l.again(0, 1, 0.0)) ++windows;
+        check(windows == 100 && l.left_out() == std::pair<int, int64_t>{1, 100}, "the layers that the CPU gets nothing of are counted");
+        l.cpu_took(0, 1, kTrue);
+        check(l.left_out().first == 0, "until it computes one");
+        check(!l.again(1, 0, 0.0), "no miss, no look");
+    }
 
     MissShare gap;   // layers without experts
     gap.open({0, bytes, 0}, static_cast<double>(bytes) / kLink);

@@ -110,11 +110,14 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    // TEGEL-BEGIN: started without a word, by a double click too: say what to type
+    // TEGEL-BEGIN: started without a word: by a double click it opens its page, in a terminal it says what to type
+    if (argc == 1 && basalt::platform::started_by_click()) {
+        std::atexit(basalt::platform::hold_own_console);   // whatever ends it, the window stays for its last lines
+        return click_subcommand(argv[0]);
+    }
     if (argc == 1) {
         usage();
-        basalt::log::raw_text("\n" BASALT_PROGRAM " runs in a terminal. Start with: " BASALT_PROGRAM " doctor\n");
-        basalt::platform::hold_own_console();
+        basalt::log::raw_text("\nStart with: " BASALT_PROGRAM " setup\n");
         return 2;
     }
     // TEGEL-END
@@ -131,7 +134,10 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
     if (argc >= 2 && std::strcmp(argv[1], "doctor") == 0) return doctor_subcommand(argc, argv);
     // TEGEL-BEGIN
-    if (argc >= 2 && std::strcmp(argv[1], "bench") == 0) return bench_subcommand(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "bench") == 0) return module_subcommand(argc, argv, "serve.bench");
+    if (argc == 2 && std::strcmp(argv[1], "open") == 0) return click_subcommand(argv[0]);
+    if (argc >= 2 && std::strcmp(argv[1], "setup") == 0) return module_subcommand(argc, argv, "serve.setup_cli");
+    if (argc >= 2 && std::strcmp(argv[1], "tune") == 0) return module_subcommand(argc, argv, "serve.tune");
     // TEGEL-END
     if (argc >= 2 && std::strcmp(argv[1], "config") == 0) return config_subcommand(argc, argv);
     basalt::platform::install_crash_handler();

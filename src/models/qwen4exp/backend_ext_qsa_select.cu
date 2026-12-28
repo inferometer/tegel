@@ -768,7 +768,7 @@ Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelec
 }
 
 void load_qsa_select_kernels() {
-    oldgpu::load_kernels(qsa_index_append_kernel, qsa_select_scores_kernel<1>, qsa_select_scores_kernel<kScoreRows>, qsa_select_topk_kernel,
+    oldgpu::load_kernels(qsa_index_append_kernel, qsa_index_pool_blocks_kernel, qsa_index_tail_kernel, qsa_select_scores_kernel<1>, qsa_select_scores_kernel<kScoreRows>, qsa_select_topk_kernel,
                          qsa_select_maxima_kernel, qsa_select_deep_kernel);
 }
 

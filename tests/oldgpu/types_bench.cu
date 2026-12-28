@@ -53,12 +53,14 @@ double ms_of(int reps, const std::function<void()>& f) {
     return best;
 }
 
-constexpr int kOut = 4096, kIn = 4096, kPrompt = 512;
+constexpr int kPrompt = 512;
 constexpr size_t kRoom = size_t{256} << 20;
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    int kOut = 4096, kIn = 4096;   // or the first argument's, OUTxIN
+    if (argc > 1 && std::sscanf(argv[1], "%dx%d", &kOut, &kIn) == 2) --argc, ++argv;
     cudaDeviceProp card;
     if (cudaGetDeviceProperties(&card, 0) != cudaSuccess) return std::printf("no CUDA device: skipped\n"), 77;
     uint8_t* w = nullptr;
@@ -102,7 +104,7 @@ int main(int argc, char** argv) {
             }) / copies;
         };
         std::printf("%-7s", quant_format_name(f));
-        for (const int n : {1, 2, 4, 16}) {
+        for (const int n : {1, 2, 3, 4, 8, 16}) {
             const double ms = rows(n, n == 1 ? 8 : 4);
             std::printf(" | %d row%s %.3f ms %.0f GB/s", n, n == 1 ? "" : "s", ms, bytes / ms / 1e6);
         }
@@ -120,7 +122,22 @@ int main(int argc, char** argv) {
                 const double ms = ms_of(4, [&] {
                     for (int c = 0; c < some; ++c) p.w = w + c * step, context.run(p, nullptr);
                 }) / some;
-                std::printf(" | %d rows, %d-bit codes %.3f ms", kPrompt, wide ? 16 : 8, ms);
+                p.w = w, context.run(p, nullptr);
+                std::vector<uint32_t> got(size_t{kPrompt} * kOut);
+                ck(cudaMemcpy(got.data(), y, got.size() * 4, cudaMemcpyDeviceToHost));
+                uint32_t sum = 2166136261u;
+                for (const uint32_t v : got) sum = (sum ^ v) * 16777619u;
+                std::printf(" | %d rows, %d-bit codes %.3f ms, bits %08x", kPrompt, wide ? 16 : 8, ms, sum);
+                if (!wide) for (const int n : {2, 4, 8, 16}) {   // a window's
+                    const int32_t few[2] = {0, n};
+                    ck(cudaMemcpy(bounds, few, 8, cudaMemcpyHostToDevice));
+                    mmq::quantize(x, nullptr, codes, type, kIn, kIn, n, nullptr);
+                    p.total_rows = p.max_rows = n;
+                    std::printf(", %d %.3f", n, ms_of(4, [&] {
+                        for (int c = 0; c < copies; ++c) p.w = w + c * step, context.run(p, nullptr);
+                    }) / copies);
+                    ck(cudaMemcpy(bounds, span, 8, cudaMemcpyHostToDevice));
+                }
             }
         }
         std::printf("\n");

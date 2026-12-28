@@ -141,6 +141,8 @@ def check_split(files) -> None:
 class SourceModel:
     """All shards of one model: name -> (GGUFFile, TensorInfo, shard path), in file order."""
 
+    headers_only = False        # the files hold no data (convert.py --headers-only): values say nothing
+
     def __init__(self, paths, described=frozenset(), size_of=None):
         """`described`: tensors whose shard may stop after its header; their names land in `short`.
             `size_of(name, tensor)`: the bytes the tensor occupies (default: the GGUF block geometry), which for an

@@ -1,6 +1,7 @@
 // tests/program/spill_test.cpp - which conversations SessionRuntime::spill_to_disk writes to a disk tier on this machine's
 // temporary folder (CPU only): each once after its last turn, also with a budget too small for all of them; one larger than
 // the writer's queue, from the session and at the exit from RAM; none any more once a line waits.
+#include "park_mount.hpp"
 #include "session_runtime.hpp"
 
 #include "model/conversation_session.hpp"
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,11 +27,14 @@ int g_fail = 0;
 
 constexpr int64_t kTokens = 5000, kCells = 8192, kCellBytes = 256;   // 1.2 MiB of keys, as much of values
 
-/// Cells in host memory.
+/// Cells in host memory; `format`: how a row is written, with fewer bytes in the second.
 struct Cells final : basalt::model::Conversation {
     std::vector<uint8_t> k, v;
     uint8_t state[64] = {};
     std::string none;
+    int format = 0;
+    std::string words;   // state_form()
+    size_t row() const { return (size_t) (format == 0 ? kCellBytes : kCellBytes / 2); }
     explicit Cells(int seed) : k(kCells * kCellBytes), v(kCells * kCellBytes) {
         for (size_t i = 0; i < k.size(); ++i) k[i] = (uint8_t) (i * 31 + i / 251 + (size_t) seed), v[i] = (uint8_t) (i * 17 + i / 241 + (size_t) seed);
         state[0] = (uint8_t) seed;
@@ -44,15 +49,17 @@ struct Cells final : basalt::model::Conversation {
     bool logits(int, std::vector<float>&) override { return false; }
     void running_state(basalt::core::RunningState& s) const override { s.head.assign(state, state + sizeof state); }
     void restored(int64_t) override {}
+    std::string state_form() const override { return words; }
     std::vector<ConversationCells> cells(int64_t positions) const override {
         std::vector<ConversationCells> all(1);
+        all[0].shape.format = format;
         all[0].shape.cells = positions;
         all[0].shape.page_size = 1;
         all[0].shape.heads = 1;
         all[0].shape.head_dim = kCellBytes / 2;
         all[0].device = 0;
-        all[0].parts[0] = {const_cast<uint8_t*>(k.data()), (size_t) (positions * kCellBytes)};
-        all[0].parts[1] = {const_cast<uint8_t*>(v.data()), (size_t) (positions * kCellBytes)};
+        all[0].parts[0] = {const_cast<uint8_t*>(k.data()), (size_t) positions * row()};
+        all[0].parts[1] = {const_cast<uint8_t*>(v.data()), (size_t) positions * row()};
         return all;
     }
     bool copy_cells(int, void* to, const void* from, size_t bytes, bool) override { return std::memcpy(to, from, bytes), true; }
@@ -73,9 +80,10 @@ struct FakeModel final : basalt::model::LoadedModel {
                                  std::vector<std::unique_ptr<basalt::model::ModelSession>>&) override { return {}; }
 };
 
-/// Two slots, each with an idle conversation of its own.
+/// Two slots, each with an idle conversation of its own. `shared`: on that folder, which stays, under the server's own identity.
 struct Server {
     std::string dir;
+    bool own;
     Cells a{1}, b{2};
     basalt::program::CommonOptions opts;
     basalt::core::ModelFile model_file;
@@ -83,10 +91,15 @@ struct Server {
     basalt::model::Started started;
     std::unique_ptr<SessionRuntime> rt;
 
-    Server(uint64_t budget, int64_t queue_mib) {
-        dir = (std::filesystem::temp_directory_path() / ("spill_test_" + std::to_string(basalt::platform::process_id()))).string();
-        std::filesystem::remove_all(dir);
-        std::filesystem::create_directories(dir);
+    Server(uint64_t budget, int64_t queue_mib, const std::string& shared = {}, int format = 0, const std::string& words = {}) : dir(shared), own(shared.empty()) {
+        if (own) {
+            dir = (std::filesystem::temp_directory_path() / ("spill_test_" + std::to_string(basalt::platform::process_id()))).string();
+            std::filesystem::remove_all(dir);
+            std::filesystem::create_directories(dir);
+        }
+        a.format = b.format = format;
+        a.words = b.words = words;
+        opts.model = dir + "/model";
         opts.max_context = kCells;
         opts.batch = 2;
         opts.conversation_cache_disk_min_tokens = 1;
@@ -97,13 +110,13 @@ struct Server {
         started.sessions.push_back(basalt::model::make_conversation_session(b, "none"));
         rt = std::make_unique<SessionRuntime>(opts, model_file, err, started);
         rt->conversations = basalt::core::ConversationCache(64 << 20, 4);
-        CHECK(rt->disk.open(dir, 7, budget, err));
+        CHECK(rt->disk.open(dir, own ? 7 : rt->stored_identity(), budget, err));
         rt->bs.resize(2);
         for (int i = 0; i < 2; ++i) turn(i, 1.0);
     }
     ~Server() {
         rt.reset();
-        std::filesystem::remove_all(dir);
+        if (own) std::filesystem::remove_all(dir);
     }
     /// A turn of slot `i`'s conversation that ended at `busy` on the busy clock.
     void turn(int i, double busy) {
@@ -122,6 +135,13 @@ struct Server {
         }
         return n;
     }
+    /// How much of slot `i`'s conversation the folder has for its next turn.
+    int64_t found(int i) {
+        std::vector<int32_t> next = rt->bs[(size_t) i].ids;
+        next.push_back(9);
+        return rt->disk.best(next.data(), next.size(), {}, rt->bs[(size_t) i].cvec).tokens;
+    }
+    bool stored(int i) { return rt->disk.holds(rt->bs[(size_t) i].ids, {}, rt->bs[(size_t) i].cvec); }
     basalt::core::ConversationStore::Stats stats() { return rt->disk.flush(), rt->disk.stats(); }
 };
 
@@ -158,13 +178,55 @@ void a_line_waits() {
     CHECK(s.pause() == 2 && s.stats().files == 2);
 }
 
+/// A conversation that another one's return pushed out of RAM is on disk for its next turn, not between the two tiers.
+void pushed_out_by_a_return() {
+    Server s(64 << 20, 64);
+    const auto image = [&](int i) {
+        basalt::core::SavedConversation c;
+        std::string e;
+        CHECK(s.rt->capture(c, s.rt->bs[(size_t) i].ids, {}, {}, s.rt->bs[(size_t) i].cvec, e));
+        return c;
+    };
+    s.rt->conversations = basalt::core::ConversationCache(image(0).bytes() * 3 / 2, 4);   // room for one
+    s.rt->conversations->set_spill(true);
+    std::optional<basalt::core::SavedConversation> lent = image(0);
+    CHECK(s.rt->conversations->put(image(1)));
+    CHECK(s.found(1) == 0);
+    repark_refused(*s.rt->conversations, lent, 2);
+    s.rt->store_spilled();
+    CHECK(s.found(1) == kTokens && s.found(0) == 0);
+    CHECK(s.rt->conversations->take_spilled().empty() && s.stats().written == 1);
+}
+
+/// Servers whose K/V has another format, or whose state is of another form (a drafter's context), share a folder: neither finds,
+/// counts as stored or removes the other's.
+void two_formats() {
+    const std::string dir = (std::filesystem::temp_directory_path() / ("spill_test_formats_" + std::to_string(basalt::platform::process_id()))).string();
+    std::filesystem::create_directories(dir);
+    { std::FILE* f = std::fopen((dir + "/model").c_str(), "wb"); CHECK(f != nullptr); if (f) std::fputs("a model", f), std::fclose(f); }
+    for (const int of : {0, 1, 2}) {
+        Server f(64 << 20, 64, dir, of == 1, of == 2 ? "drafter 1" : "");
+        CHECK(f.found(0) == 0 && f.found(1) == 0 && !f.stored(0) && !f.stored(1));
+        CHECK(f.pause() == 2);
+        CHECK(f.stats().written == 2 && f.stats().files == 2);
+    }
+    for (const int of : {0, 1, 2}) {
+        Server f(64 << 20, 64, dir, of == 1, of == 2 ? "drafter 1" : "");
+        CHECK(f.found(0) == kTokens && f.found(1) == kTokens && f.stored(0) && f.stored(1));
+        CHECK(f.stats().files == 2 && f.stats().read_bytes == 0);
+    }
+    std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
+    two_formats();
     small_budget(64);
     small_budget(1);
     above_the_queue();
     a_line_waits();
+    pushed_out_by_a_return();
     std::printf("spill_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail != 0;
 }

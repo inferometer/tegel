@@ -222,7 +222,7 @@ class MuseGlimmer(Arch):
                 t = model.where[name][1]
                 if not _shape_is(t, [hd]) or t.type_name not in FLOAT_TYPES:
                     raise _err(f"{name} is {t.type_name} {list(t.shape)}; expected a float [{hd}] q/k norm weight")
-                vals = _values(model, name)
+                vals = np.ones(hd) if model.headers_only else _values(model, name)
                 if vals.size != hd:
                     raise _err(f"{name}: {vals.size} values, expected {hd}")
                 if suffix == "attn_q_norm.weight":

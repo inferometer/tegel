@@ -2,7 +2,7 @@
 // leave the merge.
 #pragma once
 
-#include "basalt/models/mistral5/kernels.hpp"
+#include "models/mistral5/oldgpu/kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -22,7 +22,7 @@ struct AttendPart {
 bool has_prompt_attend();
 /// Every row's parts over its keys, as attend's own kernel fills them.
 void prompt_attend_parts(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int top_k, float scale,
-                         const uint16_t* kv, int chunks, AttendPart* parts, void* stream);
+                         const Cache& c, int chunks, AttendPart* parts, void* stream);
 /// idx_scores over the indexer's rows `idx`.
 void prompt_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int64_t keys, const uint8_t* idx, float* scores,
                    int64_t ld, void* stream);

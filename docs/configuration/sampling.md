@@ -46,6 +46,10 @@ budget at the level it names (up to 2048 low, up to 8192 medium, else high; Deep
 `reasoning-effort` (unset: the template's default). For the token
 cap, `reasoning_budget_tokens` wins over `thinking_budget_tokens`, then `reasoning_budget`, then `thinking.budget_tokens`.
 
+For Mistral 5, setting `chat_template_kwargs.preserve_reasoning` to `false` on `/v1/chat/completions` or
+`/apply-template` drops earlier assistant reasoning, including reasoning from calls followed by tool results. A trailing
+assistant reply in the prompt keeps its reasoning.
+
 `reasoning_wrap_up` reports the first budget or loop stop in a reply: `budget` for the token budget, `loop` for a repeated
 token, the code-block limit or thinking reopened after the server closed it. It is in `usage.completion_tokens_details` on
 the chat endpoint, `usage.output_tokens_details` on `/v1/responses` and `usage` on the Messages endpoint. It is absent

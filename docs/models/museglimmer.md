@@ -145,7 +145,7 @@ with fp16 cells), or two 16 GB cards for the pack.
 ## Cards without FP4 tensor cores
 
 Tegel's builds ([building](../oldgpu/BUILD.md)) run the packs made from GGUFs ([model file](../model-file/museglimmer.md))
-on GeForce 10, 20 and 30 cards, every tensor in the GGUF's own type. In the toolkit's folder, after `uv sync`, with a program built with
+on GeForce 10, 20 and 30 cards, every tensor in the GGUF's own type. In the toolkit's folder, with a program built with
 `museglimmer` in `BASALT_MODELS` or with every model (the README's example builds two others):
 
 ```sh
@@ -182,11 +182,16 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
   drafter's windows have up to 16.
 - **The plan** counts every byte before anything is loaded. It keeps the drafter as long as the model fits with it, by
   moving MLPs to host memory, and says so when it has to decode without it.
-- **Rounding.** Decoded windows and prompts of up to 64 new tokens are FP32; their matrix products have the same bits on
-  every card and on the CPU. A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
-  which stays FP32 when one of the cards has no tensor cores. How the model is spread over cards and host memory changes
-  no bit.
-- **Limits.** One request at a time, FP16 keys and values, no images or video.
+- **Rounding.** Written tokens, drafted windows and prompts of up to 64 new tokens have one of two arithmetics, fixed when the model loads.
+  With every MLP on RTX 20 or RTX 30 cards, the matrices of the types IQ1 to IQ3 meet activations of 8 bits, a scale every 32
+  values, and add up in integers (a window of 7 rows or more on the int8 tensor cores, with the same sums); all other products are
+  FP32. With MLPs in host memory or a GeForce 10 or 16 card in the run, every product is
+  FP32, on the CPU too. In both a row has the same bits alone and in a window, so a drafted text is the plain one, and the cut between the cards
+  changes nothing. The two can differ from each other in a late word: a longer context that moves an MLP to host memory may do that.
+  A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
+  which stays FP32 when one of the cards has no tensor cores.
+- **Limits.** One request at a time, FP16 keys and values, no images or video. 8-bit keys and values missed their limits at 60,000 tokens
+  and are not offered ([figures](../precision/museglimmer.md#old-gpu-build-8-bit-keys-and-values-measured-and-not-offered)).
 
 What has run with the whole model, a pack of 15.1 GB with the older drafter file, with 4,096 tokens of context:
 
@@ -216,6 +221,10 @@ What has run with the whole model, a pack of 15.1 GB with the older drafter file
   memory, asked to write a file of 2,742 tokens again with a change, 900 tokens of reply, two runs each, the same text: the
   request took 56.5 s before and 47.3 s after. 624 of its 915 tokens came in whole copied windows.
 - **Not tested:** a GeForce 10 card together with an RTX card, longer contexts, conversations of many turns.
+- **Idea for cards of 12 GB and more:** Meta's own INT4 file (asymmetric, a scale and an offset per 32 weights). Calculated from the sizes in its
+  headers, not run: a token reads 13.7 GB of it against 10.7 GB of GSQ-RCO-IQ3_S, but simpler codes, so two 8 GB cards would write 10 to 15 % faster
+  without the drafter and nothing with it, as 3 to 6 MLPs no longer fit; one 8 GB card would be slower. No type here holds it without
+  rounding its offsets, so it needs one of its own in the converter, the kernels and the CPU's rows.
 
 ## Chat
 

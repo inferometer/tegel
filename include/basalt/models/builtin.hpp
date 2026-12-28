@@ -11,5 +11,7 @@ void register_builtin_models();
 /// needs none of the models built.
 void register_model_table();
 /// The names of the supported models that this build runs on cards before sm_80 (ModelAdapter::before_sm80).
-std::vector<std::string> models_before_sm80();
+// TEGEL-BEGIN: or the names of their architectures
+std::vector<std::string> models_before_sm80(bool architectures = false);
+// TEGEL-END
 }

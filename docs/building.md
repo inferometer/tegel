@@ -110,6 +110,10 @@ cmake -S . -B build "-DBASALT_MODELS=qwen4exp;deepseek41"     # a list; quote th
 
 For single-configuration generators, Basalt defaults to `Release` when no build type is set. Pass `-DCMAKE_BUILD_TYPE=Debug` to build with debug settings.
 
+A build for older cards (GTX 10 to RTX 30) leaves out Basalt's engine and kernels of the models that have a runtime of Tegel's:
+their sources stay in the tree and only what `cmake/oldgpu_kept.cmake` lists is compiled. After a merge a new kernel file is left
+out by itself; the link stops with the name of one that gets into the program without being listed.
+
 An unknown id or an empty value stops the configure and names the valid ids. A pack of a model the build left out fails at load with
 `architecture is 'deepseek41', a Basalt model this build left out (built with BASALT_MODELS=qwen4exp); rebuild with cmake
 -DBASALT_MODELS="qwen4exp;deepseek41;qwen35" to load it`. The value is kept in the build folder's cache: to change it, pass the option again (`-DBASALT_MODELS=all` goes back to every

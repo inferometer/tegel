@@ -30,6 +30,19 @@ public:
         return c_.copy_cells(device, to, from, bytes, to_host);
     }
     bool move_cells(std::span<const CellPiece> pieces, bool to_host) override { return c_.move_cells(pieces, to_host); }
+    int block_rows() const override { return c_.block_rows(); }
+    bool lookup_held() const override { return c_.lookup_held(); }
+    std::string state_form() const override { return c_.state_form(); }
+    bool takes_pictures() const override { return c_.takes_pictures(); }
+    int32_t picture_token() const override { return c_.picture_token(); }
+    bool reads_patches() const override { return c_.reads_patches(); }
+    bool encode_picture(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) override {
+        return c_.encode_picture(data, bytes, rows, n_rows, grid);
+    }
+    bool encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override { return c_.encode_patches(patches, w, h, rows); }
+    void pictures_done() override { c_.pictures_done(); }
+    /// The feed under way asks it, whichever conversation that is.
+    void stop_when(std::function<bool()> stop) override { c_.stop_when(std::move(stop)); }
 
     // This conversation's.
     int64_t position() const override { return on() ? c_.position() : 0; }
@@ -44,12 +57,16 @@ public:
     bool likeliest(int row, int32_t& token) override { return on() && c_.likeliest(row, token); }
     bool shortlist(int row, int n, float temperature, ShortList& out) override { return on() && c_.shortlist(row, n, temperature, out); }
     bool keep(int64_t position) override { return on() && c_.keep(position); }
+    bool keep_exact(int64_t position) override { return on() && c_.keep_exact(position); }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override {
         return on() && c_.draft(anchor, n, need, ids, chance, made);
     }
     void set_history(const int32_t* tokens, int64_t n) override { if (on()) c_.set_history(tokens, n); }
     void running_state(core::RunningState& s) const override { if (on()) c_.running_state(s); }
     void restored(int64_t position) override { if (on()) c_.restored(position); }
+    bool saving() override { return on() && c_.saving(); }
+    void restored_head(const uint8_t* head) override { if (on()) c_.restored_head(head); }
+    void pictures(std::span<const PrefillImageSpan> spans) override { if (on()) c_.pictures(spans); }
     void aside() override { if (on()) c_.aside(); }
     void aside_state(core::RunningState& s) const override { if (on()) c_.aside_state(s); }
     void aside(int copy) override { if (on()) c_.aside(copy); }

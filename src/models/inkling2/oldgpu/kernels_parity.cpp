@@ -80,11 +80,11 @@ void check(const std::string& what, const Floats& got, const std::vector<double>
     failures += !ok;
     std::printf("  %s %-52s max abs %.2e  max rel %.2e  (room %.1e)%s\n", ok ? "ok  " : "FAIL", what.c_str(), worst, rel, tol, finite ? "" : "  not finite");
 }
-void same(const std::string& what, const Floats& a, const Floats& b) {
+void same(const std::string& what, const Floats& a, const Floats& b, const char* how = ", rows alone") {
     size_t differ = a.size() == b.size() ? 0 : 1;
     for (size_t i = 0; i < a.size() && i < b.size(); ++i) differ += std::memcmp(&a[i], &b[i], 4) != 0;
     failures += differ != 0;
-    std::printf("  %s %-52s %zu of %zu values differ\n", differ ? "FAIL" : "ok  ", (what + ", rows alone").c_str(), differ, a.size());
+    std::printf("  %s %-52s %zu of %zu values differ\n", differ ? "FAIL" : "ok  ", (what + how).c_str(), differ, a.size());
 }
 Floats join(std::vector<Floats> v) {
     Floats out;
@@ -437,6 +437,7 @@ void test_control_bits() {
 
 uint64_t chunk_bits = kNoBits;   ///< of every prompt attention over FP16 cells so far, without tensor cores
 
+uint64_t chunk_bits_int8 = kNoBits;   ///< and over int8 cells
 /// Rows [pos, pos + rows) over a cache every cell of which holds its position's key and value.
 void test_attend(int64_t pos, int rows, int window, Kv kv = Kv::Fp16) {
     const int ring = window > 0 ? window + 512 : 0, cells = window > 0 ? ring : static_cast<int>(pos) + rows;
@@ -498,12 +499,19 @@ void test_attend(int64_t pos, int rows, int window, Kv kv = Kv::Fp16) {
         for (int t = 0; t < rows; ++t) run(y1.p, t, 1, Way::Rows);
         check("attention, " + what, picked(y), ref, 2e-5), same("attention, " + what, y.host(), y1.host());
     }
+    const auto divided = [&](Way way, const std::string& name) {   // the rows of y in two calls, at an odd one
+        const int m = rows / 2 | 1;
+        run(y1.p, 0, m, way), run(y1.p, m, rows - m, way);
+        same(name + what, y.host(), y1.host(), ", in two calls");
+    };
     run(y.p, 0, rows, Way::Chunk);
     check("prompt attention, " + what, picked(y), ref, 7.5e-3);
-    if (kv == Kv::Fp16) chunk_bits = fold(chunk_bits, y.host());
+    divided(Way::Chunk, "prompt attention, ");
+    (kv == Kv::Fp16 ? chunk_bits : chunk_bits_int8) = fold(kv == Kv::Fp16 ? chunk_bits : chunk_bits_int8, y.host());
     if (!basalt::oldgpu::attention::has_cores()) return;
     run(y.p, 0, rows, Way::Cores);   // rounds queries, weights and values to FP16
     check("prompt attention on tensor cores, " + what, picked(y), ref, 7.5e-3);
+    divided(Way::Cores, "prompt attention on tensor cores, ");
 }
 
 }  // namespace
@@ -536,6 +544,11 @@ int main() {
         chunk_bits = kNoBits;
         for (const auto& [pos, rows, window] : {std::tuple(0, 5, 0), std::tuple(0, 5, 1024), std::tuple(1500, 40, 1024), std::tuple(5000, 9, 0), std::tuple(1400, 512, 1024), std::tuple(3000, 512, 0)})
             test_attend(pos, rows, window, Kv::Int8);
+        // over int8 cells too: the accuracy gate's verdict on int8 K/V holds for a faster kernel only if it writes these
+        constexpr uint64_t kChunkBitsInt8 = 0x3738fd50d88c362d;
+        failures += chunk_bits_int8 != kChunkBitsInt8;
+        std::printf("  %s %-52s %016llx\n", chunk_bits_int8 == kChunkBitsInt8 ? "ok  " : "FAIL", "prompt attention over int8 cells, the bits", static_cast<unsigned long long>(chunk_bits_int8));
+        chunk_bits_int8 = kNoBits;
         for (const bool taps : {false, true}) test_store(taps, Kv::Int8);
     }
     std::printf("%s\n", failures == 0 ? "all ok" : (std::to_string(failures) + " checks FAILED").c_str());

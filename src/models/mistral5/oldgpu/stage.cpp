@@ -1,6 +1,7 @@
 // src/models/mistral5/oldgpu/stage.cpp - see stage.hpp.
 #include "models/mistral5/oldgpu/stage.hpp"
 
+#include "basalt/artifact/dequant.hpp"
 #include "basalt/backend/types.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
@@ -251,7 +252,7 @@ bool Stage::ready(int rows, std::string& err) {
 
 bool Stage::buffers(std::string& err) {
     const size_t R = static_cast<size_t>(s_.chunk), P = static_cast<size_t>(std::min(s_.chunk, kPiece)), E = static_cast<size_t>(g_.n_embd);
-    const size_t k = static_cast<size_t>(g_.n_used), L = static_cast<size_t>(g_.n_latent), ctx = static_cast<size_t>(s_.context);
+    const size_t k = static_cast<size_t>(g_.n_used), L = static_cast<size_t>(g_.n_latent);
     const GdpShape& d = g_.gdp;
     const size_t cc = static_cast<size_t>(d.conv_cols()), q = static_cast<size_t>(g_.n_head) * g_.head_dim, iq = static_cast<size_t>(g_.idx_heads) * g_.idx_dim;
     const size_t widest = std::max<size_t>({static_cast<size_t>(g_.n_ff), cc + static_cast<size_t>(d.out_cols()), q + 2 * static_cast<size_t>(g_.head_dim)});
@@ -271,10 +272,7 @@ bool Stage::buffers(std::string& err) {
             return false;
     if (counting_) counted_.add(dense_room_.bytes());
     state_at_ = state_layout(d);
-    const bool state = take(gdp_state_, static_cast<size_t>(n_gdp_) * state_at_.block(), "the recurrent state", err) &&
-                       take(kv_, static_cast<size_t>(n_sdsa_) * ctx * 2 * kSdsaHeadDim, "the KV cache", err) &&
-                       take(idx_, static_cast<size_t>(n_sdsa_) * ctx * kIdxRowBytes, "the indexer's keys", err);
-    if (!state) return false;
+    if (!take(gdp_state_, static_cast<size_t>(n_gdp_) * state_at_.block(), "the recurrent state", err) || !caches(err)) return false;
     if (s_.window > 1) {
         const size_t records = static_cast<size_t>(n_gdp_) * s_.window;
         if (!(take(before_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float), "a window's state", err) && take(rec_in_, records * cc, "a window's state", err) &&
@@ -290,7 +288,6 @@ bool Stage::buffers(std::string& err) {
         else if (backend::WeightMemory::instance().alloc(&v, bytes) == cudaSuccess) owned_.push_back(v), aside_ = static_cast<uint8_t*>(v);
         else (void) cudaGetLastError();
     }
-    kv_bytes_ = static_cast<uint64_t>(n_sdsa_) * ctx * (kKvRowBytes + kIdxRowBytes);
     // the attention's rows: enough scores for one row over the whole context
     score_cap_ = std::max<int64_t>(s_.context, int64_t{4} << 20);
     const int own = s_.lends ? kPiece : s_.chunk;
@@ -321,6 +318,36 @@ bool Stage::buffers(std::string& err) {
     return true;
 }
 
+bool Stage::caches(std::string& err) {
+    const uint64_t rows[] = {kv_row_bytes(s_.fp8_kv), kIdxRowBytes};
+    if (counting_) {
+        constexpr uint64_t kPage = backend::WeightMemory::kPage;   // each cache ends on a page of its own
+        for (const uint64_t row : rows) counted_.add(static_cast<uint64_t>(n_sdsa_) * ((static_cast<uint64_t>(kv_positions()) * row + kPage - 1) / kPage * kPage));
+        return true;
+    }
+    for (int l = 0; l < n_sdsa_; ++l) {
+        void* at[2] = {};
+        for (int i = 0; i < 2; ++i)
+            if ((at[i] = kv_.add(rows[i], kv_positions(), err)) == nullptr) return false;
+        caches_.push_back({static_cast<uint8_t*>(at[0]), static_cast<uint8_t*>(at[1]), s_.fp8_kv});
+    }
+    if (kv_.empty()) return true;
+    kv_pool_.pool.set_budget(UINT64_MAX);
+    std::string none;
+    bool refused = false;
+    (void) kv_pool_.open_reservoir(none);   // without virtual memory the caches are whole from the start
+    return kv_.back(std::min(basalt::oldgpu::kKvStep, kv_positions()), kv_pool_, stream_, refused, err);
+}
+
+bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err) {
+    const core::OnDevice on(s_.device);
+    refused = false;
+    if (!drain(err)) return false;
+    if (experts_.hold_kv(positions, give_back, refused, err)) return true;
+    if (refused) err = "the K/V could not grow to " + std::to_string(positions) + " tokens on card " + std::to_string(s_.device) + ": " + err;
+    return false;
+}
+
 RoutedExperts::Setup Stage::experts_setup() {
     RoutedExperts::Setup e;
     if (n_moe_ > 0)
@@ -339,7 +366,9 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.device = s_.device;
     e.helper = s_.helper;
     e.stream = expert_stream_;
+    if (!kv_.empty()) e.kv = &kv_, e.kv_pool = &kv_pool_, e.kv_positions = kv_positions();
     e.cpu_share = s_.cpu_share;
+    e.picture_bytes = s_.picture_bytes;
     for (const auto& [layer, expert] : s_.ranked)
         if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);
     return e;
@@ -403,7 +432,35 @@ void Stage::running_state(std::vector<core::DeviceRegion>& r) const {
 
 // ---- the forward ------------------------------------------------------------------------------------------------------
 
-bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
+uint8_t* Stage::lend_pictures(uint64_t bytes, std::string& err) {
+    const core::OnDevice on(s_.device);
+    for (cudaStream_t s : {stream_, beside_, expert_stream_})
+        if (!good(cudaStreamSynchronize(s), "the stage's work", err)) return nullptr;
+    return experts_.lend_pictures(bytes, err);
+}
+
+bool Stage::end_pictures(std::string& err) {
+    const core::OnDevice on(s_.device);
+    for (cudaStream_t s : {stream_, beside_, expert_stream_})
+        if (!good(cudaStreamSynchronize(s), "the stage's work", err)) return false;
+    return experts_.ready(rows_, err);
+}
+
+bool Stage::token_row(int32_t id, float* out, std::string& err) const {
+    const TensorRef* t = s_.pack->find("token_embd");
+    const int E = g_.n_embd;
+    const uint64_t row = t != nullptr ? matrix_bytes(t->type, 1, E) : 0;
+    if (t == nullptr || (t->type != kQ8 && t->type != kBf16) || t->bytes != row * static_cast<uint64_t>(g_.n_vocab) || id < 0 || id >= g_.n_vocab)
+        return err = "no token row " + std::to_string(id) + " in the pack's token_embd (Q8_0 or BF16 [n_vocab][n_embd])", false;
+    const uint8_t* from = s_.file + t->offset + static_cast<uint64_t>(id) * row;
+    if (t->type == kQ8)   // the values embed_coded gives
+        for (int i = 0; i < E; i += 32, from += 34) basalt::dequantize_q8_0(from, out + i);
+    else
+        for (int i = 0; i < E; ++i, from += 2) out[i] = basalt::bf16_to_fp32(basalt::read_u16(from));
+    return true;
+}
+
+bool Stage::embed(const int32_t* tokens, int rows, int64_t pos0, std::string& err) {
     const core::OnDevice on(s_.device);
     const TensorRef* t = s_.pack->find("token_embd");
     const int E = g_.n_embd;
@@ -418,6 +475,14 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
     // no block has written its update yet
     if (!good(cudaMemcpyAsync(upd_, emb_h_, static_cast<size_t>(rows) * row, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;
     embed_coded(reinterpret_cast<const uint8_t*>(upd_), t->type == kQ8, rows, E, streams_, stream_);
+    // a picture's rows over the token rows of its cells, through a buffer no block has written yet
+    for (const model::PrefillImageSpan& sp : spans_) {
+        const int64_t from = std::max<int64_t>(sp.pos, pos0), to = std::min<int64_t>(sp.pos + sp.n_rows, pos0 + rows);
+        if (sp.rows == nullptr || from >= to) continue;
+        const size_t at = static_cast<size_t>(from - pos0), n = static_cast<size_t>(to - from);
+        if (!good(cudaMemcpyAsync(xr_ + at * E, sp.rows + static_cast<size_t>(from - sp.pos) * E, n * E * 4, cudaMemcpyHostToDevice, stream_), "a picture's rows", err)) return false;
+        embed_rows(xr_ + at * E, static_cast<int>(n), E, streams_ + at * kStreams * E, stream_);
+    }
     return true;
 }
 
@@ -564,7 +629,7 @@ bool Stage::experts_done(const Block& b, int rows, bool prompt, bool cores, std:
     return dense_.run(stream_, b.lat_up, lat_, routed_, rows, cores, err);
 }
 
-bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err) try {
+bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > rows_ || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
     if (!prompt && rows > s_.window) return err = "more decoded rows than the window holds", false;
@@ -596,6 +661,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
         return r;
     };
     for (const Block& b : blocks_) {
+        if (prompt && stops && !stop_.go_on(stream_, err)) return false;
         if (prompt && b.moe >= 0 && !experts_.read_ahead(b.moe, rows, err)) return false;
         if (b.kind != Kind::Mlp) {
             if (b.moe >= 0) {

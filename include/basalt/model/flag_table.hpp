@@ -58,6 +58,11 @@ const char* flag_name(Flag id);
 /// model `arch` takes the flag, else null. A null `arch` is a start with no model open: the flags every model takes.
 const FlagRow* find_flag(const std::string& word, const char* arch);
 
+// TEGEL-BEGIN: flags without effect on cards before RTX 40
+/// Whether `arch` takes the flag but its runtime in this build does not read it, so that the start can say so.
+bool no_effect_here(Flag id, const char* arch);
+// TEGEL-END
+
 /// Reads `text`, the value of flag `name`, as a number of `kind` (Int, I64 or F64) into `value`. False when it is not
 /// one: the table's error line is logged ("--x needs an integer within range", "--x needs a finite number") and
 /// `code` is 2. A Custom flag that reads a number reads it here.

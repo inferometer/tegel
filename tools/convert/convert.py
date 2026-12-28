@@ -12,6 +12,7 @@
     python3 tools/convert/convert.py --drafter DFLASH2_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --drafter DFLASH2_DIR --out DRAFTER.basalt [--draft-vocab IDS] [--name NAME] [--force]
     python3 tools/convert/convert.py --dmtp DMTP_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
+    python3 tools/convert/convert.py --mmproj FILE --into PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint DEEPSEEK_V41_DIR --out MODEL.basalt [--stream-shards] [--name NAME] [--workers N] [--force]
@@ -589,11 +590,7 @@ def convert(a) -> None:
         gc.collect()
         die(err)
     if dry:
-        end = w.pos
-        print(f"dry run: {'section':<28} {'offset':>16} {'bytes':>16}")
-        for name, off, size, _ in w.entries:
-            print(f"         {name:<28} {off:>16} {size:>16}")
-        print(f"dry run: {len(w.entries)} sections, {end} bytes ({end / (1 << 30):.3f} GiB) -> {out}")
+        w.report(out)
         return
     S.publish_pack(partial, out, a.force)
     total = out.stat().st_size
@@ -792,8 +789,12 @@ def main():
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
-                    help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
+                    help="with --gguf: print every section's offset and size without writing the output pack")
+    ap.add_argument("--headers-only", metavar="ARCHS",
+                    help="--dry-run for GGUF files whose data is not there yet (`tegel setup`): a model of another architecture than "
+                         "these, separated by commas, is refused, and checks of values are left out")
     a = ap.parse_args()
+    a.dry_run = a.dry_run or a.headers_only is not None
     if a.max_part_gb <= 0:
         ap.error("--max-part-gb must be above 0")
     global _PART_CUT
@@ -873,9 +874,12 @@ def main():
         add_dense_i8(a)
         return
     if a.into or a.roll_back or a.undo_dir:
-        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + bool(a.dmtp) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
-            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --drafter, --dmtp or --roll-back, and nothing else")
-        if a.drafter:
+        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + bool(a.dmtp) + bool(a.mmproj) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
+            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --drafter, --dmtp, --mmproj or --roll-back, and nothing else")
+        if a.mmproj:
+            from vision_attach import add_vision
+            add_vision(a, source_record, die)
+        elif a.drafter:
             from dflash2_attach import add_dflash2
             add_dflash2(a, source_record)
         elif a.dmtp:
@@ -1042,6 +1046,11 @@ def main():
         ap.error("--gguf is required")
     if not Path(a.gguf[0]).is_file():
         ap.error(f"missing input: {a.gguf[0]}")
+    if a.headers_only is not None:
+        source = source_architecture(Path(a.gguf[0]))
+        if A.engine_name(source) not in a.headers_only.split(","):
+            die(f"models of the architecture {source} do not run on this card yet")
+        S.SourceModel.headers_only = True
     if a.nvfp4:
         if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark:
             ap.error("--nvfp4 takes --gguf, --hf-dir, --mmproj, --dfly, --dense-q6k, --name, --workers, --dry-run, --no-vision and --force")
@@ -1055,8 +1064,6 @@ def main():
     if src_arch == "dflash":
         ap.error("a DFlash GGUF is a drafter, not a model: --gguf takes the Muse Glimmer GGUF, --drafter this one")
     if src_arch in ("inkling2_loop", "inkling2"):
-        if a.dry_run:
-            ap.error("--dry-run is not supported for inkling2 GGUF conversions")
         import inkling2_gguf as IG
         IG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
         return

@@ -6,6 +6,7 @@
 #include "backend/common/weight_memory.hpp"
 #include "basalt/log.hpp"
 #include "oldgpu/blocks.hpp"
+#include "oldgpu/q8_rows.hpp"
 #include "oldgpu/q8_columns.hpp"
 #include "oldgpu/q8_window.hpp"
 #include "oldgpu/row_product.hpp"
@@ -22,6 +23,16 @@ namespace mx = backend::mx;
 namespace mmq = prefill::mmq;
 
 namespace {
+
+/// The types whose few rows meet 8-bit activations: those Muse's gate admitted (docs/oldgpu/TECHNIQUES.md, 40). q8_rows.hpp has
+/// more, and they stay FP32 here: with them the rows of long conversations missed the limits.
+bool few_type(int type) {
+    using enum backend::QuantFormat;
+    switch (static_cast<backend::QuantFormat>(type)) {
+        case IQ1_S: case IQ1_M: case IQ2_XXS: case IQ2_XS: case IQ2_S: case IQ3_XXS: case IQ3_S: return true;
+        default: return false;
+    }
+}
 
 mx::Mxfp8 mxfp8(const Matrix& m) { return {m.w, m.n_out, m.n_in, m.top}; }
 mx::Bf16 bf16(const Matrix& m) { return {reinterpret_cast<const uint16_t*>(m.w), m.n_out, m.n_in, m.top}; }
@@ -104,12 +115,12 @@ void Dense::Room::need(int type, int width) {
 uint64_t Dense::Room::bytes() const {
     const uint64_t n = static_cast<uint64_t>(std::min(rows, kPiece));
     return (half ? n * static_cast<uint64_t>(n_in) * 2 : 0) + static_cast<uint64_t>(columns_out) * 32 * 4 +
-           (codes ? (wide ? 2 : 1) * mmq::q8_bytes(static_cast<int64_t>(n), n_in) + n * 12 + 8 : 0);
+           (few > 0 ? q8_codes_bytes(few, n_in) : 0) + (codes ? (wide ? 2 : 1) * mmq::q8_bytes(static_cast<int64_t>(n), n_in) + n * 12 + 8 : 0);
 }
 
 Dense::~Dense() {
     auto& mem = backend::WeightMemory::instance();
-    for (void* p : {static_cast<void*>(half_), static_cast<void*>(sums_), codes_, codes_low_, static_cast<void*>(same_), static_cast<void*>(spans_), static_cast<void*>(part_ids_), static_cast<void*>(part_bounds_)})
+    for (void* p : {static_cast<void*>(half_), static_cast<void*>(sums_), codes_, codes_low_, few_, static_cast<void*>(same_), static_cast<void*>(spans_), static_cast<void*>(part_ids_), static_cast<void*>(part_bounds_)})
         if (p != nullptr) mem.free(p);
 }
 
@@ -120,6 +131,7 @@ bool Dense::open(const Room& room, std::string& err) {
     cudaError_t e = cudaSuccess;
     if (room.half) e = mem.alloc(reinterpret_cast<void**>(&half_), static_cast<size_t>(rows) * static_cast<size_t>(room.n_in) * 2);
     if (e == cudaSuccess && room.columns_out > 0) e = mem.alloc(reinterpret_cast<void**>(&sums_), static_cast<size_t>(room.columns_out) * 32 * 4);
+    if (e == cudaSuccess && room.few > 0 && (e = mem.alloc(&few_, q8_codes_bytes(room.few, room.n_in))) == cudaSuccess) few_rows_ = room.few;
     if (e == cudaSuccess && room.codes && int8_cores()) {
         const size_t codes = mmq::q8_bytes(rows, room.n_in);
         std::vector<int32_t> spans(2 * (static_cast<size_t>(rows) + 1));
@@ -154,7 +166,7 @@ bool Dense::run(cudaStream_t s, const Matrix& m, const float* x, float* out, int
 }
 
 bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out) {
-    if (!same_x) coded_ = nullptr;
+    if (!same_x) coded_ = few_of_ = nullptr;
     const int ld = static_cast<int>(ld_out);
     cores = cores && (half_cores_ || !on_half(m.type));
     if (m.by_column) {
@@ -165,6 +177,8 @@ bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out
         if (e != cudaSuccess) err = std::string("a product by columns: ") + cudaGetErrorString(e);
         return e == cudaSuccess;
     }
+    if (!cores && few_rows_ > 0 && few_type(m.type) && q8_rows_take(static_cast<backend::QuantFormat>(m.type), m.n_in))
+        return few_codes(s, m, x, out, rows, err, same_x, ld_out);
     if ((m.on_cpu && !cores) || (!on_half(m.type) && !(cores && m.int8))) {
         if (m.type == kQ8 && !m.on_cpu && rows > 1) {   // one read of the weights for the rows
             const cudaError_t e = q8_window(s, m.w, m.n_out, m.n_in, x, out, ld, rows);
@@ -195,6 +209,8 @@ bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out
     if (layout >= 0) coded_ = rows <= kPiece ? x : nullptr, coded_as_ = layout;
     return true;
 }
+
+bool Dense::sums(int type, int n_out) { return !on_half(type) && int8_cores() && mmq::supported(type) && mmq::fits(type, n_out); }
 
 void Dense::load(Sum& m) const {
     bool one = m.parts.size() > 1 && m.parts.size() <= kMostParts;
@@ -233,6 +249,20 @@ bool Dense::run(cudaStream_t s, const Sum& m, const float* x, int64_t next, int6
     int8_->run(p, s);
     sum_parts(each, scales, parts, rows, a.n_out, out, s);
     return true;
+}
+
+bool Dense::few_codes(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, std::string& err, bool same_x, int64_t ld_out) {
+    const Q8Codes codes = q8_codes_at(few_, few_rows_, m.n_in);
+    cudaError_t e = cudaSuccess;
+    for (int r = 0; e == cudaSuccess && r < rows; r += few_rows_) {
+        const int n = std::min(few_rows_, rows - r);
+        const float* from = x + static_cast<size_t>(r) * static_cast<size_t>(m.n_in);
+        if (!(same_x && few_of_ == from)) e = q8_codes(s, from, n, m.n_in, codes);
+        few_of_ = from;
+        if (e == cudaSuccess) e = q8_product(s, static_cast<backend::QuantFormat>(m.type), m.w, m.n_out, m.n_in, codes, n, out + static_cast<size_t>(r) * static_cast<size_t>(ld_out), ld_out);
+    }
+    if (e != cudaSuccess) err = std::string("a product with 8-bit activations: ") + cudaGetErrorString(e);
+    return e == cudaSuccess;
 }
 
 }  // namespace basalt::oldgpu

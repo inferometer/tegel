@@ -1,8 +1,9 @@
 // src/oldgpu/dense.hpp - the dense matrices of a pack, each in the type the pack stores it in, and their products.
 //
 // Two arithmetics. `cores` false: FP32 on every card, for a decoded window or a short chunk; a row's bits are its own, in any
-// call (row_product.hpp). `cores` true: a long prompt chunk on the card's tensor cores or byte dot
-// products, the activations rounded to 8 bits (16 against Q8_0, FP16 against BF16 and MXFP8).
+// call (row_product.hpp). With Room::few the types IQ1_S to IQ3_S meet 8-bit activations there instead (q8_rows.hpp), a row's
+// bits again its own. `cores` true: a long prompt chunk on the card's tensor cores or byte dot products, the activations rounded to 8 bits
+// (16 against Q8_0, FP16 against BF16 and MXFP8).
 //
 // A stage keeps one Dense per card: need() every matrix, open(), then load() and run() each.
 #pragma once
@@ -60,6 +61,7 @@ public:
         bool wide = false;    ///< and their low halves
         bool half_cores = false;  ///< every card of the run has FP16 tensor cores, so a chunk uses them for BF16 and MXFP8
         int columns_out = 0;  ///< the most outputs of a matrix by columns
+        int few = 0;          ///< above 0: rows without `cores` go through q8_rows.hpp, so many at a time, for the types IQ1_S to IQ3_S
         void need(int type, int width);
         uint64_t bytes() const;   ///< on the card
     };
@@ -83,6 +85,9 @@ public:
         bool one = false;     ///< load(Sum&): a product takes them all
     };
     static constexpr int kSumRows = 16;
+    /// Whether the current card takes matrices of this type with `n_out` rows as one int8 product. Elsewhere, and where run()
+    /// is not given `cores`, a matrix is better left whole than cut into the parts of a sum.
+    static bool sums(int type, int n_out);
     void load(Sum& m) const;
     /// `each`: room for [parts][min(rows, kSumRows)][n_out], or for a part's rows where they are taken one by one.
     bool run(cudaStream_t s, const Sum& m, const float* x, int64_t next, int64_t ld, float* each, float* out, int rows, bool cores, std::string& err);
@@ -100,6 +105,11 @@ private:
     int coded_as_ = -1;                              ///< in which layout
     int32_t *part_ids_ = nullptr, *part_bounds_ = nullptr;   ///< run(Sum)'s tables of rows
     std::unique_ptr<prefill::mmq::Context> int8_;
+    /// The rows in 16 bits.
+    bool few_codes(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, std::string& err, bool same_x, int64_t ld_out);
+    void* few_ = nullptr;
+    int few_rows_ = 0;
+    const float* few_of_ = nullptr;                  ///< the rows few_ holds
 };
 
 }  // namespace basalt::oldgpu
