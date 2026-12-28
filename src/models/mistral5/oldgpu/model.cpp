@@ -250,6 +250,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         std::string why;
         if (!pictures_.open(pack_.file.range("vision/mmproj"), g.n_embd, static_cast<int>(std::max(1u, std::thread::hardware_concurrency() / 2)), why))
             return fail("--vision: " + why);
+        basalt::log::warn("basalt mistral5", "pictures: untested, no picture was read with this model on an old-GPU build yet; its answers about pictures may be wrong");
     }
     const bool two = req.gpus.cards.size() > 1;
     std::vector<int> devices{s.device};

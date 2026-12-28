@@ -40,7 +40,7 @@ public:
         int max_rows = 0;
         int own_rows = 0;                                    ///< chunks of more rows borrow places (ready); 0: none does
         uint64_t lent_bytes = 0;                             ///< what the owner's buffers for such a chunk take on the main card (lent)
-        uint64_t picture_bytes = 0;                          ///< what the owner's picture encoder may borrow of the main card (lend_pictures); 0: it has none
+        uint64_t picture_bytes = 0;                          ///< what the owner's picture encoder may borrow of the main card at most (lend_pictures; the experts of those places keep a copy in RAM); 0: it has none
         bool full_chunks = false;                            ///< the context holds more than one chunk of max_rows
         double half_life = core::ExpertHeat::kHalfLife;      ///< tokens in which a use of an expert loses half its weight
         int device = 0;
@@ -80,6 +80,8 @@ public:
     /// leave the card as a long chunk's do, and the next ready() gives the places back, empty. Null without `err`: they are too
     /// few, and nothing has moved.
     uint8_t* lend_pictures(uint64_t bytes, std::string& err);
+    /// The most lend_pictures() gives: Setup::picture_bytes or more, or less when the main card has fewer places; 0: none.
+    uint64_t picture_room() const { return picture_at_ != nullptr ? picture_room_ : 0; }
     /// The places that long chunks borrow, on every card.
     int64_t lendable() const;
     /// The places that stay when the K/V backs the whole context.

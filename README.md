@@ -26,7 +26,7 @@ computes with them. A second card can take part of the work.
 | [Qwen3.8-27B](docs/oldgpu/QWEN38_27B.md) | GTX 10, RTX 20 and RTX 30 | Not a mixture of experts, so it should fit in VRAM: two 8 GB cards wrote 21 tok/s, 34 with drafting; one wrote 5 to 8 |
 | [Muse Glimmer 1.5](docs/models/museglimmer.md#cards-without-fp4-tensor-cores) | GTX 10, RTX 20 and RTX 30 | The same: two 8 GB cards wrote 21 tok/s, 37 with drafting on code; one wrote 4 to 8 |
 
-Qwen4-35B-A3B also reads [pictures](docs/oldgpu/PICTURES.md). **Not yet**: the other models, pictures with the other models above, and video. GTX 16 cards have run Qwen4 and small Qwen3.5 models only.
+Qwen4-35B-A3B also reads [pictures and video](docs/oldgpu/PICTURES.md). **Not yet**: the other models, and pictures with the other models above. GTX 16 cards have run Qwen4 and small Qwen3.5 models only.
 
 Which quantization types to use for each: [tensor types on old GPUs](docs/oldgpu/TENSOR_TYPES.md). Volta (sm_70, sm_72) compiles but
 has never run on a card.
