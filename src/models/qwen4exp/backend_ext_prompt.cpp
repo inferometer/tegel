@@ -38,6 +38,7 @@ struct Products {
     PromptProductsArgs size;
     bool gdn_chunks = false;       ///< size.gdn_chunks on a card with FP16 tensor cores, when no card of the run lacks them
     bool hc_cores = false;         ///< size.hc_cores likewise
+    bool hc_tall = false;          ///< hc_tall_tiles() of the card
     /// size.bf16_cores likewise, where `low` holds a BF16 product's partial sums: 8-bit rows leave it to them
     bool bf16_cores = false;
 
@@ -139,7 +140,7 @@ Result prompt_products_op(backend::Device&, const PromptProductsArgs& args) {
     if (e == cudaSuccess) e = cudaMemcpy(p->spans, spans.data(), spans.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     if (e == cudaSuccess) e = cudaMemcpy(p->identity, identity.data(), identity.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     if (e != cudaSuccess) return failed(e, "prompt products");
-    if (p->hc_cores && (e = load_hc_chunk()) != cudaSuccess) return failed(e, "prompt products");
+    if (p->hc_cores && (e = load_hc_chunk(p->hc_tall = hc_tall_tiles(major))) != cudaSuccess) return failed(e, "prompt products");
     p->context = std::make_unique<mmq::Context>();
     if (!args.matrices.empty()) load_prompt(*p);
     here = std::move(p);
@@ -163,6 +164,11 @@ bool prompt_gdn_chunks() {
 bool prompt_hc_cores() {
     const Products* p = prompt_arithmetic() ? products_here() : nullptr;
     return p != nullptr && p->hc_cores;
+}
+
+bool prompt_hc_tall() {
+    const Products* p = products_here();
+    return p != nullptr && p->hc_tall;
 }
 
 bool prompt_bf16_cores(const detail::MatView& w, const float* x, int64_t rows) {

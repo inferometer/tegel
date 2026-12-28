@@ -14,7 +14,7 @@ using namespace cores;
 
 constexpr int kQ8Bytes = 34;     ///< a Q8_0 block: an FP16 scale, 32 codes
 constexpr int kQ6Bytes = 210;    ///< a Q6_K block: 128 bytes of low bits, 64 of high bits, 16 scales, an FP16 scale
-constexpr int kManyRows = 256;   ///< a tile's rows in a piece of more than kTileRows: half the times a weight is decoded
+constexpr int kTallRows = 256;   ///< a tall tile's rows (HcChunkArgs::tall): half the times a weight is decoded
 constexpr int kInjects = 4;      ///< the injection's outputs (hc_chunk_covers)
 
 template <int kOut, int kRows>
@@ -198,15 +198,17 @@ void launch_products(cudaStream_t stream, const HcChunkArgs& a) {
 }  // namespace
 
 void hc_chunk_products(cudaStream_t stream, const HcChunkArgs& a) {
-    if (a.rows > kTileRows) launch_products<kManyRows>(stream, a);
+    if (a.tall && a.rows > kTileRows) launch_products<kTallRows>(stream, a);
     else launch_products<kTileRows>(stream, a);
 }
 
-cudaError_t load_hc_chunk() {
-    // the wide tiles take more shared memory than a kernel gets unasked: 51 and 52 KB, of the 64 KB these cards have
-    cudaError_t e = cudaFuncSetAttribute(hc_down_kernel<kManyRows>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kShared<kTileOut + 8, kManyRows>));
-    if (e == cudaSuccess) e = cudaFuncSetAttribute(hc_up_kernel<kManyRows>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kShared<kTileOut, kManyRows>));
-    if (e == cudaSuccess) oldgpu::load_kernels(hc_down_kernel<kTileRows>, hc_down_kernel<kManyRows>, hc_down_sum_kernel, hc_up_kernel<kTileRows>, hc_up_kernel<kManyRows>);
+cudaError_t load_hc_chunk(bool tall) {
+    oldgpu::load_kernels(hc_down_kernel<kTileRows>, hc_down_sum_kernel, hc_up_kernel<kTileRows>);
+    if (!tall) return cudaSuccess;
+    // tall tiles take more shared memory than a kernel gets unasked: 51 and 52 KB, of the 64 KB these cards have
+    cudaError_t e = cudaFuncSetAttribute(hc_down_kernel<kTallRows>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kShared<kTileOut + 8, kTallRows>));
+    if (e == cudaSuccess) e = cudaFuncSetAttribute(hc_up_kernel<kTallRows>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kShared<kTileOut, kTallRows>));
+    if (e == cudaSuccess) oldgpu::load_kernels(hc_down_kernel<kTallRows>, hc_up_kernel<kTallRows>);
     return e;
 }
 
