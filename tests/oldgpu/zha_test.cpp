@@ -195,7 +195,7 @@ public:
                     for (int i = 1; i <= far(p); ++i) mark[i] = std::max(mark[i], s[i] - top);
                     score.push_back(s), best.push_back(which);
                 }
-            const int want = n > 0 ? std::min(n, std::max(1, std::min(kMost, static_cast<int>(std::lrint(kShare * n))))) : 0;
+            const int want = std::min(n, kMost);
             std::vector<int> order;
             for (int i = 1; i <= n; ++i) order.push_back(i);
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return mark[a] > mark[b]; });
@@ -359,16 +359,17 @@ int main() {
     must(cudaGetDeviceProperties(&prop, 0));
     const bool has_cores = prop.major * 10 + prop.minor >= 75;
     std::printf("%s\n", prop.name);
-    Chat few(9000, 1, false, false), means(9000, 2, false, true), equal(9000, 3, true, false), many(110000, 4, false, false);
-    const Expected none(few, 256), first(few, 1088), some(few, 8320), mean(means, 8320), most(many, 109056);
+    Chat few(22000, 1, false, false), means(22000, 2, false, true), equal(22000, 3, true, false), many(110000, 4, false, false);
+    const Expected none(few, 256), first(few, 1088), all(few, 8320), some(few, 21056), mean(means, 21056), most(many, 109056);
     for (int cores = 0; cores <= (has_cores ? 1 : 0); ++cores) {
         against_reference(few, none, cores != 0, "before any chunk is far");
         against_reference(few, first, cores != 0, "with the first ones");
-        against_reference(few, some, cores != 0, "few chunks");
+        against_reference(few, all, cores != 0, "every chunk chosen");
+        against_reference(few, some, cores != 0, "a few not chosen");
         against_reference(means, mean, cores != 0, "plain means");
-        against_reference(many, most, cores != 0, "more than a choice takes");
-        same_bits(few, 8000, cores != 0, "few chunks");
-        same_bits(equal, 8000, cores != 0, "equal chunks");
+        against_reference(many, most, cores != 0, "most not chosen");
+        same_bits(few, 20000, cores != 0, "a few not chosen");
+        same_bits(equal, 20000, cores != 0, "equal chunks");
     }
     std::string err;
     Shape far = Bench::shape(kMaxContext + 1, false);
