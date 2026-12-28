@@ -6,8 +6,10 @@
 #include "session_runtime.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -258,6 +260,44 @@ int main() {
             g.req.respell_prompt();
             CHECK(g.req.n == n + pieces);
         }
+    }
+    {   // A prompt that leaves a conversation on disk behind its checkpoint, whose reply the client spells in other pieces: the
+        // checkpoint's ids stand. The one behind a picture is not asked, nor is another control-vector state's.
+        const auto dir = std::filesystem::temp_directory_path() /
+                         ("basalt-respell-disk-checkpoint-" + std::to_string(basalt::platform::process_id()));
+        struct Cleanup {
+            std::filesystem::path path;
+            ~Cleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+        } cleanup{dir};
+        const auto utf8 = dir.u8string();
+        const std::vector<int32_t> prompt{10, 3, 5, 11, 6}, respelled{10, 1, 2, 5, 11, 6};
+        Harness h(prompt, 16);
+        h.rt.live_ok = false;
+        constexpr uint64_t budget = 8u << 20;
+        CHECK(h.rt.disk.open(std::string(utf8.begin(), utf8.end()), 1, budget, h.err_s));
+        basalt::core::SavedConversation s;
+        s.cvec = false;
+        s.live.ids = {10, 1, 2, 5};
+        s.live.state_a.resize(64, 7);
+        s.checkpoints = {s.live};
+        s.live.ids.insert(s.live.ids.end(), 4097, 11);   // more than the writer adds to a stored conversation in place
+        s.live.imgs = {{100, 42}};
+        s.checkpoints.push_back(s.live);
+        s.checkpoints.back().ids.resize(200);
+        CHECK(h.rt.disk.put(basalt::core::SavedConversation(s), budget));
+        h.rt.disk.flush();
+        CHECK(h.rt.disk.stats().written == 1);
+        std::vector<std::vector<int32_t>> asked;
+        const auto ask = [&](std::span<const int32_t> ids) { asked.emplace_back(ids.begin(), ids.end()); };
+        h.rt.disk.each_checkpoint_ids(true, ask);
+        CHECK(asked.empty());
+        h.rt.disk.each_checkpoint_ids(false, ask);
+        CHECK(asked == std::vector<std::vector<int32_t>>({{10, 1, 2, 5}}));
+        CHECK(h.rt.disk.best(prompt.data(), prompt.size(), {}, false).tokens == 0);
+        CHECK(h.req.respelled_length() == 6);
+        h.req.respell_prompt();
+        CHECK(h.req.ids32 == respelled);
+        CHECK(h.rt.disk.best(h.req.ids32.data(), h.req.ids32.size(), {}, false).tokens == 4);
     }
     {   // nothing to respell: the prompt's own length; and no more than the context has room for
         Harness h({10, 11, 3, 3, 5, 6}, 0);

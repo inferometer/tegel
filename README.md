@@ -39,7 +39,7 @@ has never run on a card.
   16, RTX 20 and RTX 30, 535 or newer for GTX 10. Windows is experimental: the program is built for it, but nobody has run a model with
   it on a card yet. WSL2 has not been tried.
 - 32 GB of RAM for the size of Qwen4 that setup recommends on most PCs. With 16 GB setup takes a smaller
-  one, UD-IQ1_S, which is less accurate.
+  one: UD-IQ1_S, which is less accurate, or UD-IQ3_XXS where the card has 12 GB.
   [What the RAM does](docs/oldgpu/MEMORY.md).
 - 70 GB of free disk for that model: 32 GB of downloads and Tegel's own file made from them. The downloads can go afterwards.
 

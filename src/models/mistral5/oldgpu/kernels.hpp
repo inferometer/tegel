@@ -9,12 +9,17 @@
 
 namespace basalt::models::mistral5::oldgpu {
 
-/// A cached position: key then value, 256 FP16 values each; its indexer key is kIdxRowBytes in the release's rounding
-/// (128 E4M3 codes, an FP32 power-of-two scale).
-constexpr size_t kKvRowBytes = 4 * (size_t) kSdsaHeadDim;
+/// A cached position: key then value, 256 values each, as FP16 or as the release's FP8 (mistral5::KvFmt::Fp8: E4M3 codes,
+/// then a power-of-two scale for each 128); its indexer key is kIdxRowBytes in the release's rounding (128 E4M3 codes, an
+/// FP32 power-of-two scale).
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr size_t kv_row_bytes(bool fp8) { return (fp8 ? 2 : 4) * (size_t) kSdsaHeadDim + (fp8 ? 16 : 0); }
 struct Cache {
-    uint16_t* kv = nullptr;
+    uint8_t* kv = nullptr;
     uint8_t* idx = nullptr;
+    bool fp8 = false;
 };
 
 /// Token rows as the pack stores them, Q8_0 or BF16, into every stream.

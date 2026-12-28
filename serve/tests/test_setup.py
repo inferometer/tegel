@@ -189,6 +189,12 @@ def test_what_the_program_does_not_run_is_not_offered():
     assert not table.runs(by_id("nemochonk/UD-Q4_K_XL"), {**rep, "expert_types": [["Q8_0"], ["NVFP4"]]})
 
 
+def test_a_replaced_file_of_a_size_gets_a_pack_and_a_place_of_its_own():
+    new, old = by_id("qwen4/UD-Q6_K"), "Qwen4-35B-A3B-UD-Q6_K.basalt"
+    assert new["pack"] != old == table.pack_name(new["source"]["files"][0]["path"]) and all(f["to"] != f["path"] for f in new["source"]["files"])
+    assert old not in {m["pack"] for m in table.load()}
+
+
 def test_the_size_to_recommend():
     def pick(rep, name="qwen4", disk=10**12):
         sizes = [(m, table.fit(m, rep, 2 * table.download_bytes(m), disk)) for m in table.load() if m["model"] == name]
@@ -196,6 +202,7 @@ def test_the_size_to_recommend():
         return (entry or {}).get("quant"), recommended
     assert pick(report(R3070)) == pick(report(R3070, ram=128, free=120)) == pick(report(R3070, ram=31, free=28)) == ("UD-IQ4_XS", True)     # never a larger one
     assert pick(report(R3070, ram=15.5, free=13)) == pick(report(R3070), disk=50 * 10**9) == ("UD-IQ1_S", True)
+    assert pick(report(R3070 | {"vram_mib": 12288}, ram=15.5, free=13)) == ("UD-IQ3_XXS", True)
     assert pick(report(R3070, ram=7, free=5)) == ("UD-IQ1_S", False) and pick(report(R3070), disk=10**9) == (None, False)
     assert [table.bits(q) for q in ("UD-IQ1_S", "Q4_0, experts Q8_0", "GSQ-RCO-IQ3_XXS", "MXFP4", "Q8_0", "BF16", "model")] == [1, 4, 3, 4, 8, 99, 99]
     good, slow = {"fit": table.GOOD}, {"fit": table.SLOW}
@@ -231,6 +238,9 @@ def test_what_the_drafter_is_recommended_for():
     for cards, on in (([R2070], "an RTX 2070 SUPER"), ([R3070], "an RTX 3070"), ([R3070, R2070], "an RTX 3070 with an RTX 2070 SUPER")):
         uses = words.uses(table.gains(model, cards))
         assert [u["drafts"] for u in uses] == [True] * 4 and uses[0]["text"].endswith("measured on " + on)
+    uses = words.uses(table.gains(model, [G1080]))
+    assert {u["id"]: u["drafts"] for u in uses} == {"code": True, "chat": True, "stories": False, "mix": True}
+    assert next(u for u in uses if u["id"] == "stories")["text"] == "With the drafter 2 % slower, measured on a GTX 1080. So setup leaves it off"
     slower = {"on": "a card", "code": [3, 9], "chat": [-2, 3], "stories": [-5, -5]}
     assert [(u["drafts"], u["text"]) for u in words.uses(slower)[1:3]] == [
         (True, "With the drafter between 2 % slower and 3 % faster, measured on a card"),
@@ -345,9 +355,9 @@ if "--list-flags" in sys.argv:
     print({flags!r})
 elif sys.argv[1] == "doctor":
     print(open({report!r}).read())
-elif sys.argv[1] == "--gpu-plan":
+elif sys.argv[1:3] == ["--serve", "--gpu-plan"]:
     import plans
-    print(json.dumps({{"memory": plans.answer(dict(zip(sys.argv[2::2], sys.argv[3::2])))}}))
+    print(json.dumps({{"memory": plans.answer(dict(zip(sys.argv[3::2], sys.argv[4::2])))}}))
 elif sys.argv[1] == "serve":
     import http.server
     port = json.load(open(sys.argv[3]))["server"]["port"]

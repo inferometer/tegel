@@ -14,7 +14,7 @@
 namespace basalt::oldgpu {
 
 /// A layer's cells below `positions`: where each of its caches starts on `device`, and the bytes of a row. `format`: how the
-/// runtime writes a row, 0 for its FP16; a chat stored in another one is read again, not taken for this one.
+/// runtime writes a row, 0 for its FP16, 1 for INT8, 2 for FP8; a chat stored in another one is read again, not taken for this one.
 struct CacheRows {
     void* at = nullptr;
     size_t row_bytes = 0;

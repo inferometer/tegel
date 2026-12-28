@@ -27,7 +27,8 @@ struct CpuExpertPlan {
     int n_embd = 0;
     int n_ff = 0;
     int n_expert = 0;
-    QuantFormat gate_up_fmt = QuantFormat::Unknown;
+    QuantFormat gate_up_fmt = QuantFormat::Unknown;   ///< of the up rows, and of the gate rows unless gate_fmt is set
+    QuantFormat gate_fmt = QuantFormat::Unknown;
     QuantFormat down_fmt = QuantFormat::Unknown;
     const void* gate_up_weights = nullptr;
     const void* down_weights = nullptr;
@@ -50,6 +51,7 @@ struct CpuExpertPlan {
     uint32_t flags = 0;
     float relu2_cap = 0.0f;   ///< ungated ReLU2: max(cap tanh(x / cap), 0)^2 (0: no cap)
     float gate_softcap = 0.0f, up_softcap = 0.0f;   ///< gated SwiGLU: a cap tanh(x / cap) of the gate's factor and of up (0: none)
+    QuantFormat gate() const { return gate_fmt == QuantFormat::Unknown ? gate_up_fmt : gate_fmt; }
 };
 
 struct CpuExpertArgs {

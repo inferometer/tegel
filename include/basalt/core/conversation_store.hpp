@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -109,6 +110,10 @@ public:
     /// under the store's lock (copy what must outlive the call).  A prompt that spells a reply in other pieces than the
     /// model wrote it is respelled against these before `best` matches it by ids (Request::respell_prompt).
     void each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const;
+
+    /// Each checkpoint of those conversations with no picture in it that ends before the live tokens do, as each_live_ids
+    /// gives them, also of a conversation whose pictures come after the checkpoint.
+    void each_checkpoint_ids(bool cvec, const std::function<void(std::span<const int32_t>)>& f) const;
 
     /// Bytes `load` allocates for `m` (the RAM admission's figure); with `kv` false, those of a load that leaves the
     /// K/V in its files.

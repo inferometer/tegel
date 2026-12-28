@@ -173,7 +173,8 @@ and holds the hottest experts, and the second card holds and computes more of th
 each card runs a block of layers. Two cards need the mode named, as for every model. The main card's
 layers, context and buffers must fit it for `peer`. A long `--max-context` leaves less room, so the card then reads a long prompt in
 shorter chunks (halves of 8,192 tokens down to 512), and a start that does not fit even then is refused with the sizes.
-`gpu-mode auto` computes them before the load and takes `peer` while chunks of 1,024 tokens or more fit, else `split`. A chat pays
+`gpu-mode auto` computes them before the load and takes `peer` while chunks of 1,024 tokens or more fit, else `split`; its message then
+names the longest context at which `peer` fits with 4,096-token chunks, if that is at least half of the one you asked for. A chat pays
 for a turn and for writing every time and for a cold read once. At a context of 131,072 `peer` with 4,096-token chunks read a cold
 12,000-token prompt in 7.0 s against 10.6 s split, turns of 285 and 601 new tokens in 0.42 and 0.91 s against 0.48 and 1.41 s, and wrote
 128 tokens at 56 to 61 tok/s against 54 (two runs each). At 175,000, with 2,048-token chunks, the cold prompt took 9.5 s (one run).
