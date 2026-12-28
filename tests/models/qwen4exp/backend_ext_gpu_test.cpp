@@ -1593,15 +1593,16 @@ void test_row_hc_read() {
         const size_t n = static_cast<size_t>(h.N);
         const float *norm = dev(randn(static_cast<size_t>(D))), *bo = dev(randn(n)), *prev = dev(randn(hc)), *shared = dev(randn(n)), *gate = dev(randn(1));
         const float* slots = dev(randn(3 * n));
-        for (int T = 1; T <= 2; ++T)
-            for (int round = 0; round < (T == 1 ? 8 : 1); ++round) {
+        for (int T = 1; T <= ext::kRowTokens; ++T)
+            for (int round = 0; round < 8; ++round) {
+                inputs_of(std::string("row hc read ") + backend::quant_format_name(h.up) + tokens_name(T) + " round " + std::to_string(round));
                 const bool experts = (round & 1) != 0, inject = (round & 2) == 0;
                 const size_t TD = static_cast<size_t>(T * D), TN = static_cast<size_t>(T) * n, TL = static_cast<size_t>(T * h.LR), TH = static_cast<size_t>(T * hc);
                 const std::vector<float> R = randn(TD);
                 std::vector<float> got[2][3];
                 for (int way = 0; way < 2; ++way) {
                     float *r = dev(R), *xn = dev_zero<float>(TD), *lo = dev_zero<float>(TL), *io = dev_zero<float>(TH), *mixed = dev_zero<float>(TN);
-                    ext::RowHcOpenArgs o[2];
+                    ext::RowHcOpenArgs o[ext::kRowTokens];
                     for (int t = 0; t < T; ++t) {
                         o[t].R = r + t * D, o[t].inj = prev, o[t].norm = norm, o[t].xn = xn + t * D;
                         o[t].hc = hc, o[t].n_embd = h.N, o[t].eps = 1e-6f, o[t].stream = bstream();
@@ -1620,7 +1621,7 @@ void test_row_hc_read() {
                         products(inject ? std::vector<ext::RowProduct>{a.down, a.inject} : std::vector<ext::RowProduct>{a.down});
                         products({a.up});
                     } else {
-                        const bool one = T == 1 && h.released && device->caps().cc_major >= 7;
+                        const bool one = h.released && device->caps().cc_major >= 7 && (T == 1 || T >= 4 || h.up != QuantFormat::BF16);
                         check(ext::cuda::row_hc_read_in_one(*device, a) == one, std::string("row hc read ") + backend::quant_format_name(h.up) + (one ? " is" : " is not") + " one launch");
                         run(ops->row_hc_read(*device, a), "row_hc_read");
                     }
@@ -1630,6 +1631,24 @@ void test_row_hc_read() {
                 for (int k = 0; k < 3; ++k)
                     bits(std::string("row hc read ") + backend::quant_format_name(h.up) + " " + what[k] + tokens_name(T) + " round " + std::to_string(round), got[1][k], got[0][k]);
             }
+        for (const bool one : {false, true}) {
+            std::printf("  bench row hc read %-6s %s, us by tokens:", backend::quant_format_name(h.up), one ? "as the op takes it" : "by its steps");
+            for (int T = 1; T <= ext::kRowTokens; ++T) {
+                const size_t TD = static_cast<size_t>(T * D), TN = static_cast<size_t>(T) * n;
+                float *r = dev(randn(TD)), *xn = dev_zero<float>(TD), *lo = dev_zero<float>(static_cast<size_t>(T * h.LR)), *io = dev_zero<float>(static_cast<size_t>(T * hc)), *mixed = dev_zero<float>(TN);
+                ext::RowHcOpenArgs o[ext::kRowTokens];
+                for (int t = 0; t < T; ++t) {
+                    o[t].R = r + t * D, o[t].bo = bo, o[t].inj = prev, o[t].norm = norm, o[t].xn = xn + t * D;
+                    o[t].hc = hc, o[t].n_embd = h.N, o[t].eps = 1e-6f, o[t].stream = bstream();
+                }
+                ext::RowHcReadArgs a;
+                a.open = o, a.tokens = T, a.turns = one ? &turns : nullptr, turns.alone = true;
+                a.down = product(*down, xn, lo, T, ext::RowPost::ScaledSilu), a.up = product(*up, lo, mixed, T, ext::RowPost::HcMix), a.inject = product(*inj, xn, io, T);
+                a.down.scale = a.up.scale = 1.0f / hc, a.up.aux = xn, a.down.as_bf16 = a.inject.as_bf16 = a.up.as_bf16 = h.as_bf16;
+                std::printf(" %.1f", micros([&] { if (!ops->row_hc_read(*device, a).ok()) check(false, "row_hc_read runs"); }, 200));
+            }
+            std::printf("\n");
+        }
     }
     free_all();
 }
@@ -1646,12 +1665,14 @@ void test_row_hc_read_of_streams() {
         check(second.take(0) && !first.take(0) && first.take(1), "a place left is free again");
     }
     if (device->caps().cc_major < 7) return;
-    constexpr int kChains = 4, kReads = 4000, hc = 4;
+    constexpr int kChains = 4, hc = 4;
     const struct { QuantFormat down, up; int N, LR; bool as_bf16; } shapes[] = {{QuantFormat::Q8_0, QuantFormat::Q6_K, 2048, 256, true},
                                                                                 {QuantFormat::BF16, QuantFormat::BF16, 2560, 320, false}};
+    for (const int T : {1, 4, ext::kRowTokens})
     for (const auto& h : shapes) {
-        const int D = hc * h.N;
-        const std::string name = std::string("row hc read ") + backend::quant_format_name(h.up);
+        const int D = hc * h.N, kReads = T == 1 ? 4000 : 1000;
+        const std::string name = std::string("row hc read ") + backend::quant_format_name(h.up) + tokens_name(T);
+        inputs_of(name + " of streams");
         const auto down = mat(h.down, h.LR, D), up = mat(h.up, D, h.LR), inj = mat(h.down, hc, D);
         const float* norm = dev(randn(static_cast<size_t>(D)));
         struct Chain {
@@ -1661,21 +1682,24 @@ void test_row_hc_read_of_streams() {
         };
         const auto read = [&](Chain& c, bool one) {
             const backend::Stream on = backend::Stream::from_native(reinterpret_cast<void*>(c.on));
-            ext::RowHcOpenArgs o;
-            o.R = c.R, o.bo = c.mixed, o.inj = c.io, o.norm = norm, o.xn = c.xn, o.hc = hc, o.n_embd = h.N, o.eps = 1e-6f, o.stream = on;
+            ext::RowHcOpenArgs o[ext::kRowTokens];
+            for (int t = 0; t < T; ++t) {
+                o[t].R = c.R + t * D, o[t].bo = c.mixed + t * h.N, o[t].inj = c.io + t * hc, o[t].norm = norm, o[t].xn = c.xn + t * D;
+                o[t].hc = hc, o[t].n_embd = h.N, o[t].eps = 1e-6f, o[t].stream = on;
+            }
             ext::RowHcReadArgs a;
-            a.open = &o, a.turns = one ? &c.turns : nullptr;
-            a.down = product(*down, c.xn, c.lo, 1, ext::RowPost::ScaledSilu), a.inject = product(*inj, c.xn, c.io, 1);
-            a.up = product(*up, c.lo, c.mixed, 1, ext::RowPost::HcMix);
+            a.open = o, a.tokens = T, a.turns = one ? &c.turns : nullptr;
+            a.down = product(*down, c.xn, c.lo, T, ext::RowPost::ScaledSilu), a.inject = product(*inj, c.xn, c.io, T);
+            a.up = product(*up, c.lo, c.mixed, T, ext::RowPost::HcMix);
             a.down.scale = a.up.scale = 1.0f / hc, a.up.aux = c.xn;
             a.down.as_bf16 = a.inject.as_bf16 = a.up.as_bf16 = h.as_bf16;
             if (ext::cuda::row_hc_read_in_one(*device, a) != one || !ops->row_hc_read(*device, a).ok()) check(false, name + " of a chain runs");
         };
         std::vector<Chain> chains[2];
         for (int k = 0; k < kChains; ++k) {
-            const std::vector<float> R = randn(static_cast<size_t>(D)), mixed = randn(static_cast<size_t>(h.N)), io = randn(hc);
+            const std::vector<float> R = randn(static_cast<size_t>(T * D)), mixed = randn(static_cast<size_t>(T * h.N)), io = randn(static_cast<size_t>(T * hc));
             for (int way = 0; way < 2; ++way) {
-                Chain c{dev(R), dev(mixed), dev(io), dev_zero<float>(static_cast<size_t>(D)), dev_zero<float>(static_cast<size_t>(h.LR)), stream, {}};
+                Chain c{dev(R), dev(mixed), dev(io), dev_zero<float>(static_cast<size_t>(T * D)), dev_zero<float>(static_cast<size_t>(T * h.LR)), stream, {}};
                 if (way == 1) cu(cudaStreamCreate(&c.on), "stream"), c.turns.card = dev_zero<ext::RowHcReadCounts>(2), c.turns.alone = k == 0;
                 chains[way].push_back(c);
             }
@@ -1698,10 +1722,10 @@ void test_row_hc_read_of_streams() {
         for (Chain& c : chains[1]) cu(cudaStreamSynchronize(c.on), "chains at once"), cu(cudaStreamDestroy(c.on), "stream");
         for (int k = 0; k < kChains; ++k) {
             const Chain &c = chains[1][k], &w = chains[0][k];
-            const std::vector<float> R = fetch(w.R, static_cast<size_t>(D));
+            const std::vector<float> R = fetch(w.R, static_cast<size_t>(T * D));
             check(std::all_of(R.begin(), R.end(), [](float v) { return std::isfinite(v); }), name + " of a chain stays finite");
             bits(name + " of streams at once, residual", fetch(c.R, R.size()), R);
-            bits(name + " of streams at once, mixed", fetch(c.mixed, static_cast<size_t>(h.N)), fetch(w.mixed, static_cast<size_t>(h.N)));
+            bits(name + " of streams at once, mixed", fetch(c.mixed, static_cast<size_t>(T * h.N)), fetch(w.mixed, static_cast<size_t>(T * h.N)));
         }
         Chain one = chains[1][0];
         one.on = stream;
