@@ -40,6 +40,8 @@ void SessionRuntime::read_ahead() {
     if (r.ok()) r = session().set_history(next.data(), plan.from);
     int read = 0;
     if (r.ok()) {
+        // it ends inside the cells the conversation has (plan_ahead): a K/V that grows with the chat does not move, and what was
+        // put aside goes back to where it lay
         basalt::model::PrefillRequest pr;
         pr.tokens = next.data() + plan.from, pr.n_tokens = (int) (plan.to - plan.from), pr.pos = plan.from;
         pr.total_tokens = pr.n_tokens, pr.piece_tokens = (int) ((int64_t) next.size() - plan.from);
