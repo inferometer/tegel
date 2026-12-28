@@ -37,7 +37,7 @@ void RoutedExperts::close() {
         const core::OnDevice on(device);
         cudaFree(p);
     }
-    apart_.clear(), lent_at_ = nullptr, lending_ = false;
+    apart_.clear(), lent_at_ = nullptr, loan_ = Loan::None, picture_at_ = nullptr, picture_room_ = 0;
     ram_.close();
     slots_ = taken_ = taken_most_ = n_layers_ = 0, held_bytes_ = 0;
     owner_.clear(), landing_.clear(), missed_.clear(), blobs_.clear(), arriving_.clear(), share_.clear();
@@ -207,6 +207,17 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
             if (i == 0) lent_at_ = at, at += s_.lent_bytes;
             if (!side.lend(at, err)) return false;
         }
+        if (i == 0 && s_.picture_bytes > 0) {
+            // the encoder's places end where a long chunk's do and begin no later; too few of them: the CPU encodes
+            const core::ExpertCache& places = side.card.cache();
+            const int64_t want = static_cast<int64_t>(s_.picture_bytes + kLentGap);
+            int32_t p = side.lent_from < side.first + end ? side.lent_from - side.first : end;
+            while (p > 0 && places.bytes_of(end) - places.bytes_of(p) < want) --p;
+            if (places.bytes_of(end) - places.bytes_of(p) >= want) {
+                side.picture_from = side.first + p, side.lent_to = side.first + end;
+                picture_at_ = side.card.place(p) + kLentGap, picture_room_ = static_cast<uint64_t>(places.bytes_of(end) - places.bytes_of(p)) - kLentGap;
+            }
+        }
         share_.emplace_back().open(expert_bytes, side.link * 1e-6);
         links += side.link;
     }
@@ -216,19 +227,28 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
 
 int64_t RoutedExperts::lendable() const {
     int64_t n = 0;
-    for (const auto& side : sides_) n += side->lent_to - side->lent_from;
+    for (const auto& side : sides_) n += std::max(0, side->lent_to - side->lent_from);
     return n;
 }
 
-bool RoutedExperts::ready(int rows, std::string& err) {
-    const bool lends = s_.own_rows > 0 && rows > s_.own_rows;
-    if (lends == lending_) return true;
+bool RoutedExperts::ready(int rows, std::string& err) { return lend(s_.own_rows > 0 && rows > s_.own_rows ? Loan::Chunk : Loan::None, err); }
+
+uint8_t* RoutedExperts::lend_pictures(uint64_t bytes, std::string& err) {
+    if (picture_at_ == nullptr || bytes > picture_room_) return nullptr;
+    return lend(Loan::Pictures, err) ? picture_at_ : nullptr;
+}
+
+bool RoutedExperts::lend(Loan to, std::string& err) {
+    if (to == loan_) return true;
     // nothing may be on its way into a place or out of one, nor into a part of the ring
     if (!settle_arrivals(err) || !land(true, err)) return false;
+    // one loan's places are the experts' again before another takes its own
+    if (to != Loan::None && loan_ != Loan::None && !lend(Loan::None, err)) return false;
+    const bool lends = to != Loan::None, pictures = (lends ? to : loan_) == Loan::Pictures;
     for (size_t i = 0; i < sides_.size(); ++i) {
         ExpertSide& side = *sides_[i];
-        if (!side.use_lent(lends, err)) return false;
-        const int64_t from = side.lent_from, end = side.lent_to;
+        if (!side.use_lent(to == Loan::Chunk, err)) return false;
+        const int64_t from = pictures ? side.picture_from : side.lent_from, end = side.lent_to;
         if (from >= end) continue;
         if (lends) {
             heat_.lend(from, end);
@@ -243,7 +263,7 @@ bool RoutedExperts::ready(int rows, std::string& err) {
             return false;
         if (!lends) heat_.reclaim(from, end);
     }
-    lending_ = lends;
+    loan_ = to;
     return true;
 }
 

@@ -266,6 +266,64 @@ def test_from_a_link_to_the_settings(link_pc, site, tiny, tmp_path):
 
 
 @posix
+def test_the_part_for_pictures_is_added_to_the_pack(link_pc, site, tiny, tmp_path, monkeypatch):
+    from tools.model_file import ModelFile, append_section
+    part = bytes(range(256)) * 40
+    source = {"repo": "a/Tiny-GGUF", "revision": COMMIT, "files": [{"path": "mm.gguf", "bytes": len(part), "sha256": hashlib.sha256(part).hexdigest()}]}
+    known = [{**m, "pictures": {"card-mib": [10, 20], "source": source}} if m["arch"] == "qwen35" else m for m in table.load()]
+    monkeypatch.setattr(table, "load", lambda: known)
+    site.hold({"Tiny-Q8_0.gguf": tiny})
+    site.files["mm.gguf"] = part
+    link_pc.look("a/Tiny-GGUF")
+    link_pc.begin(arrive(link_pc, "choose")["models"][-1]["sizes"][0]["id"])
+    view = arrive(link_pc, "use")
+    assert "uses" not in view and "one more part of 10 KB" in view["pictures"]["text"] and "borrows 10 to 20 MB" in view["pictures"]["text"]
+    without, with_it = view["downloads"][0]
+    assert without.endswith("from it") and with_it == without.replace(" and makes", ", makes") + " and adds the part for pictures"
+    link_pc.answer("mix", False)
+    arrive(link_pc, "settings")
+    pack, undo = tmp_path / "models/a--Tiny-Q8_0.basalt", tmp_path / "models/.a--Tiny-Q8_0.basalt.undo"
+    before = pack.read_bytes()
+    assert "vision" not in link_pc.changed("recommended", {})
+
+    def again(pictures):
+        link_pc.back()
+        link_pc.begin(link_pc.found[0]["id"])
+        view = link_pc.view()
+        link_pc.answer("mix", False, pictures)
+        return view
+
+    def cut_off(*_):
+        append_section(str(pack), "vision/mmproj", str(tmp_path / "models/a--Tiny-GGUF/Tiny-Q8_0.gguf"), b"{}", str(undo))
+        raise fetching.Stopped
+    with pytest.raises(fetching.Stopped):                                   # as if the PC had gone off then
+        cut_off()
+    again(False)
+    arrive(link_pc, "settings")
+    assert pack.read_bytes() == before and not undo.exists()
+    with monkeypatch.context() as m:
+        m.setattr(link_pc, "_tool", cut_off)
+        again(True)
+        arrive(link_pc, "choose")
+    assert pack.read_bytes() == before and not undo.exists()
+    asked = again(True)
+    after = arrive(link_pc, "settings")
+    assert asked["downloads"][0] == ["", "The files are downloaded. Adds the part for pictures"] and after["can_delete"] == ["mm.gguf (10 KB)"]
+    assert ModelFile(str(pack)).read("vision/mmproj") == part and not undo.exists()
+    assert {k: v for k, v in ModelFile(str(pack)).sections.items() if k not in ("meta", "vision/mmproj")}.items() < _sections(before, tmp_path).items()
+    link_pc.save("recommended")
+    assert json.loads(link_pc.config.read_text())["models"][0]["vision"] == "dynamic"
+    asked = again(True)
+    assert asked["downloads"][0] == ["", ""] and "already: 10 KB" in asked["pictures"]["text"]
+
+
+def _sections(pack: bytes, folder: Path) -> dict:
+    from tools.model_file import ModelFile
+    (folder / "before.basalt").write_bytes(pack)
+    return ModelFile(str(folder / "before.basalt")).sections
+
+
+@posix
 @pytest.mark.parametrize("change, why", [
     (lambda d: d.replace(b"qwen35", b"qwen99"), "architecture qwen99"),
     (lambda d: d.replace(struct.pack("<I", 2) + struct.pack("<QQ", 256, 256) + struct.pack("<I", 8), struct.pack("<I", 2) + struct.pack("<QQ", 256, 256) + struct.pack("<I", 34), 1),

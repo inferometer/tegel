@@ -338,11 +338,6 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     std::vector<std::string> global_refusals;
 
     // ---- global request-level gates ---------------------------------------------------------------------------
-    if (options.vision_requested) {
-        add_refusal(global_refusals,
-                    "vision/image input is not implemented in the old-GPU Qwen4 v1 path (text-only; M-RoPE tables, "
-                    "vision tower and image embeddings are deferred)");
-    }
     if (options.drafter_requested) {
         add_refusal(global_refusals,
                     "MTP/DFlash2/DMTP drafters are not implemented in the old-GPU Qwen4 v1 path (start without a "
@@ -549,7 +544,7 @@ OldGpuPlan plan_oldgpu(const PackSurvey& pack, const std::vector<DeviceSurvey>& 
     out << "  weights: dense section " << gib(pack.dense_bytes) << " + gguf dense " << gib(pack.gguf_dense_bytes())
         << " = " << gib(dense_load) << (options.split ? " divided over the cards" : " on the main card") << "; PLE table " << gib(pack.ple_table_bytes)
         << (pack.has_ple_table ? " (host n-gram table)" : " (none)");
-    if (pack.has_vision_pack) out << "; vision pack " << gib(pack.vision_bytes) << " (unused by v1)";
+    if (pack.has_vision_pack) out << "; vision pack " << gib(pack.vision_bytes);
     if (pack.has_hc8_section) out << "; hc8 copies " << gib(pack.hc8_bytes) << " (optional)";
     out << "\n";
     out << "  KV format: " << options.kv << "\n";

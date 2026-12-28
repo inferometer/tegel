@@ -60,6 +60,7 @@ set(TEGEL_KEPT_KERNELS
   src/models/mistral5/kernels/ops.cu
   src/models/mistral5/kernels/sdsa.cu
   src/models/mistral5/kernels/streams.cu
+  src/models/mistral5/kernels/vision.cu
   src/models/museglimmer/kernels/glue.cu
   src/models/qwen4exp/kernels/kv_stream.cu
   src/models/qwen4exp/kernels/native_rope.cu
@@ -71,8 +72,10 @@ set(TEGEL_KEPT_SOURCES
   src/models/inkling2/dflash2.cpp
   src/models/inkling2/pack.cpp
   src/models/inkling2/pretok_inkling2.cpp
+  src/models/inkling2/vision.cpp
   src/models/mistral5/adapter.cpp
   src/models/mistral5/pack.cpp
+  src/models/mistral5/vision.cpp
   src/models/museglimmer/adapter.cpp
   src/models/museglimmer/pack.cpp
   src/models/qwen4exp/adapter.cpp
@@ -97,7 +100,6 @@ set(TEGEL_TEST_FILES
   "mistral5_kernels_parity|src/kernels/cuda/mx_screen.cu"
   "mistral5_kernels_parity|src/models/mistral5/kernels/moe_ring.cu"
   "mistral5_kernels_parity|src/models/mistral5/kernels/peer.cu"
-  "mistral5_kernels_parity|src/models/mistral5/kernels/vision.cu"
   "museglimmer_oldgpu_parity|src/models/museglimmer/kernels/attn.cu"
   "museglimmer_oldgpu_parity|src/models/museglimmer/kernels/attn_mma.cu"
   "native_dense_ple_key_test|src/platform/shared_memory.cpp"
@@ -116,7 +118,7 @@ set(TEGEL_TESTS_LEFT_OUT
   inkling2_dspark_parity inkling2_experts_parity inkling2_kernels_parity inkling2_kv_int8_parity inkling2_kv_nvfp4_parity
   inkling2_prompt_parity kv_disk_verifier_test kv_hybrid_parity kv_k8v5_parity kv_nvfp4_parity kv_q4_parity kv_q8_parity
   kv_stream_disk_parity kv_stream_parity mid_chain_hold mid_chain_parity mistral5_peer_exchange_parity mistral5_vision_parity
-  mistral5_vision_test mixed_gu_parity mtp_plan_bytes_test mtp_rows_parity mtp_store_span_test museglimmer_attn_parity
+  mixed_gu_parity mtp_plan_bytes_test mtp_rows_parity mtp_store_span_test museglimmer_attn_parity
   museglimmer_attn_w4a4_test museglimmer_forward_test museglimmer_glue_parity museglimmer_kv_nvfp4_parity
   museglimmer_split_test museglimmer_stq_dense_parity museglimmer_stq_prompt_parity museglimmer_vision_kernels_test
   museglimmer_vision_pack_test museglimmer_vision_parity museglimmer_vision_test native_grouped_parity pair_snapshot_parity

@@ -61,6 +61,8 @@ The model has 72 blocks (32 DeltaProduct mixers, 8 sparse attention, 28 MoE and 
   fingerprint of each shard), the hashes of `params.json` and `tekken.json`, and the license.
 
 There is no `vision/mmproj` section: the image encoder's tensors (`v.*`) are in `gguf`, and the engine stages them from there.
+A pack made from a GGUF for older cards has no `v.*` tensors: there `convert.py --mmproj FILE --into PACK` adds llama.cpp's
+projector file (`clip.projector_type` pixtral) as `vision/mmproj`, byte for byte.
 How each tensor rounds and what it costs in quality: [precision](../precision/mistral5.md).
 
 ## Verify

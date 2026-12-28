@@ -38,6 +38,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::no_pool: o.no_pool = true; break;
     case Flag::diag_main_card_bits: diag.main_card_bits = true; break;
     case Flag::diag_fixed_experts: o.diag_fixed_experts = true; break;
+    case Flag::diag_copy_check: o.diag_copy_check = true; break;
     case Flag::diag_kv_fail: o.diag_kv_fail = (int) value.number; break;
     case Flag::stage_timing: o.stage_timing = true; break;
     case Flag::graph_only: o.graph_only = true; o.generates = false; break;
@@ -92,6 +93,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         }
         break;
     case Flag::short_read: o.short_read = value.number; break;
+    case Flag::copy_window: o.copy_window = (int) value.number; break;
     case Flag::drafter: o.drafter = text; break;
     case Flag::dmtp_weights: o.dmtp_weights = text; break;
     case Flag::draft_vocab: o.draft_vocab = text; break;

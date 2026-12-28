@@ -190,7 +190,8 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
   changes nothing. The two can differ from each other in a late word: a longer context that moves an MLP to host memory may do that.
   A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
   which stays FP32 when one of the cards has no tensor cores.
-- **Limits.** One request at a time, FP16 keys and values, no images or video.
+- **Limits.** One request at a time, FP16 keys and values, no images or video. 8-bit keys and values missed their limits at 60,000 tokens
+  and are not offered ([figures](../precision/museglimmer.md#old-gpu-build-8-bit-keys-and-values-measured-and-not-offered)).
 
 What has run with the whole model, a pack of 15.1 GB with the older drafter file, with 4,096 tokens of context:
 

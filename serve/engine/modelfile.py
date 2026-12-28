@@ -127,7 +127,8 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
         if dialect.vision_layers_key:
-            if not (meta.get("gguf_kv") or {}).get(dialect.vision_layers_key):
+            # the tower among the text tensors, or, in a pack made from a GGUF for older cards, the attached projector file
+            if not (meta.get("gguf_kv") or {}).get(dialect.vision_layers_key) and "vision/mmproj" not in mf.sections:
                 raise ValueError("this model file has no image encoder; drop --vision")
         elif "vision/mmproj" not in mf.sections:
             raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
