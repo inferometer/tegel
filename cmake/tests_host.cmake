@@ -713,3 +713,9 @@ target_include_directories(oldgpu_staged_test PRIVATE src include ${_gpu_include
 target_link_libraries(oldgpu_staged_test PRIVATE warnings Threads::Threads)
 basalt_embed_manifest(oldgpu_staged_test)
 basalt_cpu_test(NAME oldgpu_staged_test COMMAND oldgpu_staged_test)
+
+add_executable(oldgpu_expert_math_test tests/oldgpu/expert_math_test.cpp)
+target_include_directories(oldgpu_expert_math_test PRIVATE src)
+target_link_libraries(oldgpu_expert_math_test PRIVATE warnings)
+basalt_embed_manifest(oldgpu_expert_math_test)
+basalt_cpu_test(NAME oldgpu_expert_math_test COMMAND oldgpu_expert_math_test)
