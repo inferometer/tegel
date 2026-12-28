@@ -46,7 +46,12 @@ using backend::QuantFormat;
 namespace {
 
 int fails = 0, checks = 0;
-std::mt19937 rng(20261223);
+std::mt19937 rng;
+/// The random inputs that follow are the case's own, drawn from its name: a case added before it does not change them.
+void inputs_of(const std::string& name) {
+    std::seed_seq seed(name.begin(), name.end());
+    rng.seed(seed);
+}
 
 void check(bool ok, const std::string& what) {
     ++checks;
@@ -198,6 +203,7 @@ void test_linear() {
     cases.push_back({static_cast<int>(QuantFormat::BF16), 519, 96});                    // whole tiles of 32 by 32, and 7 rows more
     for (const auto& [format, rows, outs] : cases) {
         const QuantFormat f = static_cast<QuantFormat>(format);
+        inputs_of(std::string("linear ") + backend::quant_format_name(f) + " " + std::to_string(rows) + " " + std::to_string(outs));
         const auto w = mat(f, outs, cols);
         const std::vector<float> x = randn(static_cast<size_t>(rows * cols));
         std::vector<float> want(static_cast<size_t>(rows * outs));
@@ -269,6 +275,7 @@ void test_linear() {
 }
 
 void test_hc() {
+    inputs_of("hc");
     const int rows = 9, hc = 4, N = 512, LR = 64, D = hc * N;
     const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::BF16, LR, D),
                up = mat(QuantFormat::BF16, D, LR), inj = mat(QuantFormat::BF16, hc, D);
@@ -355,6 +362,7 @@ std::unique_ptr<Mat> rounded(const Mat& m) {
 
 /// A read from as_bf16 matrices has the bits of the read from their rounded copies, batched and one row at a time.
 void test_hc_as_bf16() {
+    inputs_of("hc as bf16");
     const int rows = 27, hc = 4, N = 2048, LR = 256, D = hc * N;
     const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR),
                inj = mat(QuantFormat::Q8_0, hc, D), down16 = rounded(*down), up16 = rounded(*up), inj16 = rounded(*inj);
@@ -398,6 +406,7 @@ void test_hc_as_bf16() {
 }
 
 void test_gdn() {
+    inputs_of("gdn");
     const int rows = 10, N = 512, S = 128, HK = 4, HV = 8, V = HV * S, C = (2 * HK + HV) * S, K = 4;
     const auto qkv = mat(QuantFormat::Q5_K, C, N), gate = mat(QuantFormat::Q8_0, V, N), out = mat(QuantFormat::Q4_K, N, V),
                al = mat(QuantFormat::BF16, HV, N), be = mat(QuantFormat::BF16, HV, N), conv = mat(QuantFormat::F32, C, K, 0.5f);
@@ -468,6 +477,7 @@ void test_gdn() {
 /// Against the host, a row alone and in pieces, and the gate against its plain loop.  `f`: the key and value matrices' format.
 /// In the prompt arithmetic too the rows of a piece have the bits they have among more rows.
 void test_ple(int N, QuantFormat f, bool prompt = false, bool coarse = false) {
+    inputs_of(std::string("ple ") + backend::quant_format_name(f) + " " + std::to_string(N));
     ext::cuda::prompt_arithmetic(prompt);
     const int rows = 10, hc = 4, D = hc * N, K = 4, dil = 3, H = (K - 1) * dil;
     const auto key = mat(f, D, N), val = mat(f, N, N), conv = mat(QuantFormat::F32, D, K, 0.3f);
@@ -539,6 +549,7 @@ void test_ple(int N, QuantFormat f, bool prompt = false, bool coarse = false) {
 void test_shared() {
     const int rows = 9, N = 2048, F = 512;
     for (const bool column : {false, true}) {
+        inputs_of(column ? "shared, column" : "shared");
         const auto g = mat(QuantFormat::Q5_K, F, N), u = mat(QuantFormat::Q5_K, F, N), d = mat(QuantFormat::Q6_K, N, F),
                    gv = mat(QuantFormat::BF16, column ? N : 1, column ? 1 : N);
         const std::vector<float> x = randn(static_cast<size_t>(rows * N));
@@ -575,6 +586,7 @@ void test_shared() {
 
 /// Three sets of heads in one launch against rms_norm and the plain rotation: a set in place, a query beside its gate, a narrow set.
 void test_norm_rope() {
+    inputs_of("norm rope");
     const int n_rot = 64, max_pos = 4096;
     std::vector<float> c(static_cast<size_t>(max_pos) * n_rot / 2), s(c.size());
     for (size_t i = 0; i < c.size(); ++i) {
@@ -623,6 +635,7 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt,
     for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8}) {
         const std::string kind = mode == ext::QsaKvMode::F16 ? "qsa F16" : "qsa INT8";
         const std::string name = kind + " " + std::to_string(H) + "/" + std::to_string(KV) + " x" + std::to_string(rows) + (fp32 ? " FP32" : "") + (exact ? " exact" : "") + (once ? "" : " two halves");
+        inputs_of(name);
         const size_t n = static_cast<size_t>(pages * KV * PS * D);
         std::vector<int32_t> table(static_cast<size_t>(pages));
         for (int64_t i = 0; i < pages; ++i) table[static_cast<size_t>(i)] = static_cast<int32_t>((i * 4 + 1) % pages);
@@ -759,6 +772,7 @@ void test_qsa_select() {
     for (const bool ties : {false, true}) {
         const int64_t ID = head.dim, IH = head.heads;
         const int rows = static_cast<int>(n_kvs.size());
+        inputs_of("qsa select " + std::to_string(ID) + " " + std::to_string(rows) + (ties ? " tied" : ""));
         std::vector<float> q = randn(static_cast<size_t>(rows * IH * ID)), pooled = randn(static_cast<size_t>(mb * ID));
         const std::vector<float> dead = randn(static_cast<size_t>(ID));
         if (ties)   // a few distinct keys, so most scores tie
@@ -892,6 +906,7 @@ void test_routed_experts() {
         "card experts", [](QuantFormat) { return true; });
     const int rows = 3, top_k = 4, n_expert = 6;
     for (const ExpertShape& sh : shapes) {
+        inputs_of(std::string("routed experts ") + backend::quant_format_name(sh.gu) + " " + backend::quant_format_name(sh.down) + " " + std::to_string(sh.N));
         const int64_t gb = oldgpu_test::row_bytes(sh.gu, sh.N) * 2 * sh.F, db = oldgpu_test::row_bytes(sh.down, sh.F) * sh.N;
         const int64_t step = gb + db + static_cast<int64_t>(expert_tail(sh, 0, nullptr));
         std::vector<uint8_t> blobs(static_cast<size_t>(step * n_expert));
@@ -1052,6 +1067,7 @@ double micros(const std::function<void()>& f, int reps) {
 /// The hyper-connection read in the prompt arithmetic against the same rows out of it.  Runs with the prompt products ready.
 /// `coarse`: 8-bit codes.
 void test_prompt_hc(bool coarse, bool cores = false) {
+    inputs_of("prompt hc");
     const int rows = 130, hc = 4, N = 2048, LR = 256, D = hc * N;
     const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR),
                inj = mat(QuantFormat::Q8_0, hc, D);
@@ -1136,6 +1152,7 @@ void test_prompt_bf16_cores() {
     sizes.dense8 = sizes.bf16_cores = true;
     if (!ops->prompt_products(*device, sizes).ok()) return;
     for (const int outs : {32, 256, 500, 2048}) {
+        inputs_of("prompt bf16 cores " + std::to_string(outs));
         const auto w = mat(QuantFormat::BF16, outs, cols);
         ext::LinearPlan p;
         p.weight = w->d, p.in_cols = cols, p.out_rows = outs;
@@ -1167,6 +1184,7 @@ void test_prompt_bf16_cores() {
 /// The recurrence of a long prompt, in chunks of 16 rows on the FP16 tensor cores, against the row form on the same
 /// products; rows fed in parts that end with a chunk leave the same bits.  `HK`, `HV`: key and value heads.
 void test_prompt_gdn(int HK, int HV) {
+    inputs_of("prompt gdn " + std::to_string(HV));
     const int rows = 150, N = 2048, S = 128, V = HV * S, C = (2 * HK + HV) * S, K = 4, most = 2048;
     const auto qkv = mat(QuantFormat::Q5_K, C, N), gate = mat(QuantFormat::Q5_K, V, N), out = mat(QuantFormat::Q8_0, N, V),
                al = mat(QuantFormat::BF16, HV, N), be = mat(QuantFormat::BF16, HV, N), conv = mat(QuantFormat::F32, C, K, 0.5f);
@@ -1244,6 +1262,7 @@ void test_prompt_products(bool coarse) {
                                 QuantFormat::IQ2_XS, QuantFormat::IQ2_S, QuantFormat::IQ3_XXS, QuantFormat::IQ3_S,
                                 QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::Q2_0, QuantFormat::Q3_K, QuantFormat::Q4_0,
                                 QuantFormat::Q4_1, QuantFormat::Q5_0, QuantFormat::Q5_1}) {
+        inputs_of(std::string("prompt product ") + backend::quant_format_name(f));
         const auto w = mat(f, outs, cols);
         const std::vector<float> x = randn(static_cast<size_t>(rows * cols));
         std::vector<float> want(static_cast<size_t>(rows * outs));
@@ -1292,6 +1311,7 @@ void test_prompt_products(bool coarse) {
         shapes.insert(shapes.end(), {{QuantFormat::MXFP8, QuantFormat::MXFP8, 2560, 640}, {QuantFormat::MXFP8, QuantFormat::Q8_0, 2048, 512}, {QuantFormat::IQ4_XS, QuantFormat::MXFP8, 2048, 512}});
     for (const ExpertShape& sh : shapes) {
         const int n_expert = 7, top_k = 2;
+        inputs_of(std::string("prompt experts ") + backend::quant_format_name(sh.gate()) + " " + backend::quant_format_name(sh.gu) + " " + backend::quant_format_name(sh.down) + " " + std::to_string(sh.N));
         const int64_t up_at = oldgpu_test::row_bytes(sh.gate(), sh.N) * sh.F, gb = up_at + oldgpu_test::row_bytes(sh.gu, sh.N) * sh.F, db = oldgpu_test::row_bytes(sh.down, sh.F) * sh.N;
         const int64_t step = gb + db + 256;   // zeros after each down matrix
         std::vector<uint8_t> blobs(static_cast<size_t>(step * n_expert));
@@ -1403,6 +1423,7 @@ void test_prompt_products(bool coarse) {
                                                                 {QuantFormat::Q8_0, 8192, 2048}, {QuantFormat::IQ4_XS, 8192, 2048}};
     for (const auto& [f, wide, cols] : dense) {
         const int n = 512;
+        inputs_of(std::string("wide prompt product ") + backend::quant_format_name(f) + " " + std::to_string(wide) + " " + std::to_string(cols));
         const auto w = mat(f, wide, cols);
         ext::LinearPlan p;
         p.weight = w->d;
@@ -1453,6 +1474,7 @@ struct DenseShape {
     int rows, cols;
 };
 void test_row_products(const std::vector<DenseShape>& shapes) {
+    inputs_of("row products of " + std::to_string(shapes.size()) + " shapes");
     std::vector<std::unique_ptr<Mat>> ms;
     for (const auto& s : shapes) ms.push_back(mat(s.f, s.rows, s.cols));
     const auto linear = [&](const Mat& m, const float* x, int T) {
@@ -1469,6 +1491,7 @@ void test_row_products(const std::vector<DenseShape>& shapes) {
         return fetch(a.out, static_cast<size_t>(T * m.d.rows));
     };
     for (int T = 1; T <= ext::kRowTokens + 1; ++T) {   // the last round mixes token counts in one launch
+        inputs_of("row products" + tokens_name(T));
         std::vector<ext::RowProduct> ps;
         std::vector<std::vector<float>> want;
         for (size_t i = 0; i < ms.size(); ++i) {
@@ -1528,6 +1551,7 @@ void test_row_products() {
 /// The read as one launch against its steps, for the two released shapes and one that takes the steps: with and without inject,
 /// after a mixer and after experts, and over again, as the launch leaves its counts for the next.
 void test_row_hc_read() {
+    inputs_of("row hc read");
     ext::RowHcReadTurns turns{dev_zero<ext::RowHcReadCounts>(2), 0, false};
     const struct { QuantFormat down, up; int N, LR; bool as_bf16, released; } shapes[] = {
         {QuantFormat::Q8_0, QuantFormat::Q6_K, 2048, 256, true, true}, {QuantFormat::BF16, QuantFormat::BF16, 2560, 320, false, true},
@@ -1583,6 +1607,7 @@ void test_row_hc_read() {
 /// that a wrong bit in any of them stays.  Against the same chains by the steps, a stream after the other.  The first stream
 /// has its reads' work given out by block number, the last one takes the steps, and long launches of a further stream run between.
 void test_row_hc_read_of_streams() {
+    inputs_of("row hc read of streams");
     {
         basalt::oldgpu::OneOnCard first, second;
         check(first.take(0) && !second.take(0) && second.take(1) && first.take(0), "one holder has a card's place");
@@ -1660,6 +1685,7 @@ void test_row_hc_read_of_streams() {
 /// One token's products alone in a launch and those of one format together, which have kernels of their own before sm_70, against
 /// a launch of two tokens, which has none but for long Q8_0 rows (test_row_products holds those to linear's bits).
 void test_row_products_of_one_format() {
+    inputs_of("row products of one format");
     const auto first_of_two = [](ext::RowProduct p, size_t n) {
         p.tokens = 2, p.token[0] = p.token[1] = 0, p.x_stride = 0;
         p.out = dev_zero<float>(2 * n);
@@ -1735,9 +1761,11 @@ void test_row_products_of_one_format() {
 
 /// `f`: the formats of down, up and inject; `round`: their HcPlan::as_bf16.
 void test_row_hc(const QuantFormat (&f)[3], bool round) {
+    inputs_of(std::string("row hc ") + backend::quant_format_name(f[1]));
     const int hc = 4, N = 2048, LR = 256, D = hc * N;
     const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(f[0], LR, D), up = mat(f[1], D, LR), inj = mat(f[2], hc, D);
     for (int T = 1; T <= ext::kRowTokens; ++T) {
+        inputs_of("row hc" + tokens_name(T));
         const size_t TD = static_cast<size_t>(T * D), TN = static_cast<size_t>(T * N), TH = static_cast<size_t>(T * hc);
         const std::vector<float> R = randn(TD), before = randn(TH);
         const float *bo = dev(randn(TN)), *prev = dev(before);
@@ -1780,6 +1808,7 @@ void test_row_hc(const QuantFormat (&f)[3], bool round) {
 
 /// `few`: the format of alpha and beta.
 void test_row_gdn(QuantFormat few) {
+    inputs_of(std::string("row gdn ") + backend::quant_format_name(few));
     const int N = 2048, S = 128, HK = 16, HV = 32, V = HV * S, C = (2 * HK + HV) * S, K = 4, M = ext::kRowTokens;
     const auto qkv = mat(QuantFormat::Q5_K, C, N), gate = mat(QuantFormat::Q5_K, V, N), out = mat(QuantFormat::Q8_0, N, V),
                al = mat(few, HV, N), be = mat(few, HV, N), conv = mat(QuantFormat::F32, C, K, 0.5f);
@@ -1798,6 +1827,7 @@ void test_row_gdn(QuantFormat few) {
     for (const bool silu : {false, true})
         for (int T = 1; T <= M; ++T) {
             p.gate_silu = silu;
+            inputs_of(std::string(silu ? "row gdn silu" : "row gdn") + tokens_name(T));
             const float* x = dev(randn(static_cast<size_t>(T * N)));
             ext::GdnArgs a;
             a.x = x, a.out = y0, a.state = s0, a.rows = T, a.scratch = {scr, sb}, a.stream = bstream();
@@ -1816,6 +1846,7 @@ void test_row_gdn(QuantFormat few) {
 
 /// A window cut short leaves what the kept tokens alone would have.
 void test_row_keep() {
+    inputs_of("row keep");
     const int N = 2048, S = 128, HK = 16, HV = 32, V = HV * S, C = (2 * HK + HV) * S, K = 4, M = ext::kRowTokens, L = 3;
     const auto qkv = mat(QuantFormat::Q5_K, C, N), conv = mat(QuantFormat::F32, C, K, 0.5f);
     const int64_t SB = S * V + C * (K - 1), LOG = 2 * M * (C + HV);
@@ -1877,6 +1908,7 @@ std::vector<ext::RowBest> fetch_best(const ext::RowBest* d, size_t n) {
 
 void test_row_best() {
     for (const int cols : {1, 4095, 24007, 248320}) {
+        inputs_of("row best " + std::to_string(cols));
         std::vector<float> x = randn(static_cast<size_t>(4 * cols));
         const size_t n = static_cast<size_t>(cols);
         for (size_t i = 0; i < n; ++i) x[n + i] = -1.0f - std::fabs(x[n + i]);   // all negative
@@ -1907,6 +1939,7 @@ void test_row_best() {
 void test_route_rows() {
     for (const auto& [n_expert, top_k] : {std::pair{256, 8}, std::pair{512, 16}, std::pair{256, 1}, std::pair{512, 32}}) {
         const int rows = 6000;
+        inputs_of("route rows " + std::to_string(n_expert) + " " + std::to_string(top_k));
         std::vector<float> logits = randn(static_cast<size_t>(rows) * n_expert, 3.0f);
         const auto at = [&](int r, int e) -> float& { return logits[static_cast<size_t>(r) * n_expert + e]; };
         for (int r = 0; r < rows; r += 7) at(r, (r * 5 + 3) % n_expert) = at(r, r % n_expert);              // equal scores
@@ -2034,6 +2067,7 @@ void test_route_rows() {
 void test_row_moe(QuantFormat gate_up, QuantFormat ex_down) {
     const std::string types = std::string(" ") + backend::quant_format_name(gate_up) + "/" + backend::quant_format_name(ex_down);
     const int N = 2048, F = 512, hc = 4, K = 8;
+    inputs_of("row moe" + types);
     const auto g = mat(QuantFormat::Q8_0, F, N), u = mat(QuantFormat::Q5_K, F, N), d = mat(QuantFormat::Q8_0, N, F),
                gv = mat(QuantFormat::BF16, 1, N);
     const int64_t gb = math::row_bytes(gate_up, N) * 2 * F, db = math::row_bytes(ex_down, F) * N;
@@ -2047,6 +2081,7 @@ void test_row_moe(QuantFormat gate_up, QuantFormat ex_down) {
     }
     const uint8_t* dblobs = dev(blobs);
     for (int T = 1; T <= ext::kRowTokens; ++T) {
+        inputs_of("row moe" + tokens_name(T));
         const auto rows = [&](int n) { return dev_zero<float>(static_cast<size_t>(T * n)); };
         const float* x = dev(randn(static_cast<size_t>(T * N)));
         ext::SharedExpertGatedPlan sp;
@@ -2277,7 +2312,7 @@ int main(int argc, char** argv) {
     test_row_moe(QuantFormat::IQ4_XS, QuantFormat::Q4_K), test_row_moe(QuantFormat::BF16, QuantFormat::F16);
     test_row_moe(QuantFormat::F32, QuantFormat::IQ3_S);
     test_qsa_attention(16, 2, 256, 5, false), test_qsa_attention(24, 2, 256, 5, false);
-    test_qsa_attention(16, 2, 256, 75, true, false, true), test_qsa_attention(24, 2, 256, 129, true, false, true);   // last: the tests before keep their random inputs
+    test_qsa_attention(16, 2, 256, 75, true, false, true), test_qsa_attention(24, 2, 256, 129, true, false, true);
     test_qsa_attention(16, 2, 256, 75, true, false, false, false), test_qsa_attention(24, 2, 256, 129, true, false, false, false);
     bench_row_tokens();
     bench_linear();
