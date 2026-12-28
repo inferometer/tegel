@@ -22,7 +22,7 @@
 #                 measured: what it changed, in percent of the tokens written a second, from .. to, for each use the setup asks for;
 #                 `on` names the cards; the first one with the same number of cards, and with the card's arch where it names some, counts
 #   pictures      where its runtime reads pictures: the projector GGUF that is added to the finished pack for that, in files, and card-mib,
-#                 the least and the most that a picture borrows of the main card while it is read
+#                 what a picture of 256 tokens and one of the most it can have (4,096) borrow of the main card while they are read
 # A size:
 #   pack-bytes    of the finished .basalt; pack: its name, where it is not that of the first file
 #   note          what else to know before it is chosen, shown behind how it fits
@@ -66,7 +66,7 @@ measured = [
 ]
 
 [models.pictures]
-card-mib = [211, 339]
+card-mib = [211, 851]
 files = [
     { path = "mmproj-BF16.gguf", to = "Qwen4-35B-A3B-mmproj-BF16.gguf", bytes = 902822144, sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e" },
 ]
@@ -148,6 +148,12 @@ takes = { context-kib = 25.9, history-kib = 24, card-mib = 666, lent-mib = 1640 
 convert = ["--compat-bf16", "--no-vision"]
 two-cards = "split"
 context = 262144
+
+[models.pictures]
+card-mib = [216, 861]
+files = [
+    { path = "mmproj-Qwen3.8-Flash-Next-BF16.gguf", bytes = 907543008, sha256 = "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0" },
+]
 
 [[models.sizes]]
 quant = "GSQ-RCO-IQ3_XXS"

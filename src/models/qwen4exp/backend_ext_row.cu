@@ -1,4 +1,4 @@
-// src/models/qwen4exp/backend_ext_row.cu - the steps of a layer for one to four tokens, each launch doing what the ops
+// src/models/qwen4exp/backend_ext_row.cu - the steps of a layer for one to eight tokens, each launch doing what the ops
 // of backend_ext_kernels.cu spread over several.  Every sum keeps its order and every product its rounding, so the bits
 // are those of the batched ops.  Plain sm_60+ CUDA; every launch is a pure enqueue on the caller's stream.
 #include "basalt/models/qwen4exp/backend_ext.hpp"
@@ -279,9 +279,36 @@ Result check_hc_open(const RowHcOpenArgs& args, const RowHcOpenArgs& first) {
     return {};
 }
 
+namespace {
+/// A product's tokens from kNarrowTokens on (`rest`), or those before them.
+RowProduct tokens_of(RowProduct p, bool rest) {
+    if (!rest) {
+        p.tokens = std::min(p.tokens, kNarrowTokens);
+        return p;
+    }
+    p.tokens -= kNarrowTokens;
+    std::copy(p.token + kNarrowTokens, p.token + kRowTokens, p.token);
+    p.out += static_cast<int64_t>(kNarrowTokens) * p.out_stride;
+    if (p.raw != nullptr) p.raw += static_cast<int64_t>(kNarrowTokens) * p.out_stride;
+    if (p.post == RowPost::HcMix || p.post == RowPost::SwiGlu) p.aux += static_cast<int64_t>(kNarrowTokens) * p.aux_stride;
+    if (p.post == RowPost::Copy || p.post == RowPost::SwiGlu) p.x += static_cast<int64_t>(kNarrowTokens) * p.x_stride;
+    if (p.state_out != nullptr) p.state = p.state_out;   // the history goes on from the tokens before
+    return p;
+}
+}  // namespace
+
 Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
     if (args.count == 0) return {};
     if (args.count < 0 || args.count > kRowProducts || args.products == nullptr) return err("row_products: invalid count");
+    const auto wide = [](const RowProduct& p) { return p.tokens > kNarrowTokens && p.tokens <= kRowTokens; };
+    if (device.caps().cc_major < 7 && std::any_of(args.products, args.products + args.count, wide)) {
+        RowProduct part[kRowProducts];
+        std::transform(args.products, args.products + args.count, part, [&](const RowProduct& p) { return wide(p) ? tokens_of(p, false) : p; });
+        if (Result r = row_products_op(device, {part, args.count, args.stream}); !r.ok()) return r;
+        RowProduct* const end = std::copy_if(args.products, args.products + args.count, part, wide);
+        std::transform(part, end, part, [](const RowProduct& p) { return tokens_of(p, true); });
+        return row_products_op(device, {part, static_cast<int>(end - part), args.stream});
+    }
     int end[kRowProducts], blocks = 0, most = 1;
     int rare_end[kRowProducts], rare_blocks = 0;   // the same for the products of the rare kernels, which have no block in the others
     bool lanes[kRowProducts];
@@ -319,13 +346,14 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
         end[i] = blocks, rare_end[i] = rare_blocks;
     }
     if (device.caps().cc_major < 7 && launch_one_format(args, (device.caps().cc_minor == 0 ? 64 : 96) << 10)) return launch_check("row_products");
-    static_assert(kRowTokens == 4, "the widest kernel takes every count of tokens");
+    static_assert(kRowTokens == 8, "the widest kernel takes every count of tokens");
     const bool one = most == 1 && args.count <= kFewProducts;
-    if (rare_blocks > 0) one ? launch_products(row_products_fn_v1_rare(), args, rare_end, lanes) : launch_products(row_products_fn_v4_rare(), args, rare_end, lanes);
+    if (rare_blocks > 0) one ? launch_products(row_products_fn_v1_rare(), args, rare_end, lanes) : launch_products(most <= 4 ? row_products_fn_v4_rare() : row_products_fn_v8_rare(), args, rare_end, lanes);
     if (blocks == 0) return launch_check("row_products");
     if (one) launch_products(ahead ? row_products_fn_v1_ahead() : row_products_fn_v1(), args, end, lanes);
     else if (most <= 2) launch_products(ahead ? row_products_fn_v2_ahead() : row_products_fn_v2(), args, end, lanes);
-    else launch_products(ahead ? row_products_fn_v4_ahead() : row_products_fn_v4(), args, end, lanes);
+    else if (most <= 4) launch_products(ahead ? row_products_fn_v4_ahead() : row_products_fn_v4(), args, end, lanes);
+    else launch_products(ahead ? row_products_fn_v8_ahead() : row_products_fn_v8(), args, end, lanes);
     return launch_check("row_products");
 }
 

@@ -811,7 +811,9 @@ struct RouteRowsArgs {
 // One to kRowTokens tokens: the steps of a layer in few launches.  Every result has the bits of the ops above.
 // ---------------------------------------------------------------------------------------------------------------
 
-inline constexpr int kRowTokens = 4;
+inline constexpr int kRowTokens = 8;
+/// Up to here a kernel of its own takes each count of tokens; five to kRowTokens cost nearly the same.
+inline constexpr int kEveryRowCount = 4;
 
 /// What a product's sums s[r] = w[r] . x become, for each token.
 enum class RowPost : uint8_t {
@@ -836,6 +838,7 @@ struct RowProduct {
     const float* x = nullptr;
     float* out = nullptr;
     RowPost post = RowPost::Plain;
+    bool as_bf16 = false;   ///< HcPlan::as_bf16
     float scale = 1.0f;
     const float* aux = nullptr;
     float* state = nullptr;
@@ -845,8 +848,7 @@ struct RowProduct {
     int x_stride = 0;    ///< in floats, like the others; a multiple of 4
     int out_stride = 0;
     int aux_stride = 0;
-    uint8_t token[kRowTokens] = {0, 1, 2, 3};
-    bool as_bf16 = false;   ///< HcPlan::as_bf16
+    uint8_t token[kRowTokens] = {0, 1, 2, 3, 4, 5, 6, 7};
 };
 
 /// Up to kRowProducts independent products in one launch: none may read what another writes.

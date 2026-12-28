@@ -155,7 +155,7 @@ def test_the_faster_settings_are_written_and_can_be_undone(pc, capsys):
         "0,1 cut 22,26 lookup", "0,1 cut 22,26 lookup", "0,1 lookup",               # it wins, so one step more that way
         "0,1 cut 24,24 lookup", "0,1 cut 24,24 lookup", "0,1 cut 22,26 lookup"]
     shown = " ".join(capsys.readouterr().out.split())
-    assert "Measured on this PC" in shown and "Not CPU threads: its 6 cores are alike" in shown and "Not Long chats: only with --full" in shown
+    assert "Measured on this PC" in shown and "CPU threads" in shown.split("Nothing to choose here: ")[1] and "Not " not in shown.split("The cards must")[0]
     assert ("Drafting: now repeats from the chat alone. A turn took 9.00 s, and 10.00 s with the drafter and repeats from the chat. "
             "Reading 1.00 against 1.00 s") in shown
     entry = json.loads(pc.path.read_text())["models"][0]
