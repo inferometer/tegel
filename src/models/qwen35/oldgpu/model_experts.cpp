@@ -13,6 +13,8 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/vram_reserve.hpp"
+#include "basalt/platform/system.hpp"
 #include "oldgpu/expert_ranking.hpp"
 #include "oldgpu/experts_layout.hpp"
 #include "oldgpu/lay.hpp"
@@ -26,10 +28,6 @@ namespace basalt::models::qwen35::oldgpu {
 namespace {
 
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-/// The room the expert tier never grows into (the kernels loaded at their first launch, the prompt products' pools), unless
-/// --vram-reserve-mib names another: the 512 MiB of the other old-card expert runtimes (models/vram_reserve.hpp), not
-/// measured for this model. The dense model's default stays 0.
-constexpr int kReserveMib = 512;
 constexpr int kLeastChunk = 512;      ///< a card too small for this many rows of a prompt at a time is refused
 constexpr int kHelperChunk = 1024;    ///< NemoChonk's measured rule (src/models/mistral5/oldgpu/model.cpp), not measured for this model
 
@@ -98,7 +96,9 @@ bool Model::lay_experts(const model::LoadRequest& req, std::vector<Stage::Setup>
     first.context = context_, first.window = window_;
     first.threads = req.pool_workers;
     first.cpu_share = req.prefill_cpu_share;
-    const uint64_t reserve = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
+    // the routed variant's entry of the one table of reserves, raised where the driver pages device memory (Windows, WSL2)
+    const int reserve_mib = req.vram_reserve_given ? req.vram_reserve_mib : models::old_gpu_reserve_mib(models::kQwen35MoeReserve.mib, platform::gpu_memory_pages());
+    const uint64_t reserve = static_cast<uint64_t>(std::max(0, reserve_mib)) << 20;
     first.keep_free = reserve + core::pin_mapping_bytes(pack_.experts_range.bytes);   // the last: the tables of the experts held in page-locked RAM
     // the start order: the profile's, of the model's layers alone or with the drafter's behind them. A profile without the
     // drafter's layer puts its experts last; they take places by their use as the others do.

@@ -114,4 +114,4 @@ tokens; KL divergence against llama.cpp on the same GGUF, FP32 path and long-pro
 ## Flags
 
 All exist for other models: `--max-context`, `--spec` (0 to 8), `--expert-profile`, `--prefill-cpu-share`, `--vram-reserve-mib` (512 MiB
-unless given, the other expert runtimes' figure), `--gpu`, `--gpu-mode`, `--gpu-share` (a split's cut). `--kv` takes `fp16` only.
+unless given, the other expert runtimes' figure; 700 on Windows and WSL2, whose drivers page device memory), `--gpu`, `--gpu-mode`, `--gpu-share` (a split's cut). `--kv` takes `fp16` only.
