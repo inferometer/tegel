@@ -155,6 +155,17 @@ void compare(const std::string& what, const std::vector<float>& got, const std::
     check(rel <= tol && mx > 0.0, what + " matches the host reference");
 }
 
+/// Every value within its own bound; prints the largest share of a bound that an error takes.
+void within(const std::string& what, const std::vector<float>& got, const std::vector<float>& want, const std::vector<float>& bound) {
+    double most = 0.0;
+    for (size_t i = 0; i < want.size(); ++i) {
+        const double e = std::fabs(static_cast<double>(got[i]) - want[i]) / bound[i];
+        most = std::isfinite(e) ? std::max(most, e) : INFINITY;
+    }
+    std::printf("  %-34s largest error %.3f of its bound\n", what.c_str(), most);
+    check(most <= 1.0, what + " is within the bound of its rounding");
+}
+
 /// The error's root mean square over the reference's.
 double rms_error(const std::string& what, const std::vector<float>& got, const std::vector<float>& want, double most) {
     double ss = 0.0, ee = 0.0;
@@ -708,11 +719,31 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt,
         d.stream = bstream();
         run(ops->qsa_prompt_attn(*device, plan, d), "qsa_prompt_attn");
         const auto ga = fetch(da, nq), gg = fetch(dg, nq);
-        // queries and weights rounded to FP16 once: half of 2^-10 of values up to 4, the rms is 0.3; the weights alone (measured 1.7e-3);
-        // two halves each: as FP32
-        const double tol = !prompt || fp32 || !once ? 2e-5 : exact ? 2.5e-3 : 1e-2;
-        compare(name + " attention", ga, want, tol);
-        compare(name + " gated", gg, want_g, tol, &want);   // the gate halves the rms, not the attention's largest error
+        // queries and weights rounded to FP16 once: half of 2^-10 of values up to 4, the rms is 0.3; two halves each: as FP32
+        const double tol = !prompt || fp32 || !once ? 2e-5 : 1e-2;
+        if (prompt && !fp32 && exact && once) {
+            // The queries are halves already, so the weights alone are rounded, each by up to 2^-11 of itself or, below 2^-14, by 2^-25: an
+            // output is off by at most 2^-11 of the weighted mean of its values' magnitudes, which the reference has with |v| for v, and
+            // by 2^-25 of their sum (their mean is below 1 here, and the weights' sum at least 1); the sums are FP32's, as above.
+            // The gate is below 1.
+            std::vector<uint16_t> v16m = v16;
+            std::vector<int8_t> v8m = v8;
+            std::vector<float> vm = vv, mean(nq), unused(nq);
+            for (uint16_t& v : v16m) v &= 0x7fff;
+            for (int8_t& v : v8m) v = static_cast<int8_t>(std::abs(v));
+            for (float& v : vm) v = std::fabs(v);
+            ext::QsaAttnArgs m = h;
+            m.pools = {mode, k16.data(), v16m.data(), k8.data(), v8m.data(), ks.data(), vs.data(), table.data()};
+            m.new_v = vm.data(), m.attn = mean.data(), m.attn_gated = unused.data();
+            check(ext::host::qsa_prompt_attn(plan, m).ok(), name + " host reference of the magnitudes runs");
+            const float small = static_cast<float>(cap) * 0x1p-25f;
+            for (float& b : mean) b = 0x1p-11f * b + small + 2e-5f * 0.31f;
+            within(name + " attention", ga, want, mean);
+            within(name + " gated", gg, want_g, mean);
+        } else {
+            compare(name + " attention", ga, want, tol);
+            compare(name + " gated", gg, want_g, tol, &want);   // the gate halves the rms, not the attention's largest error
+        }
         if (prompt) {
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < 20; ++i) ops->qsa_prompt_attn(*device, plan, d);
