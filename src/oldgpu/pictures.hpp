@@ -30,12 +30,20 @@ public:
     uint64_t host_bytes() const;
     /// A picture's or a video group's patch rows of a `canvas` to its rows of the model's width, a row for each 2 x 2 patches.
     bool encode(const std::vector<float>& patches, vision::Size canvas, const Room& room, std::vector<float>& rows, std::string& err);
+    /// The class-token tower (CpuEncoder::encode_padded): a picture at its own size to a row for each of its `cells`.
+    bool encode_padded(const vision::Image& img, int cells, const Room& room, std::vector<float>& rows, std::string& err);
+    /// What the card encoder asks of `room` for a picture of `tokens` rows; 0: this engine encodes on the CPU alone.
+    uint64_t card_bytes(int tokens) const { return card_ ? card_->arena_bytes(tokens) : 0; }
     /// The region is the model's again. With no work of the encoder on the card.
     void done();
     /// The bytes the last pictures borrowed of the card, 0: they were encoded on the CPU.
     uint64_t borrowed() const { return borrowed_; }
 
 private:
+    /// A region of the card laid out for `tokens` rows, where `room` has one: then tokens_ >= tokens. False: the encoder failed.
+    bool fit(int tokens, const Room& room, std::string& err);
+    /// The CPU's encoder, with its own copy of the weights, from the first picture the card has no room for.
+    bool on_cpu(int tokens, const Room& room, std::string& err);
     vision::Mmproj mmproj_;
     std::unique_ptr<vision::CudaEncoder> card_;
     std::unique_ptr<vision::CpuEncoder> cpu_;

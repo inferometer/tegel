@@ -1,5 +1,6 @@
 // tests/oldgpu/pictures_parity.cpp - a drawn picture's rows from the card encoder (Tegel's products, no cuBLAS) against the
 // CPU encoder's, with a tower's projector file: oldgpu_pictures_parity MMPROJ.gguf [TOKENS ...] (default 256 and 1024).
+// Qwen's tower, or the class-token tower of Inkling 2 (a picture at its own size).
 // Prints both times; a row may differ by the rounding of the products' sums.
 #include "basalt/vision/preprocess.hpp"
 #include "basalt/vision/video.hpp"
@@ -47,11 +48,46 @@ int main(int argc, char** argv) {
     basalt::oldgpu::PatchPictures pictures;
     const basalt::core::FileRange file(argv[1], 0, std::filesystem::file_size(argv[1]));
     const int threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency() / 2));
-    if (!pictures.open(file, "qwen3vl_merger", 0, true, threads, err)) {
-        std::fprintf(stderr, "open: %s\n", err.c_str());
-        return 1;
-    }
     int failures = 0;
+    if (!pictures.open(file, "qwen3vl_merger", 0, true, threads, err)) {
+        // the class-token tower (Inkling 2's): a picture at its own size, cells of 40 pixels
+        std::string other;
+        basalt::oldgpu::PatchPictures padded;
+        if (!padded.open(file, "inkling2v", 0, true, threads, other)) {
+            std::fprintf(stderr, "open: %s; %s\n", err.c_str(), other.c_str());
+            return 1;
+        }
+        for (const int size : sizes) {
+            const int side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(std::abs(size))))), cells = side * side;
+            const basalt::vision::Image img = basalt::vision::to_canvas(drawn(700), {side * 40, side * 40});
+            std::vector<float> card, cpu;
+            void* region = nullptr;
+            const auto room = [&](uint64_t bytes) -> uint8_t* {
+                if (region == nullptr && cudaMalloc(&region, bytes) != cudaSuccess) region = nullptr;
+                return static_cast<uint8_t*>(region);
+            };
+            err.clear();
+            bool ok = padded.encode_padded(img, cells, room, card, err) && padded.borrowed() > 0;
+            if (ok) ok = padded.encode_padded(img, cells, room, card, err);   // again: the first one loaded the kernels
+            padded.done();
+            cudaFree(region);
+            ok = ok && padded.encode_padded(img, cells, {}, cpu, err) && card.size() == cpu.size() && !card.empty();
+            double worst = 0.0, diff2 = 0.0, norm2 = 0.0;
+            bool finite = true;
+            for (size_t i = 0; ok && i < card.size(); ++i) {
+                finite = finite && std::isfinite(card[i]);
+                worst = std::max(worst, static_cast<double>(std::fabs(card[i] - cpu[i])));
+                diff2 += static_cast<double>(card[i] - cpu[i]) * (card[i] - cpu[i]);
+                norm2 += static_cast<double>(cpu[i]) * cpu[i];
+            }
+            const double rel = norm2 > 0.0 ? std::sqrt(diff2 / norm2) : 1.0;
+            ok = ok && finite && rel < 2e-2;
+            std::printf("picture of %d cells, class-token tower: %zu values, largest difference %.4g, relative %.3g -> %s%s\n", cells, card.size(), worst, rel,
+                        ok ? "ok" : "FAILED   <-- WRONG", err.empty() ? "" : (" (" + err + ")").c_str());
+            failures |= !ok;
+        }
+        return failures;
+    }
     sizes.push_back(-256);   // a video group of two frames
     for (const int size : sizes) {
         const int tokens = std::abs(size);
