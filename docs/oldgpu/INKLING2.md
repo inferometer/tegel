@@ -313,17 +313,16 @@ before.
 
 **The limit is 4,096 cells** of 40 pixels, 2,560 x 2,560 pixels for example. Up to there the card encodes: it borrows 671 MiB for a
 picture of 196 cells, 792 MiB for 1,024 and 1,052 MiB for 4,096. A larger picture, or a card with too few expert places to lend, is
-encoded on the CPU, which never fails for memory but is far slower: 208 s for a picture of 4,480 cells (Core i7-13700), against about
+encoded on the CPU, which never fails for memory but is far slower: 199 s for a picture of 4,480 cells (Core i7-13700), against about
 a second on the card for 4,096. Keep pictures below the limit.
 
-Measured on one RTX A4000 and on two (split layers and helper), IQ4_NL, commit 1e879bedd: three drawn pictures with known answers
-were all answered right in every mode (three red circles and two blue squares; a number and a code word read from the picture; the
-tallest of four bars), with the same tokens on one card and on two; a picture of 192 cells was encoded in 0.1 s with 792 MiB
-borrowed; and a text's logits had the same bits without the projector, with it, and with `--vision`. That commit's encoder used
-cuBLAS for its products. Since then the products are the engine's own, on every card and without cuBLAS (FP16 tensor cores on RTX
-cards, FP32 rows and FP32 attention on GTX 10): on an RTX 3070 their rows differ from the CPU encoder's by 0.9 and 1.0 % of the rows'
-norm for pictures of 196 and 1,024 cells, encoded in 30 and 167 ms. The answers were not asked again with these products, and no
-picture has been read on a GTX 10 or RTX 20 card yet.
+Measured on an RTX A4000, IQ4_NL, commit b55e626e4, with the engine's own products (no cuBLAS: FP16 tensor cores on RTX cards, FP32
+rows and FP32 attention on GTX 10): three drawn pictures with known answers were all answered right (three red circles and two blue
+squares; a number and a code word read from the picture; the tallest of four bars); pictures of 160 and 192 cells were encoded in 74
+and 80 ms with 665 and 670 MiB borrowed; and a text's logits had the same bits without the projector, with it, and with `--vision`. On two
+A4000 with split layers and with a helper card the same pictures were answered right too, with the same tokens as on one card
+(commit 1e879bedd, whose encoder still took its products from cuBLAS). On an RTX 3070 the card's rows differ from the CPU encoder's
+by 0.9 and 1.0 % of the rows' norm for pictures of 196 and 1,024 cells. No picture has been read on a GTX 10 or RTX 20 card yet.
 
 ## Not there yet
 
