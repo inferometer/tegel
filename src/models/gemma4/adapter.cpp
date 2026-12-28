@@ -36,7 +36,7 @@ public:
 #if defined(BASALT_TEGEL_OLDGPU)
     // cards without FP8 tensor cores: Tegel's runtime (src/models/gemma4/oldgpu)
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<oldgpu::Model>(); }
-    void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "gemma4: no dry run for this card's runtime"; }
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { oldgpu::Model::plan_memory(ask, out); }
     bool before_sm80() const override { return true; }
     bool shares_prompt_experts() const override { return true; }
     std::vector<model::Flag> unread_flags() const override {   // one conversation at a time

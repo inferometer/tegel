@@ -149,6 +149,7 @@ bool Stage::buffers(std::string& err) {
             whole_kv_bytes_ += bytes;
             if (grows && mem_.counting) {
                 counted_kv_ += (bytes + kPage - 1) / kPage * kPage;
+                counted_kv_start_ += (static_cast<uint64_t>(std::min(basalt::oldgpu::kKvStep, kv_positions_)) * cell * 2 + kPage - 1) / kPage * kPage;
             } else if (grows) {
                 if ((*c = kv_.add(cell * 2, kv_positions_, err)) == nullptr) return false;
             } else {
@@ -257,6 +258,8 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     if (!t.experts_setup(e, err)) return false;
     const uint64_t rings = t.ring_bytes_, whole = t.n_moe_ > 0 ? 0 : t.whole_kv_bytes_;   // what take() counted of the K/V
     n.kv = rings + whole + t.counted_kv_;
+    n.kv_start = rings + whole + t.counted_kv_start_;
+    n.kv_token = t.kv_positions_ > 0 ? t.whole_kv_bytes_ / static_cast<uint64_t>(t.kv_positions_) : 0;
     n.buffers = t.mem_.counted() - n.weights - rings - whole + t.mem_.room.bytes() + t.chunk_rows(nullptr, t.lends_ ? kPiece : s.chunk).bytes +
                 2 * backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0);
     n.later = e.later_bytes;
@@ -265,12 +268,19 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     return true;
 }
 
-bool Stage::residents(const Setup& s, uint64_t left, int64_t& n, uint64_t& bytes, std::string& err) {
+bool Stage::residents(const Setup& s, uint64_t left, uint64_t helper_free, Residents& r, std::string& err) {
     Stage t;
     RoutedExperts::Setup e;
-    n = 0, bytes = 0;
-    if (!t.count(s, err) || !t.experts_setup(e, err)) return false;
-    if (t.n_moe_ > 0) RoutedExperts::places(e, 0, static_cast<int64_t>(left > core::ExpertCache::kReadPast ? left - core::ExpertCache::kReadPast : 0), n, bytes);
+    r = {};
+    // buffers() counts the rings, which experts_setup() hands the tier as what the server takes later
+    if (!t.count(s, err) || !t.buffers(err) || !t.experts_setup(e, err)) return false;
+    if (t.n_moe_ == 0) return true;
+    const auto room = [](uint64_t bytes) { return static_cast<int64_t>(bytes > core::ExpertCache::kReadPast ? bytes - core::ExpertCache::kReadPast : 0); };
+    RoutedExperts::places(e, 0, room(left), r.n, r.bytes);
+    if (s.helper < 0) return true;
+    r.helper_fixed = RoutedExperts::bytes(e, 1);
+    const uint64_t taken = r.helper_fixed + s.keep_free;
+    RoutedExperts::places(e, r.n, room(helper_free > taken ? helper_free - taken : 0), r.helper_n, r.helper_bytes);
     return true;
 }
 

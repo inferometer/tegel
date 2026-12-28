@@ -23,6 +23,7 @@ namespace {
 constexpr int64_t kContext = 32768;   // without --max-context
 constexpr int kReserveMib = 512;      // a card leaves free without --vram-reserve-mib (Inkling's figure for these cards, not measured for Gemma 4)
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+constexpr uint64_t kDriverRounding = 16 * backend::WeightMemory::kPage;   // what the driver rounds each of the tier's allocations up to, which the count leaves out
 
 std::string gib(uint64_t b) {
     char t[32];
@@ -36,6 +37,129 @@ int capability(int device) {
 }
 
 }  // namespace
+
+int64_t Model::default_context(const Geometry& g) { return g.context_length > 0 ? std::min(kContext, g.context_length) : kContext; }
+
+bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* file, int64_t context, const std::vector<uint64_t>& free, Lay& out, std::string& err) {
+    const Geometry& g = pack.geo;
+    const std::vector<model::GpuCards::Card>& cards = req.gpus.cards;
+    std::vector<int>& devices = out.devices;
+    devices = {cards.empty() ? 0 : cards.front().device};
+    if (cards.size() > 1) devices.push_back(cards[1].device);
+    if (free.size() < devices.size()) return err = "the free memory of every card is not known", false;
+
+    Stage::Setup& first = out.first;
+    first = {};
+    first.pack = &pack, first.file = file;
+    first.device = devices.front();
+    first.last = g.n_layers;
+    first.context = context;
+    first.window = std::clamp(req.spec, 1, kWindow);
+    first.cpu_share = req.prefill_cpu_share;
+    first.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
+    first.least_cc = capability(devices.front());
+    for (const int d : devices) first.least_cc = std::min(first.least_cc, capability(d));
+    first.half_cores = core::devices_tensor_cores({devices.front(), devices.back()});
+    if (g.moe() && !basalt::oldgpu::rank_experts(req.expert_profile, g.n_layers, g.n_expert, first.ranked, err)) return false;
+
+    basalt::oldgpu::LayAsk ask;
+    ask.chunk = static_cast<int>(std::min<int64_t>(kChunk, context));
+    ask.least_chunk = std::min(ask.chunk, Stage::kPiece);
+    ask.helper_chunk = std::min(ask.chunk, 1024);   // NemoChonk's measured rule (oldgpu/lay.hpp): borrowed, not measured for Gemma 4
+    ask.context = context;
+    ask.two = devices.size() > 1;
+    ask.helper_device = ask.two ? devices[1] : -1;
+    ask.mode = req.gpus.mode == program::GpuMode::Peer ? basalt::oldgpu::LayAsk::Mode::peer
+               : req.gpus.mode == program::GpuMode::Split ? basalt::oldgpu::LayAsk::Mode::split : basalt::oldgpu::LayAsk::Mode::automatic;
+    ask.share_given = !req.gpus.given.empty();
+    // a helper card computes experts: a dense model has none, and its second card takes layers
+    ask.helper_first = g.moe();
+    if (!g.moe() && ask.mode == basalt::oldgpu::LayAsk::Mode::peer) return err = "--gpu-mode peer: a dense model has no experts for a helper card; use --gpu-mode split", false;
+    const auto free_of = [&](int device) { return device == devices.front() ? free.front() : free[1]; };
+    const auto fits = [&](const Stage::Setup& s, std::string& why, std::string& e) {
+        Stage::Need n;
+        if (!Stage::need(s, n, e)) return false;
+        const uint64_t room = n.all() + kDriverRounding + s.keep_free;
+        if (room > free_of(s.device))
+            why = "layers " + std::to_string(s.first) + " to " + std::to_string(s.last - 1) + " take " + gib(room) + " on card " + std::to_string(s.device) + " with a context of " +
+                  std::to_string(s.context) + " tokens and " + std::to_string(s.chunk) + " tokens of a prompt at a time, and " + gib(free_of(s.device)) + " are free";
+        return true;
+    };
+    const auto cut = [&](Stage::Setup& a, Stage::Setup& b) {
+        // the layers divide as the shares do, or as the cards' free memory
+        const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(free.front()) / static_cast<double>(free.front() + free[1]);
+        const int at = req.gpus.diag_cut > 0 && req.gpus.diag_cut < g.n_layers ? req.gpus.diag_cut : std::clamp(static_cast<int>(std::lround(share * g.n_layers)), 1, g.n_layers - 1);
+        a.last = b.first = at;
+        a.helper = b.helper = -1;
+        b.device = devices.back();
+    };
+    return basalt::oldgpu::lay(ask, first, out.later, fits, cut, out.laid, err);
+}
+
+void Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+    struct Read {
+        Pack pack;
+        std::string err;
+        bool ok = false;
+    };
+    const auto none = [&](const std::string& why) { p.reason = "gemma4: " + why; };
+    if (ask.req.paths.empty()) return none("no model path");
+    const Read& read = ask.reads->get<Read>([&](Read& r) { r.ok = open_pack(ask.req.paths.front(), r.pack, r.err); });
+    if (!read.ok) return none(read.err);
+    const Geometry& g = read.pack.geo;
+    // what plan() refuses before it lays anything
+    if (const std::string why = Stage::refusal(read.pack); !why.empty()) return none(why);
+    if (ask.req.vision) return none("this card's runtime reads no images yet");
+    if (!ask.kv.empty() && ask.kv != "fp16") return none("this card's runtime keeps its K/V in FP16");
+    p.kv = "fp16";
+    p.context = ask.context > 0 ? ask.context : default_context(g);
+    p.longest = g.context_length;
+    p.host.available = ask.host_available;
+    if (g.context_length > 0 && p.context > g.context_length) return (void) (p.why = "--max-context " + std::to_string(p.context) + " is over the model's " + std::to_string(g.context_length));
+    std::vector<uint64_t> free;
+    for (const model::CardRoom& c : ask.cards) free.push_back(c.free);
+    Lay l;
+    std::string err;
+    if (!lay(ask.req, read.pack, nullptr, p.context, free, l, err)) return none(err);
+    if (!l.laid.refusal.empty()) return (void) (p.why = l.laid.refusal);
+    const bool split = l.laid.cards == basalt::oldgpu::Laid::Cards::split, peer = l.laid.cards == basalt::oldgpu::Laid::Cards::peer;
+    const auto card = [&](size_t i, const char* role) -> model::CardMemory& {
+        model::CardMemory& c = p.cards.emplace_back();
+        c.device = l.devices[i], c.visible = ask.cards[i].visible, c.role = role;
+        c.free = free[i], c.total = ask.cards[i].total, c.reclaimed = ask.cards[i].reclaimed;
+        return c;
+    };
+    const Stage::Setup* stages[] = {&l.first, split ? &l.later : nullptr};
+    for (size_t i = 0; i < 2 && stages[i] != nullptr; ++i) {
+        const Stage::Setup& s = *stages[i];
+        Stage::Need n;
+        if (!Stage::need(s, n, err)) return none(err);
+        model::CardMemory& c = card(i, i == 0 ? "main" : "split");
+        c.reserve = s.keep_free;
+        c.weights = n.weights, c.kv = n.kv_start, c.kv_full = n.kv, c.workspace = n.buffers + n.later, c.runtime = kDriverRounding;
+        c.kv_per_token = n.kv_token;
+        // at the start the full layers' cells hold their first step, and experts the rest of what the whole context takes
+        const auto left = [&](uint64_t kv) {
+            const uint64_t taken = c.weights + kv + c.workspace + c.runtime + c.reserve;
+            return taken < c.free ? c.free - taken : 0;
+        };
+        Stage::Residents now, full;
+        const uint64_t helper_free = peer ? free[1] : 0;
+        if (!Stage::residents(s, left(n.kv_start), helper_free, now, err) || !Stage::residents(s, left(n.kv), helper_free, full, err)) return none(err);
+        c.experts = now.n, c.experts_full = full.n, c.expert_bytes = now.bytes;
+        p.experts_total += n.experts, p.experts_total_bytes += n.expert_bytes;
+        int64_t held = now.n;
+        uint64_t held_bytes = now.bytes;
+        if (peer) {
+            model::CardMemory& h = card(1, "peer");
+            h.reserve = s.keep_free, h.runtime = now.helper_fixed;
+            h.experts = now.helper_n, h.experts_full = full.helper_n, h.expert_bytes = now.helper_bytes;
+            held += now.helper_n, held_bytes += now.helper_bytes;
+        }
+        p.host.experts += n.experts - std::min(n.experts, held);
+        p.host.expert_bytes += n.expert_bytes - std::min(n.expert_bytes, held_bytes);
+    }
+}
 
 model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "gemma4: " + e}; };
@@ -51,73 +175,26 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     desc_.n_embd = g.n_embd, desc_.n_vocab = g.n_vocab;
     desc_.n_expert = g.n_expert, desc_.n_expert_used = g.n_used, desc_.n_ff_exp = g.n_ff_exp;
     desc_.context_length = g.context_length;
-    context_ = req.max_context > 0 ? req.max_context : g.context_length > 0 ? std::min(kContext, g.context_length) : kContext;
+    context_ = req.max_context > 0 ? req.max_context : default_context(g);
     if (g.context_length > 0 && context_ > g.context_length)
         return fail("--max-context " + std::to_string(context_) + " is over the model's " + std::to_string(g.context_length));
     auto map = platform::MappedFile::open_ro(req.paths.front(), &err_);
     if (!map) return fail(err_);
     map_ = std::move(*map);
 
-    const std::vector<model::GpuCards::Card>& cards = req.gpus.cards;
-    std::vector<int> devices{cards.empty() ? 0 : cards.front().device};
-    if (cards.size() > 1) devices.push_back(cards[1].device);
+    Lay l;
     std::vector<uint64_t> free;
-    for (const int device : devices) {
-        const core::OnDevice on(device);
+    const std::vector<model::GpuCards::Card>& cards = req.gpus.cards;
+    for (size_t i = 0; i < std::max<size_t>(1, std::min<size_t>(2, cards.size())); ++i) {
+        const core::OnDevice on(cards.empty() ? 0 : cards[i].device);
         size_t f = 0, all = 0;
         if (const cudaError_t e = core::gpu_mem_info(&f, &all); e != cudaSuccess) return fail(std::string("free memory: ") + cudaGetErrorString(e));
         free.push_back(f);
     }
     backend::common::set_cpu_threads(req.pool_workers);
-
-    Stage::Setup first;
-    first.pack = &pack_, first.file = map_.data();
-    first.device = devices.front();
-    first.last = g.n_layers;
-    first.context = context_;
-    first.window = std::clamp(req.spec, 1, kWindow);
-    first.cpu_share = req.prefill_cpu_share;
-    first.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
-    first.least_cc = capability(devices.front());
-    for (const int d : devices) first.least_cc = std::min(first.least_cc, capability(d));
-    first.half_cores = core::devices_tensor_cores({devices.front(), devices.back()});
-    if (g.moe() && !basalt::oldgpu::rank_experts(req.expert_profile, g.n_layers, g.n_expert, first.ranked, err_)) return fail(err_);
-
-    basalt::oldgpu::LayAsk ask;
-    ask.chunk = static_cast<int>(std::min<int64_t>(kChunk, context_));
-    ask.least_chunk = std::min(ask.chunk, Stage::kPiece);
-    ask.helper_chunk = std::min(ask.chunk, 1024);   // NemoChonk's measured rule (oldgpu/lay.hpp): borrowed, not measured for Gemma 4
-    ask.context = context_;
-    ask.two = devices.size() > 1;
-    ask.helper_device = ask.two ? devices[1] : -1;
-    ask.mode = req.gpus.mode == program::GpuMode::Peer ? basalt::oldgpu::LayAsk::Mode::peer
-               : req.gpus.mode == program::GpuMode::Split ? basalt::oldgpu::LayAsk::Mode::split : basalt::oldgpu::LayAsk::Mode::automatic;
-    ask.share_given = !req.gpus.given.empty();
-    // a helper card computes experts: a dense model has none, and its second card takes layers
-    ask.helper_first = g.moe();
-    if (!g.moe() && ask.mode == basalt::oldgpu::LayAsk::Mode::peer) return fail("--gpu-mode peer: a dense model has no experts for a helper card; use --gpu-mode split");
-    const auto free_of = [&](int device) { return device == devices.front() ? free.front() : free.back(); };
-    const auto fits = [&](const Stage::Setup& s, std::string& why, std::string& err) {
-        Stage::Need n;
-        if (!Stage::need(s, n, err)) return false;
-        // the count leaves out what the driver rounds each of the tier's allocations up to
-        const uint64_t room = n.all() + 16 * backend::WeightMemory::kPage + s.keep_free;
-        if (room > free_of(s.device))
-            why = "layers " + std::to_string(s.first) + " to " + std::to_string(s.last - 1) + " take " + gib(room) + " on card " + std::to_string(s.device) + " with a context of " +
-                  std::to_string(s.context) + " tokens and " + std::to_string(s.chunk) + " tokens of a prompt at a time, and " + gib(free_of(s.device)) + " are free";
-        return true;
-    };
-    const auto cut = [&](Stage::Setup& a, Stage::Setup& b) {
-        // the layers divide as the shares do, or as the cards' free memory
-        const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(free.front()) / static_cast<double>(free.front() + free.back());
-        const int at = req.gpus.diag_cut > 0 && req.gpus.diag_cut < g.n_layers ? req.gpus.diag_cut : std::clamp(static_cast<int>(std::lround(share * g.n_layers)), 1, g.n_layers - 1);
-        a.last = b.first = at;
-        a.helper = b.helper = -1;
-        b.device = devices.back();
-    };
-    basalt::oldgpu::Laid laid;
-    Stage::Setup later;
-    if (!basalt::oldgpu::lay(ask, first, later, fits, cut, laid, err_)) return fail(err_);
+    if (!lay(req, pack_, map_.data(), context_, free, l, err_)) return fail(err_);
+    const basalt::oldgpu::Laid& laid = l.laid;
+    Stage::Setup &first = l.first, &later = l.later;
     if (!laid.refusal.empty()) return fail(laid.refusal);
     for (const std::string& line : laid.told) basalt::log::info("basalt gemma4", "%s", line.c_str());
     for (const std::string& line : laid.warned) basalt::log::warn("basalt gemma4", "%s", line.c_str());

@@ -77,14 +77,22 @@ public:
     /// Device bytes open() takes on its card: without the resident experts, with the K/V of the whole context.
     struct Need {
         uint64_t weights = 0, kv = 0, buffers = 0;
+        uint64_t kv_start = 0;             ///< of kv: what open() backs (the rings and the full cells' first step); the rest grows into experts' places
+        uint64_t kv_token = 0;             ///< what one more position of context adds: the full layers' cells
         uint64_t later = 0;                ///< what the server takes afterwards: its copy of the rings
         int64_t experts = 0;               ///< of the stage's layers
         uint64_t expert_bytes = 0;         ///< theirs in the pack
         uint64_t all() const { return weights + kv + buffers + later; }
     };
     static bool need(const Setup& s, Need& n, std::string& err);
-    /// The experts that fill() finds room for in `left` bytes beside a Need and keep_free, and their bytes there.
-    static bool residents(const Setup& s, uint64_t left, int64_t& n, uint64_t& bytes, std::string& err);
+    /// The experts that fill() finds room for, for a dry run: on the stage's card in `left` bytes beside a Need and
+    /// keep_free, and on its helper card (s.helper), which has `helper_free` bytes free now, from the next of the
+    /// ranking on. `helper_fixed`: what the helper holds beside its experts.
+    struct Residents {
+        int64_t n = 0, helper_n = 0;
+        uint64_t bytes = 0, helper_bytes = 0, helper_fixed = 0;
+    };
+    static bool residents(const Setup& s, uint64_t left, uint64_t helper_free, Residents& r, std::string& err);
 
     // oldgpu::StageOfLayers
     bool open(const Setup& s, std::string& err);
@@ -179,7 +187,7 @@ private:
     core::SharedKvPool kv_pool_;
     core::PooledKv kv_;                    ///< the full layers' cells, which take the experts' last places as they grow
     int64_t kv_positions_ = 0;
-    uint64_t ring_bytes_ = 0, whole_kv_bytes_ = 0, counted_kv_ = 0;
+    uint64_t ring_bytes_ = 0, whole_kv_bytes_ = 0, counted_kv_ = 0, counted_kv_start_ = 0;
     int decoded_ = 0;                      ///< rows of the last forward, if it decoded them
     int logit_first_ = 0, logit_rows_ = 0; ///< the rows of the last forward whose logits logits_ holds
 
