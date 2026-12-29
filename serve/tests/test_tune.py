@@ -35,10 +35,10 @@ def pc(tmp_path, monkeypatch):
         path, engine_bin, tried = config, str(engine), []
 
         @staticmethod
-        def times(seconds):
+        def times(seconds, read=lambda _entry: 1.0):
             def measure(_self, entry, title=""):
                 Pc.tried.append(seen(entry))
-                return {"read": 1.0, "write": seconds(entry, len(Pc.tried)), "turns": [{}], "state": state(entry)}
+                return {"read": read(entry), "write": seconds(entry, len(Pc.tried)), "turns": [{}], "state": state(entry)}
             monkeypatch.setattr(tune.Tune, "measure", measure)
 
         @staticmethod
@@ -156,7 +156,7 @@ def test_the_faster_settings_are_written_and_can_be_undone(pc, capsys):
         "0,1 lookup", "0,1 lookup", "0,1 drafter lookup", "0,1 drafter",
         "0,1 cut 22,26 lookup", "0,1 cut 22,26 lookup", "0,1 lookup",               # it wins, so one step more that way
         "0,1 cut 24,24 lookup", "0,1 cut 24,24 lookup", "0,1 cut 22,26 lookup",
-        "0,1 cut 24,24 lookup one rounding"]                                        # no faster: it is not started again
+        "0,1 cut 24,24 lookup one rounding", "0,1 cut 24,24 lookup one rounding", "0,1 cut 24,24 lookup"]      # all four: reading decides it
     shown = " ".join(capsys.readouterr().out.split())
     assert "Measured on this PC" in shown and "CPU threads" in shown.split("Nothing to choose here: ")[1] and "Not " not in shown.split("The cards must")[0]
     assert ("Drafting: now repeats from the chat alone. A turn took 9.00 s, and 10.00 s with the drafter and repeats from the chat. "
@@ -428,7 +428,7 @@ def test_what_rounds_more_is_kept_only_after_a_yes(pc, monkeypatch, capsys):
     class Terminal(io.StringIO):
         def isatty(self):
             return True
-    pc.times(lambda entry, _n: 9.0 if "prompt-attention" in entry else 10.0)
+    pc.times(lambda *_: 10.0, lambda entry: 0.9 if "prompt-attention" in entry else 1.0)
 
     def tuned(*words, typed=None):
         if typed is not None:
@@ -439,8 +439,8 @@ def test_what_rounds_more_is_kept_only_after_a_yes(pc, monkeypatch, capsys):
     shown, kept, note = tuned()                                 # nobody to ask
     assert pc.tried[-3:] == ["0,1 drafter lookup one rounding"] * 2 + ["0,1 drafter lookup"]         # B B A after the start that is known
     assert "It asks before it turns any of these on: Prompt attention: two roundings or one rounding" in shown
-    assert ("Rounding once in prompt attention is faster here: a turn took 10.00 s instead of 11.00 (reading the same, writing 9.00 instead of "
-            "10.00). It changes the output a little. In our tests nothing was lost") in shown
+    assert ("Rounding once in prompt attention: reading is 11 % faster here (0.90 s instead of 1.00). With the writing a turn took 10.90 s "
+            "instead of 11.00. It changes the output a little. In our tests nothing was lost") in shown
     assert "At 60,000 tokens it may be slightly worse. Left off: it changes the output" in shown and "--allow-rounding turns it on" in shown
     assert kept is None and pc.path.read_text() == before and (note["answer"], note["accuracy"]) == ("no", ATTENTION["price"])
     shown, kept, note = tuned(typed="?\n\n")                    # the figures, then Enter alone
@@ -462,3 +462,16 @@ def test_a_file_of_another_size_is_told_what_the_accuracy_was_measured_with(caps
     assert not tuning.keeps(r, False) and r["price"].endswith("That was measured with UD-IQ4_XS, not with this file.")
     assert "Scoring only the likeliest words is faster here: a turn took 2.50 s instead of 3.00 (reading the same, writing 1.50 instead of 2.00)." in " ".join(
         capsys.readouterr().out.split())
+
+
+def test_what_only_speeds_reading_is_judged_by_the_reading():
+    def pick(a, b, reading=True):
+        found = tune.decide([[{"read": r, "write": w} for r, w in arm] for arm in (a, b)], reading)
+        return found["pick"], found["decided"]
+    slow, fast = [(2.09, 6.7), (2.10, 6.9)], [(1.98, 6.9), (1.99, 6.7)]
+    assert pick(slow, fast) == (1, True) and pick(slow, fast, reading=False) == (0, False)      # 5 % of the reading, 1 % of the turn
+    assert pick(fast, slow) == (0, True)                                                        # the present one reads faster
+    assert pick(slow, [(2.05, 6.7), (2.06, 6.9)]) == (0, False)                                 # by 2 %
+    assert pick(slow, [(1.90, 6.7), (2.08, 6.9)]) == (0, False)                                 # by less than the runs differ
+    assert pick(slow, [(1.98, 7.4), (1.99, 7.5)]) == (0, False)                                 # the turn got longer by more than its runs differ
+    assert pick(slow[:1], [(1.0, 9.0)]) == (0, False)                                           # one run each drops nothing

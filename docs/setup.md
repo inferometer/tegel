@@ -170,7 +170,8 @@ the settings above changes the model or its precision. With other cards an answe
 ### Settings that round more
 
 Some options of the engine are faster on one card and not on another, and change what the model writes a little. Tune measures them last,
-in the same way and with the same rule, on the settings that won. It never switches one on by itself:
+in the same way, on the settings that won. One that only speeds reading is judged by the reading time, with the same rule and all four
+runs, and the turn may not get longer by more than its runs differ. Tune never switches one on by itself:
 
 | Setting | Choices | Tried where |
 |---|---|---|
@@ -180,11 +181,10 @@ in the same way and with the same rule, on the settings that won. It never switc
 - Where one is clearly faster, tune shows the turn with reading and writing apart, says in a sentence what the model's accuracy test found,
   and asks. Enter alone keeps the exact form; `?` shows the figures below.
 - Without a terminal, as in a script, it only reports. `--allow-rounding` is the yes in advance. The answer stands in `basalt_config.tune.json`.
-- A model has such a setting only with an accuracy test of its own that passed on chats (`rounding` in `data/setup-models.toml`). With a
-  file of another size or maker the speed is still measured on your file, and tune says that the accuracy was measured with another.
+- A model has such a setting only with an accuracy test that passed on chats (`rounding` in `data/setup-models.toml`). With a file of
+  another size or maker the speed is still measured on your file, and tune says that the accuracy was measured with another.
 
-What the tests measured, Qwen4-35B-A3B `UD-IQ4_XS`. Each figure is the option minus the exact form, both against FP32 arithmetic, with the
-bound at 95 % on one side. Tegel's limits are KLD +0.002 and best token -0.3 points:
+What the tests measured, Qwen4-35B-A3B `UD-IQ4_XS`: the option minus the exact form, both against FP32 arithmetic, bound at 95 % on one side (limits: KLD +0.002, best token -0.3 points):
 
 | One rounding, on | KLD | at most | best token, points | at least |
 |---|---:|---:|---:|---:|

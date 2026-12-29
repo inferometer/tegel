@@ -27,7 +27,8 @@
 #   rounding      options of the engine that round more than its exact form, so that the model writes a little differently: `tegel tune`
 #                 measures such an option on the PC and asks before it turns it on. A row needs an accuracy test that passed on chats; a
 #                 missed depth is allowed only where a person asked for the option and `price` says so. flag, value: the setting;
-#                 title, choices: what tune calls it, the exact form and the other; faster: how the question names it; arch-min: the
+#                 title, choices: what tune calls it, the exact form and the other; faster: how the question names it; speeds: reading
+#                 (judged by the reading time alone, if the turn gets no longer) or turn; arch-min: the
 #                 oldest card that computes it differently, with `cards` to say so; tensor: a tensor's type that the file must have;
 #                 price: the test's result in plain words; file: the size it was measured with; figures: KLD and best token against
 #                 the exact form and on what texts, shown on request
@@ -86,6 +87,7 @@ value = "fast"
 title = "Prompt attention"
 choices = ["two roundings", "one rounding"]
 faster = "Rounding once in prompt attention"
+speeds = "reading"
 arch-min = 7.5
 cards = "a GTX card computes it without rounding, and so does an RTX card beside one"
 price = "It changes the output a little. In our tests nothing was lost in chats and in texts up to 32,000 tokens. At 60,000 tokens it may be slightly worse."
@@ -102,6 +104,7 @@ value = true
 title = "Output matrix"
 choices = ["every word scored", "the likeliest words only"]
 faster = "Scoring only the likeliest words"
+speeds = "turn"
 tensor = { name = "output.weight", type = "Q6_K" }
 price = "It changes the output only if one of the likeliest words is missed. In 17,408 test positions none of the 20 likeliest was."
 file = "UD-IQ4_XS"

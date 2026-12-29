@@ -377,26 +377,27 @@ class Tune:
             self.last = entry, run
         return run
 
-    def compare(self, title: str, now: tuple, other: tuple) -> dict:
+    def compare(self, title: str, now: tuple, other: tuple, reading: bool = False) -> dict:
         """Two choices of a setting, in the order A B B A: what was measured, with what decide() says. It ends as soon as the other one
-        cannot win any more. One that this PC cannot run, or whose server fails in a question, loses."""
+        cannot win any more. One that this PC cannot run, or whose server fails in a question, loses. `reading`: the other one is judged by
+        its reading time alone, and gets all four runs: the writing of one run differs by more than such a choice gains."""
         out = {"title": title, "arms": (now, other), "runs": ([], [])}
         a, b = out["runs"]
         try:
             if (first := self.present(title, *now, 3)) is None:
-                return {**out, **decide(out["runs"])}
+                return {**out, **decide(out["runs"], reading)}
             a.append(first)
             b.append(self.timed(title, *other))
             if title in TOLD and b[0]["state"] == first["state"]:
                 return {**out, "pick": 0, "decided": True, "gain": None, "failed": "changes nothing here"}
-            if turn(b[0]) < turn(first):
+            if reading or turn(b[0]) < turn(first):
                 b.append(self.timed(title, *other))
                 a.append(self.timed(title, *now))
         except (bench.BenchError, TuneError) as e:
             other = len(a) == 1 and len(b) < 2              # else it was the present choice, which worked before
             why = failure(e) if other else f"not decided, since the present choice did not work again: {failure(e)}"
             return {**out, "pick": 0, "decided": other, "gain": None, "failed": why}
-        out |= decide(out["runs"])
+        out |= decide(out["runs"], reading)
         if title != "N-gram table":
             self.last = out["arms"][out["pick"]][1], out["runs"][out["pick"]][-1]
         return out
@@ -432,11 +433,12 @@ def forget_table(pack: Path) -> None:
         os.close(fd)
 
 
-def decide(runs: tuple[list[dict], list[dict]]) -> dict:
+def decide(runs: tuple[list[dict], list[dict]], reading: bool = False) -> dict:
     """The choice to keep: the other one than the present only if both of its runs are shorter than both of the present one, by more than
-    twice what the runs of one choice differ and by LEAST. `gain`: the part of the time that it saves."""
-    a, b = ([turn(r) for r in arm] for arm in runs)
-    if a and b and b[0] >= a[0] and len(b) == 1:                # it cannot win any more
+    twice what the runs of one choice differ and by LEAST. `gain`: the part of the time that it saves. `reading`: the time of reading is
+    compared in place of the turn's, and the turn may not get longer by more than its runs differ."""
+    a, b = ([r["read"] if reading else turn(r) for r in arm] for arm in runs)
+    if not reading and a and b and b[0] >= a[0] and len(b) == 1:    # it cannot win any more
         gain = 1 - b[0] / a[0]
         return {"pick": 0, "decided": gain <= -LEAST, "gain": gain}
     if len(a) < 2 or len(b) < 2:
@@ -444,6 +446,9 @@ def decide(runs: tuple[list[dict], list[dict]]) -> dict:
     apart = max(b) < min(a) or max(a) < min(b)
     gain, spread = 1 - sum(b) / sum(a), max(max(a) - min(a), max(b) - min(b)) / (sum(a) / 2)
     clear = apart and abs(gain) > 2 * spread and abs(gain) >= LEAST
+    if reading and clear and gain > 0:
+        (ta, tb) = ([turn(r) for r in arm] for arm in runs)
+        clear = sum(tb) / 2 - sum(ta) / 2 <= max(max(ta) - min(ta), max(tb) - min(tb))
     return {"pick": int(clear and gain > 0), "decided": clear, "gain": gain}
 
 
@@ -456,11 +461,16 @@ def instead(now: float, then: float) -> str:
     return "the same" if a == b else f"{b} instead of {a}"
 
 
-def offer_text(r: dict, faster: str) -> str:
-    """A choice that rounds more and was faster, before the question: the turn, with reading and writing apart."""
+def offer_text(r: dict, faster: str, reading: bool) -> str:
+    """A choice that rounds more and was faster, before the question: the turn with reading and writing apart, or the reading alone."""
     a, b = seconds(r["runs"][0]), seconds(r["runs"][1])
     count = len(r["runs"][0][0]["turns"])
-    return (f"{faster} is faster here: {'a turn' if count == 1 else f'{count} turns'} took {sum(b.values()):.2f} s instead of {sum(a.values()):.2f} "
+    turns = "a turn" if count == 1 else f"{count} turns"
+    if reading:
+        new = sum(t.get("prompt", 0) - t.get("kept", 0) for t in r["runs"][0][0]["turns"])
+        return (f"{faster}: reading is {round(100 * (a['read'] / b['read'] - 1))} % faster here ({b['read']:.2f} s instead of {a['read']:.2f}"
+                + (f" for {new:,} tokens" if new else "") + f"). With the writing {turns} took {sum(b.values()):.2f} s instead of {sum(a.values()):.2f}.")
+    return (f"{faster} is faster here: {turns} took {sum(b.values()):.2f} s instead of {sum(a.values()):.2f} "
             f"(reading {instead(a['read'], b['read'])}, writing {instead(a['write'], b['write'])}).")
 
 
@@ -646,7 +656,7 @@ class Tuning:
         option = self.rounding[r["title"]]
         other = "" if self.model.get("quant") == option["file"] else f" That was measured with {option['file']}, not with this file."
         r["price"] = option["price"] + other
-        say(offer_text(r, option["faster"]), indent=2)
+        say(offer_text(r, option["faster"], option["speeds"] == "reading"), indent=2)
         say(r["price"], indent=2)
         if allow:
             say("Turned on, as --allow-rounding says.\n", indent=2)
@@ -681,7 +691,7 @@ class Tuning:
             now, others, further = (c.now, self.entry), list(c.others), False
             while others:
                 other = others.pop(0)
-                results.append(r := run.compare(title, now, other))
+                results.append(r := run.compare(title, now, other, self.rounding.get(title, {}).get("speeds") == "reading"))
                 if title in self.rounding:                  # never by itself: the question follows the measuring
                     if r["pick"]:
                         r |= {"pick": 0, "offer": True}
