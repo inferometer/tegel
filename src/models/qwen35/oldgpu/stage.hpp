@@ -124,7 +124,8 @@ private:
     template <class T>
     bool host_room(T*& p, size_t count, std::string& err);
     bool floats(const std::string& name, int64_t n, const float*& out, std::string& err);
-    bool scales(const std::string& matrix, Matrix& out, std::string& err);
+    bool row_scales(std::initializer_list<std::string> names, std::vector<float>& out, std::string& err);
+    bool scales(std::initializer_list<std::string> names, Matrix& out, std::string& err);
     /// The rows of `names`' matrices of n_in columns, one below another; without `card` where the pack is mapped.
     bool matrix(std::initializer_list<std::string> names, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, bool card = true);
     bool attention_weights(const std::string& p, Layer& l, std::string& err);

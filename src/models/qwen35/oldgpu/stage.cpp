@@ -71,14 +71,29 @@ bool Stage::floats(const std::string& name, int64_t n, const float*& out, std::s
     return counting_ || good(cudaMemcpy(d, s_.pack->file->tensor_data(*t), static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice), name.c_str(), err);
 }
 
-/// The FP32 scale beside a matrix in a newer card's form: one, or one a row.
-bool Stage::scales(const std::string& matrix, Matrix& out, std::string& err) {
-    const std::string name = matrix.substr(0, matrix.rfind('.')) + ".scale";
-    const TensorInfo* t = s_.pack->find(name);
-    if (t == nullptr || t->type != kF32) return err = name + " is missing or not F32", false;
-    if (t->elements() != 1) return floats(name, out.n_out, out.scales, err);
-    std::memcpy(&out.scale, s_.pack->file->tensor_data(*t), sizeof out.scale);
+/// The FP32 scale of every row of `names`' matrices in a newer card's form, one matrix below another: the pack has one
+/// beside each matrix, or one a row.
+bool Stage::row_scales(std::initializer_list<std::string> names, std::vector<float>& out, std::string& err) {
+    for (const std::string& matrix : names) {
+        const std::string name = matrix.substr(0, matrix.rfind('.')) + ".scale";
+        const TensorInfo *t = s_.pack->find(name), *m = s_.pack->find(matrix);
+        if (t == nullptr || t->type != kF32 || m == nullptr || m->shape.size() != 2 || (t->elements() != 1 && t->elements() != m->shape[1]))
+            return err = name + " is missing, or not F32 with one value or one a row", false;
+        const float* v = reinterpret_cast<const float*>(s_.pack->file->tensor_data(*t));
+        for (uint64_t r = 0; r < m->shape[1]; ++r) out.push_back(v[t->elements() == 1 ? 0 : r]);
+    }
     return true;
+}
+
+/// `out`'s scale from row_scales: one where the rows agree, else one a row on the card.
+bool Stage::scales(std::initializer_list<std::string> names, Matrix& out, std::string& err) {
+    std::vector<float> v;
+    if (!row_scales(names, v, err)) return false;
+    if (std::all_of(v.begin(), v.end(), [&](float x) { return x == v[0]; })) return out.scale = v[0], true;
+    float* d = nullptr;
+    if (!room(d, v.size(), names.begin()->c_str(), err)) return false;
+    out.scales = d;
+    return counting_ || good(cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice), names.begin()->c_str(), err);
 }
 
 bool Stage::matrix(std::initializer_list<std::string> names, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, bool card) {
@@ -96,7 +111,7 @@ bool Stage::matrix(std::initializer_list<std::string> names, int64_t n_out, int6
             static_cast<int64_t>(t->shape[1] * names.size()) != n_out || part == 0)
             return err = name + " of type " + t->type_name() + " is no matrix this card's products take", false;
     }
-    if (stored != out.type && !scales(*names.begin(), out, err)) return false;
+    if (stored != out.type && !scales(names, out, err)) return false;
     dense_room_.need(out.type, out.n_in);
     const uint8_t* host = s_.pack->file->tensor_data(*first);
     uint8_t* d = nullptr;
