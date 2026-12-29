@@ -31,7 +31,7 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   one of 699 or 1,999 tokens as before. Not measured on other cards.
   Longer chunks have a CPU share too where it helps, by measured times
   ([LONG_CONTEXT.md](LONG_CONTEXT.md#the-cpus-part-of-a-long-prompts-experts)): on that GTX 1080 6,600 tokens are read in 27.0 s,
-  against 27.9 s before it (8b0b0b82f and 214b5977c, two runs each, same texts). With the faster controllers and the lent places below
+  against 27.9 s before it (8b0b0b82f and 214b5977c, two runs each, same texts). With the faster controllers and the [lent places](INKLING2_KV.md#kv)
   it is 20.5 s (81aa438ce, two runs, same texts).
 - **A second card as helper** (`--gpu 0,1 --gpu-mode peer`) holds and computes experts only.
 - **A second card with layers of its own** (`--gpu 0,1 --gpu-mode split`): the first card runs the first layers, the second the rest, each with
