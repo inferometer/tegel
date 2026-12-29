@@ -57,8 +57,9 @@ bool Model::choose_queues(const std::string& setting, std::vector<std::string>& 
     // Timed at the start only where every expert is on a card: there a step is the same work whatever its tokens. With
     // experts in RAM the list's tokens use far more of those than a text does (docs/oldgpu/GEMMA4.md), so the ways take
     // turns on the replies' own tokens (try_side_ways). What they must overturn by a margin is what texts measured: the
-    // side queue gained in single rows on RTX 20 and RTX 30 cards; no GTX card and no windows were measured. A GTX 16 has
-    // an RTX 20's capability and no tensor cores.
+    // side queue gained in single rows on RTX 20 and RTX 30 cards; no GTX card was measured. A GTX 16 has an RTX 20's
+    // capability and no tensor cores. Windows keep one queue without a trial: the draft policy times the widths itself and
+    // almost never feeds the full one, so their trial did not end in 28,080 written tokens and only disturbed that timing.
     int64_t off = 0, all = 0;
     int least = std::numeric_limits<int>::max();
     bool cores = true;
@@ -68,11 +69,11 @@ bool Model::choose_queues(const std::string& setting, std::vector<std::string>& 
     }
     if (setting == "auto" && pack_.geo.moe() && off > 0) {
         const bool rtx = least >= kQueueLeastCc && cores;
-        try_side_ways(true, true, rtx ? 1 : 0, 0);
+        try_side_ways(true, false, rtx ? 1 : 0, 0);
         told.push_back("--side-queues auto: " + std::to_string(off) + " of " + std::to_string(all) +
                        " experts are off the cards: the two ways take turns on the first written tokens; unless those show the other way by a margin, a single row keeps " +
                        (rtx ? "the MLP beside (by texts measured on RTX 20 and RTX 30 cards)" : "one queue (no GTX card was measured)") +
-                       (window_ > 1 ? ", windows keep one queue (not measured)" : ""));
+                       (window_ > 1 ? "; windows: one queue, not timed (not measured)" : ""));
     } else if (setting == "auto" && pack_.geo.moe() && context_ >= int64_t{kQueueWarm + kQueueRows} * window) {
         static constexpr std::string_view names[] = {"one queue", "the MLP beside"};
         // The whole model at once: a token crosses both cards of a split. Step i writes the list's tokens from i * rows on at
