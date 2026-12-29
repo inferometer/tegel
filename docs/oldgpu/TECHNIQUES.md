@@ -746,11 +746,12 @@ has the same bits beside any others, in any block and on any card of a run.
   the RTX 3060 (187 against 165 us); in the engine, beside the router too, it gains there.
 - **Qwen3.6-35B-A3B:** the shared expert of a layer (three dense products) in a queue beside the routed experts, behind the router
   (`Stage::routed()` in `src/models/qwen35/oldgpu`), for a single written row and for a window of up to 4, each chosen by the same timing at the
-  start. UD-IQ2_M, 128 tokens written after 2,048 / 8,192 / 16,384, loads old, new, new, old, same texts. RTX 3060 at 100 W, with the queue
-  started before the router and forced on: 83.3 / 82.6 / 78.9 to 87.4 / 86.3 / 82.5 tok/s without drafts, 129.5 / 127.3 / 106.2 to 133.7 /
-  131.0 / 108.7 with windows of up to 4. GTX 1080, as handed in: `on` 51.7 / 51.2 / 49.0 against `off` 51.7 / 50.8 / 48.9, and its timing has
-  the two ways within 1 % (18.2 to 18.3 against 18.3 to 18.4 ms), so `auto` took one queue in two starts of three. The RTX 3060 has not run
-  the handed-in order yet ([QWEN36_35B.md](QWEN36_35B.md#flags)).
+  start. UD-IQ2_M, 128 tokens written after 2,048 / 8,192 / 16,384, same texts in every load. RTX 3060 at 100 W, loads `auto`, `off`,
+  `off`, `auto` (the code of `ebe2b05dd`): 83.5 / 82.5 / 78.8 tok/s with `off`, 86.0 and 87.8 / 85.0 and 86.7 / 81.1 and 82.8 with `auto`
+  (the first `auto` load was the first of the job), 87.8 / 86.9 / 82.8 with `on`; with windows of up to 4, 128.4 / 128.2 / 107.6 to
+  133.7 and 133.9 / 130.4 and 131.9 / 111.0 and 108.3. Its timing: a single row 11.3 ms in one queue, 10.7 beside; a window of 4, 20.3
+  against 19.4. GTX 1080: `on` 51.7 / 51.2 / 49.0 against `off` 51.7 / 50.8 / 48.9, and its timing has the two ways within 1 % (18.2 to
+  18.3 against 18.3 to 18.4 ms), so `auto` mostly keeps one queue there ([QWEN36_35B.md](QWEN36_35B.md#flags)).
 - **Gap:** no figure for an RTX 3070, an RTX 2070 SUPER or two cards yet. Models on `RowExperts` could pass the queues to `row_experts()` too.
 
 ### 16 Recurrence beside the next products

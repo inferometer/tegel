@@ -321,7 +321,8 @@ gains where the K/V takes experts' places has not been measured, and it stays of
 when a token is written, and the text does not change by it (the scored rows are the same bytes with `auto`, `on` and before). `auto`
 writes up to 24 single rows each way at the start, and as many windows of 4 where a drafter is there (12 where the two ways are
 more than 3 % apart, the way back being left out), and takes the queue where it saves 1 % or more; a start line gives both
-medians (`--side-queues auto: a single row: one queue; ms a step, ...`). On the RTX 3060 the queue
-wrote 4.5 to 5 % faster without drafts and 2.4 to 3.3 % faster with windows of up to 4; on the GTX 1080 the two ways are within 1 %
+medians (`--side-queues auto: a single row: one queue; ms a step, ...`). On the RTX 3060 `auto` took the queue
+in every start and wrote 3 to 5 % faster without drafts (83.5 / 82.5 / 78.8 to 87.8 / 86.7 / 82.8 tok/s after 2,048 / 8,192 / 16,384 in
+its second load) and 1 to 4 % faster with windows of up to 4; on the GTX 1080 the two ways are within 1 %
 and `auto` mostly keeps one queue ([technique 44](TECHNIQUES.md#44-experts-of-a-few-tokens-in-several-queues)). The rows written for
 the timing count in the experts' use like any others.
