@@ -430,7 +430,11 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
         const float* u = up_buf.data() + static_cast<size_t>(t) * static_cast<size_t>(len);
         const bool swiglu = ctx.activation == ActivationKind::SwiGLU || ctx.activation == ActivationKind::SiLU;
         const float gc = ctx.plan->gate_softcap, uc = ctx.plan->up_softcap;
-        if (swiglu && gc > 0.0f) {
+        if (ctx.plan->gelu_tanh) {
+            for (int j = 0; j < len; ++j) dst[j] = expert_math::gelu_tanh(g[j]) * u[j];
+        } else if (ctx.plan->gate_max > 0.0f) {
+            for (int j = 0; j < len; ++j) dst[j] = expert_math::swiglu_clamped(g[j], u[j], ctx.plan->gate_max, ctx.plan->up_limit);
+        } else if (swiglu && gc > 0.0f) {
             if (cpu_expert_avx2_available()) cpu_expert_swiglu_softcapped_avx2(g, u, dst, gc, uc, len);
             else for (int j = 0; j < len; ++j) dst[j] = expert_math::swiglu_softcapped(g[j], u[j], gc, uc);
         } else if (swiglu && cpu_expert_avx2_available()) {
@@ -530,6 +534,9 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     if (capped && (!gated || !(plan->gate_softcap > 0.0f) || !(plan->up_softcap > 0.0f) ||
                    (activation != ActivationKind::SwiGLU && activation != ActivationKind::SiLU)))
         return refuse("soft caps need a gated SwiGLU and both caps");
+    if ((plan->gelu_tanh || plan->gate_max != 0.0f || plan->up_limit != 0.0f) &&
+        (!gated || capped || plan->scale_tail || (plan->gelu_tanh ? plan->gate_max != 0.0f || plan->up_limit != 0.0f : !(plan->gate_max > 0.0f) || !(plan->up_limit > 0.0f))))
+        return refuse("hard limits or GELU need gated experts without soft caps or a tail of scales, one of the two, both limits");
     if (plan->down_by_column && (cpu_detail::by_column_scale_bytes(plan->down_fmt) == 0 || plan->n_embd % 32 != 0 || plan->n_ff % 32 != 0))
         return refuse("down weights by column need MXFP4 or Q4_0 and multiples of 32");
     if (plan->scale_tail && !gated) return refuse("a tail of scales needs gated experts");
