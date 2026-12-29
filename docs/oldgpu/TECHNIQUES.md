@@ -1180,8 +1180,29 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   72 ms; the whole difference is in the tokens a step. Part of that is not the block drafter: Tegel also drafts from the prompt
   lookup, which this llama.cpp arm does not, and on the four texts where Tegel leads most (go, cuda, bash, the Python reference) 15 to
   23 of its 40 to 58 steps are lookup windows. On the five texts with at most 4 lookup windows the engines are level on three (chat_a
-  80.7 against 76.1, docs 66.6 against 60.0, code_cpp 48.0 against 48.2) and Tegel is behind on the two whose replies differ. An arm
-  of each engine with and without lookup is not measured yet.
+  80.7 against 76.1, docs 66.6 against 60.0, code_cpp 48.0 against 48.2) and Tegel is behind on the two whose replies differ.
+  Each engine with and without lookup, the same card, texts and lengths (job dense-look1, d15290d81dca; Tegel as it comes and with
+  `--suffix-draft 0`, twice each, 0.5 % apart at most; llama.cpp b13708 with its draft model alone, and with `--spec-type
+  draft-dflash2,ngram-mod` and `draft-dflash2,ngram-simple`, which its help calls a "comma-separated list of types of speculative
+  decoding to use"; once each; the box's other card was busy with another job throughout), tokens a second:
+
+  | text | Tegel | Tegel, lookup off | llama.cpp, draft model | with ngram-mod | with ngram-simple |
+  |---|---|---|---|---|---|
+  | chat_a | 80.4 | 80.4 | 75.6 | 75.6 | 56.9 |
+  | code_cpp_model | 47.9 | 48.4 | 48.1 | 46.2 | 45.8 |
+  | code_go_http | 96.5 | 91.5 | 71.1 | 117.7 | 120.2 |
+  | code_cuda | 92.8 | 86.6 | 72.8 | 117.0 | 120.1 |
+  | prose_novel_en | 40.4 | 40.4 | 50.3 | 50.2 | 50.2 |
+  | prose_docs | 66.2 | 66.7 | 59.5 | 59.5 | 52.6 |
+  | prose_legal | 39.1 | 39.1 | 41.5 | 42.4 | 40.8 |
+  | prose_bash_manual | 87.2 | 78.4 | 65.9 | 98.0 | 81.1 |
+  | prose_python_reference | 63.8 | 54.7 | 52.5 | 55.1 | 63.5 |
+  | the nine, by the mean of the times | 61.2 | 59.2 | 57.4 | 64.0 | 61.0 |
+
+  Tegel's replies with and without lookup are the same token for token on all twelve texts. Drafter against drafter Tegel is 3 %
+  ahead; with both engines at their best it is 5 % behind, and the loss is on text that repeats its prompt: on the Go and the CUDA
+  text llama.cpp with ngram-mod drafts 9.8 tokens a check on average (5.1 with the draft model alone) and needs about 28 checks for
+  the 256 tokens, where Tegel's copy windows end at the drafter's 8 rows and it takes 40 steps, 23 of them copies that all held.
   A traced step after 8,192 tokens by its parts (job dense-d3-trace; a traced run's times are parts, not speeds), Tegel with windows of
   7 and 8 rows against llama.cpp with 6: the model's products 56.3 ms against about 54, the drafter's layers 4.4 against about 3,
   attention 4.8 against 2.4, the recurrence 2.6 against 2.0, the rest 4.3 against about 7 (72.4 and 68.4 ms in kernels).
