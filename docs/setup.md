@@ -176,6 +176,7 @@ runs, and the turn may not get longer by more than its runs differ. Tune never s
 | Setting | Choices | Tried where |
 |---|---|---|
 | Prompt attention (`prompt-attention`) | two roundings to FP16, or one (`fast`) | Qwen4-35B-A3B, every card of the run an RTX |
+| Inputs of written tokens (`row-inputs`) | not rounded, or in 16 bits (`int16`) for the large products of layers, output matrix and experts | Qwen4-35B-A3B |
 | Output matrix (`head-shortlist`) | every word scored, or an estimate first and the exact score of the likeliest only | Qwen4-35B-A3B with an output matrix in Q6_K |
 
 - Where one is clearly faster, tune shows the turn with reading and writing apart, says in a sentence what the model's accuracy test found,
@@ -185,7 +186,7 @@ runs, and the turn may not get longer by more than its runs differ. Tune never s
 - A model has such a setting only with an accuracy test that passed on chats (`rounding` in `data/setup-models.toml`). With a file of
   another size or maker the speed is still measured on your file, and tune says that the accuracy was measured with another.
 
-What the tests measured, Qwen4-35B-A3B `UD-IQ4_XS`: the option minus the exact form, both against FP32 arithmetic, bound at 95 % on one side (limits: KLD +0.002, best token -0.3 points):
+What the tests measured, Qwen4-35B-A3B `UD-IQ4_XS`: the option minus the exact form, both against FP32 arithmetic (the conversations of the second table against the BF16 model), bound at 95 % on one side (limits: KLD +0.002, best token -0.3 points):
 
 | One rounding, on | KLD | at most | best token, points | at least |
 |---|---:|---:|---:|---:|
@@ -194,7 +195,16 @@ What the tests measured, Qwen4-35B-A3B `UD-IQ4_XS`: the option minus the exact f
 | 9 texts at 32,000 tokens | -0.0008 | +0.0006 | +0.16 | -0.21 |
 | 8 texts at 60,000 tokens | +0.0016 | **+0.0030** | -0.04 | **-0.38** |
 
-So at 60,000 tokens a small loss is not ruled out ([how it was measured](precision/qwen4-35b-a3b.md)). The likeliest words only: in the
+So at 60,000 tokens a small loss is not ruled out ([how it was measured](precision/qwen4-35b-a3b.md)).
+
+| Inputs in 16 bits, on | KLD | at most | best token, points | at least |
+|---|---:|---:|---:|---:|
+| 136 conversations | -0.0003 | +0.0001 | +0.01 | -0.04 |
+| 9 texts at 16,000 tokens | +0.0004 | +0.0009 | +0.03 | -0.06 |
+| 9 texts at 32,000 tokens | -0.0000 | +0.0000 | +0.17 | +0.05 |
+| 8 texts at 60,000 tokens | -0.0017 | +0.0010 | +0.05 | -0.02 |
+
+All four are inside the limits ([more](oldgpu/TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). The likeliest words only: in the
 17,408 positions of 136 conversations none of the 20 likeliest tokens was missed with the margin of 4. A miss in fewer than one
 position of 5,800 would not have shown; KLD was not measured ([more](oldgpu/TECHNIQUES.md#34-an-estimate-before-the-output-matrix)).
 
