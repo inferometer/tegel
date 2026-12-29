@@ -73,9 +73,10 @@ conversation; the server also stops at its checkpoints, so the last few tokens o
   it passed on chats (below) and failed on long texts. `--row-inputs int16` rounds to 16 bits instead, every matrix of the layers and the
   head: on an RTX A4000 it wrote 43.6 ms a token where FP32 rows take 54.3 and `int8` 40.6 (20.1, 31.6 and 18.0 with the drafter),
   wrote FP32's text in every timed line, and lost nothing that was found on 72 chats and on six long texts after 16,000 and 32,000
-  tokens ([46](TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). That run used UD-IQ3_XXS alone: for the other
-  quants `int16` follows by the mechanism (the inputs are rounded to 16 bits, the weights are untouched), not by a run of their own.
-  It is the default (`auto`) where every card of the run is an RTX 30 and the whole model lies on the cards; it is not timed on
+  tokens ([46](TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). That run used UD-IQ3_XXS alone, a file with 70 % of its
+  matrices' bytes in the types IQ1 to IQ3. So it is the default (`auto`) only for files led by those types (UD-IQ1_S to UD-IQ3_S,
+  UD-Q2_K_XL), where every card of the run is an RTX 30 and the whole model lies on the cards; UD-Q3_K_XL (40 %), UD-IQ4_XS and the
+  Q4 to Q8 files keep FP32 until they have a run of their own, and take `int16` by the flag. It is not timed on
   RTX 20, where `auto` stays FP32, and `--row-inputs fp32` is the way back. With MLPs in host memory or a GeForce 10 or 16 card in the run every product is FP32
   whatever the flag says. Windows of 16 copied tokens need the rounded rows on RTX 30 cards; with FP32 rows a copy window has
   the drafter's 8.

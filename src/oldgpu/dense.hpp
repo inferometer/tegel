@@ -10,6 +10,7 @@
 
 #include "basalt/backend/types.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "oldgpu/row_inputs.hpp"
 
 #include <cuda_runtime.h>
 
@@ -65,6 +66,14 @@ inline constexpr uint64_t kFewMore = few_types({backend::QuantFormat::IQ4_XS, ba
 
 /// Every type with such rows, for Dense::Room::few_fine.
 inline constexpr uint64_t kFewAll = kFewLow | kFewMore | few_types({backend::QuantFormat::Q8_0});
+
+/// Counts a matrix of `type` (as Matrix::type: a block type, or below 0) and `bytes` for `--row-inputs auto`.
+inline void add_matrix(RowFile& file, int type, uint64_t bytes) {
+    if (type < 0 || type >= 64) return;
+    const uint64_t bit = uint64_t{1} << type;
+    if ((kFewLow & bit) != 0) file.low += bytes;
+    else if ((kFewAll & bit) != 0) file.more += bytes;
+}
 
 /// One card's products.
 class Dense {

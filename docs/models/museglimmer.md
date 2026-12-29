@@ -197,9 +197,9 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
   rows have (IQ1 to IQ4, the K types, Q8_0), the MLPs' matrices among them. On an RTX A4000 it wrote 46.6 ms a token where exact rows
   take 53.2 and `int8` 45.5 (20.0, 27.7 and 17.0 with the drafter), wrote the exact rows' text in every timed line, and lost nothing
   that was found on 72 chats and on six texts after 16,000 and 32,000 tokens
-  ([techniques, 46](../oldgpu/TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). That run used GSQ-RCO IQ3_S alone: for
-  another quant `int16` follows by the mechanism (the inputs are rounded, the weights are untouched), not by a run of its own. It is the default (`auto`) where every card of the
-  run is an RTX 30 and the whole model lies on the cards; on RTX 20 it is not timed, so `auto` stays exact there, and
+  ([techniques, 46](../oldgpu/TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). That run used GSQ-RCO IQ3_S alone, a file
+  with 67 % of its matrices' bytes in the types IQ1 to IQ3. It is the default (`auto`) for a file led by those types where every card
+  of the run is an RTX 30 and the whole model lies on the cards; a file led by higher types would keep exact rows until it has a run; on RTX 20 it is not timed, so `auto` stays exact there, and
   `--row-inputs fp32` is the way back.
   Version 1.3 wrote the types IQ1 to IQ3 with 16-bit activations in another order of sums.
   A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,

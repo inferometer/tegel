@@ -127,6 +127,7 @@ private:
     int window_ = 1, lookup_ = 1, chunk_ = 0;      ///< a drafted window's rows, a copied one's, a prompt chunk's
     bool long_ = false;                           ///< the prompt tokens read together take the prompt arithmetic
     bool half_cores_ = false;                     ///< every card has FP16 tensor cores
+    basalt::oldgpu::RowFile row_file_;            ///< the file's rounded matrices by class of type (--row-inputs auto)
     basalt::oldgpu::RowCards cards_;              ///< what the run's cards give rounded rows (--row-inputs)
     std::vector<std::unique_ptr<Stage>> stages_;
     std::unique_ptr<basalt::oldgpu::Dflash2> drafter_;

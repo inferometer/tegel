@@ -73,7 +73,7 @@ std::vector<Stage::Setup> Model::stages_of(const Cut& cut, const model::LoadRequ
     s.half_cores = half_cores_;
     s.few_cores = half_cores_ && req.written_attention_cores;
     using basalt::oldgpu::RowInputs;   // --row-inputs
-    const RowInputs inputs = basalt::oldgpu::choose_row_inputs(req.row_inputs, cards_, cut.hosted).form;
+    const RowInputs inputs = basalt::oldgpu::choose_row_inputs(req.row_inputs, cards_, cut.hosted, row_file_).form;
     s.few_codes = inputs != RowInputs::Fp32, s.few_fine = inputs == RowInputs::Int16;
     s.window = cut.draft && req.spec > 1 ? std::max(std::min(req.spec, kRows), static_cast<int>(std::min<int64_t>(kLookup, s.chunk))) : 1;
     std::vector<Stage::Setup> v;
@@ -176,10 +176,13 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     for (const model::GpuCards::Card& c : req.gpus.cards) devices.push_back(c.device);
     half_cores_ = core::devices_tensor_cores(devices);
     cards_ = {half_cores_, core::devices_least_cc(devices)};
+    row_file_ = {};
+    for (const auto& [name, t] : pack_.tensors)   // what rounded rows read: --row-inputs auto
+        if (t.shape.size() >= 2 && (name.rfind("blk.", 0) == 0 || name == "output.weight")) basalt::oldgpu::add_matrix(row_file_, basalt::oldgpu::block_type(t.type), t.bytes);
     if (req.vision && !open_pictures(req, devices.front())) return fail(err_);
     Cut cut;
     if (!choose(req, cut)) return fail(err_);
-    const basalt::oldgpu::RowChoice rows = basalt::oldgpu::choose_row_inputs(req.row_inputs, cards_, cut.hosted);
+    const basalt::oldgpu::RowChoice rows = basalt::oldgpu::choose_row_inputs(req.row_inputs, cards_, cut.hosted, row_file_);
     const char* inputs = name(rows.form);
     for (const Stage::Setup& s : stages_of(cut, req)) {
         chunk_ = s.chunk, lookup_ = s.window, window_ = std::clamp(req.spec, 1, std::min(kRows, lookup_));
