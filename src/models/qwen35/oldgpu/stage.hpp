@@ -148,8 +148,8 @@ public:
     std::vector<basalt::oldgpu::attention::Cache> caches() const;
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
-    /// The lowest compute capability of the run's cards (75 for sm_75).
-    int least_cc() const { return s_.least_cc; }
+    /// Whether the run is on one RTX 20 card: sm_75 with tensor cores (a GTX 16 card is sm_75 without them), no second card.
+    bool one_rtx20() const { return s_.least_cc == 75 && s_.half_cores && s_.helper < 0; }
     int first() const { return s_.first; }
     /// Room for a chunk's rows that nothing uses between take() and the forward.
     float* spare_rows() const { return update_; }

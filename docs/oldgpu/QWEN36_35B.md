@@ -340,7 +340,7 @@ expert, `auto` took the queue in every start and wrote 3 to 5 % faster without d
 after 2,048 / 8,192 / 16,384 in its second load) and 1 to 4 % faster with windows of up to 4 (the timing of `ebe2b05dd`). With experts
 in RAM: an RTX 2070 (8 GB, 175 W, 47 % of the experts in RAM, `2e4268d8c`, 600 tokens written behind 2,048, loads off, on, on, off
 after two that do not count, the same tokens in all) wrote a token in 10.97 and 10.97 ms with `off` and 10.35 and 10.36 with `on`
-(5.6 %), and with windows of up to 4 in 7.19 and 7.61 against 7.01 and 7.30 (3.3 %), so RTX cards take the queue; on the GTX 1080
+(5.6 %), and with windows of up to 4 in 7.19 and 7.61 against 7.01 and 7.30 (3.3 %), so one RTX 20 card takes the queue; on the GTX 1080
 `on` and `off` are within 1 %, so GTX cards keep one queue
-([technique 44](TECHNIQUES.md#44-experts-of-a-few-tokens-in-several-queues)). An RTX 30 card with experts in RAM has not been
-measured. The rows written for the timing leave nothing in the experts' counts.
+([technique 44](TECHNIQUES.md#44-experts-of-a-few-tokens-in-several-queues)). RTX 30 and GTX 16 cards and two cards with experts in RAM
+have not been measured and keep one queue until they are. The rows written for the timing leave nothing in the experts' counts.

@@ -36,7 +36,6 @@ constexpr int kQueueRows = 24, kQueueWarm = 4, kQueueWindow = 4;
 constexpr int32_t kQueueTokens[kQueueRows] = {1000,  7000,  13000, 19000, 25000, 31000, 37000, 43000,  49000,  55000,  61000,  67000,
                                               73000, 79000, 85000, 91000, 97000, 103000, 109000, 115000, 121000, 127000, 133000, 139000};
 constexpr double kQueueGain = 0.01, kQueueClear = 0.03;
-constexpr int kQueueLeastCc = 75;   ///< with experts in RAM: the cards from which the side queue gained in written texts (RTX 20)
 
 std::string gib(uint64_t b) {
     char t[32];
@@ -238,11 +237,12 @@ bool Model::choose_queues(const std::string& setting, std::vector<std::string>& 
     int64_t off = 0, all = 0;
     for (const auto& s : stages_) off += s->experts().total() - s->experts().slots(), all += s->experts().total();
     if (setting == "auto" && off > 0) {
-        // By measured texts (docs/oldgpu/QWEN36_35B.md): an RTX 2070 gained with single rows and with windows, a GTX 1080 under 1 %.
+        // By measured texts (docs/oldgpu/QWEN36_35B.md): an RTX 2070 gained with single rows and with windows, a GTX 1080 under
+        // 1 %; nothing else was measured, so only one RTX 20 card takes the queue.
         const std::string in_ram = std::to_string(off) + " of " + std::to_string(all) + " experts are off the cards";
-        one = few = stages_.front()->least_cc() >= kQueueLeastCc;
+        one = few = stages_.size() == 1 && stages_.front()->one_rtx20();
         const std::string_view way = one ? "the shared expert beside" : "one queue";
-        const std::string why = in_ram + (one ? ", by texts measured on an RTX 20 card" : ", where texts on a GTX 10 card gained under 1 %");
+        const std::string why = in_ram + (one ? ", by texts measured on an RTX 20 card" : ", and texts gained only on one RTX 20 card, the one case measured beside a GTX 10 card");
         told.push_back(basalt::oldgpu::side_line_untimed("a single row", way, why));
         if (window > 1) told.push_back(basalt::oldgpu::side_line_untimed("a window of " + std::to_string(window) + " rows", way, why));
     } else if (setting == "auto" && context_ >= int64_t{2} * (kQueueWarm + kQueueRows) * window) {

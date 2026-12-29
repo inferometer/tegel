@@ -756,8 +756,8 @@ has the same bits beside any others, in any block and on any card of a run.
   against 19.4. With experts in RAM `auto` goes by the kind of card, from texts: RTX 2070
   (47 % of the experts in RAM, 600 tokens written behind 2,048, loads off, on, on, off after two that do not count, `2e4268d8c`) 10.97 and
   10.97 ms a token with `off`, 10.35 and 10.36 with `on` (5.6 %); with windows of up to 4, 7.19 and 7.61 against 7.01 and 7.30 (3.3 %, and
-  3.8 % in an earlier series), so RTX cards take the queue; GTX 1080: `on` 51.7 / 51.2 / 49.0 against `off` 51.7 / 50.8 / 48.9 tok/s, under
-  1 %, so GTX cards keep one queue ([QWEN36_35B.md](QWEN36_35B.md#flags)). No RTX 30 card with experts in RAM has been measured with this model.
+  3.8 % in an earlier series), so one RTX 20 card takes the queue; GTX 1080: `on` 51.7 / 51.2 / 49.0 against `off` 51.7 / 50.8 / 48.9 tok/s, under
+  1 %, so GTX cards keep one queue, and so does everything not measured: RTX 30 and GTX 16 cards and two cards with experts in RAM ([QWEN36_35B.md](QWEN36_35B.md#flags)).
 - **Gap:** with experts in RAM `auto` goes by a rule from two cards; the two ways want timing on a reply's own tokens, which is not written. No figure for Gemma 4 in windows with experts in RAM or on GTX cards, and none for two cards yet. Models on `RowExperts` could pass the queues to `row_experts()` too.
 
 ### 16 Recurrence beside the next products
