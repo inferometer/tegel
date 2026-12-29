@@ -278,7 +278,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     if (!plan.open(s, err)) return false;
     arena_bytes_ = plan.arena_need();
     const core::OnDevice on(s.device);
-    if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
+    if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) || !good(invalid_.open(), "a flag", err) ||
         !good(cudaMalloc(reinterpret_cast<void**>(&arena_), arena_bytes_), "the layers' memory", err) || !load(err) || !buffers(err))
         return false;
     const auto ready = [&](Layer& l) {
@@ -359,7 +359,7 @@ bool Stage::give(float* host, int rows, std::string& err) {
     const core::OnDevice on(s_.device);
     return good(cudaMemcpyAsync(host, x_, static_cast<size_t>(rows) * static_cast<size_t>(s_.pack->geo.n_embd) * 4, cudaMemcpyDeviceToHost, stream_), "the rows", err) && drain(err);
 }
-bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_), "the stage's work", err); }
+bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_), "the stage's work", err) && invalid_.none(err); }
 
 bool Stage::recurrent(const Layer& l, float* out, int rows, bool window, bool cores, std::string& err) {
     const size_t n = static_cast<size_t>(rows), C = static_cast<size_t>(gdn_.channels()), V = static_cast<size_t>(gdn_.width()), HV = static_cast<size_t>(gdn_.v_heads);
@@ -431,6 +431,7 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, bool unrea
     const size_t E = static_cast<size_t>(g.n_embd);
     // the experts that decoded tokens missed take their places now, and a prompt's first layer sends its experts ahead
     if (routes && (!drain(err) || !ready(rows, err) || !experts_.begin(prompt, cores, err) || (prompt && !experts_.read_ahead(0, rows, err)))) return false;
+    if (!invalid_.none(err)) return false;   // what an earlier chunk's rows have shown by now
     // nothing reads the rows after the model's last layer: it leaves what later tokens read, its mixer's cells or state
     const bool cells = unread && last() && !routes && !s_.mtp && std::find(s_.taps.begin(), s_.taps.end(), s_.last - 1) == s_.taps.end();
     bool owed = false;   // update_ holds a sublayer's rows that x_ lacks
@@ -441,15 +442,15 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, bool unrea
         for (int r = 0; r < rows; r += kPiece) {
             const int n = std::min(kPiece, rows - r);
             float *x = x_ + static_cast<size_t>(r) * E, *update = update_ + static_cast<size_t>(r) * E;
-            add_norm(x, owed ? update : nullptr, l.attn_norm, n, g.n_embd, g.eps, normed_, stream_);
+            add_norm(x, owed ? update : nullptr, l.attn_norm, n, g.n_embd, g.eps, normed_, stream_, 0, invalid_.card());
             const bool ends = cells && i + 1 == layers_.size();
             if (!(l.recurrent ? recurrent(l, update, n, window, cores, err) : attention(l, ends ? nullptr : update, n, pos0 + r, cores, err))) return false;
             if (routes || ends) continue;
-            add_norm(x, update, l.ffn_norm, n, g.n_embd, g.eps, normed_, stream_);
+            add_norm(x, update, l.ffn_norm, n, g.n_embd, g.eps, normed_, stream_, 0, invalid_.card());
             if (!mlp(l, update, n, cores, err)) return false;
         }
         if (routes) {   // the routed FFN takes the chunk's rows at once: an expert's rows share its upload and its product
-            add_norm(x_, update_, l.ffn_norm, rows, g.n_embd, g.eps, h_, stream_);
+            add_norm(x_, update_, l.ffn_norm, rows, g.n_embd, g.eps, h_, stream_, 0, invalid_.card());
             if (!routed(l, update_, rows, how, err)) return false;
             if (prompt && (!stop_.go_on(stream_, err) || (l.tier + 1 < layers() && !experts_.read_ahead(l.tier + 1, rows, err)))) return false;   // before the next experts are sent
         }
@@ -467,7 +468,7 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, bool unrea
         return true;
     }
     if (cells) return forward_rows_ = 0, true;
-    add_norm(x_, owed ? update_ : nullptr, output_norm_, rows, g.n_embd, g.eps, hidden_, stream_);
+    add_norm(x_, owed ? update_ : nullptr, output_norm_, rows, g.n_embd, g.eps, hidden_, stream_, 0, invalid_.card());
     forward_pos_ = pos0, forward_rows_ = rows;
     return carried_ == nullptr || good(cudaMemcpyAsync(carried_, hidden_ + static_cast<size_t>(rows - 1) * E, E * 4, cudaMemcpyDeviceToDevice, stream_), "the last row", err);
 } catch (const std::exception& e) {

@@ -22,6 +22,16 @@ __device__ __forceinline__ float q8_1_finite(const float v) {
     return fabsf(v) > kHalfMax ? copysignf(kHalfMax, v) : v;
 }
 
+/// A magnitude as its bits: infinity lies above every finite one and NaN above infinity, so a group's largest shows a value
+/// that is no number, which fmaxf would drop.
+constexpr uint32_t kNoNumber = 0x7f800000u;
+__device__ __forceinline__ uint32_t magnitude_bits(const float v) { return __float_as_uint(v) & 0x7fffffffu; }
+
+/// v for FP16: a finite value beyond its range is held to the largest half, infinity and NaN stay as they are.
+__device__ __forceinline__ float half_held(const float v) {
+    return magnitude_bits(v) >= kNoNumber ? v : fminf(fmaxf(v, -kHalfMax), kHalfMax);
+}
+
 /// The INT8 KV group's quantization arithmetic, shared by every writer (kv_q8.cu's append, the prefill append and the
 /// fused decode writer): the scale is held to the finite half range, and the code cap keeps every dequantized value a
 /// reader forms inside it. __fdiv_rn pins the two divisions, so the bits are the same in a fast-math translation unit.

@@ -147,7 +147,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     g_ = s.pack->geo, pack_ = tensors(*s.pack, s.file);
     mem_.device = s.device, mem_.room.half_cores = s.half_cores;
     const core::OnDevice on(s.device);
-    if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) || !load(err) || !buffers(err) || !dense_.open(mem_.room, err)) return false;
+    if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) || !good(invalid_.open(), "a flag", err) || !load(err) || !buffers(err) || !dense_.open(mem_.room, err)) return false;
     for (cudaEvent_t& e : emb_ev_)
         if (!good(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "an event", err)) return false;
     for (Layer& l : layers_)
@@ -238,7 +238,7 @@ bool Stage::give(float* to, int rows, cudaEvent_t done, std::string& err) {
            good(cudaMemcpyAsync(to + n, xn_, n * 4, cudaMemcpyDeviceToHost, stream_), "the residual", err) &&
            good(cudaEventRecord(done, stream_), "the residual", err);
 }
-bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_), "the stage's work", err); }
+bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_), "the stage's work", err) && invalid_.none(err); }
 
 bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err) {
     const bool read = out != nullptr;   // else the keys and values alone, by the same products and the same kernel
@@ -302,6 +302,7 @@ bool Stage::mlp(const Layer& l, const float* x, float* out, int rows, bool cores
 bool Stage::forward(int rows, int64_t pos0, bool cores, const Tap& tap, bool unread, std::string& err) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > s_.chunk || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
+    if (!invalid_.none(err)) return false;   // what an earlier chunk's rows have shown by now
     const size_t E = static_cast<size_t>(g_.n_embd);
     const auto pieces = [&](auto&& run) {
         for (int r = 0; r < rows; r += kPiece)
@@ -311,10 +312,10 @@ bool Stage::forward(int rows, int64_t pos0, bool cores, const Tap& tap, bool unr
     // x += rms(y) * post, then the next sublayer's input
     const auto end = [&](const float* post, const float* next) {
         FfnEnd f;
-        f.x = x_, f.mlp = y_, f.n_post = post, f.eps_post = g_.post_eps, f.eps = g_.rms_eps, f.next_w = next, f.xn = xn_;
+        f.x = x_, f.mlp = y_, f.n_post = post, f.eps_post = g_.post_eps, f.eps = g_.rms_eps, f.next_w = next, f.xn = xn_, f.invalid = invalid_.card();
         ffn_end(f, rows, g_.n_embd, stream_);
     };
-    if (s_.first == 0) add_norm(x_, nullptr, layers_.front().attn_norm, rows, g_.n_embd, g_.rms_eps, xn_, stream_);
+    if (s_.first == 0) add_norm(x_, nullptr, layers_.front().attn_norm, rows, g_.n_embd, g_.rms_eps, xn_, stream_, 0, invalid_.card());
     for (size_t i = 0; i < layers_.size(); ++i) {
         const Layer& l = layers_[i];
         if (rows > s_.window && !stop_.go_on(stream_, err)) return false;
@@ -349,6 +350,9 @@ bool Stage::likeliest(int i, int32_t& token, std::string& err) {
     if (!drain(err)) return false;
     const int parts = top_parts(g_.n_vocab);
     const TopPart* p = top_h_ + static_cast<size_t>(i) * static_cast<size_t>(parts);
+    token = -1;   // where a logit is infinite or NaN: the draw looks at the whole row and refuses it
+    const auto invalid = [](const TopPart& a) { return std::isnan(a.value[0]) || a.value[0] == INFINITY; };
+    if (std::any_of(p, p + parts, invalid)) return true;
     const TopPart* best = std::max_element(p, p + parts, [](const TopPart& a, const TopPart& b) { return a.value[0] < b.value[0]; });
     token = best->id[0];
     return true;

@@ -2,6 +2,7 @@
 #include "oldgpu/routing.hpp"
 
 #include "backend/common/expert_math.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cuda_runtime.h>
 
@@ -12,6 +13,15 @@ namespace basalt::oldgpu {
 namespace {
 
 constexpr int kThreads = 256, kWarps = kThreads / 32, kMost = 16;
+
+/// Whether a row of up to 2 * kThreads logits has infinity or NaN: no expert is chosen for it.
+__device__ __forceinline__ bool invalid_row(const float* logits, int n) {
+    bool bad = false;
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+        if (const int e = threadIdx.x + i * kThreads; e < n) bad |= basalt::kernels::magnitude_bits(logits[e]) >= basalt::kernels::kNoNumber;
+    return __syncthreads_or(bad) != 0;
+}
 /// Up to here a combining kernel spreads a row over blocks (combine_grid). Measured on an RTX 3060 at widths 2,048 and 2,304:
 /// faster to 4 rows, slower from 8 on.
 constexpr int kFewRows = 4;
@@ -32,6 +42,10 @@ __global__ void route_kernel(const float* __restrict__ logits, const float* __re
     const size_t r = blockIdx.x;
     const int t = threadIdx.x;
     float key[2], sig[2];
+    if (invalid_row(logits + r * n, n)) {
+        if (t < k) ids[r * k + t] = -1, weights[r * k + t] = NAN;
+        return;
+    }
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int e = t + i * kThreads;
@@ -77,6 +91,10 @@ __global__ void route_rows_kernel(const float* __restrict__ logits, const float*
     const float* l = logits + r * static_cast<size_t>(stride);
     const bool softmax = gate == static_cast<int>(RouteRule::Gate::softmax);
     float key[2], val[2], mine = -INFINITY;
+    if (invalid_row(l, n)) {
+        if (t < k) ids[r * k + t] = -1, weights[r * k + t] = NAN;
+        return;
+    }
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int e = t + i * kThreads;

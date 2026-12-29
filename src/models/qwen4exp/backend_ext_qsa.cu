@@ -115,10 +115,10 @@ __global__ void qsa_append_int8_kernel(QsaAppendInt8Args a) {
 
     __shared__ float s_max[2];
     float m = abs_f32(x);
-    for (int off = 16; off > 0; off >>= 1) m = max_f32(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
+    for (int off = 16; off > 0; off >>= 1) m = max_magnitude(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
     if ((t & 31) == 0) s_max[t >> 5] = m;
     __syncthreads();
-    const float amax = max_f32(s_max[0], s_max[1]);
+    const float amax = max_magnitude(s_max[0], s_max[1]);
     const auto qg = q8_group_quant(amax);
     const int8_t code = q8_group_code(x, qg);
     (side ? a.v_q : a.k_q)[row * a.head_dim + g * 64 + t] = code;

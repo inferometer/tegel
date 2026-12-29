@@ -1,6 +1,8 @@
 // src/oldgpu/attend.cu - see attend.hpp: the cache in its two forms, the queries, and the attention in FP32.
 #include "oldgpu/attend_cores.hpp"
 
+#include "basalt/kernels/q8_1_finite.hpp"
+
 #include <cuda_fp16.h>
 
 #include <algorithm>
@@ -64,7 +66,10 @@ __device__ __forceinline__ float norm_turn(const float* x, const float* norm, fl
 __device__ __forceinline__ void put_code(uint16_t* cell, float x) {
     static_assert(kGroup == 32, "a group is a warp");
     const int t = threadIdx.x;
-    const __half scale = __float2half_ru(fminf(warp_max(fabsf(x)) / 127.0f, 65504.0f));
+    uint32_t most = basalt::kernels::magnitude_bits(x);   // infinity and NaN are the largest: such a group's scale is no number
+#pragma unroll
+    for (int o = 16; o; o >>= 1) most = max(most, __shfl_xor_sync(0xffffffffu, most, o));
+    const __half scale = __float2half_ru(basalt::kernels::half_held(__uint_as_float(most) / 127.0f));
     const float by = __half2float(scale);
     reinterpret_cast<int8_t*>(cell)[t] = static_cast<int8_t>(by > 0.0f ? fminf(fmaxf(rintf(x / by), -127.0f), 127.0f) : 0.0f);
     if ((t & 31) == 0) cell[kDim / 2 + (t >> 5)] = __half_as_ushort(scale);

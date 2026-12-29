@@ -5,6 +5,7 @@
 // launch is a pure enqueue on the caller's stream (capture-safe; no allocation, no synchronization, no host
 // readback).  The QSA entries in the op table are implemented in backend_ext_qsa.cu.
 #include "basalt/backend/device.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 
 #include "backend/common/expert_math.hpp"
@@ -202,7 +203,7 @@ __global__ void hc_norm_kernel(HcNormKernelArgs a) {
     const int64_t at = t * a.D + c * a.n_embd;
     for (int64_t d = threadIdx.x; d < a.n_embd; d += blockDim.x) {
         const float v = r[d] * flat_elem(a.norm, c * a.n_embd + d) * rs;
-        if (a.half != nullptr) a.half[at + d] = __half_as_ushort(__float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f)));
+        if (a.half != nullptr) a.half[at + d] = __half_as_ushort(__float2half_rn(basalt::kernels::half_held(v)));
         else a.xn[at + d] = v;
     }
 }
@@ -246,7 +247,7 @@ __global__ void __launch_bounds__(1024) hc_norm_row_kernel(HcNormKernelArgs a) {
 #pragma unroll
     for (int k = 0; k < kHcNormPer; ++k) {
         const float v = r[k] * norm[g + k * 256] * rs;
-        if (a.half != nullptr) a.half[at + g + k * 256] = __half_as_ushort(__float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f)));
+        if (a.half != nullptr) a.half[at + g + k * 256] = __half_as_ushort(__float2half_rn(basalt::kernels::half_held(v)));
         else a.xn[at + g + k * 256] = v;
     }
 }

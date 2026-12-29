@@ -10,8 +10,9 @@
 namespace basalt::oldgpu {
 
 /// x [rows][n] += update (null: nothing), then out = x / sqrt(mean of x^2 + eps) * weight [n], its rows `ld_out` apart (0: n).
-/// n is a multiple of 256, at most 8192.
-void add_norm(float* x, const float* update, const float* weight, int rows, int n, float eps, float* out, cudaStream_t st, int ld_out = 0);
+/// n is a multiple of 256, at most 8192. A row of x with infinity or NaN sets `invalid` (InvalidFlag; null: nothing) to 1.
+void add_norm(float* x, const float* update, const float* weight, int rows, int n, float eps, float* out, cudaStream_t st, int ld_out = 0,
+              int32_t* invalid = nullptr);
 void add(float* x, const float* update, int64_t count, cudaStream_t st);
 /// x [rows][n] *= by * of_each [n] (null: by alone), its rows `ld` apart.
 void scale_rows(float* x, int rows, int n, int64_t ld, float by, const float* of_each, cudaStream_t st);
@@ -26,6 +27,7 @@ void part_rows(int32_t* ids, int32_t* bounds, int parts, int rows, int part_step
 constexpr int kMostParts = 8;
 void sum_parts(const float* x, const float* scales, int parts, int rows, int n, float* out, cudaStream_t st);
 /// Per row of n logits the place of the largest, the lowest among equals, and the logarithm of its softmax value.
+/// A row with infinity or NaN has the place -1.
 void likeliest(const float* logits, int rows, int n, int32_t* best, float* log_chance, cudaStream_t st);
 
 /// The architectures this build has the kernels of these runtimes for, as the compiler lists them (61 for sm_61).

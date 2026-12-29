@@ -70,6 +70,7 @@
 #include "basalt/backend/stages/cpu.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/invalid_number.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device.hpp"
@@ -5253,7 +5254,7 @@ bool OldGpuQwen4Runtime::best_found(int rows) {
     if (!sync_stream("likeliest tokens")) return false;
     for (int r = 0; r < rows; ++r)
         if (h_best_[r].index < 0) {
-            err_ = "non-finite logits in row " + std::to_string(r) + " of " + std::to_string(rows);
+            err_ = core::invalid_number("the logits, row " + std::to_string(r) + " of " + std::to_string(rows));
             return false;
         }
     return true;

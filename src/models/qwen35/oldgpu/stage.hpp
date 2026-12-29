@@ -16,6 +16,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
+#include "oldgpu/invalid_flag.hpp"
 #include "oldgpu/side_queues.hpp"
 #include "oldgpu/attend.hpp"
 #include "oldgpu/dense.hpp"
@@ -259,6 +260,7 @@ private:
     uint64_t beside_ = 0;                    ///< device bytes the parts below take themselves
     uint64_t later_ = 0;                     ///< with routed experts: what the server takes afterwards, which they leave free
     basalt::oldgpu::ReadStop stop_;
+    basalt::oldgpu::InvalidFlag invalid_;   ///< raised by a row of the residual
     cudaStream_t stream_ = nullptr;
     std::vector<void*> owned_host_;
     std::vector<Layer> layers_;

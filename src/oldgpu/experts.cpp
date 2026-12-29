@@ -2,6 +2,7 @@
 #include "oldgpu/experts.hpp"
 
 #include "backend/common/cpu_expert_run.hpp"
+#include "basalt/core/invalid_number.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
@@ -716,6 +717,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
     std::vector<int> group_of(static_cast<size_t>(n_expert_), -1);
     std::vector<Group> all;
     for (int p = 0; p < pairs; ++p) {
+        if (c.ids[p] < 0) return err = core::invalid_number("the router of expert layer " + std::to_string(c.layer) + ", row " + std::to_string(p / k_) + " of " + std::to_string(c.rows)), false;
         int& g = group_of[static_cast<size_t>(c.ids[p])];
         if (g < 0) g = static_cast<int>(all.size()), all.push_back({c.ids[p], {}});
         all[static_cast<size_t>(g)].pairs.push_back(p);
