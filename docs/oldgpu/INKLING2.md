@@ -109,6 +109,12 @@ The 8 visits of the full-attention layers keep every position: 32 KiB a token wi
   5,224 ms, 27 % faster. On a rented RTX A4000 (16 GB, 2,496 experts in VRAM, so fewer uploads to save; a hint, not a home number):
   8,191 tokens 4,231 to 4,018 ms, 31,999 tokens 18,187 to 17,265 ms, 1,099 tokens 776 to 762 ms, and 2,047 tokens 1,154 to 1,165 ms,
   1 % slower.
+  On the pair (RTX 3070 and RTX 2070 SUPER, cut at 14) the same read took 4,133 and 4,103 ms against 3,900 and 3,703 ms. The first
+  tokens written after a cold read of that length come a little later, once: 512 tokens took 9,410 and 9,524 ms against 9,566 and
+  9,547 ms on the pair (about 0.1 s, as much as with 128 tokens), and the first 64 of a chat's first reply on the RTX 2070 SUPER
+  2,656 and 2,638 ms against 2,832 and 2,783 ms, against 1.3 s saved in the read before them. The cause is taken to be the experts of
+  the borrowed places coming back to the card while the first tokens are written (not measured apart). In a chat's later turns (2,400,
+  800, 2,298 and 762 new tokens after 7,262) no read and no reply was slower.
 - **`--kv int8`** stores codes of 8 bits with an FP16 scale for every 64 values of a head, in the windows too, as the upstream runtime
   does. **It costs accuracy, so fp16 is the default.** Against exact arithmetic (the mean KL divergence of the last 512 rows of a text, RTX 2070
   SUPER, b7956fb2a and later with the same kernels): 0.0078 for int8 and 0.0049 for fp16 at 8,192 tokens (three texts), 0.0080 and 0.0054
