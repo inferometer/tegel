@@ -271,6 +271,24 @@ int main(int argc, char** argv) {
     check(!model::no_effect_here(model::Flag::max_running, "qwen4exp") && !model::no_effect_here(model::Flag::ple_io, "qwen4exp") &&
               !model::no_effect_here(model::Flag::kv_pool, "ernie55") && !model::no_effect_here(model::Flag::kv_pool, nullptr),
           "and none that they read, or that another model takes");
+    for (const char* arch : {"mistral5", "nemotronh"}) {   // --prefill: the longest chunk, in whole pieces of 512 tokens
+        const model::ModelAdapter* m = model::find_adapter(arch);
+        const auto reads = [&](std::string word, int& chunk) {
+            std::string words[] = {"tegel", "--prefill", std::move(word)};
+            char* argv[] = {words[0].data(), words[1].data(), words[2].data()};
+            int i = 1, code = 0;
+            model::FlagArgs args(3, argv, i);
+            const auto o = m->make_options();
+            const model::FlagRow* row = model::find_flag("--prefill", arch);
+            const bool taken = row != nullptr && m->apply_flag(*row, {}, args, *o, code);
+            chunk = o->prompt_chunk;
+            return taken && code == 0;
+        };
+        int a = 0, b = 0, c = 0, d = -1;
+        const bool taken = reads("7000", a) && reads("512", b) && reads("8192", c) && reads("auto", d);
+        check(old_cards ? taken && a == 6656 && b == 512 && c == 8192 && d == 0 : !taken, (std::string(arch) + " --prefill: tokens, rounded down to a multiple of 512, or auto").c_str());
+        check(!reads("511", a) && !reads("0", a) && !reads("-512", a) && !reads("8k", a), (std::string(arch) + " --prefill: under 512 and no number are refused").c_str());
+    }
     // TEGEL-END
     if (const model::ModelAdapter* e = model::find_adapter("ernie55")) {
         const program::GpuModes gm = e->gpu_modes();

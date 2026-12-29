@@ -113,6 +113,7 @@ struct LoadRequest {
     bool prompt_attention_fast = false;    ///< --prompt-attention fast, for the models whose runtime reads it here
     bool written_attention_cores = false;  ///< --written-attention cores
     std::string side_queues = "auto";      ///< --side-queues: auto, on or off, for the models whose runtime reads it here
+    int prompt_chunk = 0;             ///< program::CommonOptions::prompt_chunk
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;

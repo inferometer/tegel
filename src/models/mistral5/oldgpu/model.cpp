@@ -76,20 +76,20 @@ std::string gib(uint64_t b) {
     return t;
 }
 
+bool free_on(int device, uint64_t& free, std::string& err) {
+    const core::OnDevice on(device);
+    size_t f = 0, all = 0;
+    const cudaError_t e = core::gpu_mem_info(&f, &all);
+    free = f;
+    if (e != cudaSuccess) err = std::string("free memory: ") + cudaGetErrorString(e);
+    return e == cudaSuccess;
+}
+
 /// `why` stays empty when the card holds the stage for this context, and the helper, if there is one, enough experts to be worth it.
 bool fits(const Stage::Setup& s, std::string& why, std::string& err) {
     Stage::Need need;
-    if (!Stage::need(s, need, err)) return false;
-    const auto room = [&](int device, uint64_t& free) {
-        const core::OnDevice on(device);
-        size_t f = 0, all = 0;
-        const cudaError_t e = core::gpu_mem_info(&f, &all);
-        free = f;
-        if (e != cudaSuccess) err = std::string("free memory: ") + cudaGetErrorString(e);
-        return e == cudaSuccess;
-    };
     uint64_t main = 0, helper = 0;
-    if (!room(s.device, main) || (s.helper >= 0 && !room(s.helper, helper))) return false;
+    if (!Stage::need(s, need, err) || !free_on(s.device, main, err) || (s.helper >= 0 && !free_on(s.helper, helper, err))) return false;
     const uint64_t experts = static_cast<uint64_t>(s.pack->geo.n_expert) * s.pack->experts.front().blob_bytes;
     if (need.main + s.keep_free > main)
         why = "blocks " + std::to_string(s.first) + " to " + std::to_string(s.last - 1) + " take " + gib(need.main + s.keep_free) + " on card " + std::to_string(s.device) +
@@ -99,20 +99,51 @@ bool fits(const Stage::Setup& s, std::string& why, std::string& err) {
     return true;
 }
 
-/// Gives the stages the longest prompt chunk with which each fits its card, halves of `chunk` down to `least`. `why` is
-/// empty when there is one.
+/// Gives the stages the longest prompt chunk with which each fits its card, halves of `chunk` down to `least`. `why` is empty
+/// when there is one. A chunk borrows where its card has room for that, too, which takes a little more; a shorter one would
+/// borrow sooner, but every chunk uploads the experts off the card again, and that costs a prompt more than they bring.
 bool fit_chunk(const std::vector<Stage::Setup*>& stages, int chunk, int least, std::string& why, std::string& err) {
     bool read = true;
     (void) basalt::oldgpu::halve_to_fit(chunk, least, [&](int rows) {
         why.clear();
         for (Stage::Setup* s : stages) {
-            s->chunk = rows;
+            s->chunk = rows, s->lends = false;
             read = read && fits(*s, why, err);
             if (!read || !why.empty()) break;
         }
         return !read || why.empty();
     });
-    return read;
+    if (!read || !why.empty()) return read;
+    for (Stage::Setup* s : stages) {
+        std::string no;
+        s->lends = s->chunk > Stage::kPiece;
+        if (s->lends && !fits(*s, no, err)) return false;
+        s->lends = s->lends && no.empty();
+    }
+    return true;
+}
+
+/// The line of a start that says which chunk a card has and why: on a card near its limit a few dozen MiB decide it.
+bool say_chunk(const Stage::Setup& s, int asked, std::string& err) {
+    const auto mib = [](uint64_t b) { return static_cast<long long>((b + (1 << 20) - 1) >> 20); };
+    uint64_t free = 0;
+    const auto needs = [&](int rows, bool lends, uint64_t& n) {
+        Stage::Setup t = s;
+        Stage::Need need;
+        t.chunk = rows, t.lends = lends;
+        if (!Stage::need(t, need, err)) return false;
+        n = need.main + s.keep_free;
+        return true;
+    };
+    uint64_t own = 0, lent = 0, longer = 0;
+    const bool may = s.chunk > Stage::kPiece, more = s.chunk < asked;
+    const int next = std::min(asked, 2 * s.chunk);
+    if (!free_on(s.device, free, err) || !needs(s.chunk, false, own) || (may && !needs(s.chunk, true, lent)) || (more && !needs(next, false, longer))) return false;
+    std::string why = s.lends ? "borrowed from the experts, " + std::to_string(mib(lent)) + " MiB needed" : "memory of its own, " + std::to_string(mib(own)) + " MiB needed";
+    if (may && !s.lends) why += " (borrowing needs " + std::to_string(mib(lent)) + ")";
+    if (more) why += "; " + std::to_string(next) + " tokens need " + std::to_string(mib(longer));
+    basalt::log::info("basalt mistral5", "card %d: prompt chunks of %d tokens, %s, %lld MiB free, with the whole K/V and the reserve", s.device, s.chunk, why.c_str(), static_cast<long long>(free >> 20));
+    return true;
 }
 
 /// Whether `context` fits with prompt chunks of `rows`.
@@ -237,7 +268,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.fp8_kv = req.kv == "fp8";
     s.window = window_ = std::clamp(req.spec, 1, kWindow);
     // every chunk brings up most of the experts off the card, so a long prompt goes in fewer; a short context keeps the room
-    const int chunk = static_cast<int>(std::min<int64_t>(context_ > kLongChunk ? kLongChunk : kChunk, context_));
+    const bool given = req.prompt_chunk > 0;
+    const int chunk = static_cast<int>(std::min<int64_t>(given ? req.prompt_chunk : context_ > kLongChunk ? kLongChunk : kChunk, context_));
     const int reserve = req.vram_reserve_given ? req.vram_reserve_mib : models::old_gpu_reserve_mib(models::kMistral5Reserve.mib, platform::gpu_memory_pages());
     s.cpu_share = req.prefill_cpu_share;
     backend::common::set_cpu_threads(req.pool_workers);
@@ -305,7 +337,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
             return fail(why + (longest > 0 ? ": --max-context " + std::to_string(longest) + " is the most that fits" + slow : ": no context fits") +
                         ", or free some of the card's memory" + (two ? "" : ", or add a card with --gpu 0,1"));
         }
-        if (s.chunk < chunk) {
+        if (s.chunk < std::min(chunk, kChunk)) {
             const int64_t longest = longest_context(setups, context_, chunk);
             const std::string better = longest > 0 ? "; --max-context " + std::to_string(longest) + " gives up the longer context and keeps the speed" : "";
             basalt::log::warn("basalt mistral5", "a context of %lld tokens leaves VRAM for %d tokens of a prompt at a time, not %d: a longer prompt can take several times as long%s",
@@ -313,6 +345,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         }
     }
     chunk_ = s.chunk;
+    if (given && chunk_ < chunk) basalt::log::warn("basalt mistral5", "--prefill %d does not fit: prompt chunks of %d tokens", chunk, chunk_);
+    if (!say_chunk(s, chunk, err_) || (split && !say_chunk(later, chunk, err_))) return fail(err_);
     if (split) two_cards_ = "split:" + std::to_string(g.blocks[static_cast<size_t>(s.last)].moe) + "/" + std::to_string(g.n_moe);
     else if (helper) two_cards_ = "peer";
     if (req.hold_checkpoints) {
