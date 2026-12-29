@@ -3,7 +3,6 @@
 
 #include "backend/common/cpu_expert_run.hpp"
 #include "basalt/core/device.hpp"
-#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
@@ -13,6 +12,7 @@
 #include "models/hy4flash/meta.hpp"
 #include "models/hy4flash/oldgpu/kernels.hpp"
 #include "oldgpu/cells.hpp"
+#include "oldgpu/expert_ranking.hpp"
 #include "oldgpu/lay.hpp"
 #include "oldgpu/token_rows.hpp"
 
@@ -28,25 +28,6 @@ constexpr int64_t kContext = 32768;   // without --max-context
 constexpr int kLeastChunk = 512;      // a card too small for this many rows of a prompt at a time is refused
 constexpr int kReserveMib = 512;      // the room the expert tier never grows into; NemoChonk's figure, not measured for this model
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-
-/// Every (MoE layer, expert), the profile's order first. A profile of Basalt's may count a drafter's layers after the model's.
-bool rank_experts(const std::string& profile, const Pack& p, std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
-    const int64_t layers = p.geo.n_layers - p.geo.n_dense, experts = p.geo.n_expert;
-    std::vector<std::pair<int32_t, int32_t>> listed;
-    int64_t slots = 0;
-    if (!profile.empty() && !core::read_expert_profile(core::FileRange(profile), layers, experts, listed, slots, err)) return false;
-    std::vector<uint8_t> seen(static_cast<size_t>(layers * experts), 0);
-    const auto add = [&](int32_t l, int32_t e) {
-        if (l < 0 || l >= layers || e < 0 || e >= experts) return;
-        uint8_t& s = seen[static_cast<size_t>(l * experts + e)];
-        if (s == 0) ranked.emplace_back(l, e);
-        s = 1;
-    };
-    for (const auto& [l, e] : listed) add(l, e);
-    for (int32_t e = 0; e < experts; ++e)
-        for (int32_t l = 0; l < layers; ++l) add(l, e);
-    return true;
-}
 
 std::string gib(uint64_t b) {
     char t[32];
@@ -139,7 +120,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     backend::common::set_cpu_threads(req.pool_workers);
     s.keep_free = static_cast<uint64_t>(std::max(0, reserve)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
-    if (!rank_experts(req.expert_profile, pack_, s.ranked, err_)) return fail(err_);
+    if (!basalt::oldgpu::rank_experts(req.expert_profile, pack_.geo.n_layers - pack_.geo.n_dense, pack_.geo.n_expert, s.ranked, err_)) return fail(err_);
     s.engram = [this](const int32_t* tokens, int rows, int64_t pos0, float* out, std::string& err) { return engram_rows(tokens, rows, pos0, out, err); };
     std::vector<int> devices;
     for (const model::GpuCards::Card& c : req.gpus.cards) devices.push_back(c.device);
