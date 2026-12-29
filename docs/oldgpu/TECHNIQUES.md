@@ -1150,6 +1150,39 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   drafter on an RTX 3060, the first two replies after each of two starts, 256 tokens each, order A B B A (3ac61d4b3 against 005bce578): 87.0
   (the cold first arm), 90.1, 90.7 and 90.2 tokens a second, the same texts; the rounds of one row fell from 95 and 102 to 65 and 90 after one
   start and from 20 and 27 to 11 and 16 after the other. No gain is claimed for Qwen4.
+- **The 27B's block drafter against llama.cpp, by text.** One RTX A4000 at its 140 W limit, Qwen3.8-27B UD-IQ3_XXS with the DFlash 2
+  drafter, Tegel d15290d81dca with `--spec 8 --kv fp16` (the model's prices, above) against llama.cpp b13708 with its best count of
+  drafts (5 a step). Twelve texts, 2,048 tokens read cold, then the same first 32 tokens of the reply given to both and 256 written; one
+  run a text (job dense-d12c). Tokens a second, drafts kept of offered, steps, tokens a step and ms a step; for Tegel also how many
+  of its steps were windows from the prompt lookup (22), counted in the step logs of the same program on the same texts (job dense-d5):
+
+  | text | llama.cpp | | | | | Tegel | | | | | | reply |
+  |---|---|---|---|---|---|---|---|---|---|---|---|---|
+  | | tok/s | kept | steps | tok/step | ms/step | tok/s | kept | steps | of them lookup | tok/step | ms/step | |
+  | chat_a | 76.1 | 208 of 232 | 48 | 5.33 | 70.1 | 80.7 | 213 of 300 | 44 | 2 | 5.82 | 72.1 | differs |
+  | code_cpp_model | 48.2 | 180 of 363 | 76 | 3.37 | 69.8 | 48.0 | 181 of 401 | 82 | 4 | 3.12 | 65.0 | same |
+  | code_go_http | 71.2 | 205 of 248 | 51 | 5.02 | 70.5 | 97.0 | 220 of 261 | 40 | 23 | 6.40 | 66.0 | differs |
+  | code_cuda | 73.4 | 206 of 240 | 50 | 5.12 | 69.7 | 93.0 | 219 of 273 | 41 | 20 | 6.24 | 67.1 | same |
+  | prose_novel_en | 50.5 | 184 of 353 | 72 | 3.56 | 70.5 | 40.6 | 165 of 448 | 92 | 2 | 2.78 | 68.5 | differs |
+  | prose_docs | 60.0 | 195 of 296 | 61 | 4.20 | 69.9 | 66.6 | 207 of 355 | 54 | 2 | 4.74 | 71.2 | differs |
+  | prose_legal | 41.7 | 169 of 430 | 87 | 2.94 | 70.6 | 39.3 | 163 of 479 | 94 | 1 | 2.72 | 69.2 | differs |
+  | prose_bash_manual | 66.1 | 201 of 267 | 55 | 4.65 | 70.5 | 87.5 | 214 of 280 | 43 | 21 | 5.95 | 68.0 | same |
+  | prose_python_reference | 53.8 | 188 of 330 | 68 | 3.76 | 70.0 | 63.9 | 201 of 366 | 58 | 15 | 4.41 | 69.0 | same |
+
+  Over the nine: 17.31 ms a token for llama.cpp and 16.27 for Tegel (57.8 and 61.5 tok/s by the mean of the times; 60.1 and 68.5 by the
+  mean of the rates); Tegel is ahead on six, level on one and behind on two (the novel and the legal text, whose replies differ from
+  llama.cpp's after the given start, so their drafts are not the same question). On the four texts with the same reply in both engines:
+  17.1 against 14.7 ms a token (58.5 and 67.9 tok/s). Three texts are left out because Tegel's reply ended at the end-of-turn token
+  before 256 (chat_b after 63 tokens, chat_c after 95, code_python after 50) while this harness makes llama.cpp write on past it
+  (`ignore_eos`). Every Tegel reply is the plain one's, token for token (24.7 tok/s plain). A step costs the same in both engines, 65 to
+  72 ms; the whole difference is in the tokens a step. Part of that is not the block drafter: Tegel also drafts from the prompt
+  lookup, which this llama.cpp arm does not, and on the four texts where Tegel leads most (go, cuda, bash, the Python reference) 15 to
+  23 of its 40 to 58 steps are lookup windows. On the five texts with at most 4 lookup windows the engines are level on three (chat_a
+  80.7 against 76.1, docs 66.6 against 60.0, code_cpp 48.0 against 48.2) and Tegel is behind on the two whose replies differ. An arm
+  of each engine with and without lookup is not measured yet.
+  A traced step after 8,192 tokens by its parts (job dense-d3-trace; a traced run's times are parts, not speeds), Tegel with windows of
+  7 and 8 rows against llama.cpp with 6: the model's products 56.3 ms against about 54, the drafter's layers 4.4 against about 3,
+  attention 4.8 against 2.4, the recurrence 2.6 against 2.0, the rest 4.3 against about 7 (72.4 and 68.4 ms in kernels).
 - **A chat keeps its drafter's context.** A block drafter reads the last 2,048 positions from keys and values of its own. They were not a part of
   the state a chat is parked, stored or taken back with, so a chat that came back was drafted from its newest rows alone. Counted on a GTX 1080
   with fixed window prices and without lookup, the second turn of seven written chats, 200 tokens each: 492 windows when the chat stayed on the
@@ -1258,6 +1291,8 @@ it. The CPU's experts in 3 use AVX2 at most.
 | The tile of 40 without staging: a warp a chain, weights and codes read in place | 16 rows 1.68 to 1.76 ms (1,024 threads a block), 0.85 on an RTX 3070 with a quarter of a group decoded a thread (256 threads); staged 0.37 to 0.47 | four times the loads a weight of a single row, each its own cache line |
 | 40's rows in blocks of 64 or 256 threads, 2 or 4 weight rows a block, a sum a warp | all slower than 128 threads on one row with a sum a thread (0.192 against 0.20 to 0.23 ms) | the row waits for memory; more threads a row add reads in flight, more rows a block take them away |
 | Several matrices of a layer in one launch (40's rows) | 4,096-wide shapes 0.048 to 0.040 ms, the MLP's unchanged | a launch costs about 4 us; only small shapes notice |
+| The few-row kernel of 41 reading its 16 weight rows front to back once, as llama.cpp's `mul_mat_q_few` does (a warp has the spans 2q and 2q + 1 of each eight), which needs another order of the float sums than 40's chains, and a row's bits may not depend on the window: so that order in all three kernels (32 chains) | Bits right on RTX 3070, RTX 2070 SUPER and RTX A4000 (every type against the CPU reference, tile and few-row kernel equal to the chains; the sums within 3.5e-07 of FP64's). Few-row kernel at 8 rows, kernels alone under steady load: RTX 3070 8 % faster at 17,408 x 5,120 and 10 to 20 % at 5,120 x 17,408 and 5,120 x 5,120 (IQ3_S, IQ4_XS, Q4_K); RTX A4000 at 140 W Q4_K and IQ4_XS 7 % and 12 to 15 % faster, IQ3_S and IQ3_XXS 6 to 10 % slower at the first shape and level at the second. The chains for one row lost: a warp a weight row 6 to 17 % (IQ3_S) and up to 50 % (Q4_K, RTX 2070 SUPER); four threads a chain that pass their terms round by shuffles 5 to 50 %, two rows 40 to 67 %. The tile was level | One row is the plain token, the common case: its 128 threads want 128 chains of their own, and the few-row kernel can hold only its warp's chains for its 128 outputs, 32 chains a warp being 128 sums a thread. An order by type would serve only the K types and IQ4_XS: 27 % of the 27B's few-row time, none of Muse's. Trial code kept outside the tree (jobs dense-walk3, home benches) |
+| The block drafter's own layers through the few-row products of 41 in place of the int8 tile (27B, DFlash 2) | RTX A4000 at 140 W, UD-IQ3_XXS, `--spec 8`, old new new old, 128 written: 17.691 and 17.691 ms a token against 17.696 and 17.699 after 2,048 tokens, 21.883 and 21.870 against 21.769 and 21.750 after 8,192 (0.5 %); nine texts with 256 written 0.16 %. The drafter's pass fell from 8.9 to 8.4 ms of a 71 ms step; replies equal, kept drafts equal on eleven of twelve texts (job dense-d5) | A trace had the tile at 132 us a product against 64 in the few-row kernel's bench, 1.9 ms a step by calculation; a third of that arrived. Not taken: under 1 % |
 | Written rows' attention (`gqa::attend_rows`: Muse, the DFlash 2 drafter) in chunks of 128 or 64 keys instead of 256. **Open, not closed** | one row, RTX A4000 at 140 W, Muse's kernel test with the constant changed (9bb6e6e1990e, f6f9d4444599, 2055e432e7c2), twice in mirrored order, ms for 256 / 128 / 64: a layer with a window, 4,096 keys seen, 0.044 / 0.024 to 0.027 / 0.025; the drafter's shape at 3,000 keys 0.034 / 0.021 / 0.015; a layer that sees all 6,000 keys 0.053 / 0.047 / 0.054; 16 rows 0.181 / 0.167 to 0.184 / 0.205 | half of a single row's time is the chain of reads inside a block where few keys are seen, and 128 takes it without slowing the windows; where every processor of the card has a block already it is bound by throughput. Worth about 1.0 ms of Muse's 43.8 ms plain token at 2,048 tokens (calculated: 39 layers with a window, 13 without), next to nothing with the drafter. It changes the order of the softmax's sums, so other bits and a full gate: to go with the next change of that kernel's bits |
 | Qwen4's residual rows and expert outputs of a prompt in FP16, not FP32, in the card's memory | pair at 16,384 tokens +3.8 to +5.9 %, at 8,192 +3.2 %. Conversations within the limits, but at a depth of 16,000 tokens the KL bound against the exact arm was +0.0055 (limit +0.002; mean +0.0024, 8,955 rows) | 43 is what of it keeps the bits |
 | Flash-Next's hyper-connections in INT8 | reading 8 to 10.5 % faster, not merged | mean KL rose by 0.0016, over the limit of 0.0008 |
