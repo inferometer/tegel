@@ -23,6 +23,7 @@ namespace {
 constexpr int64_t kContext = 32768;   // without --max-context
 constexpr int kReserveMib = 256;      // a card leaves free without --vram-reserve-mib
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+constexpr int kPricedAt = 256;        // the tokens before the windows whose prices are timed
 
 std::string gib(uint64_t b) {
     char t[32];
@@ -191,7 +192,50 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         works_ahead_ = stages_.size() > 1 && cut.hosted == 0;   // the CPU's part of a forward would hold up the window
         basalt::log::info("basalt museglimmer", "drafter: DFlash 2 on card %d, %d layers, blocks of %d, %s", stages_.back()->device(), g.draft.layers, g.draft.block, gib(drafter_->bytes()).c_str());
     }
+    if (drafter_ && window_ > 1 && !req.reproducible && !price_windows()) return fail(err_);
     return {};
+}
+
+// What a window costs depends on the file's types, the cards, where they divide the layers and the form of a row's inputs, so
+// it is timed here and not written down: a short prompt, then every width twice, the faster of the two. The server's own
+// rounds replace the times as they come.
+bool Model::price_windows() {
+    const auto from = std::chrono::steady_clock::now();
+    const auto ms = [](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
+    const int at = static_cast<int>(std::min<int64_t>({kPricedAt, chunk_, context_ - window_ - drafter_->drafts() - 1}));
+    if (at < 1) return true;
+    std::vector<int32_t> tokens(static_cast<size_t>(std::max(at, window_)));
+    for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<int32_t>((1000 + i * 7919) % static_cast<size_t>(pack_.geo.n_vocab));
+    int32_t token = 0;
+    if (!feed(tokens.data(), at, true) || !feed(tokens.data(), 1, false) || !likeliest(0, token) || !settle()) return false;   // the first window pays for more than itself
+    std::vector<double> check(static_cast<size_t>(window_), 0.0);
+    for (int round = 0; round < 2; ++round)
+        for (int t = 1; t <= window_; ++t) {
+            restored(at);
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!feed(tokens.data(), t, false) || !likeliest(t - 1, token) || !settle()) return false;
+            const double took = ms(t0);
+            double& best = check[static_cast<size_t>(t) - 1];
+            best = round == 0 ? took : std::min(best, took);
+        }
+    std::vector<int32_t> ids(static_cast<size_t>(drafter_->drafts()));
+    std::vector<float> chance(ids.size());
+    for (int round = 0, made = 0; round < 2; ++round) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!drafter_->draft(token, pos_, drafter_->drafts(), ids.data(), chance.data(), made, err_)) return false;
+        const double took = ms(t0);
+        draft_ms_ = round == 0 ? took : std::min(draft_ms_, took);
+    }
+    if (!reset()) return false;
+    check_ms_ = std::move(check);
+    basalt::log::info("basalt museglimmer", "window prices: a step with 1 to %d rows and the drafter's pass timed in %.1f s", window_, ms(from) / 1e3);
+    return true;
+}
+
+int Model::window_shape(double* check, double* rest, int n) const {
+    const int rows = std::min(n, static_cast<int>(check_ms_.size()));
+    for (int t = 0; t < rows; ++t) check[t] = check_ms_[static_cast<size_t>(t)], rest[t] = t == 0 ? 0.0 : draft_ms_;
+    return rows;
 }
 
 model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
