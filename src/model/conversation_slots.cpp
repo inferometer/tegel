@@ -24,6 +24,7 @@ public:
     double off_card_expert_share() const override { return c_.off_card_expert_share(); }
     double draft_gain() const override { return c_.draft_gain(); }
     int every_window_to() const override { return c_.every_window_to(); }
+    bool gains_ahead() const override { return c_.gains_ahead(); }
     int window_shape(double* check, double* rest, int n) const override { return c_.window_shape(check, rest, n); }
     WeightPlaces weight_places() const override { return c_.weight_places(); }
     const std::string& error() const override { return c_.error(); }

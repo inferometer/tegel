@@ -244,7 +244,8 @@ void SecondStage::work() {
 model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     if (req.paths.empty()) return fail("no model path");
-    if (req.sessions > 1) return {model::Status::Refused, "mistral5: one slot only on this card"};
+    if (req.sessions > kMostChats) return {model::Status::Refused, "mistral5: at most " + std::to_string(kMostChats) + " slots on these cards"};
+    if (req.vision && req.sessions > 1) return {model::Status::Refused, "mistral5: pictures are read with one conversation: --max-running 1, or without --vision"};
     if (!open_pack(req.paths.front(), pack_, err_) || !check_experts(pack_, err_)) return fail(err_);
     const Geometry& g = pack_.geo;
     desc_.arch = kArch;
@@ -266,6 +267,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.last = static_cast<int>(g.blocks.size());
     s.context = context_;
     s.fp8_kv = req.kv == "fp8";
+    s.chats = std::max(1, req.sessions);
     s.window = window_ = std::clamp(req.spec, 1, kWindow);
     // every chunk brings up most of the experts off the card, so a long prompt goes in fewer; a short context keeps the room
     const bool given = req.prompt_chunk > 0;
@@ -373,6 +375,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                           static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_), t->fp8_kv() ? "fp8" : "fp16",
                           static_cast<double>(t->kv_bytes()) / kGiB, static_cast<double>(t->most_kv_bytes()) / kGiB,
                           static_cast<long long>(t->experts().lendable()), Stage::kPiece);
+    if (s.chats > 1)
+        basalt::log::info("basalt mistral5", "%d conversations: a recurrent state of %.0f MiB each on the cards and as much kept free for its checkpoint; their K/V share one context's room; "
+                          "while several write, each writes a token a pass%s",
+                          s.chats, static_cast<double>(static_cast<uint64_t>(g.gdp_layers()) * state_layout(g.gdp).block() * sizeof(float)) / 1048576.0,
+                          window_ > 1 ? ", and the lookup windows of --spec are for one that writes alone" : "");
     if (helper)
         for (const auto& side : first_->experts().sides())
             basalt::log::info("basalt mistral5", "card %d%s: %lld experts, %.0f%% of a prompt's uploads", side->device(), side->helper() ? " (experts only)" : "",
@@ -380,10 +387,71 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     return {};
 }
 
-model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+model::Result Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (stages_.empty()) return {model::Status::Error, "mistral5: the model is not planned"};
-    sessions.push_back(model::make_conversation_session(*this, first_->fp8_kv() ? "fp8" : "fp16"));
+    const char* kv = first_->fp8_kv() ? "fp8" : "fp16";
+    if (req.sessions <= 1) {   // one conversation: the model itself, and nothing ever selects
+        sessions.push_back(model::make_conversation_session(*this, kv));
+        return {};
+    }
+    chats_.assign(static_cast<size_t>(req.sessions), Chat{});
+    for (int i = 0; i < req.sessions; ++i) {
+        slots_.push_back(model::conversation_slot(*this, *this, i));
+        sessions.push_back(model::make_slot_session(*slots_.back(), *this, i, kv));
+    }
     return {};
+}
+
+bool Model::select(int slot) {
+    if (slot == chat_) return true;
+    if (slot < 0 || slot >= static_cast<int>(chats_.size())) return err_ = "no such conversation", false;
+    if (!settle()) return false;   // a second card runs a chunk behind
+    chats_[static_cast<size_t>(chat_)] = {pos_, read_to_, written_, reading_, rounded_};
+    for (Stage* s : stages_) s->select(slot);
+    const Chat& c = chats_[static_cast<size_t>(slot)];
+    pos_ = c.pos, read_to_ = c.read_to, written_ = c.written, reading_ = c.reading, rounded_ = c.rounded;
+    chat_ = slot;
+    last_rows_ = decoded_ = 0;   // the chunk's buffers hold another conversation's rows by now
+    aside_next_ = -1;
+    return true;
+}
+
+bool Model::feed_slots(std::span<const model::SlotRows> rows) {
+    if (chats_.empty()) return err_ = "this start feeds one conversation at a time", false;
+    if (!end_pictures()) return false;
+    pieces_.clear(), pieces_tokens_.clear();
+    for (const model::SlotRows& r : rows) {
+        const bool twice = std::any_of(pieces_.begin(), pieces_.end(), [&](const Stage::ChatRows& p) { return p.chat == r.slot; });
+        if (r.n != 1 || twice) return err_ = "a feed of several conversations has one written token of each", false;
+        if (!select(r.slot)) return false;
+        if (pos_ + 1 > context_) return err_ = "a feed outside the context", false;
+        read_to_ = 0, ++written_;
+        if (!hold_kv(pos_ + 1, written_ >= kLongAnswer)) return false;   // its room before anything of the feed is computed
+        pieces_.push_back({r.slot, pos_, 1});
+        pieces_tokens_.push_back(r.tokens[0]);
+    }
+    const int n = static_cast<int>(pieces_.size());
+    if (n < 1 || n > kMostChats) return err_ = "a feed of several conversations outside its rows", false;
+    Stage& s = *first_;
+    if (!s.embed(pieces_tokens_.data(), n, 0, err_) || !s.forward(n, 0, false, false, err_, true, pieces_)) return false;
+    if (second_) {   // the rows of all conversations cross in one transfer
+        float* across = second_->buffer(err_);
+        if (across == nullptr || !s.give_streams(across, n, err_)) return false;
+        if (!second_->settle(err_) || !second_->stage.take_streams(across, n, err_) || !second_->stage.forward(n, 0, false, false, err_, true, pieces_)) return false;
+    }
+    together_.assign(chats_.size(), -1);
+    for (int row = 0; const Stage::ChatRows& p : pieces_) {
+        if (!select(p.chat)) return false;   // the stages are on the last conversation, as this is at the end
+        ++pos_;
+        together_[static_cast<size_t>(p.chat)] = row++;
+    }
+    return true;
+}
+
+void Model::trim(int64_t positions) {
+    // one conversation keeps its room until a shorter one has written kLongAnswer tokens (feed): nobody else wants it.
+    // With several, what this one has past `positions` is another's room at once; one that left the cards keeps its first step.
+    if (!chats_.empty()) (void) hold_kv(std::max<int64_t>(positions, 1), true, true);
 }
 
 bool Model::reset() {
@@ -396,11 +464,11 @@ bool Model::reset() {
     return true;
 }
 
-bool Model::hold_kv(int64_t positions, bool give_back) {
+bool Model::hold_kv(int64_t positions, bool give_back, bool left) {
     refused_ = false;
     for (Stage* s : stages_) {
-        if (!s->moves_kv(positions, give_back)) continue;
-        if (!settle() || !s->hold_kv(positions, give_back, refused_, err_)) return false;   // a card before it may keep the cells it has grown
+        if (!s->moves_kv(positions, give_back, left)) continue;
+        if (!settle() || !s->hold_kv(positions, give_back, refused_, err_, left)) return false;   // a card before it may keep the cells it has grown
     }
     return true;
 }
@@ -467,6 +535,7 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
         if (second_ && !second_->settle(dropped) && err_ == model::kReadStopped) err_ = dropped;   // a fault there outweighs the stop here
         return false;
     }
+    together_.clear();
     pos_ += n;
     last_rows_ = n;
     decoded_ = prompt ? 0 : n;
@@ -505,14 +574,22 @@ bool Model::keep(int64_t position) {
 
 double Model::off_card_expert_share() const { return basalt::oldgpu::off_card_share(stages_); }
 
+int Model::fed_row(int row) {
+    // after a feed of several conversations this one's token is one row among theirs
+    const int mine = together_.empty() ? -1 : together_[static_cast<size_t>(chat_)];
+    if (mine >= 0 && row == 0) return mine;
+    if (together_.empty() && row >= 0 && row < last_rows_) return row;
+    return err_ = "logits of a row that was not fed", -1;
+}
+
 bool Model::logits(int row, std::vector<float>& out) {
-    if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
+    if ((row = fed_row(row)) < 0) return false;
     out.resize(static_cast<size_t>(pack_.geo.n_vocab));
     return stages_.back()->logits(row, head_rest_.get(), out.data(), err_);
 }
 
 bool Model::shortlist(int row, int n, float temperature, model::ShortList& out) {
-    if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
+    if ((row = fed_row(row)) < 0) return false;
     return stages_.back()->shortlist(row, head_rest_.get(), n, temperature, out, err_);
 }
 

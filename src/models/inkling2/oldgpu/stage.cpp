@@ -768,7 +768,7 @@ bool Stage::forward(int rows, int64_t pos0, const Rows& how, std::string& err) t
         if (p.rows < 1 || p.pos + p.rows > s_.context || p.chat < 0 || p.chat >= std::max(1, s_.chats)) return err = "a piece outside the context or the stage's conversations", false;
         in_pieces += p.rows;
     }
-    if (!how.pieces.empty() && (in_pieces != rows || rows > kPiece || how.prompt || how.cores || how.at != 0 || runs() != 1 || index_.on()))
+    if (!how.pieces.empty() && (in_pieces != rows || rows > kPiece || how.prompt || how.cores || how.at != 0 || index_.on()))
         return err = "pieces of several conversations are written rows of one whole stage", false;
     // a stage's every run begins as a forward of its experts: between two of them the other part of a feed may run here
     if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !ready(how.feed, err) || !experts_.begin(how.prompt, how.cores, err)) return false;
