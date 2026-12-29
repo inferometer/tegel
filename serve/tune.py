@@ -377,10 +377,12 @@ class Tune:
             self.last = entry, run
         return run
 
-    def compare(self, title: str, now: tuple, other: tuple, reading: bool = False) -> dict:
+    def compare(self, title: str, now: tuple, other: tuple, option: dict | None = None) -> dict:
         """Two choices of a setting, in the order A B B A: what was measured, with what decide() says. It ends as soon as the other one
-        cannot win any more. One that this PC cannot run, or whose server fails in a question, loses. `reading`: the other one is judged by
-        its reading time alone, and gets all four runs: the writing of one run differs by more than such a choice gains."""
+        cannot win any more. One that this PC cannot run, or whose server fails in a question, loses. `option`: the other one rounds more
+        (a row of the model's table). Its server must say that the option is in force, else nothing was compared. One that speeds
+        reading is judged by its reading time alone, and gets all four runs: the writing of one run differs by more than it gains."""
+        reading = bool(option) and option["speeds"] == "reading"
         out = {"title": title, "arms": (now, other), "runs": ([], [])}
         a, b = out["runs"]
         try:
@@ -390,6 +392,8 @@ class Tune:
             b.append(self.timed(title, *other))
             if title in TOLD and b[0]["state"] == first["state"]:
                 return {**out, "pick": 0, "decided": True, "gain": None, "failed": "changes nothing here"}
+            if option and option["flag"] not in b[0]["state"].get("rounding", ()):
+                return {**out, "pick": 0, "decided": True, "gain": None, "failed": "the server did not turn it on, so its time says nothing"}
             if reading or turn(b[0]) < turn(first):
                 b.append(self.timed(title, *other))
                 a.append(self.timed(title, *now))
@@ -414,7 +418,7 @@ def quiet(_text: str) -> None:
 def state_of(base: str) -> dict:
     """What the server says that it made of its settings."""
     status = bench.get(base, "/v1/status") or {}
-    return {"two_cards": status.get("two_cards"), "lookup": (status.get("drafting") or {}).get("lookup")}
+    return {"two_cards": status.get("two_cards"), "lookup": (status.get("drafting") or {}).get("lookup"), "rounding": status.get("rounding") or []}
 
 
 def turn(run: dict) -> float:
@@ -691,7 +695,7 @@ class Tuning:
             now, others, further = (c.now, self.entry), list(c.others), False
             while others:
                 other = others.pop(0)
-                results.append(r := run.compare(title, now, other, self.rounding.get(title, {}).get("speeds") == "reading"))
+                results.append(r := run.compare(title, now, other, self.rounding.get(title)))
                 if title in self.rounding:                  # never by itself: the question follows the measuring
                     if r["pick"]:
                         r |= {"pick": 0, "offer": True}
