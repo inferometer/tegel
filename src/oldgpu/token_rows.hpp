@@ -2,9 +2,9 @@
 // table is read a few rows a token, so it stays in the mapped file and no card holds it. Every type of
 // backend/common/lowbit_decode.hpp whose blocks divide the row; the common ones through the block decoders of
 // basalt/artifact/dequant.hpp. The values are those llama.cpp's dequantization gives (the same formulas), in FP32.
-// Gemma 4, Inkling, Nemotron and Qwen 3.5 read their tables through it (tests/oldgpu/token_rows_test.cpp: every type
-// against lowbit::decode_elem). Muse's table is not a table of ggml blocks in its newer packs (planes, FP8 or int8 rows
-// with a scale: pack_form.hpp's to_blocks) and keeps its own reader, museglimmer/oldgpu/stage.cpp embedding_rows.
+// Four runtimes read their tables through it (tests/oldgpu/token_rows_test.cpp: every type against lowbit::decode_elem).
+// A table that is not a table of ggml blocks (planes, FP8 or int8 rows with a scale: pack_form.hpp's to_blocks) keeps its
+// model's own reader.
 #pragma once
 
 #include "backend/common/lowbit_decode.hpp"
