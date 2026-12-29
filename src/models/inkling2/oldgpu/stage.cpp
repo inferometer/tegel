@@ -651,9 +651,8 @@ bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64
         r += piece.rows;
     }
     if (!pieces.empty()) return true;
-    const Conv c{mixed_, w.out_conv, slots_[static_cast<size_t>(v.slot)].out_conv, w.boundary, to + at};
-    if (tail != nullptr) *tail = c;
-    else conv_rows(c, rows, E, stream_);
+    // one conversation's convolution is a launch of its own: inside the layer's mix it took a written token longer, on one block
+    conv_rows({mixed_, w.out_conv, slots_[static_cast<size_t>(v.slot)].out_conv, w.boundary, to + at}, rows, E, stream_);
     return true;
 }
 
@@ -800,7 +799,7 @@ bool Stage::forward(int rows, int64_t pos0, const Rows& how, std::string& err) t
         const int to = w.boundary ? t.fresh() : t.cur;
         tails_.assign(std::max<size_t>(1, how.pieces.size()), Conv{});
         for (int r = 0, m = 0; how.pieces.empty() && r < rows; r += m)
-            if (m = piece_rows(pos0 + r, rows - r, rows); !attention(w, v, stream_at(to), m, pos0 + r, static_cast<size_t>(r) * g_.n_embd, how.cores, rows <= kPiece ? &tails_[0] : nullptr, {}, err)) return false;
+            if (m = piece_rows(pos0 + r, rows - r, rows); !attention(w, v, stream_at(to), m, pos0 + r, static_cast<size_t>(r) * g_.n_embd, how.cores, nullptr, {}, err)) return false;
         if (!how.pieces.empty() && !attention(w, v, stream_at(to), rows, 0, 0, false, tails_.data(), how.pieces, err)) return false;
         t.wrote(to, s_.part);
         t.attended(w.boundary, to);

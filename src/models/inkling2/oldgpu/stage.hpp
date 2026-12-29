@@ -206,11 +206,10 @@ private:
     Mix messages(const Layer& w, int first, int n, size_t at) const;
     /// Puts messages through the controllers of streams [first, first + n): cur into ctl_, normed by `norm` into `out`.
     void control(const Layer& w, int first, int n, const float* const* cur, const float* const* norm, float* const* out, int rows, float* copy = nullptr);
-    /// One piece's rows; `tail`: leaves its last convolution there, for moe() to do.
     /// The rows of the piece at position `pos`, of `left`: a long read's pieces end where the index's tiles do.
     int piece_rows(int64_t pos, int left, int rows) const;
-    /// With `pieces` the rows are those of several conversations: projected together, each attending over its own caches,
-    /// and `tail` has a convolution for each of them.
+    /// One piece's rows, its last convolution too. With `pieces` the rows are those of several conversations: projected together,
+    /// each attending over its own caches, and `tail` gets a convolution for each of them, for moe() to do.
     bool attention(const Layer& w, const Visit& v, float* to, int rows, int64_t pos0, size_t at, bool cores, Conv* tail, std::span<const Piece> pieces, std::string& err);
     /// `tails`: the attention's convolution left to the mix, one for all rows or one a piece of `pieces`.
     bool moe(const Layer& w, const Visit& v, int rows, bool prompt, bool cores, std::span<const Conv> tails, std::span<const Piece> pieces, std::string& err);
@@ -294,7 +293,7 @@ private:
     Projected of_rows_, of_row_;         ///< of a piece; of a single row, one after the other as the matrices lie
     float *heads_ = nullptr, *mixed_ = nullptr, *attend_work_ = nullptr;
     size_t msg_at_ = 0;         ///< the float at which the piece under way has its messages: a layer's mix reads what its attention left
-    std::vector<Conv> tails_;   ///< of the layer under way: the attention's convolutions that its mix runs
+    std::vector<Conv> tails_;   ///< of the layer under way: several conversations' attention convolutions, which its mix runs
     float* logits_ = nullptr;
     // host memory the card reads or writes
     float *emb_h_ = nullptr, *x_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr;
