@@ -5,6 +5,7 @@
 #pragma once
 
 #include "basalt/kernels/dp4a.hpp"
+#include "oldgpu/q16_rows.hpp"
 #include "oldgpu/q8_rows.hpp"
 #include "oldgpu/row_grid.cuh"
 
@@ -490,6 +491,36 @@ ROW_FN int q8_sums(const int (&m)[2], const uint4& c0, const uint4& c1) {
     return m[0] * sum(c0.w, sum(c0.z, sum(c0.y, sum(c0.x, 0)))) + m[1] * sum(c1.w, sum(c1.z, sum(c1.y, sum(c1.x, 0))));
 }
 
+/// A group of a row's codes as a chain takes it: exact() its sum with the group's weights times their factors, lower() that of its
+/// minima. A 16-bit code is 256 h + l and a sum two dot products; it stays below 2^31, but times a factor it may not, so there the
+/// factors multiply floats.
+struct Q8Group { uint4 c0, c1; float d; };
+struct Q16Group { uint4 h[2], l[2]; float d; int sum[2]; };
+template <QuantFormat F>
+ROW_FN float exact(const uint32_t (&w)[8], const int (&f)[2], const Q8Group& c) { return static_cast<float>(q8_whole<F>(w, f, c.c0, c.c1)); }
+ROW_FN float lower(const int (&m)[2], const Q8Group& c) { return static_cast<float>(q8_sums(m, c.c0, c.c1)); }
+ROW_FN Q8Group group_at(const Q8Codes& x, int64_t r, int n_in, int g) {
+    const uint4* c = reinterpret_cast<const uint4*>(x.codes + r * n_in + kGroup * g);
+    return {c[0], c[1], x.d[r * (n_in / kGroup) + g]};
+}
+ROW_FN int half16(const uint32_t* w, const uint4& h, const uint4& l) {
+    const auto dot = [](uint32_t a, uint32_t x, int sum) { return DP4A(static_cast<int>(a), static_cast<int>(x), sum); };
+    const auto four = [&](const uint4& c) { return dot(w[3], c.w, dot(w[2], c.z, dot(w[1], c.y, dot(w[0], c.x, 0)))); };
+    return (four(h) << 8) + four(l);
+}
+template <QuantFormat F>
+ROW_FN float exact(const uint32_t (&w)[8], const int (&f)[2], const Q16Group& c) {
+    const int s0 = half16(w, c.h[0], c.l[0]), s1 = half16(w + 4, c.h[1], c.l[1]);
+    if constexpr (Q8Span<F>::kHalves) return fmaf(static_cast<float>(f[1]), static_cast<float>(s1), static_cast<float>(f[0]) * static_cast<float>(s0));
+    return static_cast<float>(f[0]) * static_cast<float>(s0 + s1);
+}
+ROW_FN float lower(const int (&m)[2], const Q16Group& c) { return static_cast<float>(m[0] * c.sum[0] + m[1] * c.sum[1]); }
+ROW_FN Q16Group group_at(const Q16Codes& x, int64_t r, int n_in, int g) {
+    const uint4* c = x.groups + (r * (n_in / kGroup) + g) * Q16Codes::kWords;
+    const uint4 last = c[4];
+    return {{c[0], c[1]}, {c[2], c[3]}, __uint_as_float(last.x), {static_cast<int>(last.y), static_cast<int>(last.z)}};
+}
+
 /// Block (o, r) of 128 threads: weight row o with the V rows of activations from V r on, of which the first n are there; of a
 /// matrix with at most 8 spans a row (kShort) the weight rows 2 o and 2 o + 1, two warps each, as only chains of the first two
 /// quarters have spans then. The threads stride along the row, eight to a span and 16 spans at a time, so that a row's reads are
@@ -501,8 +532,8 @@ inline constexpr int kShortRow = 8 * kSpan;
 template <QuantFormat F>
 inline constexpr int kWordsUpTo = F == QuantFormat::Q3_K ? 1 << 30 : F == QuantFormat::Q4_K || F == QuantFormat::Q5_K ? 32 * kSpan : kShortRow;
 /// kWhole: RTX 30 cards read in whole words; a kernel with both reads was 2 % slower than one with either.
-template <QuantFormat F, int V, bool kShort, bool kWhole>
-__global__ void __launch_bounds__(128) q8_chain_kernel(const uint8_t* __restrict__ w, int64_t row_bytes, int n_out, int n_in, Q8Codes x, const uint16_t* __restrict__ table,
+template <QuantFormat F, int V, bool kShort, bool kWhole, class Codes>
+__global__ void __launch_bounds__(128) q8_chain_kernel(const uint8_t* __restrict__ w, int64_t row_bytes, int n_out, int n_in, Codes x, const uint16_t* __restrict__ table,
                                                       float* __restrict__ out, int64_t ld_out, int n) {
     using Span = Q8Span<F>;
     __shared__ float last[V][4];
@@ -528,11 +559,9 @@ __global__ void __launch_bounds__(128) q8_chain_kernel(const uint8_t* __restrict
 #pragma unroll
         for (int k = 0; k < V; ++k) {
             const int64_t r = r0 + min(k, n - 1);   // a row that is not there reads the last one
-            const int8_t* codes = x.codes + r * n_in + kSpan * sp + kGroup * g;
-            const uint4 c0 = *reinterpret_cast<const uint4*>(codes), c1 = *reinterpret_cast<const uint4*>(codes + 16);
-            const float d = x.d[r * (n_in / kGroup) + 8 * sp + g];
-            acc[k] = fmaf(unit * d, static_cast<float>(q8_whole<F>(v, f, c0, c1)), acc[k]);
-            if constexpr (kQ8Min<F>) acc[k] = fmaf(unit_min * d, static_cast<float>(q8_sums(m, c0, c1)), acc[k]);
+            const auto c = group_at(x, r, n_in, 8 * sp + g);
+            acc[k] = fmaf(unit * c.d, exact<F>(v, f, c), acc[k]);
+            if constexpr (kQ8Min<F>) acc[k] = fmaf(unit_min * c.d, lower(m, c), acc[k]);
         }
     }
 #pragma unroll
@@ -551,14 +580,14 @@ __global__ void __launch_bounds__(128) q8_chain_kernel(const uint8_t* __restrict
 }
 
 /// Rows of activations 0 to n - 1, at most V, through q8_chain_kernel with the read that n_in takes. rtx30: such a card; Q8_0, which has
-/// nothing to decode, took an RTX A4000 4 % longer there for one row with two weight rows a block.
-template <QuantFormat F, int V>
-void q8_chain_launch(cudaStream_t s, bool rtx30, const uint8_t* w, int64_t row_bytes, int n_out, int n_in, Q8Codes x, const uint16_t* table, float* out, int64_t ld_out, int n) {
+/// nothing to decode, took an RTX A4000 4 % longer there for one row of 8-bit codes with two weight rows a block.
+template <QuantFormat F, int V, class Codes>
+void q8_chain_launch(cudaStream_t s, bool rtx30, const uint8_t* w, int64_t row_bytes, int n_out, int n_in, Codes x, const uint16_t* table, float* out, int64_t ld_out, int n) {
     const auto rows = [&](int of) { return dim3(static_cast<unsigned>((n_out + of - 1) / of)); };
-    if (n_in <= kShortRow && !(rtx30 && F == QuantFormat::Q8_0 && V == 1)) return q8_chain_kernel<F, V, true, true><<<rows(2), 128, 0, s>>>(w, row_bytes, n_out, n_in, x, table, out, ld_out, n);
+    if (n_in <= kShortRow && !(rtx30 && F == QuantFormat::Q8_0 && V == 1)) return q8_chain_kernel<F, V, true, true, Codes><<<rows(2), 128, 0, s>>>(w, row_bytes, n_out, n_in, x, table, out, ld_out, n);
     if constexpr (kWordsUpTo<F> > kShortRow)
-        if (n_in <= kWordsUpTo<F>) return q8_chain_kernel<F, V, false, true><<<rows(1), 128, 0, s>>>(w, row_bytes, n_out, n_in, x, table, out, ld_out, n);
-    if constexpr (kWordsUpTo<F> != 1 << 30) q8_chain_kernel<F, V, false, false><<<rows(1), 128, 0, s>>>(w, row_bytes, n_out, n_in, x, table, out, ld_out, n);
+        if (n_in <= kWordsUpTo<F>) return q8_chain_kernel<F, V, false, true, Codes><<<rows(1), 128, 0, s>>>(w, row_bytes, n_out, n_in, x, table, out, ld_out, n);
+    if constexpr (kWordsUpTo<F> != 1 << 30) q8_chain_kernel<F, V, false, false, Codes><<<rows(1), 128, 0, s>>>(w, row_bytes, n_out, n_in, x, table, out, ld_out, n);
 }
 
 inline constexpr int kQ8TileRows = 16;   ///< rows of activations the tile takes in one pass over the weights
@@ -733,10 +762,15 @@ ROW_FN void wait_but_last() {
 /// shared memory while it works on this one, as llama.cpp's mul_mat_q_few does (ggml-cuda/mmq-few.cu, b13708; Copyright (c)
 /// 2023-2026 The ggml authors, MIT licence: see THIRD_PARTY_LICENSES), and reads the next span's codes (Q8Codes::quarters)
 /// and steps, eight wide loads a group of rows, while this one's sums settle. A third place for the copies was slower.
-template <QuantFormat F, int G>
-__global__ void __launch_bounds__(128) q8_few_kernel(const uint8_t* __restrict__ w, int64_t row_bytes, int n_out, int n_in, Q8Codes x, const uint16_t* __restrict__ table,
+/// With 16-bit codes a group is two products into one integer: that of the high bytes, times 256, then that of the low ones.
+/// Three such blocks with one group of rows find registers on a processor, at 168 a thread: with 170 it held two, and Q5_K took 1.4 times
+/// as long on an RTX 3060.
+template <QuantFormat F, int G, class Codes>
+__global__ void __launch_bounds__(128, G == 1 && std::is_same_v<Codes, Q16Codes> ? 3 : 1) q8_few_kernel(const uint8_t* __restrict__ w, int64_t row_bytes, int n_out, int n_in, Codes x, const uint16_t* __restrict__ table,
                                                     float* __restrict__ out, int64_t ld_out, int rows) {
     using Span = Q8Span<F>;
+    constexpr bool kFine = std::is_same_v<Codes, Q16Codes>;
+    constexpr int kParts = kFine ? 2 : 1;   // of a code: a span is 256 high bytes, then 256 low ones
     constexpr int kBytes = kQ8Bytes<F>;
     constexpr int kWide = (kBytes + 14 + 15) / 16, kStride = kWide | 1;   // a span at any even address; the rows begin in different banks
     constexpr int kCopies = 16 * kWide, kLoads = (kCopies + 31) / 32;
@@ -760,18 +794,20 @@ __global__ void __launch_bounds__(128) q8_few_kernel(const uint8_t* __restrict__
     const float4* step_row[G][2];
 #pragma unroll
     for (int c = 0; c < G; ++c) {
-        code_row[c] = reinterpret_cast<const uint4*>(x.quarters + static_cast<int64_t>(min(8 * c + col, rows - 1)) * n_in) + 4 * l;
+        code_row[c] = reinterpret_cast<const uint4*>(x.quarters + static_cast<int64_t>(min(8 * c + col, rows - 1)) * kParts * n_in) + 4 * l;
 #pragma unroll
         for (int k = 0; k < 2; ++k) step_row[c][k] = reinterpret_cast<const float4*>(x.d + static_cast<int64_t>(min(8 * c + 2 * l + k, rows - 1)) * (n_in / kGroup));
     }
     // a span's codes and steps for this thread: eight wide loads a group of rows
-    uint4 codes[G][4];
+    uint4 codes[G][kParts][4];
     float4 steps[G][2][2];
     const auto read = [&](int sp) {
 #pragma unroll
         for (int c = 0; c < G; ++c) {
 #pragma unroll
-            for (int p = 0; p < 4; ++p) codes[c][p] = code_row[c][sp * (kSpan / 16) + p];
+            for (int q = 0; q < kParts; ++q)
+#pragma unroll
+                for (int p = 0; p < 4; ++p) codes[c][q][p] = code_row[c][(sp * kParts + q) * (kSpan / 16) + p];
 #pragma unroll
             for (int k = 0; k < 2; ++k)
 #pragma unroll
@@ -814,28 +850,48 @@ __global__ void __launch_bounds__(128) q8_few_kernel(const uint8_t* __restrict__
             const int a[4] = {static_cast<int>(v[0][0]), static_cast<int>(v[1][0]), static_cast<int>(v[0][1]), static_cast<int>(v[1][1])};
 #pragma unroll
             for (int c = 0; c < G; ++c) {
-                const uint4 pair = codes[c][g >> 1];
-                const int both[2] = {static_cast<int>(g & 1 ? pair.z : pair.x), static_cast<int>(g & 1 ? pair.w : pair.y)};
+                int of[kParts][2];
+#pragma unroll
+                for (int q = 0; q < kParts; ++q) {
+                    const uint4 pair = codes[c][q][g >> 1];
+                    of[q][0] = static_cast<int>(g & 1 ? pair.z : pair.x), of[q][1] = static_cast<int>(g & 1 ? pair.w : pair.y);
+                }
+                const auto product = [&](int (&sum)[4], const int (&by)[4]) {
+                    mma_bytes(sum, by, of[0]);
+                    if constexpr (kFine) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) sum[i] <<= 8;
+                        mma_bytes(sum, by, of[1]);
+                    }
+                };
                 const float4 d0 = steps[c][0][g >> 2], d1 = steps[c][1][g >> 2];
                 const float d[2] = {(g & 3) == 0 ? d0.x : (g & 3) == 1 ? d0.y : (g & 3) == 2 ? d0.z : d0.w, (g & 3) == 0 ? d1.x : (g & 3) == 1 ? d1.y : (g & 3) == 2 ? d1.z : d1.w};
-                int whole[4] = {};
+                float whole[4];
                 if constexpr (Span::kHalves) {   // a factor for each 16 values: two products
                     const int low[4] = {a[0], a[1], 0, 0}, high[4] = {0, 0, a[2], a[3]};
                     int p0[4] = {}, p1[4] = {};
-                    mma_bytes(p0, low, both), mma_bytes(p1, high, both);
+                    product(p0, low), product(p1, high);
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) whole[i] = f[i >> 1][0] * p0[i] + f[i >> 1][1] * p1[i];
+                    for (int i = 0; i < 4; ++i) {
+                        const int f0 = f[i >> 1][0], f1 = f[i >> 1][1];
+                        if constexpr (kFine) whole[i] = fmaf(static_cast<float>(f1), static_cast<float>(p1[i]), static_cast<float>(f0) * static_cast<float>(p0[i]));
+                        else whole[i] = static_cast<float>(f0 * p0[i] + f1 * p1[i]);
+                    }
                 } else {
-                    mma_bytes(whole, a, both);
+                    int p0[4] = {};
+                    product(p0, a);
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) whole[i] *= f[i >> 1][0];
+                    for (int i = 0; i < 4; ++i) {
+                        if constexpr (kFine) whole[i] = static_cast<float>(f[i >> 1][0]) * static_cast<float>(p0[i]);
+                        else whole[i] = static_cast<float>(f[i >> 1][0] * p0[i]);
+                    }
                 }
 #pragma unroll
-                for (int i = 0; i < 4; ++i) acc[g][c][i] = fmaf(unit[i >> 1] * d[i & 1], static_cast<float>(whole[i]), acc[g][c][i]);
+                for (int i = 0; i < 4; ++i) acc[g][c][i] = fmaf(unit[i >> 1] * d[i & 1], whole[i], acc[g][c][i]);
                 if constexpr (kQ8Min<F>) {
                     const int lowest[4] = {least[0][0] * 0x01010101, least[1][0] * 0x01010101, least[0][1] * 0x01010101, least[1][1] * 0x01010101};
                     int lower[4] = {};
-                    mma_bytes(lower, lowest, both);
+                    product(lower, lowest);
 #pragma unroll
                     for (int i = 0; i < 4; ++i) acc[g][c][i] = fmaf(unit_min[i >> 1] * d[i & 1], static_cast<float>(lower[i]), acc[g][c][i]);
                 }

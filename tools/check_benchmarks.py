@@ -20,7 +20,7 @@ TESTS = ("conv", "struct", "prose")   # the decode fixtures of the preset
 TEST_TPS = tuple(f"decode_{t}_tps" for t in TESTS)
 TEST_ACCEPT = tuple(f"accept_{t}_pct" for t in TESTS)
 TEST_DRAFT = tuple(f"draft_len_{t}" for t in TESTS)
-OPTIONAL = {"notes", "cpu", "ram_gbps", "engine_args", "engine_version", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT}
+OPTIONAL = {"notes", "cpu", "ram_gbps", "rounding", "engine_args", "engine_version", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT}
 GPU_KEYS = {"name", "vram_gib", "power_w", "pcie", "h2d_gbps", "sm_mhz", "mem_mhz"}
 PCIE = re.compile(r"[1-9](\.0)? x(1|2|4|8|16|32)")
 PLACEHOLDER = "YOUR_NAME"
@@ -128,6 +128,8 @@ def check_row(r, err):
     for key in TEST_ACCEPT:
         if key in r and not (is_num(r[key]) and 0 <= r[key] <= 100):
             err(f"{key} must be a number from 0 to 100")
+    if "rounding" in r and not (is_text(r["rounding"]) and re.fullmatch(r"[a-z0-9-]+(,[a-z0-9-]+)*", r["rounding"])):
+        err("rounding must name the options in force, separated by commas")
     if "engine_args" in r and not (is_text(r["engine_args"]) and len(r["engine_args"]) <= 300 and not CONTROL.search(r["engine_args"])):
         err("engine_args must be a non-empty string of at most 300 characters, without control characters")
     if "ram_gbps" in r and not is_pos(r["ram_gbps"]):
@@ -148,7 +150,7 @@ def check_row(r, err):
 
 ROW_ORDER = ("submitter", "date", "commit", "engine_version", "preset", "model", "gpus", "ram_gib", "cpu", "ram_gbps", "os",
              "quant", "kv", "prefill_16k_tps", "prefill_64k_tps", "decode_tps", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT,
-             "engine_args", "notes")
+             "rounding", "engine_args", "notes")
 GPU_ORDER = ("name", "vram_gib", "power_w", "pcie", "h2d_gbps", "sm_mhz", "mem_mhz")
 RUNS_DIR = "runs"
 PRESET_FILE = "preset.json"
