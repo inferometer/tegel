@@ -12,23 +12,27 @@ browser, as long as there is no `basalt_config.json` in Tegel's folder; with one
 
 1. **This PC.** `tegel doctor` checks the driver, the card and Python. If one of them is missing, setup says how to get it and stops.
 2. **Model and size.** What is in the models folder already comes first, under "On this PC". It needs no download, and choosing it leads
-   straight to step 5, or to step 3 if it has a drafter. A `.basalt` file you made yourself is listed too, if its model family is one that setup knows. Below that, each
+   straight to step 5, or to step 3 if it has a drafter or can read pictures. A `.basalt` file you made yourself is listed too, if its model family is one that setup knows. Below that, each
    model comes in one or more sizes, called quants, with the Hugging Face account that made the file. Each size shows its download, what it
    takes of this PC's VRAM and RAM for a chat of up to 128K tokens, and whether it fits. [Which one is recommended](#which-size-is-recommended).
-   A model that Tegel cannot run on your cards is not in the list.
+   A model that Tegel cannot run on your cards is not in the list. A model that still owes a test stands behind all the others that
+   run, and its line says which: now [Qwen3.6-35B-A3B](oldgpu/QWEN36_35B.md#ud-iq3_xxs), not measured in chats past 6,000 tokens.
 3. **What it is for,** only for a model with a drafter: coding, chat, writing stories or a mix. The answer sets whether the
-   [drafter](#the-drafter) is recommended; the next question lets you change that.
+   [drafter](#the-drafter) is recommended; the next question lets you change that. For Qwen4-35B-A3B and Qwen3.8-Flash-Next this step
+   also asks whether the model is to read [pictures](#pictures).
 4. **Download and conversion.** The files come from Hugging Face, at a fixed version, and are checked by their SHA-256. Tegel then makes its own
    `.basalt` file from them and compares the two. After that it offers to delete the downloads; without a yes they stay. Until the comparison
    has passed, the file is called `NAME.basalt.unchecked`. If you stop setup before that, the next start compares it when you choose the model.
 5. **Settings.** Three choices, and a fourth to set the values yourself. *Recommended* gives a chat up to 128K tokens (131,072), *Longer
    context* up to 256K (262,144) where the model and the memory allow it. *Leave room for other programs* keeps the 128K, but leaves 1 GB of
    each card free where it can, and unloads the model after 10 minutes without a question. By hand you can change the context, the cards,
-   the memory left free, the port and, for Inkling 2 Mini, [how many chats write at the same time](oldgpu/INKLING2.md) (more than one was
-   run with chats up to 32K only). The settings are written to `basalt_config.json`. A file that is there already is never replaced without
+   the memory left free, the port and, for Inkling 2 Mini and NemoChonk Nano, how many chats write at the same time, up to 4
+   ([Inkling 2 Mini](oldgpu/INKLING2_KV.md#several-chats-at-once), [NemoChonk](models/mistral5.md#on-rtx-20-and-rtx-30-cards): `max-running`). More than one was run with chats
+   up to 32K only, and with NemoChonk only two at a time on two 8 GB cards. The settings are written to `basalt_config.json`. A file that is there already is never replaced without
    asking, and the old one is kept beside it.
 6. **Start.** Setup shows the command to start Tegel later, and starts it now if you like. Before that it offers to [tune](#tune), where there
-   is something to tune; Enter alone means later. The page only shows the command for it.
+   is something to tune; Enter alone means later. The page only shows the command for it. Tune asks before it keeps a setting that
+   [rounds more](#settings-that-round-more).
 
 You can stop at any time. What is downloaded stays, and the next setup goes on from there. In the browser, closing the page stops nothing;
 setup ends by itself after ten minutes without a page and without work.
@@ -70,7 +74,7 @@ The numbers are calculated from the sizes of the model's parts, for a chat of 12
   is free now, so closing other programs can change the answer.
 - **Slower: ... read from the SSD:** the experts do not all fit in RAM, and the missing ones are read when they are needed.
 - **Slower: ... leaves no room for experts:** a chat that fills `max-context` takes the VRAM that would hold them, and the CPU computes them.
-  In [Inkling 2 Mini](oldgpu/INKLING2.md#kv) the chat grows into that VRAM, so a short one still has them.
+  In [Inkling 2 Mini](oldgpu/INKLING2_KV.md#kv) the chat grows into that VRAM, so a short one still has them.
 - **Slower: ... run from RAM:** a model without experts does not fit in VRAM, and a part of its layers is computed from RAM.
 - **Very slow here:** more than a third of such a model runs from RAM. Setup advises against it, names a model that fits, and sets it up if you
   say so. The speed stands there if it was measured on such a card: Muse Glimmer 1.5 GSQ-RCO-IQ3_S on a GTX 1080 wrote 3.1 to 3.7 tok/s and read
@@ -135,6 +139,7 @@ bin/tegel tune                 # the model in basalt_config.json; with several, 
 bin/tegel tune --for coding    # the answer to its question: coding, chat, stories or mix
 bin/tegel tune --full          # everything there is to try, with longer chats and without the time limit
 bin/tegel tune --undo          # the settings from before it
+bin/tegel tune --allow-rounding    # keep what rounds more and is faster, without the question
 ```
 
 The engine sets most things by itself at each start. Tune measures what it does not, or what it can only calculate. It first lists what it
@@ -162,8 +167,50 @@ that changes nothing on this PC, is not run again.
   there. The result says how much RAM the table keeps.
 
 A setting changes only if both of its runs were faster than both of the other's, by at least 3 % and by more than twice what the runs
-of one choice differ. Otherwise the present one stays. The time of the whole turn decides; the result shows reading and writing apart. Neither the model nor
-its precision changes. With other cards an answer can still get other words, since not every kind of card rounds alike.
+of one choice differ. Otherwise the present one stays. The time of the whole turn decides; the result shows reading and writing apart. None of
+the settings above changes the model or its precision. With other cards an answer can still get other words, since not every kind of card rounds alike.
+
+### Settings that round more
+
+Some options of the engine are faster on one card and not on another, and change what the model writes a little. Tune measures them last,
+in the same way, on the settings that won. One that only speeds reading is judged by the reading time, with the same rule and all four
+runs, and the turn may not get longer by more than its runs differ. Tune never switches one on by itself:
+
+| Setting | Choices | Tried where |
+|---|---|---|
+| Prompt attention (`prompt-attention`) | two roundings to FP16, or one (`fast`) | Qwen4-35B-A3B, every card of the run an RTX |
+| Output matrix (`head-shortlist`) | every word scored, or an estimate first and the exact score of the likeliest only | Qwen4-35B-A3B with an output matrix in Q6_K |
+
+- Where one is clearly faster, tune shows the turn with reading and writing apart, says in a sentence what the model's accuracy test found,
+  and asks. Enter alone keeps the exact form; `?` shows the figures below.
+- Without a terminal, as in a script, it only reports. `--allow-rounding` is the yes in advance. The answer stands in `basalt_config.tune.json`.
+- The server says which of them are in force (`rounding` in `/v1/status`). If it does not name the one that is tried, that one is dropped.
+- A model has such a setting only with an accuracy test that passed on chats (`rounding` in `data/setup-models.toml`). With a file of
+  another size or maker the speed is still measured on your file, and tune says that the accuracy was measured with another.
+
+What the tests measured, Qwen4-35B-A3B `UD-IQ4_XS`: the option minus the exact form, both against FP32 arithmetic (the conversations of the second table against the BF16 model), bound at 95 % on one side (limits: KLD +0.002, best token -0.3 points):
+
+| One rounding, on | KLD | at most | best token, points | at least |
+|---|---:|---:|---:|---:|
+| 136 conversations | -0.0004 | +0.0004 | +0.08 | -0.10 |
+| 9 texts at 16,000 tokens | -0.0015 | +0.0005 | +0.01 | -0.16 |
+| 9 texts at 32,000 tokens | -0.0008 | +0.0006 | +0.16 | -0.21 |
+| 8 texts at 60,000 tokens | +0.0016 | **+0.0030** | -0.04 | **-0.38** |
+
+So at 60,000 tokens a small loss is not ruled out ([how it was measured](precision/qwen4-35b-a3b.md)).
+
+| Inputs in 16 bits, on | KLD | at most | best token, points | at least |
+|---|---:|---:|---:|---:|
+| 136 conversations | -0.0003 | +0.0001 | +0.01 | -0.04 |
+| 9 texts at 16,000 tokens | +0.0004 | +0.0009 | +0.03 | -0.06 |
+| 9 texts at 32,000 tokens | -0.0000 | +0.0000 | +0.17 | +0.05 |
+| 8 texts at 60,000 tokens | -0.0017 | +0.0010 | +0.05 | -0.02 |
+
+All four are inside the limits ([more](oldgpu/TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). The likeliest words only: in the
+17,408 positions of 136 conversations none of the 20 likeliest tokens was missed with the margin of 4. A miss in fewer than one
+position of 5,800 would not have shown; KLD was not measured ([more](oldgpu/TECHNIQUES.md#34-an-estimate-before-the-output-matrix)).
+
+Choices inside the kernels that keep every bit (how a card queues its work, which cores multiply) are not tune's: the engine makes them itself.
 
 An example: Qwen4-35B-A3B UD-IQ4_XS with its drafter on a GTX 1080, `max-context` 131072, K/V in fp16. The turn is the one for coding, 4,000 new
 tokens in a chat of 16,000 and 256 written. One PC, two runs, lookup alone one run, 28 December 2026:

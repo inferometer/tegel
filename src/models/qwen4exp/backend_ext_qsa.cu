@@ -1,6 +1,7 @@
 // src/models/qwen4exp/backend_ext_qsa.cu - portable CUDA kernels for the attention of the Qwen4 old-GPU QSA extension ops
-// (norm_rope, qsa_decode_attn, qsa_prompt_attn; the choice of cells is in backend_ext_qsa_select.cu).  Plain sm_60+ compatible CUDA (no tensor-core
-// intrinsics, no cp.async/TMA/clusters, no allocations or host synchronization); correctness-first scalar kernels.
+// (norm_rope, qsa_decode_attn, qsa_prompt_attn; the choice of cells is in backend_ext_qsa_select.cu, its pooled keys in
+// backend_ext_qsa_index.cu).  Plain sm_60+ compatible CUDA (no tensor-core intrinsics, no cp.async/TMA/clusters, no
+// allocations or host synchronization); correctness-first scalar kernels.
 // Exact semantics and layouts are documented in include/basalt/models/qwen4exp/backend_ext.hpp.
 #include "models/qwen4exp/backend_ext_qsa.cuh"
 
@@ -114,10 +115,10 @@ __global__ void qsa_append_int8_kernel(QsaAppendInt8Args a) {
 
     __shared__ float s_max[2];
     float m = abs_f32(x);
-    for (int off = 16; off > 0; off >>= 1) m = max_f32(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
+    for (int off = 16; off > 0; off >>= 1) m = max_magnitude(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
     if ((t & 31) == 0) s_max[t >> 5] = m;
     __syncthreads();
-    const float amax = max_f32(s_max[0], s_max[1]);
+    const float amax = max_magnitude(s_max[0], s_max[1]);
     const auto qg = q8_group_quant(amax);
     const int8_t code = q8_group_code(x, qg);
     (side ? a.v_q : a.k_q)[row * a.head_dim + g * 64 + t] = code;
@@ -659,7 +660,7 @@ Result qsa_prompt_attn_op(backend::Device& d, const QsaAttnPlan& plan, const Qsa
 }
 
 void load_qsa_kernels(QsaKvMode mode) {
-    load_qsa_select_kernels();
+    load_qsa_select_kernels(), load_qsa_index_kernels();
     oldgpu::load_kernels(norm_rope_kernel);
     mode == QsaKvMode::INT8 ? oldgpu::load_kernels(qsa_append_int8_kernel) : oldgpu::load_kernels(qsa_append_f16_kernel);
 }

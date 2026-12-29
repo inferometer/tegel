@@ -185,24 +185,28 @@ private:
     int probe_n_ = 0;
 };
 
-/// How wide one request may copy while it samples (temperature above 0) or a grammar constrains it.
+/// How wide one request may copy where a wide copy has to be earned (earned()).
 ///
 /// A copy is verified row by row against the pick of that row's own draw, so its width changes nothing in the output. It
 /// only costs time: a sampled or constrained reply leaves its source sooner than a greedy one, and the rows behind that
-/// point were run for nothing. So the width starts at the neural window, doubles while copies hold, and halves as soon as
-/// a wide one breaks off early, with a few rounds at the neural width behind it. The state is the request's own: the
-/// policies above outlive requests and are shared by the slots. A greedy, unconstrained request takes the full width at
-/// once (SuffixDrafter::lookup_rows) and neither asks nor trains this.
+/// point were run for nothing; and a model that states its prices (DraftPolicy::priced) pays for a window above the
+/// drafter's whether the copy holds or not. So the width starts at the neural window, doubles while copies hold, and
+/// halves as soon as a wide one breaks off early, with a few rounds at the neural width behind it. The state is the
+/// request's own: the policies above outlive requests and are shared by the slots. Any other request takes the full
+/// width at once (SuffixDrafter::lookup_rows) and neither asks nor trains this.
 class WideCopy {
 public:
     static constexpr int kCooldown = 2;       // rounds at the neural width after a wide miss
     static constexpr int kSeriesMisses = 3;   // wide series that broke off in a row before the request proposes no more
 
+    /// Whether the request's copies earn their width: it samples, a grammar constrains it, or the model states prices.
+    static constexpr bool earned(bool greedy, bool constrained, bool priced) { return !greedy || constrained || priced; }
     /// The widest window for a copy behind a match of `match` tokens. `neural`: the drafter's widest window; `lookup`: the
     /// verifier's. At most `neural` means no wide window.
     int cap(int neural, int lookup, int match) const;
-    /// The same for a periodic series, which has no match length: three observed periods stand behind it.
-    int series_cap(int neural, int lookup) const;
+    /// The same for a periodic series, which has no match length: three observed periods stand behind it. `priced`: the
+    /// model states prices, and a series goes only as wide as the request's copies have.
+    int series_cap(int neural, int lookup, bool priced = false) const;
     /// After a round: its rows `t` and the drafts accepted. `copied`: its drafts were a copy; `match`: the copy's match
     /// length, 0 for a series.
     void observe(int neural, int lookup, bool copied, int match, int t, int accepted);
@@ -220,12 +224,13 @@ private:
 /// weighed by the tokens they are expected to commit per millisecond, a break charged with the kept rows' second read, against
 /// the measured rate of the copies in regular windows. The cost of a width is the line through the wide windows measured on
 /// this machine; before two widths are measured it is taken as flat, and the first wide window is tried when the copy has held
-/// for a quarter of the widest, twice as long after each one that broke off. A drafter's window whose drafts all held leaves
-/// the streak as it is. The streak is the reply's own; the times outlive it.
+/// for a quarter of the session's widest, however short the proposal, twice as long after each one that broke off. A
+/// drafter's window whose drafts all held leaves the streak as it is. The streak is the reply's own; the times outlive it.
 class HeldCopy {
 public:
-    /// The rows of the next copy window: `regular`, the window the policy chose, or a wider one up to `widest`.
-    int width(int regular, int widest) const;
+    /// The rows of the next copy window: `regular`, the window the policy chose, or a wider one up to `most`, what the
+    /// proposal and the room allow. `widest`: the session's widest window, which the wait for the first wide one goes by.
+    int width(int regular, int most, int widest) const;
     /// After a round: whether its drafts were a copy, its rows `t` (wide above `regular`), the drafts accepted and its time
     /// (0: not timed, which widens nothing).
     void observe(bool copied, int regular, int t, int accepted, double round_ms);

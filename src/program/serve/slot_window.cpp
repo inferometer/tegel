@@ -59,15 +59,16 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         const bool constrained = sl.guard && sl.guard->on();
         const int widest = s.policy_window();
-        // sampled or constrained: as wide as this request's own copies have earned, as in the solo loop
+        // as wide as this request's own copies have earned, where they have to, as in the solo loop
+        const bool priced = bpolicy->priced(), earned = basalt::spec::WideCopy::earned(greedy, constrained, priced);
         int copy_cap = 0, series_cap = 0;
-        if ((!greedy || constrained) && widest > most && available > most) {
+        if (earned && widest > most && available > most) {
             int32_t next = 0;
             if (sl.sfx->propose(1, &next) > 0) copy_cap = sl.wide_copy.cap(s.max_window(), widest, sl.sfx->last_match());
-            series_cap = sl.wide_copy.series_cap(s.max_window(), widest);
+            series_cap = sl.wide_copy.series_cap(s.max_window(), widest, priced);
         }
-        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, widest, available, greedy, constrained, copy_cap);
-        const int series_rows = basalt::spec::SuffixDrafter::lookup_rows(most, widest, available, greedy, constrained, series_cap);
+        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, widest, available, earned, copy_cap);
+        const int series_rows = basalt::spec::SuffixDrafter::lookup_rows(most, widest, available, earned, series_cap);
         if ((size_t) std::max(series_rows, lookup) > sl.sbuf.size()) sl.sbuf.resize((size_t) std::max(series_rows, lookup));
         const int series = series_rows > most ? series_window(*sl.sfx, (size_t) sl.produced, series_rows, sl.sbuf.data(), sl.dr, sl.n_dr) : 0;
         if (series > 0) {
@@ -470,7 +471,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     // and a bad decision can never be unlearned. (w.sfx_skip is the NEXT window's match, never this one's.)
     if (fin == nullptr) {
         if (const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
-            !(sp.greedy || sp.temperature <= 0.0f) || (sl.guard && sl.guard->on()))
+            basalt::spec::WideCopy::earned(sp.greedy || sp.temperature <= 0.0f, sl.guard && sl.guard->on(), bpolicy->priced()))
             sl.wide_copy.observe(s.max_window(), s.policy_window(), w.from_sfx, w.match, T, a);
         if (!w.from_grammar) bpolicy->observe_unused(w.unused_copy.data(), (int) w.unused_copy.size(), w.out.data(), a + 1, w.match, sampled_copies(b));
         if (w.solo || !w.drafting) {

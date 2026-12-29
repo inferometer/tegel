@@ -442,6 +442,11 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.expert_cache = o.expert_cache;
     lreq.resident_budget = o.resident_budget;
     lreq.prefill_cpu_share = o.prefill_cpu_share_given ? o.prefill_cpu_share : -1.0;
+    lreq.prompt_attention_fast = o.prompt_attention_fast;
+    lreq.written_attention_cores = o.written_attention_cores;
+    lreq.row_inputs = o.row_inputs;
+    lreq.side_queues = o.side_queues;
+    lreq.prompt_chunk = o.prompt_chunk;
     lreq.pool_workers = o.pool_workers;
     lreq.pool_affinity = o.pool_affinity;
     lreq.pool_affinity_given = o.pool_affinity_given;
@@ -452,6 +457,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
     lreq.vram_reserve_given = o.vram_reserve_given;
     lreq.spec = o.spec;
+    lreq.reproducible = o.reproducible;
     lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
     lreq.drafter_device = o.drafter_device;
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";

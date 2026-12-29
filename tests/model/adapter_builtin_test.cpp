@@ -233,6 +233,14 @@ int main(int argc, char** argv) {
         check(q->planned_spec(*o) == 6, "qwen4exp keeps --spec with a separate MTP cap");
 
         check(lossy_of(*q, {}).empty(), "qwen4exp with no flag is not lossy");
+        const auto rows = lossy_of(*q, {"--row-inputs", "int16"});
+        check(rows.size() == 1 && rows[0].flag == "--row-inputs int16" && lossy_of(*q, {"--row-inputs", "fp32"}).empty(),
+              "qwen4exp --row-inputs int16 is lossy, fp32 is not");
+        std::string value;
+        check(model::own_choice(model::Flag::row_inputs, {"int16", "fp32"}, value, "test") && value == "int16" &&
+                  model::own_choice(model::Flag::row_inputs, {"int16", "fp32"}, value = "fp32", "test") && value == "fp32" &&
+                  !model::own_choice(model::Flag::row_inputs, {"int16", "fp32"}, value = "auto", "test"),
+              "a choice of the model's own: its first word is the default, a word it lacks is refused");
         const auto one = lossy_of(*q, {"--route-tail-skip", "7"});
         check(one.size() == 1 && one[0].flag == "--route-tail-skip" &&
                   one[0].effect == "--route-tail-skip 7 drops low-ranked missed experts",
@@ -266,11 +274,31 @@ int main(int argc, char** argv) {
     constexpr bool old_cards = false;
 #endif
     check(model::no_effect_here(model::Flag::prefill, "qwen4exp") == old_cards && model::no_effect_here(model::Flag::kv_pool, "nemotronh") == old_cards &&
-              model::no_effect_here(model::Flag::max_running, "mistral5") == old_cards,
+              model::no_effect_here(model::Flag::max_running, "nemotronh") == old_cards,
           "flags that the runtimes for cards before RTX 40 do not read are named");
+    check(!model::no_effect_here(model::Flag::max_running, "mistral5") && !model::no_effect_here(model::Flag::max_running, "inkling2"),
+          "NemoChonk and Inkling 2 read --max-running on every card");
     check(!model::no_effect_here(model::Flag::max_running, "qwen4exp") && !model::no_effect_here(model::Flag::ple_io, "qwen4exp") &&
-              !model::no_effect_here(model::Flag::kv_pool, "gemma4") && !model::no_effect_here(model::Flag::kv_pool, nullptr),
+              !model::no_effect_here(model::Flag::kv_pool, "ernie55") && !model::no_effect_here(model::Flag::kv_pool, nullptr),
           "and none that they read, or that another model takes");
+    for (const char* arch : {"mistral5", "nemotronh"}) {   // --prefill: the longest chunk, in whole pieces of 512 tokens
+        const model::ModelAdapter* m = model::find_adapter(arch);
+        const auto reads = [&](std::string word, int& chunk) {
+            std::string words[] = {"tegel", "--prefill", std::move(word)};
+            char* argv[] = {words[0].data(), words[1].data(), words[2].data()};
+            int i = 1, code = 0;
+            model::FlagArgs args(3, argv, i);
+            const auto o = m->make_options();
+            const model::FlagRow* row = model::find_flag("--prefill", arch);
+            const bool taken = row != nullptr && m->apply_flag(*row, {}, args, *o, code);
+            chunk = o->prompt_chunk;
+            return taken && code == 0;
+        };
+        int a = 0, b = 0, c = 0, d = -1;
+        const bool taken = reads("7000", a) && reads("512", b) && reads("8192", c) && reads("auto", d);
+        check(old_cards ? taken && a == 6656 && b == 512 && c == 8192 && d == 0 : !taken, (std::string(arch) + " --prefill: tokens, rounded down to a multiple of 512, or auto").c_str());
+        check(!reads("511", a) && !reads("0", a) && !reads("-512", a) && !reads("8k", a), (std::string(arch) + " --prefill: under 512 and no number are refused").c_str());
+    }
     // TEGEL-END
     if (const model::ModelAdapter* e = model::find_adapter("ernie55")) {
         const program::GpuModes gm = e->gpu_modes();
@@ -341,7 +369,11 @@ int main(int argc, char** argv) {
         {"inkling2", {"fp16", "fp8", "int8", "nvfp4"}, {}},
 #endif
         {"ernie55", {"fp8", "fp16"}, {}},
+#if defined(BASALT_TEGEL_OLDGPU)
+        {"gemma4", {"fp16"}, {}},
+#else
         {"gemma4", {"fp16", "fp8"}, {}},
+#endif
         {"glm5next", {}, {}},
 #if defined(BASALT_TEGEL_OLDGPU)
         {"mistral5", {"fp16", "fp8"}, {}},
@@ -479,10 +511,10 @@ int main(int argc, char** argv) {
         for (const auto& [arch, supported] : kv_declared) {
 #if defined(BASALT_TEGEL_OLDGPU)
             // the row lists the upstream build's formats, its text this one's
-            if (arch == "mistral5" || arch == "qwen35" || arch == "qwen35moe" || arch == "museglimmer" || arch == "inkling2") {
+            if (arch == "mistral5" || arch == "qwen35" || arch == "qwen35moe" || arch == "museglimmer" || arch == "inkling2" || arch == "gemma4") {
                 const char* text = arch == "mistral5" ? "takes `fp16` (its default) or `fp8` for Mistral 5 Nano"
                                    : arch == "inkling2" ? "and `fp16` or `int8` for Flash-Next, Qwen4-35B-A3B and Inkling 2 Mini"
-                                                        : "An old-GPU build keeps Qwen3.8-27B, Qwen3.6-35B-A3B and Muse Glimmer 1.5 in `fp16` alone";
+                                                        : "An old-GPU build keeps Qwen3.8-27B, Qwen3.6-35B-A3B, Muse Glimmer 1.5 and Gemma 4 in `fp16` alone";
                 check(row.find(text) != std::string::npos, (std::string("docs: the `kv` row names the format of ") + arch + " on an old-GPU build").c_str());
                 continue;
             }

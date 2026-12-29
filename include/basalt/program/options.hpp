@@ -115,6 +115,8 @@ struct CommonOptions {
     /// Blackwell go by the times they measure.
     double prefill_cpu_share = model::flag_default::prefill_cpu_share;
     bool prefill_cpu_share_given = false;
+    /// --prefill on a model that reads a prompt in one length of chunk: its longest, a multiple of 512 (0: the start chooses).
+    int prompt_chunk = 0;
     /// Stop when the model emits an end-of-turn token (the pack's own, or --eos-ids).
     bool stop_eos = false;
     /// --ram-reserve-mib: the RAM left free for the rest of the system (platform::ram_reserve); 0 turns the guard off.
@@ -139,6 +141,10 @@ struct CommonOptions {
     /// 0 = plain decode.  `spec_oracle` drafts from a token file (the expected continuation, for the exactness test).
     int spec = model::flag_default::spec;
     bool spec_given = false;           ///< --spec on the command line
+    bool prompt_attention_fast = false;    ///< --prompt-attention fast, where the model's adapter keeps it here
+    bool written_attention_cores = false;  ///< --written-attention cores
+    std::string row_inputs;                ///< --row-inputs: a word of the model's own list (model::own_choice), empty: not given
+    std::string side_queues = "auto";      ///< --side-queues, where the model's adapter keeps it here (Qwen4 has its own)
     bool suffix_draft_given = false;   ///< --suffix-draft on the command line
     /// The suffix drafter (prompt lookup): when the text being written repeats an earlier stretch of the context (code
     /// edits, quoted input, tool-call JSON) by at least this many tokens, a window may hold what followed it there instead

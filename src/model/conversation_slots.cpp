@@ -6,7 +6,8 @@ namespace {
 
 class Slot final : public Conversation {
 public:
-    Slot(Conversation& c, ConversationSlots& slots, int slot) : c_(c), slots_(slots), slot_(slot) {}
+    /// The runtime's words of its load are the slot's: they are set before its slots are made.
+    Slot(Conversation& c, ConversationSlots& slots, int slot) : c_(c), slots_(slots), slot_(slot) { two_cards_ = c.two_cards(), rounding_ = c.rounding(); }
 
     // What the runtime is, whatever conversation is current.
     int64_t vocab() const override { return c_.vocab(); }
@@ -24,6 +25,7 @@ public:
     double off_card_expert_share() const override { return c_.off_card_expert_share(); }
     double draft_gain() const override { return c_.draft_gain(); }
     int every_window_to() const override { return c_.every_window_to(); }
+    bool gains_ahead() const override { return c_.gains_ahead(); }
     int window_shape(double* check, double* rest, int n) const override { return c_.window_shape(check, rest, n); }
     WeightPlaces weight_places() const override { return c_.weight_places(); }
     const std::string& error() const override { return c_.error(); }
@@ -53,6 +55,7 @@ public:
     int next_rows(int64_t left) const override { return on() ? c_.next_rows(left) : 1; }
     void reading(int64_t tokens, bool rounded) override { if (on()) c_.reading(tokens, rounded); }
     void coming(std::span<const int32_t> tokens) override { if (on()) c_.coming(tokens); }
+    void no_logits() override { if (on()) c_.no_logits(); }
     bool feed(const int32_t* tokens, int n, bool prompt) override { return on() && c_.feed(tokens, n, prompt); }
     bool settle() override { return on() && c_.settle(); }
     bool logits(int row, std::vector<float>& out) override { return on() && c_.logits(row, out); }

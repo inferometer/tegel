@@ -3,6 +3,8 @@
 
 #include "oldgpu/picture_products.hpp"
 
+#include "basalt/core/long_work.hpp"
+#include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -20,7 +22,7 @@ bool PatchPictures::open(const core::FileRange& section, const char* projector, 
         err = "the vision tower's rows are " + std::to_string(mmproj_.hp().proj) + " wide, the model's " + std::to_string(width);
         return false;
     }
-    threads_ = threads;
+    threads_ = kernels::cpu::threads_in_quota(threads);   // no more than a CPU quota carries
     if (on_card) {   // the weights page-locked; the card gives nothing before the first picture
         use_picture_products();
         auto card = std::make_unique<vision::CudaEncoder>();
@@ -32,6 +34,18 @@ bool PatchPictures::open(const core::FileRange& section, const char* projector, 
 }
 
 uint64_t PatchPictures::host_bytes() const { return card_ ? card_->weights_bytes() : 0; }
+
+namespace {
+// The CPU encoder's steps for someone who waits (core/long_work.hpp): a layer of a large picture takes seconds, most of them
+// in its attention, which says for itself that it goes on (vision/encoder_cpu.cpp). Without a listener the encoder gets no
+// tap and runs as it always did.
+vision::TapFn cpu_steps() {
+    if (!core::long_work_listener()) return {};
+    return [](const std::string& name, const float*, size_t) {
+        if (name.rfind("layer_out.", 0) == 0) core::long_work();
+    };
+}
+}  // namespace
 
 bool PatchPictures::encode(const std::vector<float>& patches, vision::Size canvas, const Room& room, std::vector<float>& rows, std::string& err) {
     if (!opened()) { err = "started without --vision"; return false; }
@@ -47,7 +61,7 @@ bool PatchPictures::encode(const std::vector<float>& patches, vision::Size canva
     }
     borrowed_ = 0;
     if (!on_cpu(tokens, room, err)) return false;
-    if (!cpu_->encode(patches, canvas, rows)) { err = "the vision encoder failed on the CPU"; return false; }
+    if (!cpu_->encode(patches, canvas, rows, cpu_steps())) { err = "the vision encoder failed on the CPU"; return false; }
     log::info("basalt vision", "picture of %d tokens encoded on the CPU in %.0f ms", tokens, ms());
     return true;
 }
@@ -88,7 +102,7 @@ bool PatchPictures::encode_padded(const vision::Image& img, int cells, const Roo
     }
     borrowed_ = 0;
     if (!on_cpu(cells, room, err)) return false;
-    if (!cpu_->encode_padded(img, rows)) { err = "the vision encoder failed on the CPU"; return false; }
+    if (!cpu_->encode_padded(img, rows, cpu_steps())) { err = "the vision encoder failed on the CPU"; return false; }
     log::info("basalt vision", "picture of %d tokens encoded on the CPU in %.0f ms", cells, ms());
     return true;
 }

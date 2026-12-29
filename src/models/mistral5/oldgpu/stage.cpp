@@ -214,7 +214,25 @@ bool Stage::load(std::string& err) {
 }
 
 /// `rows` rows of a chunk from `at` on.
-Stage::ChunkRows Stage::chunk_rows(uint8_t* at, int rows) const {
+std::pair<size_t, size_t> Stage::second_piece() const {
+    const GdpShape& d = g_.gdp;
+    const size_t P = static_cast<size_t>(kPiece), cc = P * static_cast<size_t>(d.conv_cols()), out = P * static_cast<size_t>(d.out_cols()), ab = P * d.heads * (1 + d.n);
+    return {cc + out, cc + ab + 2 * out};
+}
+
+Stage::ChunkRows Stage::lent_rows(uint8_t* at, int held) const {
+    const auto [a, b] = second_piece();
+    const auto holds = [&, most = std::max(a, b)](int rows) { return most <= static_cast<size_t>(rows) * static_cast<size_t>(g_.n_embd); };
+    return chunk_rows(at, held, holds(s_.chunk) && !holds(held));
+}
+
+int Stage::held_rows(int rows) const {
+    if (rows <= kPiece) return kPiece;
+    const int held = std::min(s_.chunk, (rows + kPiece - 1) / kPiece * kPiece);
+    return lent_rows(nullptr, held).bytes <= chunk_rows(nullptr, s_.chunk).bytes ? held : s_.chunk;
+}
+
+Stage::ChunkRows Stage::chunk_rows(uint8_t* at, int rows, bool second) const {
     const size_t R = static_cast<size_t>(rows), E = static_cast<size_t>(g_.n_embd), k = static_cast<size_t>(g_.n_used), L = static_cast<size_t>(g_.n_latent);
     ChunkRows c;
     c.rows = rows;
@@ -222,6 +240,7 @@ Stage::ChunkRows Stage::chunk_rows(uint8_t* at, int rows) const {
     part(c.streams, R * kStreams * E), part(c.upd, R * E), part(c.routed, R * E), part(c.xr, R * E), part(c.xa, R * E);
     part(c.lat, R * L), part(c.weights, R * k), part(c.pairs, R * k * L), part(c.rlog, R * static_cast<size_t>(g_.n_expert));
     part(c.pos, R), part(c.ids, R * k);
+    if (second) part(c.second, second_piece().first + second_piece().second);
     c.bytes = part.bytes();
     return c;
 }
@@ -230,23 +249,26 @@ void Stage::use_rows(const ChunkRows& c) {
     streams_ = c.streams, upd_ = c.upd, routed_ = c.routed, xr_ = c.xr, xa_ = c.xa;
     lat_ = c.lat, weights_ = c.weights, pairs_ = c.pairs, rlog_ = c.rlog, pos_ = c.pos, ids_ = c.ids;
     rows_ = c.rows;
-    // the second piece lies in two buffers no block uses while its mixer runs: the experts' input and output
+    // the second piece lies in two buffers no block uses while its mixer runs: the experts' input and output. A borrowed
+    // chunk too short for that has it apart (lent_rows).
     const GdpShape& d = g_.gdp;
     const size_t P = static_cast<size_t>(kPiece), cc = static_cast<size_t>(d.conv_cols()), out = P * static_cast<size_t>(d.out_cols()), ab = P * d.heads * (1 + d.n);
     const size_t each = static_cast<size_t>(c.rows) * static_cast<size_t>(g_.n_embd);
     Piece& p = piece_[1];
     p.proj = nullptr;
-    if (P * cc + out > each || P * cc + ab + 2 * out > each) return;
-    p.proj = xr_, p.conv = routed_, p.ab = routed_ + P * cc;
+    const auto [first, rest] = second_piece();
+    if (c.second == nullptr && std::max(first, rest) > each) return;
+    p.proj = c.second != nullptr ? c.second : xr_, p.conv = c.second != nullptr ? c.second + first : routed_, p.ab = p.conv + P * cc;
     p.mix = p.ab + ab, p.codes = p.mix + out;
 }
 
 bool Stage::ready(int rows, std::string& err) {
-    if (!s_.lends || (rows > kPiece) == (rows_ > kPiece)) return true;
+    const int held = held_rows(rows);
+    if (!s_.lends || held == rows_) return true;
     for (cudaStream_t s : {stream_, beside_, expert_stream_})
         if (!good(cudaStreamSynchronize(s), "the stage's work", err)) return false;
-    if (!experts_.ready(rows, chunk_rows(nullptr, s_.chunk).bytes, err)) return false;
-    use_rows(rows > kPiece ? chunk_rows(experts_.lent(), s_.chunk) : chunk_rows(own_rows_, kPiece));
+    if (!experts_.ready(held, lent_rows(nullptr, held).bytes, err)) return false;
+    use_rows(held > kPiece ? lent_rows(experts_.lent(), held) : chunk_rows(own_rows_, kPiece));
     return true;
 }
 
@@ -272,7 +294,16 @@ bool Stage::buffers(std::string& err) {
             return false;
     if (counting_) counted_.add(dense_room_.bytes());
     state_at_ = state_layout(d);
-    if (!take(gdp_state_, static_cast<size_t>(n_gdp_) * state_at_.block(), "the recurrent state", err) || !caches(err)) return false;
+    const size_t state = static_cast<size_t>(n_gdp_) * state_at_.block();
+    if (!take(gdp_state_, state, "the recurrent state", err) || !caches(kv_, caches_, true, err)) return false;
+    chats_.resize(static_cast<size_t>(s_.chats > 1 ? s_.chats : 0));
+    for (size_t i = 1; i < chats_.size(); ++i) {
+        chats_[i] = std::make_unique<Chat>();
+        Chat& chat = *chats_[i];
+        if (!take(chat.state, state, "a further conversation's state", err) || !caches(chat.kv, chat.caches, false, err) ||
+            (!counting_ && !good(cudaMemsetAsync(chat.state, 0, state * sizeof(float), stream_), "clearing a further conversation's state", err)))
+            return false;
+    }
     if (s_.window > 1) {
         const size_t records = static_cast<size_t>(n_gdp_) * s_.window;
         if (!(take(before_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float), "a window's state", err) && take(rec_in_, records * cc, "a window's state", err) &&
@@ -308,7 +339,8 @@ bool Stage::buffers(std::string& err) {
             return false;
         top_scratch_ = a, attend_scratch_ = b;
     }
-    if (head_.w && (!take(logits_, static_cast<size_t>(head_.n_out), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) || !take_host(normed_h_, E, err) ||
+    const size_t H = static_cast<size_t>(logit_rows(s_));
+    if (head_.w && (!take(logits_, H * static_cast<size_t>(head_.n_out), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) || !take_host(normed_h_, H * E, err) ||
                     !take(list_.scratch, basalt::oldgpu::kTopScratch, what, err) || !take(list_.card, kListed, what, err) || !take_host(list_.host, kListed, err)))
         return false;
     if (s_.first == 0 && !take_host(emb_h_, R * matrix_bytes(kBf16, 1, g_.n_embd), err)) return false;
@@ -318,32 +350,52 @@ bool Stage::buffers(std::string& err) {
     return true;
 }
 
-bool Stage::caches(std::string& err) {
+bool Stage::caches(core::PooledKv& kv, std::vector<Cache>& list, bool first, std::string& err) {
     const uint64_t rows[] = {kv_row_bytes(s_.fp8_kv), kIdxRowBytes};
+    const int64_t at_start = std::min(basalt::oldgpu::kKvStep, kv_positions());
     if (counting_) {
         constexpr uint64_t kPage = backend::WeightMemory::kPage;   // each cache ends on a page of its own
-        for (const uint64_t row : rows) counted_.add(static_cast<uint64_t>(n_sdsa_) * ((static_cast<uint64_t>(kv_positions()) * row + kPage - 1) / kPage * kPage));
+        const auto positions = static_cast<uint64_t>(first ? kv_positions() : at_start);
+        for (const uint64_t row : rows) counted_.add(static_cast<uint64_t>(n_sdsa_) * ((positions * row + kPage - 1) / kPage * kPage));
         return true;
     }
     for (int l = 0; l < n_sdsa_; ++l) {
         void* at[2] = {};
         for (int i = 0; i < 2; ++i)
-            if ((at[i] = kv_.add(rows[i], kv_positions(), err)) == nullptr) return false;
-        caches_.push_back({static_cast<uint8_t*>(at[0]), static_cast<uint8_t*>(at[1]), s_.fp8_kv});
+            if ((at[i] = kv.add(rows[i], kv_positions(), err)) == nullptr) return false;
+        list.push_back({static_cast<uint8_t*>(at[0]), static_cast<uint8_t*>(at[1]), s_.fp8_kv});
     }
-    if (kv_.empty()) return true;
-    kv_pool_.pool.set_budget(UINT64_MAX);
-    std::string none;
+    if (kv.empty()) return true;
     bool refused = false;
-    (void) kv_pool_.open_reservoir(none);   // without virtual memory the caches are whole from the start
-    return kv_.back(std::min(basalt::oldgpu::kKvStep, kv_positions()), kv_pool_, stream_, refused, err);
+    if (first) {
+        kv_pool_.pool.set_budget(UINT64_MAX);
+        std::string none;
+        (void) kv_pool_.open_reservoir(none);   // without virtual memory the caches are whole from the start
+    }
+    return kv.back(at_start, kv_pool_, stream_, refused, err);
 }
 
-bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err) {
+uint64_t Stage::kv_bytes() const {
+    uint64_t n = kv_.backing();
+    for (size_t i = 1; i < chats_.size(); ++i) n += chats_[i]->kv.backing();
+    return n;
+}
+
+void Stage::select(int chat) {
+    if (chat == chat_ || chats_.empty()) return;
+    if (!chats_[static_cast<size_t>(chat_)]) chats_[static_cast<size_t>(chat_)] = std::make_unique<Chat>();
+    Chat &from = *chats_[static_cast<size_t>(chat_)], &to = *chats_[static_cast<size_t>(chat)];
+    from.state = gdp_state_, from.caches.swap(caches_);
+    gdp_state_ = to.state, caches_.swap(to.caches);
+    chat_ = chat;
+    decoded_ = 0;   // the window's records are the other conversation's
+}
+
+bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, bool left) {
     const core::OnDevice on(s_.device);
     refused = false;
     if (!drain(err)) return false;
-    if (experts_.hold_kv(positions, give_back, refused, err)) return true;
+    if (experts_.hold_kv(positions, give_back, refused, err, &kv_now(), left)) return true;
     if (refused) err = "the K/V could not grow to " + std::to_string(positions) + " tokens on card " + std::to_string(s_.device) + ": " + err;
     return false;
 }
@@ -360,13 +412,16 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.log = "basalt mistral5";
     e.half_life = kUseHalfLife;
     e.max_rows = s_.chunk;
-    e.later_bytes = static_cast<uint64_t>(n_gdp_) * state_at_.block() * sizeof(float);   // the server's own copy of the state, which a checkpoint leaves by
+    // the server's own copy of each conversation's state, which a checkpoint leaves by
+    e.later_bytes = static_cast<uint64_t>(n_gdp_) * state_at_.block() * sizeof(float) * static_cast<uint64_t>(std::max(1, s_.chats));
     if (s_.lends) e.own_rows = kPiece, e.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
     e.helper = s_.helper;
     e.stream = expert_stream_;
     if (!kv_.empty()) e.kv = &kv_, e.kv_pool = &kv_pool_, e.kv_positions = kv_positions();
+    for (size_t i = 1; i < chats_.size(); ++i)
+        if (!chats_[i]->kv.empty()) e.more_kv.push_back(&chats_[i]->kv);
     e.cpu_share = s_.cpu_share;
     e.picture_bytes = s_.picture_bytes;
     for (const auto& [layer, expert] : s_.ranked)
@@ -380,7 +435,11 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     t.s_ = s, t.g_ = s.pack->geo;
     if (!t.load(err) || !t.buffers(err)) return false;
     const RoutedExperts::Setup e = t.experts_setup();
-    n.main = t.counted_.bytes() + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1), n.later = e.later_bytes;
+    n.main = t.counted_.bytes() + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1);
+    // what fill() keeps free for the server, and what the driver rounds each of the tier's allocations up to. One
+    // conversation whose chunks do not borrow is planned without them, as it always was: fill() takes them from the reserve
+    constexpr uint64_t kRounding = 8 * backend::WeightMemory::kPage;
+    if (s.lends || s.chats > 1) n.main += e.later_bytes + kRounding;
     return true;
 }
 
@@ -388,14 +447,6 @@ bool Stage::open(const Setup& s, std::string& err) {
     s_ = s;
     g_ = s.pack->geo;
     const core::OnDevice on(s.device);
-    // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone.
-    // The count leaves out what the driver rounds each of the tier's allocations up to.
-    constexpr uint64_t kRounding = 8 * backend::WeightMemory::kPage;
-    size_t room = 0, all = 0;
-    Need n;
-    s_.lends = s.chunk > kPiece;
-    if (!good(cudaMemGetInfo(&room, &all), "free memory", err) || !need(s_, n, err)) return false;
-    s_.lends = s_.lends && n.main + n.later + kRounding + s.keep_free <= room;
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
         !good(cudaStreamCreateWithFlags(&beside_, cudaStreamNonBlocking), "a stream", err) ||
         !good(cudaStreamCreateWithFlags(&expert_stream_, cudaStreamNonBlocking), "a stream", err))
@@ -443,7 +494,7 @@ bool Stage::end_pictures(std::string& err) {
     const core::OnDevice on(s_.device);
     for (cudaStream_t s : {stream_, beside_, expert_stream_})
         if (!good(cudaStreamSynchronize(s), "the stage's work", err)) return false;
-    return experts_.ready(rows_, chunk_rows(nullptr, s_.chunk).bytes, err);
+    return experts_.ready(rows_, lent_rows(nullptr, rows_).bytes, err);
 }
 
 bool Stage::token_row(int32_t id, float* out, std::string& err) const {
@@ -569,7 +620,7 @@ bool Stage::gdp_pieces(const Block& b, const float* x, float* out, int rows, std
     return end((rows - 1) / kPiece * kPiece);
 }
 
-bool Stage::attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err) {
+bool Stage::attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, int row0, bool cores, std::string& err) {
     const int64_t q = static_cast<int64_t>(g_.n_head) * g_.head_dim, width = b.qkv.n_out;
     const Cache c = cache(b.state);
     layernorm(x, b.q_norm, b.q_norm_b, rows, g_.n_embd, g_.idx_eps, xln_, stream_);
@@ -584,7 +635,7 @@ bool Stage::attention(const Block& b, const float* x, float* out, int rows, int6
                 1.0f / (std::sqrt(static_cast<float>(g_.idx_dim)) * std::sqrt(static_cast<float>(g_.idx_heads))), c, qf_, qw_, stream_);
     const float scale = 1.0f / std::sqrt(static_cast<float>(g_.head_dim));
     const bool half = cores && s_.half_cores;
-    const int32_t* pos = pos_ + (pos0 - chunk_pos_);
+    const int32_t* pos = pos_ + row0;
     for (int r = 0; r < rows;) {
         const int64_t room = std::max<int64_t>(1, score_cap_ / (pos0 + rows));
         const int n = static_cast<int>(std::min<int64_t>({kAttendRows, rows - r, room}));
@@ -629,18 +680,25 @@ bool Stage::experts_done(const Block& b, int rows, bool prompt, bool cores, std:
     return dense_.run(stream_, b.lat_up, lat_, routed_, rows, cores, err);
 }
 
-bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops) try {
+bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops, std::span<const ChatRows> chats) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > rows_ || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
-    if (!prompt && rows > s_.window) return err = "more decoded rows than the window holds", false;
+    int of_chats = 0;
+    for (const ChatRows& c : chats) {
+        if (c.rows < 1 || c.rows > s_.window || c.pos + c.rows > s_.context || c.chat < 0 || c.chat >= s_.chats) return err = "a conversation's rows outside its window, the context or the stage's conversations", false;
+        of_chats += c.rows;
+    }
+    if (!chats.empty() && (of_chats != rows || prompt || cores || rows > kFewRows)) return err = "rows of several conversations are a few written ones", false;
+    if (!prompt && chats.empty() && rows > s_.window) return err = "more decoded rows than the window holds", false;
     const size_t E = static_cast<size_t>(g_.n_embd);
     if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !experts_.begin(prompt, cores, err)) return false;
     if (!lay_downs(cores, err)) return false;
-    decoded_ = prompt ? 0 : rows;
+    decoded_ = prompt || !chats.empty() ? 0 : rows;
     if (decoded_ > 1 && !copy_state(false, err)) return false;
-    chunk_pos_ = pos0;
-    logits_row_ = -1;
+    written_ = prompt ? 0 : rows, logit_rows_ = 0;
     for (int r = 0; r < rows; ++r) pos_h_[r] = static_cast<int32_t>(pos0 + r);
+    for (int r = 0; const ChatRows& c : chats)
+        for (int i = 0; i < c.rows; ++i) pos_h_[r++] = static_cast<int32_t>(c.pos + i);
     if (!good(cudaMemcpyAsync(pos_, pos_h_, static_cast<size_t>(rows) * 4, cudaMemcpyHostToDevice, stream_), "the positions", err)) return false;
 
     const float *upd = nullptr, *upd2 = nullptr;
@@ -671,10 +729,15 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
                 step({read(b.attn.read, b.attn_norm, xa_)});
             }
             const bool beside = b.kind == Kind::Gdp && cores && rows > kPiece && piece_[1].proj != nullptr;
-            if (beside ? !gdp_pieces(b, xa_, upd_, rows, err) : !pieces([&](size_t at, int n, int64_t p) {
-                    return b.kind == Kind::Gdp ? gdp(b, xa_ + at, upd_ + at, n, cores, err) : attention(b, xa_ + at, upd_ + at, n, p, cores, err);
-                }))
-                return false;
+            const auto mixer = [&](size_t at, int n, int64_t p) {
+                return b.kind == Kind::Gdp ? gdp(b, xa_ + at, upd_ + at, n, cores, err) : attention(b, xa_ + at, upd_ + at, n, p, static_cast<int>(at / E), cores, err);
+            };
+            for (int r = 0; const ChatRows& c : chats) {   // each conversation's rows on its own state and caches
+                select(c.chat);
+                if (!mixer(static_cast<size_t>(r) * E, c.rows, c.pos)) return false;
+                r += c.rows;
+            }
+            if (chats.empty() && (beside ? !gdp_pieces(b, xa_, upd_, rows, err) : !pieces(mixer))) return false;
             upd = upd_, to = b.attn;
             if (b.moe < 0) continue;
         }
@@ -714,7 +777,7 @@ void Stage::aside_state(int copy, std::vector<core::DeviceRegion>& r) const {
 bool Stage::keep(int kept, std::string& err) try {
     if (kept < 1 || kept > decoded_) return err = "rows to keep that the last forward did not decode", false;
     if (kept == decoded_) return true;
-    decoded_ = kept;
+    decoded_ = written_ = kept;
     const core::OnDevice on(s_.device);
     const GdpShape& d = g_.gdp;
     if (!copy_state(true, err)) return false;
@@ -729,25 +792,29 @@ bool Stage::keep(int kept, std::string& err) try {
     return false;
 }
 
-/// Starts the output head over a row of the last forward, unless its logits are on the cards.
+/// Starts the output head over a row of the last forward, or over the written rows around it, which share one read of the
+/// matrix, unless their logits are on the cards.
 bool Stage::head(int row, HeadPart* rest, std::string& err) {
-    if (logits_row_ == row) return true;
-    const size_t at = static_cast<size_t>(row) * g_.n_embd;
+    if (row >= logit_first_ && row < logit_first_ + logit_rows_) return true;
+    const int most = logit_rows(s_), first = row < written_ ? row / most * most : row, rows = row < written_ ? std::min(most, written_ - first) : 1;
+    const size_t at = static_cast<size_t>(first) * g_.n_embd;
     StreamRead r;
     r.logit = readout_, r.norm = output_norm_, r.out = xa_;
-    stream_step(streams_ + at * kStreams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &r, 1, g_.rms_eps, 1, g_.n_embd, stream_);
-    if (rest != nullptr && (!good(cudaMemcpyAsync(normed_h_, xa_, static_cast<size_t>(g_.n_embd) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
-                            !good(cudaEventRecord(normed_ev_, stream_), "the logits", err) || !rest->start(normed_h_, 1, normed_ev_, err)))
+    stream_step(streams_ + at * kStreams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &r, 1, g_.rms_eps, rows, g_.n_embd, stream_);
+    if (rest != nullptr && (!good(cudaMemcpyAsync(normed_h_, xa_, static_cast<size_t>(rows) * g_.n_embd * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
+                            !good(cudaEventRecord(normed_ev_, stream_), "the logits", err) || !rest->start(normed_h_, rows, normed_ev_, err)))
         return false;
-    if (!dense_.run(stream_, head_, xa_, logits_, 1, false, err)) return false;
-    logits_row_ = row;
+    if (!dense_.run(stream_, head_, xa_, logits_, rows, false, err)) return false;
+    logit_first_ = first, logit_rows_ = rows;
     return true;
 }
 
 bool Stage::logits(int row, HeadPart* rest, float* host, std::string& err) try {
     const core::OnDevice on(s_.device);
-    if (!head(row, rest, err) || (rest != nullptr && !rest->give(0, logits_h_, err)) ||
-        !good(cudaMemcpyAsync(logits_h_, logits_, static_cast<size_t>(head_.n_out) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
+    if (!head(row, rest, err)) return false;
+    const size_t V = static_cast<size_t>(head_.n_out), at = static_cast<size_t>(row - logit_first_);
+    if ((rest != nullptr && !rest->give(row - logit_first_, logits_h_, err)) ||
+        !good(cudaMemcpyAsync(logits_h_, logits_ + at * V, V * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
         !good(cudaStreamSynchronize(stream_), "the logits", err) || (rest != nullptr && !rest->wait(err)))
         return false;
     std::memcpy(host, logits_h_, static_cast<size_t>(g_.n_vocab) * 4);
@@ -761,8 +828,10 @@ bool Stage::shortlist(int row, HeadPart* rest, int n, float temperature, model::
     out = {};
     if (n > basalt::oldgpu::most_top(head_.n_out) || (rest != nullptr && n > basalt::oldgpu::most_top(rest->rows()))) return true;
     const core::OnDevice on(s_.device);
-    if (!head(row, rest, err) || (rest != nullptr && !rest->list(0, n, temperature, err)) ||
-        !good(list_.queue(logits_, head_.n_out, n, temperature, stream_), "the highest logits", err) ||
+    if (!head(row, rest, err)) return false;
+    const float* mine = logits_ + static_cast<size_t>(row - logit_first_) * static_cast<size_t>(head_.n_out);
+    if ((rest != nullptr && !rest->list(row - logit_first_, n, temperature, err)) ||
+        !good(list_.queue(mine, head_.n_out, n, temperature, stream_), "the highest logits", err) ||
         !good(cudaStreamSynchronize(stream_), "the highest logits", err) || (rest != nullptr && !rest->wait(err)))
         return false;
     if (!basalt::oldgpu::add_listed(list_.host, n, 0, out) || (rest != nullptr && !rest->add_listed(n, out))) out = {};

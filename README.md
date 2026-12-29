@@ -26,10 +26,13 @@ computes with them. A second card can take part of the work.
 | [Qwen3.8-27B](docs/oldgpu/QWEN38_27B.md) | GTX 10, RTX 20 and RTX 30 | Not a mixture of experts, so it should fit in VRAM: two 8 GB cards wrote 21 tok/s, 34 with drafting; one wrote 5 to 8 |
 | [Muse Glimmer 1.5](docs/models/museglimmer.md#cards-without-fp4-tensor-cores) | GTX 10, RTX 20 and RTX 30 | The same: two 8 GB cards wrote 21 tok/s, 37 with drafting on code; one wrote 4 to 8 |
 
-Qwen4-35B-A3B and Qwen3.8-Flash-Next also read [pictures and video](docs/oldgpu/PICTURES.md). **Not yet**: the other models, and pictures with the other models above. GTX 16 cards have run Qwen4 and small Qwen3.5 models only.
+Qwen4-35B-A3B and Qwen3.8-Flash-Next also read [pictures and video](docs/oldgpu/PICTURES.md). Inkling 2 Mini reads [pictures](docs/oldgpu/INKLING2.md#pictures): three drawn test pictures were answered right on RTX A4000 cards, none has been read on a GTX 10 or RTX 20 yet. Qwen3.8-27B and Muse Glimmer 1.5 read pictures too, each with three drawn test pictures answered right on an RTX A4000 ([27B](docs/oldgpu/QWEN38_27B.md#pictures-and-video), [Muse](docs/models/museglimmer.md#cards-without-fp4-tensor-cores)); their video is written and not tested, and no GTX 10 or RTX 20 has read a picture with them. NemoChonk's pictures are written and have not run with the model. The other models above read text only.
 
-Which quantization types to use for each: [tensor types on old GPUs](docs/oldgpu/TENSOR_TYPES.md). Volta (sm_70, sm_72) compiles but
-has never run on a card.
+Two more models run and are not in setup: [Gemma 4 26B A4B](docs/oldgpu/GEMMA4.md) answers as llama.cpp does on two RTX A4000 with one file (UD-IQ2_XXS) and is slower than llama.cpp except on short prompts (speed also measured on an RTX 3060, an RTX 2070 and an RTX 3070; no GTX card has run it); [Qwen3.6-35B-A3B](docs/oldgpu/QWEN36_35B.md) was run with one file (UD-IQ2_M) on an RTX 3060 12 GB, an RTX 2070, an RTX 3070 and a GTX 1080 and answers as llama.cpp does (compared on the RTX 3060). **Not yet**: the other models. GTX 16 cards have run Qwen4 and small Qwen3.5 models only.
+
+Which quantization types to use for each: [tensor types on old GPUs](docs/oldgpu/TENSOR_TYPES.md). A Tesla V100 (Volta, sm_70)
+runs Qwen4-35B-A3B, Qwen3.8-27B and Muse Glimmer 1.5 from a source build of the GTX 10 kind with `70-real` in its list; the release
+archives hold no code for it. It computes as a GTX 10 does: [its figures](docs/oldgpu/SPEED.md).
 
 ## Quickstart
 
@@ -133,7 +136,13 @@ cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5" -DCMAKE_CUDA_COMPILER
 ```
 
 `61-real` builds for GTX 10 alone. With an RTX card beside it, add that card's: `"61-real;75-real"` for RTX 20, `"61-real;86-real"` for RTX
-30. A Tesla P100 takes `60-real` in place of `61-real`.
+30. A Tesla P100 takes `60-real` in place of `61-real`, a Tesla V100 `70-real`.
+
+An RTX 20 card with a driver older than 580 can use this older toolkit too: build with `75-real`. Measured on an RTX 2080 Ti with
+driver 570, where the CUDA 13 build finds no card and `tegel doctor` names the driver: the 12.9 build's kernel tests pass,
+Qwen4-35B-A3B gives the logits measured on other RTX cards, and Qwen3.8-27B reads 16,384 tokens at 760 tok/s
+([its page](docs/oldgpu/QWEN38_27B.md#one-card-that-holds-it)). The release archives
+do not hold that combination.
 
 The configure chooses the cards by the toolkit and says so (`tegel: profile modern`, or `legacy` for GTX 10). `bin/tegel doctor` then
 checks the driver, the card, cuBLAS and the Python packages.
@@ -172,7 +181,7 @@ Either run belongs there. [What is measured, what is sent, and the options](docs
 
 ## Documentation
 
-- **On old cards:** [long chats](docs/oldgpu/LONG_CONTEXT.md), [memory](docs/oldgpu/MEMORY.md), [tensor types](docs/oldgpu/TENSOR_TYPES.md),
+- **On old cards:** [long chats](docs/oldgpu/LONG_CONTEXT.md), [a long prompt's rounding](docs/oldgpu/PROMPT_ATTENTION.md), [memory](docs/oldgpu/MEMORY.md), [tensor types](docs/oldgpu/TENSOR_TYPES.md),
   [SSD wear](docs/oldgpu/SSD_WEAR.md), [speed](docs/oldgpu/SPEED.md).
 - **Settings:** [the setup](docs/setup.md), [configuration](docs/configuration/index.md), [several cards](docs/configuration/gpus.md), [API](docs/api.md).
 - **Develop:** [the old-GPU build](docs/oldgpu/BUILD.md), [speed techniques by model](docs/oldgpu/TECHNIQUES.md),

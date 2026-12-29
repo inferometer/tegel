@@ -2,6 +2,7 @@
 // The depth mix, the controller and the convolution's arithmetic are adapted from PolyStrata
 // src/poly/kernels_inkling.cu (MIT; see THIRD_PARTY_LICENSES).
 #include "models/inkling2/oldgpu/cells.cuh"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "models/inkling2/oldgpu/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -21,13 +22,32 @@ __device__ __forceinline__ float warp_sum(float x) {
     for (int o = WARP / 2; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o, WARP);
     return x;
 }
-__device__ __forceinline__ float warp_max(float x) {
-#pragma unroll
-    for (int o = WARP / 2; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o, WARP));
-    return x;
-}
 __device__ __forceinline__ float4 ld4(const float* p, size_t i) { return *reinterpret_cast<const float4*>(p + i); }
+// warp_sum's steps from M lanes apart on over a lane's LEN values, of which a lane keeps KEEP in the end: while it has more,
+// a step halves them (the lane whose bit M is set keeps the upper half and its partner the lower, each adding the other's
+// copy), after that every value takes the step. What a lane keeps has warp_sum's bits (a + b is b + a). The halving is
+// Basalt-Ampere's (butterfly_halve in its Inkling kernels).
+template <int LEN, int M, int KEEP, int N>
+__device__ __forceinline__ void fold(float (&v)[N], int lane) {
+    if constexpr (M > 0) {
+        if constexpr (LEN > KEEP) {
+            const bool up = lane & M;
+#pragma unroll
+            for (int i = 0; i < LEN / 2; ++i) {
+                const float lo = v[i], hi = v[i + LEN / 2];
+                v[i] = (up ? hi : lo) + __shfl_xor_sync(0xffffffffu, up ? lo : hi, M, WARP);
+            }
+            fold<LEN / 2, M / 2, KEEP>(v, lane);
+        } else {
+#pragma unroll
+            for (int i = 0; i < LEN; ++i) v[i] += __shfl_xor_sync(0xffffffffu, v[i], M, WARP);
+            fold<LEN, M / 2, KEEP>(v, lane);
+        }
+    }
+}
 __device__ __forceinline__ float dot4(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+// The same with its order of rounding written out, so that every card rounds alike.
+__device__ __forceinline__ float fdot4(float4 a, float4 b) { return fmaf(a.w, b.w, fmaf(a.z, b.z, fmaf(a.y, b.y, a.x * b.x))); }
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -153,7 +173,8 @@ struct KvArgs {
 constexpr int CLIP_HEADS = kHeadDim / WARP;   // of a block
 // A block a key/value head of a row (y), first the keys', then the values', a thread a value; behind them the clips'.
 __global__ void __launch_bounds__(kHeadDim) kv_kernel(KvArgs a) {
-    __shared__ float part[kHeadDim / WARP], most[kHeadDim / WARP];
+    __shared__ float part[kHeadDim / WARP];
+    __shared__ uint32_t most[kHeadDim / WARP];
     const int g = blockIdx.x % a.kv_heads, which = blockIdx.x / a.kv_heads, row = blockIdx.y, d = threadIdx.x, lane = d % WARP;
     if (which > 1) {
         int head = (blockIdx.x - 2 * a.kv_heads) * CLIP_HEADS + d / WARP, k = 0;
@@ -181,13 +202,15 @@ __global__ void __launch_bounds__(kHeadDim) kv_kernel(KvArgs a) {
         reinterpret_cast<half*>(a.cache[which])[cell * n + c] = __float2half(val);
         return;
     }
-    const float mine = warp_max(fabsf(val));
+    uint32_t mine = basalt::kernels::magnitude_bits(val);   // infinity and NaN are the largest: such a group's scale is no number
+#pragma unroll
+    for (int o = WARP / 2; o; o >>= 1) mine = max(mine, __shfl_xor_sync(0xffffffffu, mine, o));
     if (lane == 0) most[d / WARP] = mine;
     __syncthreads();
-    float top = 0.0f;
+    uint32_t top = 0;
 #pragma unroll
-    for (int w = 0; w < kKvGroup / WARP; ++w) top = fmaxf(top, most[d / kKvGroup * (kKvGroup / WARP) + w]);
-    const half scale = __float2half(top / 127.0f);
+    for (int w = 0; w < kKvGroup / WARP; ++w) top = max(top, most[d / kKvGroup * (kKvGroup / WARP) + w]);
+    const half scale = __float2half(__uint_as_float(top) / 127.0f);
     const float s = __half2float(scale);
     uint8_t* to = const_cast<uint8_t*>(Int8Cells::head(a.cache[which], cell, a.kv_heads, g));
     reinterpret_cast<int8_t*>(to)[d] = (int8_t) (s > 0.0f ? max(-127, min(127, __float2int_rn(val / s))) : 0);
@@ -317,123 +340,104 @@ __global__ void __launch_bounds__(MIX_THREADS) mix_kernel(MixArgs a) {
 
 // ---- the controllers -------------------------------------------------------------------------------------------------
 
-constexpr int CTRL_ROWS = 4, CTRL_THREADS = 256, CTRL_OUT = 32, CTRL_RANK = 64;
-// The up product of many rows: outputs a block, rows a block, rows of a group, and the fewest rows it takes. From times of
-// 512 rows on a GTX 1080, an RTX 2070 SUPER and an RTX 3070 with the same bits: a block that reads its weights for 4 rows is
-// slower than a warp an output, for 8 rows equal, for 16 faster, for 64 about twice as fast, and past 128 rows little is left.
-constexpr int UP_OUT = 64, UP_ROWS = 128, UP_GROUP = 32, UP_MIN = 16;
-constexpr int WARP_STEPS = 5;   // of warp_sum(); the last four join sums of 2, 4, 8 and 16 lanes
-constexpr int CTRL_DOWN = 8;   // outputs a block of a chunk's down product
+constexpr int CTRL_ROWS = 4, CTRL_THREADS = 256, CTRL_RANK = 64;
+// The up product of many rows: rows a block, rows of a group, the fewest rows it takes, and the chains of a sum. Timed on a
+// GTX 1080 and an RTX 3070: a thread that loads an output's weights is slower than a warp an output up to four rows, about
+// equal at 16 and 1.4 to 1.8 times as fast in a chunk.
+constexpr int UP_ROWS = 128, UP_GROUP = 32, UP_MIN = 16, UP_CHAINS = 16;
+constexpr int DOWN_WIDE = 32;   // rows from which a warp of the down product takes eight of them
 struct CtrlArgs {
     Control c[4];
     int n, rank, rows;
     float eps;
     float* work;
 };
-// G outputs (x) of controller y's down product for four rows (z), with the norms of both inputs: the halves of the row are
-// summed apart and scaled after. An output's bits are the same for every G: more of them share the rows a chunk has many of.
-template <int G>
+// The down product in tiles: a warp has R rows (z) and O outputs of controller y, all of a row's values. A lane takes every
+// 32nd four of a row in the row's order, the warp adds its lanes as warp_sum does, and that twice: for the first half of a
+// lane's fours and for the second, whose sums are added last. A row's bits do not depend on R, on O, on H (the fours a
+// lane loads at once), on the rows beside it or on the card.
+template <int R, int O, int H>
 __global__ void __launch_bounds__(CTRL_THREADS) ctrl_down_kernel(CtrlArgs a) {
-    constexpr int kSums = 2 * G + 2;   // of a row: each output's halves, then the norms
-    __shared__ float part[CTRL_THREADS / WARP][CTRL_ROWS][kSums];
+    constexpr int kPairs = R * O, kDots = 2 * kPairs, kNorms = 2 * R;
+    static_assert(kPairs == 1 || kPairs == 16 || kPairs == 32, "a lane ends with one row and output, or a pair of lanes does");
     const Control& c = a.c[blockIdx.y];
-    const int o0 = blockIdx.x * G, r0 = blockIdx.z * CTRL_ROWS, n = a.n, rows = min(CTRL_ROWS, a.rows - r0);
-    const int outs = min(G, a.rank - o0);
-    float acc[CTRL_ROWS][kSums];
+    const int lane = threadIdx.x % WARP, n = a.n, steps = (n / 4 + WARP - 1) / WARP;
+    const int o0 = (blockIdx.x * (CTRL_THREADS / WARP) + threadIdx.x / WARP) * O, r0 = blockIdx.z * R;
+    if (o0 >= a.rank) return;
+    float dot[2] = {0.0f, 0.0f}, sq[2] = {0.0f, 0.0f};
 #pragma unroll
-    for (int t = 0; t < CTRL_ROWS; ++t)
+    for (int part = 0; part < 2; ++part) {
+        const int end = part == 0 ? (steps + 1) / 2 : steps;
+        float v[kDots], q[kNorms];   // [row, output, half] and [row, half]
 #pragma unroll
-        for (int j = 0; j < kSums; ++j) acc[t][j] = 0.0f;
-    for (int i = 4 * threadIdx.x; i < n; i += 4 * CTRL_THREADS) {
-        float4 x[CTRL_ROWS], y[CTRL_ROWS];
+        for (int i = 0; i < kDots; ++i) v[i] = 0.0f;
 #pragma unroll
-        for (int t = 0; t < CTRL_ROWS; ++t) {
-            if (t >= rows) break;
-            x[t] = ld4(c.cur, (size_t) (r0 + t) * n + i), y[t] = ld4(c.msg, (size_t) (r0 + t) * n + i);
-            acc[t][2 * G] += dot4(x[t], x[t]), acc[t][2 * G + 1] += dot4(y[t], y[t]);
-        }
+        for (int i = 0; i < kNorms; ++i) q[i] = 0.0f;
+        for (int k = part == 0 ? 0 : (steps + 1) / 2; k < end; k += H) {
+            float4 x[H][R], y[H][R], wl[H][O], wm[H][O];
 #pragma unroll
-        for (int g = 0; g < G; ++g) {
-            if (g >= outs) break;
-            const float* wr = c.down + (size_t) (o0 + g) * 2 * n;
-            const float4 wl = ld4(wr, i), wm = ld4(wr, (size_t) n + i);
+            for (int p = 0; p < H; ++p) {
+                const int i = 4 * (lane + WARP * (k + p));
+                if (k + p >= end || i >= n) break;
 #pragma unroll
-            for (int t = 0; t < CTRL_ROWS; ++t) {
-                if (t >= rows) break;
-                acc[t][2 * g] += dot4(wl, x[t]), acc[t][2 * g + 1] += dot4(wm, y[t]);
+                for (int t = 0; t < R; ++t) {
+                    const bool live = r0 + t < a.rows;
+                    x[p][t] = live ? ld4(c.cur, (size_t) (r0 + t) * n + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+                    y[p][t] = live ? ld4(c.msg, (size_t) (r0 + t) * n + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+                }
+#pragma unroll
+                for (int g = 0; g < O; ++g) {
+                    const float* wr = c.down + (size_t) min(o0 + g, a.rank - 1) * 2 * n;
+                    wl[p][g] = ld4(wr, i), wm[p][g] = ld4(wr, (size_t) n + i);
+                }
+            }
+#pragma unroll
+            for (int p = 0; p < H; ++p) {
+                if (k + p >= end || 4 * (lane + WARP * (k + p)) >= n) break;
+#pragma unroll
+                for (int t = 0; t < R; ++t) {
+                    q[2 * t] += fdot4(x[p][t], x[p][t]), q[2 * t + 1] += fdot4(y[p][t], y[p][t]);
+#pragma unroll
+                    for (int g = 0; g < O; ++g) v[2 * (t * O + g)] += fdot4(wl[p][g], x[p][t]), v[2 * (t * O + g) + 1] += fdot4(wm[p][g], y[p][t]);
+                }
             }
         }
+        fold<kDots, WARP / 2, 2>(v, lane);
+        fold<kNorms, WARP / 2, 2>(q, lane);
+        dot[0] += v[0], dot[1] += v[1], sq[0] += q[0], sq[1] += q[1];
     }
-#pragma unroll
-    for (int t = 0; t < CTRL_ROWS; ++t) {
-        if (t >= rows) break;
-#pragma unroll
-        for (int j = 0; j < kSums; ++j) {
-            const float v = warp_sum(acc[t][j]);
-            if (threadIdx.x % WARP == 0) part[threadIdx.x / WARP][t][j] = v;
-        }
-    }
-    __syncthreads();
-    const int t = threadIdx.x / G, g = threadIdx.x % G;
-    if (t >= rows || g >= outs) return;
-    float v[4] = {0.f, 0.f, 0.f, 0.f};
-    for (int w = 0; w < CTRL_THREADS / WARP; ++w) {
-        v[0] += part[w][t][2 * g], v[1] += part[w][t][2 * g + 1];
-        v[2] += part[w][t][2 * G], v[3] += part[w][t][2 * G + 1];
-    }
+    // the lane's row and output are its bits from the highest down, as the steps halved
+    const int at = kPairs == 32 ? lane : kPairs == 16 ? lane >> 1 : 0, t = at / O, g = at % O;
+    if ((kPairs == 16 && (lane & 1)) || (kPairs == 1 && lane) || r0 + t >= a.rows || o0 + g >= a.rank) return;
     a.work[((size_t) blockIdx.y * a.rows + r0 + t) * a.rank + o0 + g] =
-        v[0] * (1.0f / sqrtf(v[2] / (float) n + a.eps)) + v[1] * (1.0f / sqrtf(v[3] / (float) n + a.eps));
+        dot[0] * (1.0f / sqrtf(sq[0] / (float) n + a.eps)) + dot[1] * (1.0f / sqrtf(sq[1] / (float) n + a.eps));
 }
-// CTRL_OUT outputs of controller y for four rows (z): a warp four of them, a lane two of the rank's values.
-__global__ void __launch_bounds__(CTRL_THREADS) ctrl_up_few_kernel(CtrlArgs a) {
-    __shared__ float r[CTRL_ROWS][CTRL_RANK];
-    const Control& c = a.c[blockIdx.y];
-    const int r0 = blockIdx.z * CTRL_ROWS, n = a.n, rows = min(CTRL_ROWS, a.rows - r0), rank = a.rank;
-    const int lane = threadIdx.x % WARP, warp = threadIdx.x / WARP;
-    for (int i = threadIdx.x; i < CTRL_ROWS * CTRL_RANK; i += CTRL_THREADS) {
-        const int t = i / CTRL_RANK, j = i % CTRL_RANK;
-        r[t][j] = t < rows && j < rank ? a.work[((size_t) blockIdx.y * a.rows + r0 + t) * rank + j] : 0.0f;
-    }
-    __syncthreads();
-    constexpr int PER = CTRL_OUT / (CTRL_THREADS / WARP);
+// The up product's sums: the rank's values in UP_CHAINS chains (value j in chain j % UP_CHAINS) and the chains as a tree,
+// neighbours first. A row's bits do not depend on the kernel, on the rows beside it or on the card.
+__device__ __forceinline__ float up_sum(const float (&w)[CTRL_RANK], const float* z) {
+    float acc[UP_CHAINS];
 #pragma unroll
-    for (int j = 0; j < PER; ++j) {
-        const int o = blockIdx.x * CTRL_OUT + warp * PER + j;
-        if (o >= n) break;
-        const float *gw = c.gain + (size_t) o * rank, *fw = c.forget + (size_t) o * rank;
-        const bool l0 = lane < rank, l1 = lane + WARP < rank;
-        const float g0 = l0 ? gw[lane] : 0.0f, g1 = l1 ? gw[lane + WARP] : 0.0f, f0 = l0 ? fw[lane] : 0.0f, f1 = l1 ? fw[lane + WARP] : 0.0f;
+    for (int j = 0; j < UP_CHAINS; ++j) acc[j] = w[j] * z[j];
 #pragma unroll
-        for (int t = 0; t < CTRL_ROWS; ++t) {
-            if (t >= rows) break;
-            const float g = warp_sum(g0 * r[t][lane] + g1 * r[t][lane + WARP]), f = warp_sum(f0 * r[t][lane] + f1 * r[t][lane + WARP]);
-            if (lane != t) continue;
-            const size_t i = (size_t) (r0 + t) * n + o;
-            const float x = c.cur[i];
-            c.out[i] = (x - tanhf(f) * x) + tanhf(g) * c.msg[i];
-        }
-    }
+    for (int j = UP_CHAINS; j < CTRL_RANK; ++j) acc[j % UP_CHAINS] = fmaf(w[j], z[j], acc[j % UP_CHAINS]);
+#pragma unroll
+    for (int step = 1; step < UP_CHAINS; step *= 2)
+#pragma unroll
+        for (int j = 0; j < UP_CHAINS; j += 2 * step) acc[j] += acc[j + step];
+    return acc[0];
 }
-
-// UP_OUT outputs of controller y for UP_ROWS rows (z): the block's weights lie in shared memory by columns and stay there
-// while its rows pass, UP_GROUP at a time; a thread has an output and every fourth row of a group. Its two sums over the
-// rank add in the order of the kernel above, where a warp has an output: lane l multiplies the rank's values l and l + 32,
-// and the lanes' sums are added 16, 8, 4, 2 and 1 lanes apart. A thread walks the lanes so that each sum meets its partner
-// at once: the bits are the same, and kernels_parity holds a hash of them.
+// A chunk: a thread has both weight rows of one output in registers and forms its sums for every row of the block, whose
+// down values lie in shared memory UP_GROUP rows at a time.
 __global__ void __launch_bounds__(CTRL_THREADS) ctrl_up_kernel(CtrlArgs a) {
-    static_assert(CTRL_RANK == 2 * WARP && CTRL_THREADS == UP_OUT * CTRL_ROWS && UP_GROUP % CTRL_ROWS == 0, "two values a lane, four rows at a time");
     __shared__ float r[UP_GROUP][CTRL_RANK];
-    __shared__ float gain[CTRL_RANK][UP_OUT], forget[CTRL_RANK][UP_OUT];
     const Control& c = a.c[blockIdx.y];
-    const int n = a.n, rank = a.rank, o0 = blockIdx.x * UP_OUT;
+    const int n = a.n, rank = a.rank, o = blockIdx.x * CTRL_THREADS + threadIdx.x;
     const int first = blockIdx.z * UP_ROWS, last = min(first + UP_ROWS, a.rows);
-    for (int i = threadIdx.x; i < UP_OUT * CTRL_RANK; i += CTRL_THREADS) {
-        const int o = o0 + i / CTRL_RANK, j = i % CTRL_RANK;
-        const bool live = o < n && j < rank;
-        gain[j][i / CTRL_RANK] = live ? c.gain[(size_t) o * rank + j] : 0.0f;
-        forget[j][i / CTRL_RANK] = live ? c.forget[(size_t) o * rank + j] : 0.0f;
+    float wg[CTRL_RANK], wf[CTRL_RANK];
+    if (o < n) {
+#pragma unroll
+        for (int j = 0; j < CTRL_RANK; ++j) wg[j] = j < rank ? c.gain[(size_t) o * rank + j] : 0.0f, wf[j] = j < rank ? c.forget[(size_t) o * rank + j] : 0.0f;
     }
-    const int at = threadIdx.x % UP_OUT, o = o0 + at;
     for (int r0 = first; r0 < last; r0 += UP_GROUP) {
         const int rows = min(UP_GROUP, last - r0);
         __syncthreads();   // the group before is done with r[]
@@ -443,31 +447,49 @@ __global__ void __launch_bounds__(CTRL_THREADS) ctrl_up_kernel(CtrlArgs a) {
         }
         __syncthreads();
         if (o >= n) continue;
-        for (int t = threadIdx.x / UP_OUT; t < rows; t += CTRL_ROWS) {
-            float g[WARP_STEPS], f[WARP_STEPS];   // sums that wait for their partners, by the lanes they hold
-#pragma unroll
-            for (int k = 0; k < WARP / 2; ++k) {
-                // the lane of step k: the warp's last additions join neighbours, so the lanes come with their bits turned round
-                const int l = (k & 1) << 3 | (k & 2) << 1 | (k & 4) >> 1 | (k & 8) >> 3, m = l + WARP / 2;
-                const float u0 = r[t][l], u1 = r[t][l + WARP], u2 = r[t][m], u3 = r[t][m + WARP];
-                // lane l and the lane 16 on, each as the warp's lane writes its sum
-                const float ga = gain[l][at] * u0 + gain[l + WARP][at] * u1, gb = gain[m][at] * u2 + gain[m + WARP][at] * u3;
-                const float fa = forget[l][at] * u0 + forget[l + WARP][at] * u1, fb = forget[m][at] * u2 + forget[m + WARP][at] * u3;
-                float gs = ga + gb, fs = fa + fb;
-                int level = 0;
-#pragma unroll
-                for (; (k >> level & 1) != 0; ++level) gs += g[level], fs += f[level];
-                g[level] = gs, f[level] = fs;
-            }
+        for (int t = 0; t < rows; ++t) {
+            const float g = up_sum(wg, r[t]), f = up_sum(wf, r[t]);
             const size_t i = (size_t) (r0 + t) * n + o;
             const float x = c.cur[i];
-            c.out[i] = (x - tanhf(f[WARP_STEPS - 1]) * x) + tanhf(g[WARP_STEPS - 1]) * c.msg[i];
+            c.out[i] = (x - tanhf(f) * x) + tanhf(g) * c.msg[i];
         }
     }
 }
-
+// A written token: a warp has one output for up to four rows, a lane one chain of the gain (the first 16 lanes) or of the
+// forget row.
+__global__ void __launch_bounds__(CTRL_THREADS) ctrl_up_few_kernel(CtrlArgs a) {
+    static_assert(2 * UP_CHAINS == WARP, "a lane a chain");
+    __shared__ float r[CTRL_ROWS][CTRL_RANK];
+    const Control& c = a.c[blockIdx.y];
+    const int r0 = blockIdx.z * CTRL_ROWS, n = a.n, rows = min(CTRL_ROWS, a.rows - r0), rank = a.rank;
+    const int lane = threadIdx.x % WARP, chain = lane % UP_CHAINS, o = blockIdx.x * (CTRL_THREADS / WARP) + threadIdx.x / WARP;
+    for (int i = threadIdx.x; i < CTRL_ROWS * CTRL_RANK; i += CTRL_THREADS) {
+        const int t = i / CTRL_RANK, j = i % CTRL_RANK;
+        r[t][j] = t < rows && j < rank ? a.work[((size_t) blockIdx.y * a.rows + r0 + t) * rank + j] : 0.0f;
+    }
+    __syncthreads();
+    if (o >= n) return;
+    const float* from = (lane < UP_CHAINS ? c.gain : c.forget) + (size_t) o * rank;
+    float w[CTRL_RANK / UP_CHAINS];
+#pragma unroll
+    for (int m = 0; m < CTRL_RANK / UP_CHAINS; ++m) w[m] = chain + m * UP_CHAINS < rank ? from[chain + m * UP_CHAINS] : 0.0f;
+#pragma unroll
+    for (int t = 0; t < CTRL_ROWS; ++t) {
+        if (t >= rows) break;
+        float s = w[0] * r[t][chain];
+#pragma unroll
+        for (int m = 1; m < CTRL_RANK / UP_CHAINS; ++m) s = fmaf(w[m], r[t][chain + m * UP_CHAINS], s);
+#pragma unroll
+        for (int step = 1; step < UP_CHAINS; step *= 2) s += __shfl_xor_sync(0xffffffffu, s, step, WARP);
+        const float f = __shfl_xor_sync(0xffffffffu, s, UP_CHAINS, WARP);
+        if (lane != 0) continue;
+        const size_t i = (size_t) (r0 + t) * n + o;
+        const float x = c.cur[i];
+        c.out[i] = (x - tanhf(f) * x) + tanhf(s) * c.msg[i];
+    }
+}
 // a warp an output, for four rows (y)
-constexpr int F32_WARPS = 4;
+constexpr int F32_WARPS = 4, F32_WIDE = 32;   // rows from which a warp takes a tile of them
 __global__ void f32_kernel(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int n_in, int n_out, int total) {
     const int lane = threadIdx.x % WARP, o = blockIdx.x * F32_WARPS + threadIdx.x / WARP, r0 = blockIdx.y * CTRL_ROWS;
     const int rows = min(CTRL_ROWS, total - r0);
@@ -484,6 +506,32 @@ __global__ void f32_kernel(const float* __restrict__ w, const float* __restrict_
         const float v = warp_sum(acc[t]);
         if (lane == 0 && t < rows) y[(size_t) (r0 + t) * n_out + o] = v;
     }
+}
+// The same sums for a chunk: a warp has R rows and O outputs, the rows are read once for the O of them, and the lanes' sums
+// are folded. The bits are f32_kernel's.
+template <int R, int O>
+__global__ void __launch_bounds__(F32_WARPS * WARP) f32_tile_kernel(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int n_in,
+                                                                    int n_out, int total) {
+    static_assert(R * O == WARP, "a lane ends with one row and output");
+    const int lane = threadIdx.x % WARP, o0 = (blockIdx.x * F32_WARPS + threadIdx.x / WARP) * O, r0 = blockIdx.y * R;
+    if (o0 >= n_out) return;
+    float acc[R * O];
+#pragma unroll
+    for (int i = 0; i < R * O; ++i) acc[i] = 0.0f;
+    for (int i = 4 * lane; i < n_in; i += 4 * WARP) {
+        float4 xv[R];
+#pragma unroll
+        for (int t = 0; t < R; ++t) xv[t] = r0 + t < total ? ld4(x, (size_t) (r0 + t) * n_in + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int g = 0; g < O; ++g) {
+            const float4 wv = ld4(w + (size_t) min(o0 + g, n_out - 1) * n_in, i);
+#pragma unroll
+            for (int t = 0; t < R; ++t) acc[t * O + g] += dot4(wv, xv[t]);
+        }
+    }
+    fold<R * O, WARP / 2, 1>(acc, lane);
+    const int t = lane / O, g = lane % O;   // the lane's bits from the highest down, as the steps halved
+    if (r0 + t < total && o0 + g < n_out) y[(size_t) (r0 + t) * n_out + o0 + g] = acc[0];
 }
 
 }  // namespace
@@ -548,15 +596,19 @@ void control_rows(const Control* c, int count, int rows, int n, int rank, float 
     CtrlArgs a{};
     for (int k = 0; k < count; ++k) a.c[k] = c[k];
     a.n = n, a.rank = rank, a.rows = rows, a.eps = eps, a.work = work;
-    if (rows <= CTRL_ROWS) ctrl_down_kernel<1><<<dim3(rank, count, 1), CTRL_THREADS, 0, st>>>(a);
-    else ctrl_down_kernel<CTRL_DOWN><<<dim3(blocks(rank, CTRL_DOWN), count, blocks(rows, CTRL_ROWS)), CTRL_THREADS, 0, st>>>(a);
-    if (rows < UP_MIN) ctrl_up_few_kernel<<<dim3(blocks(n, CTRL_OUT), count, blocks(rows, CTRL_ROWS)), CTRL_THREADS, 0, st>>>(a);
-    else ctrl_up_kernel<<<dim3(blocks(n, UP_OUT), count, blocks(rows, UP_ROWS)), CTRL_THREADS, 0, st>>>(a);
+    // a warp's tile by the rows there are: one output of one row for a written token, whose fours load three at once
+    const int warps = CTRL_THREADS / WARP;
+    if (rows <= CTRL_ROWS) ctrl_down_kernel<1, 1, 3><<<dim3(blocks(rank, warps), count, rows), CTRL_THREADS, 0, st>>>(a);
+    else if (rows < DOWN_WIDE) ctrl_down_kernel<4, 4, 1><<<dim3(blocks(rank, 4 * warps), count, blocks(rows, 4)), CTRL_THREADS, 0, st>>>(a);
+    else ctrl_down_kernel<8, 4, 1><<<dim3(blocks(rank, 4 * warps), count, blocks(rows, 8)), CTRL_THREADS, 0, st>>>(a);
+    if (rows < UP_MIN) ctrl_up_few_kernel<<<dim3(blocks(n, CTRL_THREADS / WARP), count, blocks(rows, CTRL_ROWS)), CTRL_THREADS, 0, st>>>(a);
+    else ctrl_up_kernel<<<dim3(blocks(n, CTRL_THREADS), count, blocks(rows, UP_ROWS)), CTRL_THREADS, 0, st>>>(a);
     check("control");
 }
 void f32_rows(const float* w, const float* x, float* y, int n_in, int n_out, int rows, cudaStream_t st) {
     if (n_in % 4 != 0) throw std::runtime_error("inkling2 product: an odd width");
-    f32_kernel<<<dim3(blocks(n_out, F32_WARPS), blocks(rows, CTRL_ROWS)), F32_WARPS * WARP, 0, st>>>(w, x, y, n_in, n_out, rows);
+    if (rows < F32_WIDE) f32_kernel<<<dim3(blocks(n_out, F32_WARPS), blocks(rows, CTRL_ROWS)), F32_WARPS * WARP, 0, st>>>(w, x, y, n_in, n_out, rows);
+    else f32_tile_kernel<8, 4><<<dim3(blocks(n_out, 4 * F32_WARPS), blocks(rows, 8)), F32_WARPS * WARP, 0, st>>>(w, x, y, n_in, n_out, rows);
     check("product");
 }
 

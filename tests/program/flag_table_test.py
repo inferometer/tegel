@@ -31,6 +31,9 @@ CASES = [
     ("-", ["--expert-cache", "12x"], 2, "--expert-cache needs an integer within range"),
     ("qwen4exp", ["--prefill", "auto:16384x"], 2, "--prefill needs an integer within range"),
     ("qwen4exp", ["--prefill", "4096"], None, "qwen4exp.prefill_chunk=4096"),
+    ("mistral5", ["--prefill", "511"], 2, "--prefill: "),                             # a build's cards decide which refusal
+    ("nemotronh", ["--prefill", "0"], 2, "--prefill: "),
+    ("gemma4", ["--prefill", "4096"], 2, "unknown argument: --prefill"),
     ("qwen4exp", ["--control-vector-layer-range", "4", "x"], 2, "--control-vector-layer-range needs an integer within range"),
     ("qwen4exp", ["--cvec-dir", "single:x"], 2, "--cvec-dir needs an integer within range"),
     ("-", ["--prompt-cache", "-4"], None, "prompt_cache=0"),                          # raised to the flag's minimum
@@ -57,7 +60,9 @@ CASES = [
     ("qwen4exp", ["--prefill-cpu-share", "0.6"], None, "prefill_cpu_share_given=true"),   # the default given is not unset
     ("qwen4exp", ["--prefill-cpu-share", "0"], None, "prefill_cpu_share=0"),
     ("qwen4exp", ["--prefill-cpu-share", "1.5"], 2, "--prefill-cpu-share must be a number from 0 to 1"),
-    ("gemma4", ["--prefill-cpu-share", "0"], 2, "unknown argument: --prefill-cpu-share"),
+    ("gemma4", ["--prefill-cpu-share", "0"], None, "prefill_cpu_share=0"),
+    ("qwen35moe", ["--prefill-cpu-share", "0"], None, "prefill_cpu_share=0"),   # Qwen3.6-35B-A3B's experts; the dense 27B has none
+    ("qwen35", ["--prefill-cpu-share", "0"], 2, "unknown argument: --prefill-cpu-share"),
     ("inkling2", [], None, "image_full_size=false"),
     ("inkling2", ["--image-full-size"], None, "image_full_size=true"),
     ("gemma4", ["--image-full-size"], 2, "unknown argument: --image-full-size"),
@@ -67,6 +72,33 @@ CASES = [
     ("ernie55", ["--max-running", "2"], 2, "unknown argument: --max-running"),
     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone
     ("-", ["--max-new"], 2, "--max-new needs a value"),
+    # a choice a model's adapter stores in the common options: the value must arrive, not only be accepted
+    ("gemma4", [], None, "prompt_attention_fast=false"),
+    ("gemma4", ["--prompt-attention", "accurate"], None, "prompt_attention_fast=false"),
+    ("gemma4", ["--prompt-attention", "fast"], None, "prompt_attention_fast=true"),
+    ("gemma4", ["--prompt-attention", "quick"], 2, "--prompt-attention: accurate or fast, got 'quick'"),
+    ("gemma4", ["--written-attention", "cores"], 2, "unknown argument: --written-attention"),
+    ("gemma4", [], None, "side_queues=\"auto\""),
+    ("gemma4", ["--side-queues", "on"], None, "side_queues=\"on\""),
+    ("gemma4", ["--side-queues", "off"], None, "side_queues=\"off\""),
+    ("gemma4", ["--side-queues", "some"], 2, "--side-queues: auto, on or off"),
+    ("qwen4exp", [], None, "row_inputs=\"auto\""),                                    # finish_flags() sets the model's default
+    ("qwen4exp", ["--row-inputs", "int16"], None, "row_inputs=\"int16\""),
+    ("qwen4exp", ["--row-inputs", "half"], 2, "--row-inputs: auto, fp32, int16 or int8, got 'half'"),
+    ("qwen4exp", ["--row-inputs", "int8"], 2, "--row-inputs int8: this model has auto (default), fp32, int16"),
+    ("gemma4", ["--row-inputs", "int16"], 2, "unknown argument: --row-inputs"),
+    ("qwen35moe", ["--side-queues", "off"], None, "side_queues=\"off\""),
+    ("qwen35", ["--side-queues", "off"], 2, "unknown argument: --side-queues"),
+    ("museglimmer", ["--side-queues", "on"], 2, "unknown argument: --side-queues"),
+    ("museglimmer", [], None, "written_attention_cores=false"),
+    ("museglimmer", ["--written-attention", "fp32"], None, "written_attention_cores=false"),
+    ("museglimmer", ["--written-attention", "cores"], None, "written_attention_cores=true"),
+    ("museglimmer", ["--written-attention", "half"], 2, "--written-attention: fp32 or cores, got 'half'"),
+    ("museglimmer", ["--prompt-attention", "fast"], 2, "unknown argument: --prompt-attention"),
+    ("museglimmer", [], None, 'row_inputs="auto"'),
+    ("museglimmer", ["--row-inputs", "int8"], None, 'row_inputs="int8"'),
+    ("museglimmer", ["--row-inputs", "int16"], None, 'row_inputs="int16"'),
+    ("qwen35", ["--row-inputs", "int8"], None, 'row_inputs="int8"'),
 ]
 
 

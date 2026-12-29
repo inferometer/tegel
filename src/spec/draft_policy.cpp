@@ -132,7 +132,9 @@ double DraftPolicy::lookup_rate(int match, bool sampled) const {
 
 bool DraftPolicy::offered(int t, int most, double e) const {
     if (t <= every_) return true;
-    if (t > most || (t & (t - 1)) != 0) return false;
+    if (t > most) return false;
+    if (shaped_) return (t & (t - 1)) == 0 || t == most;   // the model's prices say what a tile costs, also one that the proposal does not fill
+    if ((t & (t - 1)) != 0) return false;
     const bool known = base_n_[t] >= kTileTrials && round_ - seen_[t] <= std::max(rest_[t], kStale);
     return known || e >= kWholePromise * t;
 }
@@ -198,8 +200,9 @@ double DraftPolicy::line(int t, bool lately) const {
 }
 
 // Where every round has a match (a long copy) no round of one row is timed, the scale follows the windows alone, and a
-// row that costs more than a token is never noticed: after kStale rounds without one, a round stays plain
-bool DraftPolicy::plain_due() const { return timed_ && round_ > 0 && !recent(1); }
+// row that costs more than a token is never noticed: after kStale rounds without one, a round stays plain. Not with a
+// model's prices, which say what a row costs beside the windows.
+bool DraftPolicy::plain_due() const { return timed_ && !shaped_ && round_ > 0 && !recent(1); }
 
 bool DraftPolicy::retry_due() const { return timed_ && windows_at_ > 0 && round_ - windows_at_ > retry_wait_; }
 
@@ -519,7 +522,8 @@ int WideCopy::cap(int neural, int lookup, int match) const {
     return match >= kLong ? std::max(held, std::min(lookup, std::max(neural, 8))) : held;
 }
 
-int WideCopy::series_cap(int neural, int lookup) const {
+int WideCopy::series_cap(int neural, int lookup, bool priced) const {
+    if (priced) return cap(neural, lookup, 0);
     if (lookup <= neural || wide_cooldown_ > 0 || series_misses_ >= kSeriesMisses) return neural;
     return std::max(std::clamp(wide_cap_, neural, lookup), std::min(lookup, 2 * SuffixDrafter::LONG_ORDER));
 }
@@ -553,13 +557,13 @@ double HeldCopy::cost_ms(int rows) const {
     return std::max(mean_t + slope * (rows - mean_w), 0.25 * mean_t);
 }
 
-int HeldCopy::width(int regular, int widest) const {
-    if (widest <= regular || streak_ < std::max(2 * regular, wait_) || ms_ <= 0.0) return regular;
-    if (n_ <= 0.0) return (4 * streak_) >> std::min(tried_, 8) >= widest ? std::min(widest, streak_) : regular;
+int HeldCopy::width(int regular, int most, int widest) const {
+    if (most <= regular || streak_ < std::max(2 * regular, wait_) || ms_ <= 0.0) return regular;
+    if (n_ <= 0.0) return (4 * streak_) >> std::min(tried_, 8) >= widest ? std::min(most, streak_) : regular;
     const double s = streak_;
     double best = 1.03 * tok_ / ms_;
     int best_w = regular;
-    for (const int w : {std::min(widest, streak_ / 2), std::min(widest, streak_), std::min<int>(widest, 2 * streak_)}) {
+    for (const int w : {std::min(most, streak_ / 2), std::min(most, streak_), std::min<int>(most, 2 * streak_)}) {
         if (w <= regular) continue;
         const double hold = s / (s + w);
         const double rate = (hold * w + (1.0 - hold) * 0.5 * w) / (cost_ms(w) + (1.0 - hold) * cost_ms(w / 2));

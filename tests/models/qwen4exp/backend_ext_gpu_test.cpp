@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <numeric>
@@ -211,7 +212,8 @@ void test_linear() {
                                 QuantFormat::Q4_0,    QuantFormat::Q4_1,   QuantFormat::Q5_0,    QuantFormat::Q5_1};
     const int cols = 2048;
     std::vector<std::array<int, 3>> cases;   // format, rows, outputs
-    for (const QuantFormat f : fmts) cases.push_back({static_cast<int>(f), 27, 133});   // a batch of every size: 16 + 8 + 3 single rows
+    for (const QuantFormat f : fmts) cases.push_back({static_cast<int>(f), 27, 133});   // a batch of every size: 16 + 8 + a part of 8
+    for (int rows = 2; rows < 8; ++rows) cases.push_back({static_cast<int>(QuantFormat::BF16), rows, 133});
     cases.push_back({static_cast<int>(QuantFormat::BF16), 519, 96});                    // whole tiles of 32 by 32, and 7 rows more
     for (const auto& [format, rows, outs] : cases) {
         const QuantFormat f = static_cast<QuantFormat>(format);
@@ -965,9 +967,271 @@ void test_qsa_select() {
     }
 }
 
+/// A chunk's scores on the tensor cores (QsaSelectPlan::cores): close to the exact ones, the unfinished block's equal,
+/// places past it untouched, and the same bits when the rows come in pieces.  Its time beside the exact kernel's.
+void test_qsa_select_cores(int rows, int first_cells) {
+    if (!core::device_tensor_cores()) return;
+    const int64_t BL = 4, ID = 128, IH = 4, topk = 2048, cap = topk + BL - 1, mb = (first_cells + rows) / BL + 40;
+    const std::vector<float> q = randn(static_cast<size_t>(rows * IH * ID)), pooled = randn(static_cast<size_t>(mb * ID)), dead = randn(static_cast<size_t>(ID));
+    std::vector<int32_t> steps;
+    for (int r = 0; r < rows; ++r) {
+        const int n = r % 97 == 50 ? 0 : first_cells + r;   // a quiet row among them
+        const int32_t st[] = {n - 1, n, static_cast<int32_t>(n / BL), static_cast<int32_t>(std::min<int64_t>(n, cap))};
+        steps.insert(steps.end(), st, st + 4);
+    }
+    ext::QsaSelectPlan plan;
+    plan.shape.idx_dim = ID, plan.shape.idx_n_head = IH, plan.shape.idx_block = BL, plan.shape.idx_top_k = topk;
+    const std::vector<int32_t> blank(static_cast<size_t>(rows * cap), -7);
+    const std::vector<float> unscored(static_cast<size_t>(rows * mb), -7.0f);
+    ext::QsaSelectArgs d;
+    d.q_idx = dev(q), d.pooled = dev(pooled), d.pooled_stride = ID, d.dead = dev(dead), d.steps = dev(steps);
+    d.cap = cap, d.max_blocks = mb, d.rows = rows, d.cells = first_cells + rows;
+    const uint64_t sb = ext::qsa_select_scratch_bytes(rows, mb);
+    d.scratch = {dev_zero<uint8_t>(sb), sb};
+    d.stream = bstream();
+    std::vector<float> score[3];
+    std::vector<int32_t> cells[3];
+    double micros[2] = {0.0, 0.0};
+    for (int form = 0; form < 3; ++form) {   // exact, on the cores, on the cores in pieces
+        plan.cores = form > 0;
+        float* scores = dev(unscored);
+        int32_t* ids = dev(blank);
+        const int piece = form == 2 ? 23 : rows;   // the last piece is a row alone
+        for (int from = 0; from < rows; from += piece) {
+            ext::QsaSelectArgs o = d;
+            o.rows = std::min(piece, rows - from), o.q_idx += from * IH * ID, o.steps += from * 4, o.ids = ids + from * cap, o.scores = scores + from * mb;
+            run(ops->qsa_select(*device, plan, o), "qsa_select on the cores");
+        }
+        score[form] = fetch(scores, unscored.size());
+        cells[form].resize(blank.size());
+        cu(cudaMemcpy(cells[form].data(), ids, blank.size() * 4, cudaMemcpyDeviceToHost), "fetch ids");
+        if (form == 2) continue;
+        d.ids = ids, d.scores = scores;
+        cu(cudaStreamSynchronize(stream), "bench");
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 10; ++i) ops->qsa_select(*device, plan, d);
+        cu(cudaStreamSynchronize(stream), "bench");
+        micros[form] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 10;
+    }
+    double worst = 0.0;
+    int64_t tails = 0, past = 0, kept = 0, chosen = 0;
+    for (int r = 0; r < rows; ++r) {
+        const int32_t n_kv = steps[static_cast<size_t>(r) * 4 + 1], n_bid = steps[static_cast<size_t>(r) * 4 + 2];
+        const float* exact = score[0].data() + static_cast<size_t>(r) * mb;
+        const float* got = score[1].data() + static_cast<size_t>(r) * mb;
+        for (int64_t b = 0; b < mb; ++b) {
+            if (n_kv <= 0 || b > n_bid) past += std::memcmp(exact + b, got + b, 4) != 0 || got[b] != -7.0f;
+            else if (b == n_bid) tails += std::memcmp(exact + b, got + b, 4) != 0;
+            else worst = std::max(worst, static_cast<double>(std::fabs(exact[b] - got[b])));
+        }
+        const int32_t* a = cells[0].data() + static_cast<size_t>(r) * cap;
+        const int32_t* c = cells[1].data() + static_cast<size_t>(r) * cap;
+        const int64_t width = std::min<int64_t>(n_kv, cap);
+        std::vector<int32_t> both;
+        if (n_kv > 0) std::set_intersection(a, a + width, c, c + width, std::back_inserter(both)), chosen += width;
+        kept += static_cast<int64_t>(both.size());
+    }
+    const std::string name = "qsa_select on the cores, " + std::to_string(rows) + " rows from " + std::to_string(first_cells) + " cells";
+    check(worst < 0.1, name + ": scores within 0.1 of the exact ones");
+    check(tails == 0, name + ": the unfinished block's score is the exact one");
+    check(past == 0, name + ": places past a row's blocks are untouched");
+    check(std::memcmp(score[1].data(), score[2].data(), score[1].size() * 4) == 0 && cells[1] == cells[2], name + ": the same bits in pieces");
+    uint64_t hash = 1469598103934665603ull;
+    for (const float v : score[1]) {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        hash = (hash ^ u) * 1099511628211ull;
+    }
+    std::printf("  bench %s: exact %.1f us, cores %.1f us, largest difference %.4f, cells in common %.3f %%, bits %016llx\n", name.c_str(), micros[0], micros[1],
+                worst, 100.0 * static_cast<double>(kept) / static_cast<double>(std::max<int64_t>(chosen, 1)), static_cast<unsigned long long>(hash));
+    free_all();
+}
+
+// The rows of a choice and what they choose from: the test of the choice in two passes builds some and reads others.
+struct SelectCase {
+    std::vector<float> q, pooled, dead;   // [rows][4][128], [blocks][128], [128]
+    std::vector<int32_t> steps;           // [rows][4]
+    int rows = 0;
+    int64_t blocks = 0, cap = 0;
+    float key_norm = 0.0f;                // no pooled key is longer
+};
+
+/// The longest pooled key of a case, rounded up.
+float longest_key(const SelectCase& c) {
+    double most = 0.0;
+    for (int64_t b = 0; b < c.blocks; ++b) {
+        double s = 0.0;
+        for (int d = 0; d < 128; ++d) s += static_cast<double>(c.pooled[static_cast<size_t>(b * 128 + d)]) * c.pooled[static_cast<size_t>(b * 128 + d)];
+        most = std::max(most, s);
+    }
+    return std::nextafter(static_cast<float>(std::sqrt(most) * (1.0 + 1e-6)), INFINITY);
+}
+
+/// The choice in two passes against the exact one, `piece` rows a call: the same ids; every score of a finished block the
+/// exact one or the cheap one; the cheap ones within the bound of the exact ones.  With `timed`, the time of a call too.
+void test_qsa_select_twice(const std::string& name, const SelectCase& c, int piece, bool timed) {
+    if (!core::device_tensor_cores()) return;
+    const int64_t BL = 4, ID = 128, IH = 4, mb = c.blocks, cap = c.cap;
+    const int rows = c.rows;
+    ext::QsaSelectPlan plan;
+    plan.shape.idx_dim = ID, plan.shape.idx_n_head = IH, plan.shape.idx_block = BL, plan.shape.idx_top_k = cap - BL + 1;
+    const std::vector<int32_t> blank(static_cast<size_t>(rows * cap), -7);
+    const std::vector<float> unscored(static_cast<size_t>(rows * mb), -7.0f);
+    ext::QsaSelectArgs d;
+    d.q_idx = dev(c.q), d.pooled = dev(c.pooled), d.pooled_stride = ID, d.dead = dev(c.dead), d.steps = dev(c.steps);
+    d.cap = cap, d.max_blocks = mb;
+    for (int r = 0; r < rows; ++r) d.cells = std::max<int64_t>(d.cells, c.steps[static_cast<size_t>(r) * 4 + 1]);
+    const uint64_t sb = ext::qsa_select_scratch_bytes(std::min(piece, rows), mb);
+    d.scratch = {dev_zero<uint8_t>(sb), sb};
+    d.stream = bstream();
+    float* scores = dev(unscored);
+    int32_t* ids = dev(blank);
+    std::vector<float> score[3];
+    std::vector<int32_t> cells[3];
+    double micros[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    std::vector<int32_t> none = c.steps;   // rows of no width: their scores are made and nothing is chosen
+    for (int r = 0; r < rows; ++r) none[static_cast<size_t>(r) * 4 + 3] = 0;
+    for (int form = 0; form < (timed ? 5 : 3); ++form) {   // exact, cheap, in two passes; then the scores alone, exact and cheap
+        plan.cores = form == 1 || form == 4, plan.key_norm = form == 2 ? c.key_norm : 0.0f;
+        if (form == 3) d.steps = dev(none);
+        cu(cudaMemcpy(scores, unscored.data(), unscored.size() * 4, cudaMemcpyHostToDevice), "scores");
+        cu(cudaMemcpy(ids, blank.data(), blank.size() * 4, cudaMemcpyHostToDevice), "ids");
+        const auto all = [&](bool checked) {
+            for (int from = 0; from < rows; from += piece) {
+                ext::QsaSelectArgs o = d;
+                o.rows = std::min(piece, rows - from), o.q_idx += from * IH * ID, o.steps += from * 4, o.ids = ids + from * cap, o.scores = scores + from * mb;
+                const backend::Result r = ops->qsa_select(*device, plan, o);
+                if (checked) run(r, "qsa_select in two passes");
+            }
+        };
+        all(true);
+        if (form < 3) {
+            score[form] = fetch(scores, unscored.size());
+            cells[form].resize(blank.size());
+            cu(cudaMemcpy(cells[form].data(), ids, blank.size() * 4, cudaMemcpyDeviceToHost), "fetch ids");
+        }
+        if (!timed) continue;
+        const int rounds = 5;
+        cu(cudaStreamSynchronize(stream), "bench");
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < rounds; ++i) all(false);
+        cu(cudaStreamSynchronize(stream), "bench");
+        micros[form] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / (rounds * ((rows + piece - 1) / piece));
+    }
+    int64_t other = 0, again = 0, finished = 0, beyond = 0, differ = 0;
+    double ratio = 0.0;
+    for (int r = 0; r < rows; ++r) {
+        const int32_t n_kv = c.steps[static_cast<size_t>(r) * 4 + 1], n_bid = c.steps[static_cast<size_t>(r) * 4 + 2];
+        const float* exact = score[0].data() + static_cast<size_t>(r) * mb;
+        const float* cheap = score[1].data() + static_cast<size_t>(r) * mb;
+        const float* mixed = score[2].data() + static_cast<size_t>(r) * mb;
+        double length = 0.0;
+        bool held = true;
+        for (int h = 0; h < IH; ++h) {
+            double s = 0.0;
+            for (int e = 0; e < ID; ++e) {
+                const double v = c.q[static_cast<size_t>((r * IH + h) * ID + e)];
+                s += v * v, held = held && std::fabs(v) <= 65504.0;
+            }
+            length += std::sqrt(s);
+        }
+        const double K = c.key_norm, bound = ((0x1p-10 + 0x1p-14) * K * length + 0x1p-25 * 11.32 * (length + 4.0 * K)) * (1.0 + 0x1p-10);
+        for (int64_t b = 0; b < mb; ++b) {
+            if (n_kv <= 0 || b >= n_bid) {
+                other += std::memcmp(exact + b, mixed + b, 4) != 0;   // the unfinished block's score, and no score past it
+                continue;
+            }
+            ++finished;
+            const bool is_exact = std::memcmp(exact + b, mixed + b, 4) == 0, is_cheap = std::memcmp(cheap + b, mixed + b, 4) == 0;
+            other += !is_exact && !is_cheap, again += is_exact && !is_cheap;
+            if (!held || !(length == length)) continue;
+            const double off = std::fabs(static_cast<double>(exact[b]) - static_cast<double>(cheap[b]));
+            beyond += !(off <= bound), ratio = std::max(ratio, bound > 0.0 ? off / bound : 0.0);
+        }
+        differ += std::memcmp(cells[0].data() + static_cast<size_t>(r) * cap, cells[2].data() + static_cast<size_t>(r) * cap, static_cast<size_t>(cap) * 4) != 0;
+    }
+    const std::string what = "qsa_select in two passes, " + name + ", " + std::to_string(piece) + " rows a call";
+    check(differ == 0, what + ": the ids of the exact scores (" + std::to_string(differ) + " rows differ)");
+    check(other == 0, what + ": every score is the exact one or, away from the cut, the cheap one");
+    check(beyond == 0, what + ": the cheap scores are within the bound");
+    std::printf("  bench %s: exact %.1f us (its scores alone %.1f), cheap %.1f us (%.1f), two passes %.1f us a call, %.2f %% of %lld scores taken again, largest error %.3f of the bound\n",
+                what.c_str(), micros[0], micros[3], micros[1], micros[4], micros[2], 100.0 * static_cast<double>(again) / static_cast<double>(std::max<int64_t>(finished, 1)), static_cast<long long>(finished), ratio);
+    free_all();
+}
+
+/// Rows from first_cells cells on over random keys, with a quiet row among them.
+SelectCase select_case(int rows, int first_cells) {
+    SelectCase c;
+    const int64_t BL = 4, ID = 128, IH = 4;
+    c.rows = rows, c.cap = 2048 + BL - 1, c.blocks = (first_cells + rows) / BL + 40;
+    c.q = randn(static_cast<size_t>(rows * IH * ID)), c.pooled = randn(static_cast<size_t>(c.blocks * ID)), c.dead = randn(static_cast<size_t>(ID));
+    for (int r = 0; r < rows; ++r) {
+        const int n = r % 97 == 50 ? 0 : first_cells + r;
+        const int32_t st[] = {n - 1, n, static_cast<int32_t>(n / BL), static_cast<int32_t>(std::min<int64_t>(n, c.cap))};
+        c.steps.insert(c.steps.end(), st, st + 4);
+    }
+    c.key_norm = longest_key(c);
+    return c;
+}
+
+/// The same with scores that crowd the cut: a third of the keys are sixteen keys over and over, a third are one key
+/// scaled by steps far below the bound, some have values that FP16 holds as subnormals or flushes; and rows whose query is
+/// zero, tiny, past FP16's range, or holds a NaN.
+SelectCase select_case_at_the_cut(int rows, int first_cells) {
+    SelectCase c = select_case(rows, first_cells);
+    const int64_t ID = 128, IH = 4, third = c.blocks / 3;
+    for (int64_t b = third; b < c.blocks; ++b)
+        for (int e = 0; e < ID; ++e) {
+            float& v = c.pooled[static_cast<size_t>(b * ID + e)];
+            if (b < 2 * third) v = c.pooled[static_cast<size_t>((b % 16) * ID + e)];
+            else v = c.pooled[static_cast<size_t>(16 * ID + e)] * (1.0f + static_cast<float>(b - 2 * third) * 0x1p-21f);
+        }
+    for (int64_t b = 0; b < third; b += 7)
+        for (int e = 0; e < ID; e += 3) c.pooled[static_cast<size_t>(b * ID + e)] *= e % 2 == 0 ? 1e-6f : 1e-9f;
+    for (int r = 0; r < rows; ++r) {
+        float* q = c.q.data() + static_cast<size_t>(r * IH * ID);
+        if (r % 16 == 3) std::fill(q, q + IH * ID, 0.0f);
+        if (r % 16 == 5) for (int e = 0; e < IH * ID; ++e) q[e] *= 1e-30f;
+        if (r % 16 == 7) q[r % (IH * ID)] = 1e5f;
+        if (r % 16 == 9) q[r % (IH * ID)] = NAN;
+        if (r % 16 == 11) for (int e = 0; e < IH * ID; ++e) q[e] *= 1e-3f;
+    }
+    c.key_norm = longest_key(c);
+    return c;
+}
+
+/// A dump's layer L of a model's queries and pooled keys (L<layer>.meta, .q, .pooled, .steps), the keys `times` over for a
+/// context as many times as long.  False when the layer is not there.
+bool select_case_of_dump(const std::string& dir, int layer, int times, float key_norm, SelectCase& c) {
+    const std::string base = dir + "/L" + std::to_string(layer) + ".";
+    const auto read = [&](const char* part, void* to, size_t bytes) {
+        std::FILE* f = std::fopen((base + part).c_str(), "rb");
+        const bool ok = f != nullptr && std::fread(to, 1, bytes, f) == bytes;
+        if (f != nullptr) std::fclose(f);
+        return ok;
+    };
+    int64_t meta[5];   // rows, blocks, the keys' stride, cap, a query's values
+    if (!read("meta", meta, sizeof meta)) return false;
+    const int64_t rows = meta[0], blocks = meta[1], ID = 128;
+    if (meta[2] != ID || meta[4] != 4 * ID) return false;
+    std::vector<float> keys(static_cast<size_t>(blocks * ID));
+    c = SelectCase{};
+    c.rows = static_cast<int>(rows), c.cap = meta[3], c.q.resize(static_cast<size_t>(rows * 4 * ID)), c.steps.resize(static_cast<size_t>(rows * 4));
+    if (!read("q", c.q.data(), c.q.size() * 4) || !read("pooled", keys.data(), keys.size() * 4) || !read("steps", c.steps.data(), c.steps.size() * 4)) return false;
+    const int64_t first = c.steps[2], more = (times - 1) * first;   // the blocks before the first row's are said again
+    c.blocks = blocks + more;
+    c.pooled.resize(static_cast<size_t>(c.blocks * ID));
+    for (int64_t b = 0; b < c.blocks; ++b)
+        std::copy_n(keys.data() + static_cast<size_t>((b < more ? b % first : b - more) * ID), ID, c.pooled.data() + static_cast<size_t>(b * ID));
+    for (int r = 0; r < c.rows; ++r) c.steps[static_cast<size_t>(r) * 4] += static_cast<int32_t>(more * 4), c.steps[static_cast<size_t>(r) * 4 + 1] += static_cast<int32_t>(more * 4), c.steps[static_cast<size_t>(r) * 4 + 2] += static_cast<int32_t>(more);
+    c.dead.assign(keys.begin(), keys.begin() + ID);
+    c.key_norm = key_norm;
+    return true;
+}
+
 /// Experts of [gate | up | down] blobs on the shared launch.
 void row_experts(QuantFormat gu, QuantFormat down, int N, int F, const std::vector<backend::mx::Item>& items, const backend::mx::Runs& runs, const float* x,
-                 float* out) {
+                 float* out, const oldgpu::SideQueues* side = nullptr) {
     oldgpu::ExpertShape shape;
     shape.n_in = N, shape.n_ff = F, shape.gated = true;
     oldgpu::ExpertLayer l;
@@ -975,7 +1239,7 @@ void row_experts(QuantFormat gu, QuantFormat down, int N, int F, const std::vect
     l.down_at = static_cast<size_t>(oldgpu_test::row_bytes(gu, N)) * 2 * static_cast<size_t>(F), l.up_at = l.down_at / 2;
     float* h = dev_zero<float>(items.size() * static_cast<size_t>(F));
     std::string err;
-    check(oldgpu::row_experts(stream, shape, l, {}, items.data(), dev(items), runs, x, h, out, err), "row experts " + err);
+    check(oldgpu::row_experts(stream, shape, l, {}, items.data(), dev(items), runs, x, h, out, err, side), "row experts " + err);
 }
 
 struct ExpertShape {
@@ -1095,6 +1359,20 @@ void test_routed_experts() {
             row_experts(sh.gu, sh.down, sh.N, sh.F, shared, runs, dx, many);
             const auto bits = [&](float* got) { return std::memcmp(fetch(got, rn).data(), want.data(), rn * sizeof(float)) == 0; };
             check(bits(one) && bits(many), name + " card experts have the CPU's bits in " + std::to_string(shared.size()) + " items, alone and in runs");
+            // each length in a queue of its own
+            static oldgpu::SideQueues side;
+            static_assert(oldgpu::side_use("auto", 7, true).shared && !oldgpu::side_use("auto", 7, true).shared_few && !oldgpu::side_use("auto", 7, true).runs);
+            static_assert(oldgpu::side_use("auto", 8, true).shared_few && oldgpu::side_use("auto", 6, false).runs && !oldgpu::side_use("auto", 6, false).shared);
+            static_assert(!oldgpu::side_use("auto", 7, false).runs && oldgpu::side_use("on", 7, false).shared && !oldgpu::side_use("off", 8, true).runs);
+            if (!side.is_open()) cu(side.open(), "side queues");
+            const size_t from = static_cast<size_t>(4 * (runs.n4 - 2));
+            const std::vector<backend::mx::Item> last(shared.begin() + static_cast<int64_t>(from), shared.end());
+            runs.n4 = 2;
+            float* apart = dev_zero<float>(rn);
+            row_experts(sh.gu, sh.down, sh.N, sh.F, last, runs, dx, apart, &side);
+            const std::vector<float> got = fetch(apart, rn);
+            check(std::memcmp(&got[from * static_cast<size_t>(sh.N)], &want[from * static_cast<size_t>(sh.N)], last.size() * static_cast<size_t>(sh.N) * sizeof(float)) == 0,
+                  name + " card experts have the CPU's bits with a queue for each length of run");
         }
 
         const float* host_slots = dev(slots);
@@ -1976,7 +2254,7 @@ void test_row_gdn(QuantFormat few) {
     p.n_embd = N, p.conv_channels = C, p.k_heads = HK, p.v_heads = HV, p.state_size = S, p.conv_kernel = K, p.eps = 1e-6f;
     const uint64_t sb = ext::gdn_scratch_bytes(M, C, HV, S);
     const auto rows = [&](int n) { return dev_zero<float>(static_cast<size_t>(M * n)); };
-    float *s0 = dev(st0), *s1 = dev(st0), *y0 = rows(N), *y1 = rows(N), *h = rows(C), *z = rows(V), *a0 = rows(HV), *b0 = rows(HV),
+    float *s0 = dev(st0), *s1 = dev(st0), *s2 = dev(st0), *h2 = rows(C), *raw = rows(C), *raw2 = rows(C), *y0 = rows(N), *y1 = rows(N), *h = rows(C), *z = rows(V), *a0 = rows(HV), *b0 = rows(HV),
           *y = rows(V);
     void* scr = dev_zero<uint8_t>(sb);
     for (const bool silu : {false, true})
@@ -1988,8 +2266,17 @@ void test_row_gdn(QuantFormat few) {
             a.x = x, a.out = y0, a.state = s0, a.rows = T, a.scratch = {scr, sb}, a.stream = bstream();
             run(ops->gdn_step(*device, p, a), "gdn_step");
             auto in = product(*qkv, x, h, T, ext::RowPost::GdnConv);
-            in.aux = static_cast<const float*>(conv->d.data), in.state = s1 + S * HV * S;
+            in.aux = static_cast<const float*>(conv->d.data), in.state = s1 + S * HV * S, in.raw = raw;
             products({in, product(*gate, x, z, T), product(*al, x, a0, T), product(*be, x, b0, T)});
+            // the same in two steps, the sums first, in place and with a copy of them
+            float* const sums = T % 2 != 0 ? h2 : raw2;
+            products({product(*qkv, x, sums, T)});
+            auto rest = in;
+            rest.data = nullptr, rest.x = sums, rest.x_stride = rest.out_stride, rest.out = h2, rest.state = s2 + S * HV * S, rest.raw = T % 2 != 0 ? nullptr : raw2;
+            products({rest});
+            bits("row gdn convolution of sums" + tokens_name(T), fetch(h2, static_cast<size_t>(T * C)), fetch(h, static_cast<size_t>(T * C)));
+            bits("row gdn history of sums" + tokens_name(T), fetch(s2 + S * HV * S, static_cast<size_t>(C * (K - 1))), fetch(s1 + S * HV * S, static_cast<size_t>(C * (K - 1))));
+            if (T % 2 == 0) bits("row gdn sums" + tokens_name(T), fetch(raw2, static_cast<size_t>(T * C)), fetch(raw, static_cast<size_t>(T * C)));
             run(ops->row_gdn(*device, p, {h, z, a0, b0, s1, y, bstream(), T}), "row_gdn");
             products({product(*out, y, y1, T)});
             const size_t n = static_cast<size_t>(T * N);
@@ -2457,6 +2744,29 @@ int main(int argc, char** argv) {
                 for (const bool once : {true, false}) bench_prompt_qsa_chunk(mode, once, spread);
         return 0;
     }
+    if (argc > 5 && std::string(argv[2]) == "select-twice") {   // the choice in two passes on a dump: DIR, the keys' largest length, how many times the keys
+        SelectCase c;
+        for (const int times : {std::atoi(argv[5])})
+            for (int layer = 0; layer < 64; ++layer)
+                for (const int piece : {160, 352, 2048})
+                    if (select_case_of_dump(argv[3], layer, times, static_cast<float>(std::atof(argv[4])), c))
+                        test_qsa_select_twice("layer " + std::to_string(layer) + " of the dump " + std::to_string(times) + " times over, " + std::to_string(c.blocks) + " blocks", c, piece, true);
+        std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
+        return fails == 0 ? 0 : 1;
+    }
+    if (argc > 2 && std::string(argv[2]) == "select-twice") {   // on built rows: the cases at the cut, then timed ones
+        for (const int first : {2040, 2100, 9000, 40000})
+            for (const int piece : {150, 23}) test_qsa_select_twice("keys at the cut from " + std::to_string(first) + " cells", select_case_at_the_cut(150, first), piece, false);
+        for (const int first : {2560, 4096, 6144, 30720, 59392})
+            for (const int piece : {160, 352, 2048}) test_qsa_select_twice("random keys from " + std::to_string(first) + " cells", select_case(piece == 2048 ? 2048 : 704, first), piece, true);
+        std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
+        return fails == 0 ? 0 : 1;
+    }
+    if (argc > 2 && std::string(argv[2]) == "select-cores") {   // a chunk's scores alone, at 8,192 and 32,768 cells
+        for (const int first : {6144, 30720}) test_qsa_select_cores(2048, first);
+        std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
+        return fails == 0 ? 0 : 1;
+    }
     if (argc > 2 && std::string(argv[2]) == "prompt-hc") {   // a long piece's read of the hyper-connections alone
         ext::PromptProductsArgs sizes{2048, 2048, 2560};
         sizes.dense8 = sizes.hc_cores = true;
@@ -2485,6 +2795,11 @@ int main(int argc, char** argv) {
     test_qsa_attention(24, 2, 256, 3, true);
     test_qsa_attention(16, 2, 256, 75, true, true);
     test_qsa_select();
+    for (const int first : {1, 2040, 6144}) test_qsa_select_cores(first == 6144 ? 2048 : 70, first);
+    for (const int first : {2040, 2100, 9000}) {
+        test_qsa_select_twice("random keys from " + std::to_string(first) + " cells", select_case(150, first), 150, false);
+        for (const int piece : {150, 23}) test_qsa_select_twice("keys at the cut from " + std::to_string(first) + " cells", select_case_at_the_cut(150, first), piece, false);
+    }
     for (const bool coarse : {false, true}) test_prompt_products(coarse);
     test_prompt_hc_cores();
     test_prompt_bf16_cores();

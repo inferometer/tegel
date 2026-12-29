@@ -182,6 +182,17 @@ bool read_flag(const FlagRow& row, const char* arch, FlagArgs& args, FlagValue& 
     return true;
 }
 
+bool own_choice(Flag id, std::initializer_list<const char*> has, std::string& value, const char* area) {
+    if (value.empty()) value = *has.begin();
+    std::string words;
+    for (const char* word : has) {
+        if (value == word) return true;
+        words += (words.empty() ? "" : ", ") + std::string(word) + (words.empty() ? " (default)" : "");
+    }
+    basalt::log::error(area, "%s %s: this model has %s", flag_name(id), value.c_str(), words.c_str());
+    return false;
+}
+
 std::vector<const char*> built_flag_names() {
     uint32_t built = 0;
     const char* list = BASALT_BUILT_MODELS;   // a comma list (cmake/models.cmake)

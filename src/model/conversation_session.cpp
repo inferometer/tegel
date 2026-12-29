@@ -6,6 +6,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/pinned.hpp"
+#include "basalt/core/prompt_weights.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/log.hpp"
 
@@ -80,6 +81,7 @@ public:
             while (here && keep != r.keep.end() && *keep <= end) ++keep;
             if (here && c_.sets_aside()) c_.aside(copy);
             as_kept_ = std::min(as_kept_, r.pos + at);
+            if (!(r.row_logits && at + n > r.logits_from)) c_.no_logits();
             if (!c_.feed(r.tokens + at, n, true)) return {Status::Error, c_.error()};
             if (!hand_aside()) return {Status::Error, kNotTaken};
             if (here && c_.sets_aside()) {
@@ -123,6 +125,12 @@ public:
         if (!reads_patches()) return {Status::NotImplemented, "this model reads no video"};
         return c_.encode_patches(patches, w, h, rows) ? Result{} : Result{Status::Error, c_.error()};
     }
+    bool reads_video() const override { return c_.takes_pictures() && c_.reads_video(); }
+    Result encode_video(const std::string& path, double fps, int max_frames, const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+                        ImageGrid& grid, std::vector<double>& times) override {
+        if (!reads_video()) return {Status::NotImplemented, "this model reads no video"};
+        return c_.encode_video(path, fps, max_frames, group, groups, grid, times) ? Result{} : Result{Status::Error, c_.error()};
+    }
     void images_done() override { c_.pictures_done(); }
     /// A picture's rows alone: a read of its positions, which hold the picture's token.
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid, const PrefillCallbacks& calls) override {
@@ -154,6 +162,8 @@ public:
     /// The windows of several conversations of one runtime in one pass, where it has one; else each in its turn.
     Result decode_batch(ModelSession* const* sessions, const DecodeRequest* reqs, int n) override {
         if (slots_ == nullptr || slots_->slots_rows() <= 0 || n < 2) return ModelSession::decode_batch(sessions, reqs, n);
+        for (int i = 0; i < n; ++i)   // a window longer than a pass takes of one conversation (forced rows): each in its turn
+            if (reqs[i].n_tokens > slots_->chat_rows()) return ModelSession::decode_batch(sessions, reqs, n);
         std::vector<SlotRows> rows;
         for (int i = 0; i < n; ++i) {
             Session& s = static_cast<Session&>(*sessions[i]);   // sessions of one model: all are of this class and runtime
@@ -166,6 +176,11 @@ public:
         return {};
     }
     int batch_rows() const override { return slots_ != nullptr ? slots_->slots_rows() : 0; }
+    /// Several conversations write as many rows each as a pass takes of one; one that writes alone has its whole window.
+    int round_rows(int slots) const override {
+        if (slots_ == nullptr) return 0;
+        return slots >= 2 ? std::min(slots_->slots_rows(), slots * slots_->chat_rows()) : std::max(slots_->slots_rows(), c_.lookup_rows());
+    }
 
     /// A window's place: the conversation stands where it starts.
     Result window_begin(const DecodeRequest& r) {
@@ -467,12 +482,19 @@ public:
     double off_card_expert_share() const override { return c_.off_card_expert_share(); }
     double draft_gain() const override { return c_.draft_gain(); }
     std::vector<CardKv> kv_by_card() const override { return c_.card_kv(); }
+    /// The model's lossy options in force and --prompt-weights bytes where a matrix took it.
+    std::string rounding_word() const {
+        std::string r = c_.rounding();
+        if (core::prompt_weights::taken().load()) r += r.empty() ? "prompt-weights" : ",prompt-weights";
+        return r.empty() ? r : " rounding=" + r;
+    }
     std::string info_words() const override {
         const WeightPlaces w = c_.weight_places();
         return "kv=" + kv_ + " chunk=" + std::to_string(c_.feed_rows()) + " experts_vram_bytes=" + std::to_string(w.experts_vram) +
                " experts_ram_bytes=" + std::to_string(w.experts_ram) + " experts_file_bytes=" + std::to_string(w.experts_file) +
                " trunk_host_bytes=" + std::to_string(w.trunk_host) +
-               (c_.two_cards().empty() ? "" : " two_cards=" + c_.two_cards()) + kHostSamplerLacks;
+               (c_.two_cards().empty() ? "" : " two_cards=" + c_.two_cards()) + rounding_word() +
+               kHostSamplerLacks;
     }
 
 private:

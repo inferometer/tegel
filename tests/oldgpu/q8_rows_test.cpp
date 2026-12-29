@@ -172,6 +172,8 @@ bool check(QuantFormat f, const char* name, int n_out, int n_in, bool times, boo
     const auto weights = static_cast<const uint8_t*>(dw.p);
     const auto codes = basalt::oldgpu::q8_codes_at(room.p, kRows, n_in);
     size_t wrong = 0;
+    if (basalt::oldgpu::q8_product(nullptr, f, weights + basalt::oldgpu::q8_rows_align(f) / 2, n_out, n_in, codes, 1, static_cast<float*>(dy.p), static_cast<int64_t>(ld)) != cudaErrorInvalidValue)
+        std::printf("  a matrix at an odd place is not refused\n"), ++wrong;
     if (bits)
       for (const int way : {0, 1, 2})   // without the tensor cores, and with them where the card has them
         for (const int rows : {1, 2, 3, 4, 5, 7, 8, 9, 13, 16, 17, 31, 64})
@@ -255,6 +257,7 @@ int main(int argc, char** argv) {
         ok = ok && basalt::oldgpu::q8_rows_take(f, 4096);
         ok = check(f, name, 77, 1280, false) && ok;
         ok = check(f, name, times ? 4096 : 260, 4096, times) && ok;
+        ok = check(f, name, 20, 8448, false) && ok;   // over kWordsUpTo of Q4_K and Q5_K
     }
     if (g_far != 0) std::printf("%zu values of the reference are not the CPU decoder's\n", g_far), ok = false;   // each type's own count is on its lines
     std::printf(ok ? "all passed\n" : "FAILED\n");

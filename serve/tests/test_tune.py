@@ -1,4 +1,5 @@
 """`tegel tune`: what it tries on which PC, when it changes a setting, and that the settings file is safe. No model is loaded."""
+import io
 import json
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ from serve.util import vram
 
 QWEN, NEMO, MUSE = (next(m for m in table.load() if m["id"].startswith(name)) for name in ("qwen4/UD-IQ4_XS", "nemochonk", "muse"))
 CORES = {"cores": 6, "performance_cores": 6, "l3_cores": [3, 3], "expert_threads": 6}
+ATTENTION, MATRIX = QWEN["rounding"]
 
 
 @pytest.fixture
@@ -33,10 +35,10 @@ def pc(tmp_path, monkeypatch):
         path, engine_bin, tried = config, str(engine), []
 
         @staticmethod
-        def times(seconds):
+        def times(seconds, read=lambda _entry: 1.0):
             def measure(_self, entry, title=""):
                 Pc.tried.append(seen(entry))
-                return {"read": 1.0, "write": seconds(entry, len(Pc.tried)), "turns": [{}], "state": state(entry)}
+                return {"read": read(entry), "write": seconds(entry, len(Pc.tried)), "turns": [{}], "state": state(entry)}
             monkeypatch.setattr(tune.Tune, "measure", measure)
 
         @staticmethod
@@ -49,12 +51,12 @@ def state(entry):
     """What a server would say of the entry: a cut after 20 of 48 layers where nothing is set."""
     first = entry.get("gpu-share", "20,28").split(",")[0]
     return {"two_cards": f"split:{first}/48" if "," in entry["gpu"] else None, "lookup": entry.get("suffix-draft", 3),
-            "drafter": entry.get("mtp")}
+            "drafter": entry.get("mtp"), "rounding": [o["flag"] for o in QWEN["rounding"] if o["flag"] in entry]}
 
 
 def seen(entry):
     return " ".join([entry["gpu"], *(["cut " + entry["gpu-share"]] if "gpu-share" in entry else []), *(["drafter"] if "mtp" in entry else []),
-                     *(["lookup"] if state(entry)["lookup"] else [])])
+                     *(["lookup"] if state(entry)["lookup"] else []), *(["one rounding"] if entry.get("prompt-attention") == "fast" else [])])
 
 
 def runs(*seconds):
@@ -153,7 +155,8 @@ def test_the_faster_settings_are_written_and_can_be_undone(pc, capsys):
         "1,0 drafter lookup",                                                       # against the start that is known
         "0,1 lookup", "0,1 lookup", "0,1 drafter lookup", "0,1 drafter",
         "0,1 cut 22,26 lookup", "0,1 cut 22,26 lookup", "0,1 lookup",               # it wins, so one step more that way
-        "0,1 cut 24,24 lookup", "0,1 cut 24,24 lookup", "0,1 cut 22,26 lookup"]
+        "0,1 cut 24,24 lookup", "0,1 cut 24,24 lookup", "0,1 cut 22,26 lookup",
+        "0,1 cut 24,24 lookup one rounding", "0,1 cut 24,24 lookup one rounding", "0,1 cut 24,24 lookup"]      # all four: reading decides it
     shown = " ".join(capsys.readouterr().out.split())
     assert "Measured on this PC" in shown and "CPU threads" in shown.split("Nothing to choose here: ")[1] and "Not " not in shown.split("The cards must")[0]
     assert ("Drafting: now repeats from the chat alone. A turn took 9.00 s, and 10.00 s with the drafter and repeats from the chat. "
@@ -269,12 +272,13 @@ def test_nothing_left_is_one_line(pc, monkeypatch, capsys):
     monkeypatch.setitem(tune.SETTINGS, "Drafting", lambda *_: "the model has no drafter")
     (pc.path.parent / "report").write_text(json.dumps(report(R3070, free=20)))
     doc = json.loads(pc.path.read_text())
-    doc["models"][0] = {"model": doc["models"][0]["model"]}
+    doc["models"][0] = {"model": doc["models"][0]["model"], "prompt-attention": "accurate"}
     pc.path.write_text(json.dumps(doc))
     (pc.path.parent / "models" / QWEN["drafter"]["pack"]).unlink()
     assert pc.tune() == 0
-    out = capsys.readouterr().out
-    assert "nothing is left to tune" in out and "Drafting: the model has no drafter" in " ".join(out.split())
+    out = " ".join(capsys.readouterr().out.split())
+    assert "nothing is left to tune" in out and "Drafting: the model has no drafter" in out
+    assert "Prompt attention: the settings say prompt-attention already" in out and "Output matrix: it takes output.weight in Q6_K" in out
 
 
 def test_a_model_is_named_by_its_alias_or_file():
@@ -314,6 +318,9 @@ def test_a_start_is_timed_with_the_text_of_the_use(tmp_path, monkeypatch):
     asked = asked[4:]
     kept = asked[0][0]
     assert all(chat[:1] == kept and len(chat) == 3 for chat, _ in asked[1:]) and [n for _, n in asked] == [16, 106, 106, 106]
+    shared = {"conversation-cache-disk-mib": 4096, "conversation-cache-dir": "chats", "draft-log": "drafts.txt", "conversation-cache-mib": 512}
+    tune.Tune("tegel", tmp_path / "c.json", "stories", 300, shared, 131072).measure({**entry, "conversation-cache-dir": "mine"})
+    assert given["engine"] == {"conversation-cache-mib": 512} and given["models"] == [{"model": "m.basalt", "mtp": "d.basalt"}]
     asked = []
     tune.Tune("tegel", tmp_path / "c.json", "stories", 300, {}, 131072).measure(entry)
     assert "lighthouse" in asked[3][0][0]["content"] and [n for _, n in asked] == [16, 256, 16, 256] and asked[1][0] != asked[3][0]
@@ -393,3 +400,102 @@ def test_a_load_has_a_time_limit_by_the_size_of_the_file(tmp_path):
     with pytest.raises(bench.BenchError, match="(?s)was not loaded after 0 minutes, so the server was stopped.*reading the model"):
         server.__enter__()
     assert server.proc.poll() is not None
+
+
+def test_what_rounds_more_is_tried_where_the_cards_and_the_file_can_run_it(tmp_path, monkeypatch):
+    entry = {"model": QWEN["pack"], "gpu": "0"}
+
+    def found(option, entry, *cards, shared=None):
+        c = tune.rounding(option, QWEN, entry, shared or {}, report(*cards), tmp_path)
+        return c if isinstance(c, str) else [(label, {k: v for k, v in e.items() if k not in entry}) for label, e in c.others]
+    assert found(ATTENTION, entry, R3070) == [("one rounding", {"prompt-attention": "fast"})]
+    assert "GTX" in found(ATTENTION, entry, G1080) and "GTX" in found(ATTENTION, {**entry, "gpu": "0,1"}, R3070, {**G1080, "index": 1})
+    assert "already" in found(ATTENTION, {**entry, "prompt-attention": "accurate"}, R3070)
+    assert "already" in found(ATTENTION, entry, R3070, shared={"prompt-attention": "fast"})
+    assert "does not have it" in found({**ATTENTION, "flag": "no-such-flag"}, entry, R3070)
+    newer = {**ATTENTION, "arch-min": 8.0, "cards": "it is slower there"}
+    assert found(newer, entry, R3070) == [("one rounding", {"prompt-attention": "fast"})]
+    for cards in ((G1080,), (R2070,), (R3070, R2070)):
+        assert "slower" in found(newer, {**entry, "gpu": ",".join(str(c["index"]) for c in cards)}, *cards)
+    assert "Q6_K" in found(MATRIX, entry, G1080)                # the file does not say
+    monkeypatch.setattr(tune, "tensor_type", lambda _pack, name: {"output.weight": "Q6_K"}[name])
+    assert found(MATRIX, entry, G1080) == [("the likeliest words only", {"head-shortlist": True})]
+
+
+def test_only_a_model_with_an_accuracy_test_has_what_rounds_more():
+    have = {m["model"] for m in table.load() if m.get("rounding")}
+    assert have == {"qwen4", "muse", "qwen38-27b"} and all(o["price"] and o["figures"] and o["file"] == "UD-IQ4_XS" for o in QWEN["rounding"])
+    rows8, = next(m for m in table.load() if m["model"] == "muse")["rounding"]      # it missed a depth: the price has to say so
+    assert (rows8["flag"], rows8["value"]) == ("row-inputs", "int8") and "outside Tegel's limit" in rows8["price"] and "-0.40 (-0.57)" in rows8["figures"]
+    assert "60,000 tokens +0.0016 (+0.0030)" in ATTENTION["figures"] and "17,408 test positions" in MATRIX["price"]
+
+
+@posix
+def test_what_rounds_more_is_kept_only_after_a_yes(pc, monkeypatch, capsys):
+    before = pc.path.read_text()
+
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+    pc.times(lambda *_: 10.0, lambda entry: 0.9 if "prompt-attention" in entry else 1.0)
+
+    def tuned(*words, typed=None):
+        if typed is not None:
+            monkeypatch.setattr(sys, "stdin", Terminal(typed))
+        assert pc.tune("--for", "stories", *words) == 0
+        note = json.loads(tune.note_path(pc.path).read_text())["results"][-1]
+        return " ".join(capsys.readouterr().out.split()), json.loads(pc.path.read_text())["models"][0].get("prompt-attention"), note
+    shown, kept, note = tuned()                                 # nobody to ask
+    assert pc.tried[-3:] == ["0,1 drafter lookup one rounding"] * 2 + ["0,1 drafter lookup"]         # B B A after the start that is known
+    assert "It asks before it turns any of these on: Prompt attention: two roundings or one rounding" in shown
+    assert ("Rounding once in prompt attention: reading is 11 % faster here (0.90 s instead of 1.00). With the writing a turn took 10.90 s "
+            "instead of 11.00. It changes the output a little. In our tests nothing was lost") in shown
+    assert "At 60,000 tokens it may be slightly worse. Left off: it changes the output" in shown and "--allow-rounding turns it on" in shown
+    assert kept is None and pc.path.read_text() == before and (note["answer"], note["accuracy"]) == ("no", ATTENTION["price"])
+    shown, kept, note = tuned(typed="?\n\n")                    # the figures, then Enter alone
+    assert "Use it? Enter keeps the exact form. [y/N] (? shows the figures) UD-IQ4_XS. One rounding minus two" in shown
+    assert kept is None and pc.path.read_text() == before and note["answer"] == "no" and "Prompt attention: stays two roundings" in note["text"]
+    shown, kept, note = tuned(typed="y\n")
+    assert kept == "fast" and note["answer"] == "yes" and "Prompt attention: now one rounding" in note["text"] and "--undo" in shown
+    assert pc.tune("--undo") == 0 and pc.path.read_text() == before
+    shown, kept, note = tuned("--allow-rounding")
+    assert kept == "fast" and "as --allow-rounding says" in shown and "Use it?" not in shown
+    shown, kept, _ = tuned(typed="y\n")                         # it is in the settings now
+    assert kept == "fast" and "Use it?" not in shown and "Prompt attention" not in shown.split("Measured on this PC")[1]
+
+
+def test_a_file_of_another_size_is_told_what_the_accuracy_was_measured_with(capsys):
+    r = {"title": "Output matrix", "arms": (("a", {}), ("b", {})), "runs": ([{"read": 1, "write": 2, "turns": [{}]}] * 2, [{"read": 1, "write": 1.5, "turns": [{}]}] * 2)}
+    tuning = tune.Tuning.__new__(tune.Tuning)
+    tuning.rounding, tuning.model = {"Output matrix": MATRIX}, QWEN
+    assert not tuning.keeps(r, False) and r["price"] == MATRIX["price"]
+    for other in (next(m for m in table.load() if m["id"] == "qwen4/UD-Q4_K_XL"),
+                  {**QWEN, "id": "pack/someone--tuned-UD-IQ4_XS.basalt", "model": "pack/someone--tuned-UD-IQ4_XS.basalt"}):      # the same size's name
+        tuning.model = other
+        assert not tuning.keeps(r, False) and r["price"].endswith("That was measured with UD-IQ4_XS, not with this file.")
+    assert "Scoring only the likeliest words is faster here: a turn took 2.50 s instead of 3.00 (reading the same, writing 1.50 instead of 2.00)." in " ".join(
+        capsys.readouterr().out.split())
+
+
+def test_what_only_speeds_reading_is_judged_by_the_reading():
+    def pick(a, b, reading=True):
+        found = tune.decide([[{"read": r, "write": w} for r, w in arm] for arm in (a, b)], reading)
+        return found["pick"], found["decided"]
+    slow, fast = [(2.09, 6.7), (2.10, 6.9)], [(1.98, 6.9), (1.99, 6.7)]
+    assert pick(slow, fast) == (1, True) and pick(slow, fast, reading=False) == (0, False)      # 5 % of the reading, 1 % of the turn
+    assert pick(fast, slow) == (0, True)                                                        # the present one reads faster
+    assert pick(slow, [(2.05, 6.7), (2.06, 6.9)]) == (0, False)                                 # by 2 %
+    assert pick(slow, [(1.90, 6.7), (2.08, 6.9)]) == (0, False)                                 # by less than the runs differ
+    assert pick(slow, [(1.98, 7.4), (1.99, 7.5)]) == (0, False)                                 # the turn got longer by more than its runs differ
+    assert pick(slow[:1], [(1.0, 9.0)]) == (0, False)                                           # one run each drops nothing
+
+
+@posix
+def test_what_the_server_does_not_turn_on_is_dropped(pc, monkeypatch, capsys):
+    before = pc.path.read_text()
+    pc.times(lambda *_: 10.0, lambda entry: 0.5 if "prompt-attention" in entry else 1.0)
+    monkeypatch.setitem(globals(), "state", lambda entry: {"two_cards": "split:20/48", "lookup": 3, "drafter": entry.get("mtp")})     # it ignores the setting
+    assert pc.tune("--for", "stories", "--allow-rounding") == 0
+    shown = " ".join(capsys.readouterr().out.split())
+    assert pc.tried[-1] == "0,1 drafter lookup one rounding" and pc.tried.count(pc.tried[-1]) == 1         # one start, then no more
+    assert "Prompt attention: stays two roundings. One rounding: the server did not turn it on" in shown and pc.path.read_text() == before

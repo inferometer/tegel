@@ -97,7 +97,10 @@ the Qwen3.5 pre-tokenizer and the Unicode category table, reworked from src/unic
 the form of a few rows' products with 8-bit activations and the grid types' readers, reworked from
   ggml/src/ggml-cuda/mmvq.cu and vecdotq.cuh at commit 237d04487 into src/oldgpu/q8_block.cuh and q8_rows.cu;
 the weights as the rows of a tensor-core product for a few rows of activations, each warp copying the next span
-  into its own shared memory, reworked from ggml/src/ggml-cuda/mmq-few.cu at b13708 into src/oldgpu/q8_block.cuh
+  into its own shared memory, reworked from ggml/src/ggml-cuda/mmq-few.cu at b13708 into src/oldgpu/q8_block.cuh;
+the plan of an attention block on FP16 tensor cores (a warp holds its queries over the whole head width, with
+  scores, running softmax and output sums in registers; the block stages a step's keys and values in shared
+  memory), followed from ggml/src/ggml-cuda/fattn-mma-f16.cuh at commit 237d04487 in src/oldgpu/gqa_cores.cu
 Both projects publish the same licence text, reproduced once below.
 ================================================================================
 
@@ -726,9 +729,14 @@ Basalt-Ampere (https://github.com/dunkman/Basalt-Ampere), commit ccb4bc08f
 A fork of Basalt under Basalt's MIT License. The float conversion guards for cards without FP8 and FP4 units in
 src/backend/arch/{ampere,turing,volta,pascal} (kernels/*cvt*.cuh, quant_math.hpp, capabilities.cpp) are adapted
 from its sm_86 branch; each file names it.
-From v0.11.0-ampere.3 (commit 4aaccf2ab): the kernels in src/models/qwen4exp/backend_ext_qsa_select.cu that append a
+From v0.11.0-ampere.3 (commit 4aaccf2ab): the kernels in src/models/qwen4exp/backend_ext_qsa_index.cu that append a
 prompt chunk's index side by side take the idea of its native_qsa_indexer_append_batch
-(src/models/qwen4exp/kernels/native_qsa_indexer.cu) and are written new.
+(src/models/qwen4exp/kernels/native_qsa_indexer.cu) and are written new. From the same commit, also written new, in
+src/models/qwen4exp/backend_ext_qsa_select.cu: the block scores (qsa_select_cores_kernel) take the idea of its
+block_scores_bf16_kernel (src/models/qwen4exp/kernels/qsa_select_scores.cuh), which is itself adapted from ninfer's
+indexer_score_tile (Apache License 2.0, see the ninfer entry); and the choice in two passes (qsa_select_band_kernel)
+takes the idea of its include/basalt/models/qwen4exp/kernels/qsa_two_pass.hpp and
+src/models/qwen4exp/kernels/qsa_select_two_pass.cuh (MIT).
 ================================================================================
 Basalt-Ada ZHA attention (https://github.com/KurrynDev13/Basalt-Ada), commit c9a6803ac
 The ZHA hierarchical attention API, host validation and CUDA kernels in

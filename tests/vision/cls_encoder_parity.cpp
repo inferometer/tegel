@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <random>
 #include <string>
@@ -23,6 +24,8 @@
 #include <cuda_runtime.h>
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/long_work.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/vision/encoder_cpu.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "vision_kernels.cuh"
@@ -309,11 +312,23 @@ void check_encoder(const basalt::core::FileRange& fr, int w, int h) {
     CpuEncoder cpu;
     if (!cpu.init(mp, 0, true, false, err)) { std::printf("cpu init: %s\n", err.c_str()); g_fail++; return; }
     const int cols = (w + 2 * P - 1) / (2 * P), rows = (h + 2 * P - 1) / (2 * P), m = cols * rows;
-    CudaEncoder gpu;
-    if (!gpu.init(mp, m, err)) { std::printf("cuda init: %s\n", err.c_str()); g_fail++; return; }
     const Image img = random_picture(w, h);
     std::map<std::string, std::vector<float>> c, d;
     std::vector<float> oc, od;
+    const std::string tag = " " + std::to_string(w) + "x" + std::to_string(h) + " (" + std::to_string(m) + " cells)";
+    {   // TEGEL: with someone who waits (core/long_work.hpp) the attention goes in groups of heads: the same bits, and it says so
+        int said = 0;
+        std::vector<float> again;
+        bool ok = cpu.encode_padded(img, oc, {});
+        basalt::core::long_work_listener() = [&said] { ++said; };
+        ok = ok && cpu.encode_padded(img, again, {}) && again.size() == oc.size() &&
+                        std::memcmp(again.data(), oc.data(), oc.size() * sizeof(float)) == 0;
+        basalt::core::long_work_listener() = nullptr;
+        std::printf("%s the CPU encoder with a listener%s: the same bits, %d calls\n", ok && said >= LAYERS ? "ok  " : "FAIL", tag.c_str(), said);
+        if (!ok || said < LAYERS) g_fail++;
+    }
+    CudaEncoder gpu;
+    if (!gpu.init(mp, m, err)) { std::printf("cuda init: %s\n", err.c_str()); g_fail++; return; }
     auto tap_c = [&](const std::string& n, const float* p, size_t k) { c[n].assign(p, p + k); };
     auto tap_d = [&](const std::string& n, const float* p, size_t k) { d[n].assign(p, p + k); };
     if (!cpu.encode_padded(img, oc, tap_c) || !gpu.encode_padded(img, od, tap_d)) {
@@ -321,7 +336,6 @@ void check_encoder(const basalt::core::FileRange& fr, int w, int h) {
         g_fail++;
         return;
     }
-    const std::string tag = " " + std::to_string(w) + "x" + std::to_string(h) + " (" + std::to_string(m) + " cells)";
     verdict("embed (class token, patches + positions)" + tag, rel_l2(d["embed"].data(), c["embed"].data(), c["embed"].size()), 1e-5);
     verdict("pre-norm" + tag, rel_l2(d["pre_ln"].data(), c["pre_ln"].data(), c["pre_ln"].size()), 1e-5);
     for (int l = 0; l < LAYERS; ++l) {
@@ -490,7 +504,11 @@ void bench() {
 
 int main() {
     if (cudaFree(nullptr) != cudaSuccess) { std::printf("no CUDA device\n"); return 77; }
-    const std::string path = "cls_encoder_parity.gguf";
+    // TEGEL: the made-up projector (112 MB) goes to the temporary folder, not to the folder the test is started from, and
+    // leaves with the test however it ends: a library that cannot load ends the program from inside.
+    static const std::string path =
+        (std::filesystem::temp_directory_path() / ("cls_encoder_parity_" + std::to_string(basalt::platform::process_id()) + ".gguf")).string();
+    std::atexit([] { std::remove(path.c_str()); });
     write_gguf(path.c_str());
     check_patch_rows(57, 23);
     check_patch_rows(40, 40);

@@ -174,6 +174,7 @@ void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
 }
 
 int beside_checks = 0;   // experts whose integer products the CPU repeated
+int once_checks = 0;     // experts whose rounded products ran again with the rows rounded once
 int ram_form_checks = 0;   // of them, those the CPU also read in the RAM tier's form
 
 /// Experts of two types, a card's against the CPU's. `n_ff` > 0: that hidden width, for a matrix that can lie by columns. `gate`:
@@ -239,6 +240,21 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act,
         const std::vector<float> got = out.host();
         for (size_t i = 0; i < got.size(); ++i) off += std::pow(static_cast<double>(got[i]) - host[i], 2);
         rounded = "the rounded products' error " + std::to_string(std::sqrt(off / size));
+        // the same pairs with their rows rounded once for the layer, in one launch and an expert a launch
+        product->begin();
+        run.rows = rows;
+        bool once = product->rounded(nullptr, run, err) && std::memcmp(out.host().data(), got.data(), got.size() * 4) == 0;
+        product->begin();
+        for (int e = 0; e < 3 && once; ++e) {
+            const std::vector<ExpertProduct::Work> one{work[static_cast<size_t>(e)]};
+            ExpertProduct::Launch part = run;
+            part.work = &one;
+            once = product->rounded(nullptr, part, err);
+        }
+        once = once && std::memcmp(out.host().data(), got.data(), got.size() * 4) == 0;
+        if (!once) off = size;
+        rounded += once ? ", the same bits with the rows rounded once" : ", OTHER BITS with the rows rounded once";
+        ++once_checks;
         if (product->beside_pairs(0) >= pairs) {   // the same experts in host memory, their products on the CPU
             std::vector<ExpertProduct::Work> in_host;
             for (int e = 0; e < 3; ++e) in_host.push_back({w.data() + e * stride, &of[e]});
@@ -404,6 +420,7 @@ int main() {
         experts(QuantFormat::MXFP4, QuantFormat::MXFP4, false, {0.0f, 16.0f}, 11, 1024), experts(QuantFormat::MXFP4, QuantFormat::MXFP4, false, {0.0f, 16.0f}, 200, 1280);
     }
     std::printf("%d kinds of experts with the CPU's integer products, %d of them in RAM's form too\n", beside_checks, ram_form_checks);
+    std::printf("%d kinds of experts with their rows rounded once\n", once_checks);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures != 0;
 }

@@ -75,6 +75,7 @@ void block_conv(const float* x, const float* dyn, int64_t ld_dyn, const float* b
 
 /// The `kTopRow` best of every row's parts of the vocabulary: `parts` = top_parts(vocab) a row, each its kTopRow largest
 /// logits (largest first, the lower id among equals) with their ids. The host merges a row's parts.
+/// A part with NaN has the values NaN and the ids -1.
 constexpr int kTopRow = 16;
 struct TopPart {
     float value[kTopRow];

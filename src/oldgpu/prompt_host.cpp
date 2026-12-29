@@ -2,6 +2,7 @@
 // kernels fuse the last product of a step with the sum (mmq_vec_dot.cuh).
 #include "oldgpu/prompt_host.hpp"
 
+#include "basalt/core/prompt_weights.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "oldgpu/prompt_host_isa.hpp"
@@ -136,6 +137,8 @@ bool products_columns(backend::QuantFormat f, const uint8_t* w, int64_t n_out, i
     return true;
 }
 bool covers(backend::QuantFormat f) {
+    // --prompt-weights bytes: the card rounds these two types' weights and this code does not, so the card keeps them all
+    if (core::prompt_weights::bytes().load(std::memory_order_relaxed) && (f == backend::QuantFormat::IQ2_XS || f == backend::QuantFormat::IQ2_S)) return false;
     return kernels::cpu::cpu_avx2_ok() && (f == backend::QuantFormat::IQ4_XS || f == backend::QuantFormat::Q4_K || scaled_form(f) != nullptr || low_bit_form(f) != nullptr);
 }
 

@@ -20,8 +20,6 @@ namespace attention_ops = basalt::oldgpu::attention;
 using basalt::oldgpu::add, basalt::oldgpu::add_norm, basalt::oldgpu::matrix_bytes, basalt::oldgpu::matrix_tail;
 
 constexpr uint32_t kF32 = 0;
-/// The types whose written rows meet activations of 8 bits: this model's gate admitted the K types and IQ4 too (docs/oldgpu/QWEN38_27B.md).
-constexpr uint64_t kFewTypes = basalt::oldgpu::kFewLow | basalt::oldgpu::kFewMore;
 
 bool good(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
@@ -101,7 +99,6 @@ bool Stage::matrix(std::initializer_list<std::string> names, int64_t n_out, int6
     if (card && !room(d, part * names.size() + out.tail, names.begin()->c_str(), err)) return false;
     out.w = card ? d : host;
     if (counting_) return true;
-    ++(card && basalt::oldgpu::few_takes(few_rows(), kFewTypes, out.type, n_in) ? in_8_bits_ : in_fp32_);
     std::vector<uint8_t> made;
     if (names.size() > 1 || stored != out.type) {
         made.resize(part * names.size());
@@ -222,8 +219,9 @@ bool Stage::buffers(std::string& err) {
         return false;
     attend_scratch_ = scratch;
     if (windows() && (!room(raw_log_, N * W * C, what, err) || !room(h_log_, N * W * C, what, err) || !room(ab_log_, N * W * 2 * HV, what, err))) return false;
-    dense_room_.rows = s_.chunk, dense_room_.few = few_rows();
-    dense_room_.few_types = kFewTypes;
+    dense_room_.rows = s_.chunk, dense_room_.few = s_.few_codes ? model::Conversation::kExactRows : 0;
+    dense_room_.few_types = basalt::oldgpu::kFewLow | basalt::oldgpu::kFewMore;   // this model's gate admitted the K types and IQ4 too (docs/oldgpu/QWEN38_27B.md)
+    if (s_.few_fine) dense_room_.few_fine = true, dense_room_.few_types = basalt::oldgpu::kFewAll;
     beside_ += dense_room_.bytes() + backend::WeightMemory::kBlock;
     dense_room_.half_cores = s_.half_cores;
     if (!counting_ && !dense_.open(dense_room_, err)) return false;
@@ -280,7 +278,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     if (!plan.open(s, err)) return false;
     arena_bytes_ = plan.arena_need();
     const core::OnDevice on(s.device);
-    if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
+    if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) || !good(invalid_.open(), "a flag", err) ||
         !good(cudaMalloc(reinterpret_cast<void**>(&arena_), arena_bytes_), "the layers' memory", err) || !load(err) || !buffers(err))
         return false;
     const auto ready = [&](Layer& l) {
@@ -295,7 +293,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     if (!host_.open(dense_, host_place_, err)) return false;
     if (!moe()) return reset(err);
     // the experts take what the card has left: after everything else has its memory
-    return good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) && experts_.open(experts_setup(), err) && reset(err) &&
+    return good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) && good(side_.open(), "the side queues", err) && experts_.open(experts_setup(), err) && reset(err) &&
            experts_.fill(s.keep_free, err) && experts_.hold(err);
 }
 
@@ -351,6 +349,34 @@ attention_ops::Cache Stage::cache(int i) const {
     return c;
 }
 
+// ---- pictures ----------------------------------------------------------------------------------------------------------
+
+uint8_t* Stage::lend(uint64_t bytes, uint64_t spare, int64_t positions) {
+    const core::OnDevice on(s_.device);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return nullptr;
+    if (uint8_t* at = lent_.plain(bytes, spare)) return at;
+    if (moe()) return nullptr;   // the routed-expert variant's K/V grows head by head: it has no end to lend
+    std::vector<basalt::oldgpu::Held> held;
+    const size_t used = static_cast<size_t>(std::clamp<int64_t>(positions, 0, s_.context)) * static_cast<size_t>(attention_ops::cell_words(cells_form())) * sizeof(uint16_t);
+    for (const attention_ops::Cache& c : caches()) {
+        held.push_back({reinterpret_cast<uint8_t*>(c.k), used});
+        held.push_back({reinterpret_cast<uint8_t*>(c.v), used});
+    }
+    const size_t cells = static_cast<size_t>(n_attention_) * attention_ops::Cache::values(s_.pack->geo.n_kv, s_.context, cells_form());
+    return lent_.lend(reinterpret_cast<uint8_t*>(kv_k_), reinterpret_cast<uint8_t*>(kv_v_ + cells), bytes, held, stream_);
+}
+
+bool Stage::give_back(std::string& err) {
+    const core::OnDevice on(s_.device);
+    return lent_.give_back(stream_, err);
+}
+
+bool Stage::turns(int64_t from, int64_t end, const float* rows, std::string& err) {
+    const core::OnDevice on(s_.device);
+    const size_t row = static_cast<size_t>(attn_.rot);   // rot / 2 pairs of a cosine and a sine
+    return good(cudaMemcpyAsync(turns_ + static_cast<size_t>(from) * row, rows, static_cast<size_t>(end - from) * row * 4, cudaMemcpyHostToDevice, stream_), "the positions' angles", err);
+}
+
 // ---- the forward ------------------------------------------------------------------------------------------------------
 
 bool Stage::take(const float* host, int rows, std::string& err) {
@@ -361,7 +387,7 @@ bool Stage::give(float* host, int rows, std::string& err) {
     const core::OnDevice on(s_.device);
     return good(cudaMemcpyAsync(host, x_, static_cast<size_t>(rows) * static_cast<size_t>(s_.pack->geo.n_embd) * 4, cudaMemcpyDeviceToHost, stream_), "the rows", err) && drain(err);
 }
-bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_), "the stage's work", err); }
+bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_), "the stage's work", err) && invalid_.none(err); }
 
 bool Stage::recurrent(const Layer& l, float* out, int rows, bool window, bool cores, std::string& err) {
     const size_t n = static_cast<size_t>(rows), C = static_cast<size_t>(gdn_.channels()), V = static_cast<size_t>(gdn_.width()), HV = static_cast<size_t>(gdn_.v_heads);
@@ -423,7 +449,7 @@ bool Stage::mlp(const Layer& l, float* out, int rows, bool cores, std::string& e
     return dense_.run(stream_, m.down, up, out, rows, cores, err) && (l.hosted < 0 || host_.used(l.hosted, stream_, err));
 }
 
-bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, std::string& err) try {
+bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, bool unread, std::string& err) try {
     const core::OnDevice on(s_.device);
     const dense::Geometry& g = s_.pack->geo;
     if (rows < 1 || rows > s_.chunk || (how == Rows::window && rows > s_.window) || pos0 + rows > s_.context)
@@ -433,6 +459,9 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, std::strin
     const size_t E = static_cast<size_t>(g.n_embd);
     // the experts that decoded tokens missed take their places now, and a prompt's first layer sends its experts ahead
     if (routes && (!drain(err) || !ready(rows, err) || !experts_.begin(prompt, cores, err) || (prompt && !experts_.read_ahead(0, rows, err)))) return false;
+    if (!invalid_.none(err)) return false;   // what an earlier chunk's rows have shown by now
+    // nothing reads the rows after the model's last layer: it leaves what later tokens read, its mixer's cells or state
+    const bool cells = unread && last() && !routes && !s_.mtp && std::find(s_.taps.begin(), s_.taps.end(), s_.last - 1) == s_.taps.end();
     bool owed = false;   // update_ holds a sublayer's rows that x_ lacks
     for (size_t i = 0; i < layers_.size(); ++i) {
         const Layer& l = layers_[i];
@@ -441,14 +470,15 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, std::strin
         for (int r = 0; r < rows; r += kPiece) {
             const int n = std::min(kPiece, rows - r);
             float *x = x_ + static_cast<size_t>(r) * E, *update = update_ + static_cast<size_t>(r) * E;
-            add_norm(x, owed ? update : nullptr, l.attn_norm, n, g.n_embd, g.eps, normed_, stream_);
-            if (!(l.recurrent ? recurrent(l, update, n, window, cores, err) : attention(l, update, n, pos0 + r, cores, err))) return false;
-            if (routes) continue;
-            add_norm(x, update, l.ffn_norm, n, g.n_embd, g.eps, normed_, stream_);
+            add_norm(x, owed ? update : nullptr, l.attn_norm, n, g.n_embd, g.eps, normed_, stream_, 0, invalid_.card());
+            const bool ends = cells && i + 1 == layers_.size();
+            if (!(l.recurrent ? recurrent(l, update, n, window, cores, err) : attention(l, ends ? nullptr : update, n, pos0 + r, cores, err))) return false;
+            if (routes || ends) continue;
+            add_norm(x, update, l.ffn_norm, n, g.n_embd, g.eps, normed_, stream_, 0, invalid_.card());
             if (!mlp(l, update, n, cores, err)) return false;
         }
         if (routes) {   // the routed FFN takes the chunk's rows at once: an expert's rows share its upload and its product
-            add_norm(x_, update_, l.ffn_norm, rows, g.n_embd, g.eps, h_, stream_);
+            add_norm(x_, update_, l.ffn_norm, rows, g.n_embd, g.eps, h_, stream_, 0, invalid_.card());
             if (!routed(l, update_, rows, how, err)) return false;
             if (prompt && (!stop_.go_on(stream_, err) || (l.tier + 1 < layers() && !experts_.read_ahead(l.tier + 1, rows, err)))) return false;   // before the next experts are sent
         }
@@ -465,7 +495,8 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, std::strin
         if (owed) add(x_, update_, static_cast<int64_t>(rows) * g.n_embd, stream_);
         return true;
     }
-    add_norm(x_, owed ? update_ : nullptr, output_norm_, rows, g.n_embd, g.eps, hidden_, stream_);
+    if (cells) return forward_rows_ = 0, true;
+    add_norm(x_, owed ? update_ : nullptr, output_norm_, rows, g.n_embd, g.eps, hidden_, stream_, 0, invalid_.card());
     forward_pos_ = pos0, forward_rows_ = rows;
     return carried_ == nullptr || good(cudaMemcpyAsync(carried_, hidden_ + static_cast<size_t>(rows - 1) * E, E * 4, cudaMemcpyDeviceToDevice, stream_), "the last row", err);
 } catch (const std::exception& e) {
@@ -508,6 +539,7 @@ bool Stage::heads(int32_t* best, std::string& err) try {
 bool Stage::logits(int row, bool prompt, float* host, std::string& err) {
     const core::OnDevice on(s_.device);
     const size_t vocab = static_cast<size_t>(head_.n_out);
+    if (prompt && forward_rows_ == 0) return err = "logits of a prompt's rows that were read without them", false;
     if (prompt && !dense_.run(stream_, head_, hidden_ + static_cast<size_t>(row) * static_cast<size_t>(head_.n_in), logits_, 1, false, err)) return false;
     if (!good(cudaMemcpyAsync(logits_h_, logits_ + (prompt ? 0 : static_cast<size_t>(row) * vocab), vocab * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) || !drain(err))
         return false;

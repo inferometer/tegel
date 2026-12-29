@@ -84,6 +84,9 @@ public:
     /// Until the next call, which names none: a prompt's feed() may ask `stop` between its layers, from any of its threads. When
     /// that says yes, feed() or the settle() after it fails with the error kReadStopped, and the state is somewhere inside the chunk.
     virtual void stop_when(std::function<bool()> stop) { (void) stop; }
+    /// logits() will be asked of no row of the next prompt feed(), and of that one alone. A runtime may then leave out what
+    /// only logits() reads of its last layer; what a later token, a drafter or a saved state reads keeps its bits.
+    virtual void no_logits() {}
     /// Runs `n` tokens from position() on, which moves past them. `prompt`: they are read, not decoded.
     virtual bool feed(const int32_t* tokens, int n, bool prompt) = 0;
     /// Waits for prompt tokens still being read behind feed().
@@ -184,6 +187,13 @@ public:
         (void) patches; (void) w; (void) h; (void) rows;
         return false;
     }
+    /// ModelSession::reads_video() and encode_video(), for a model that reads a video file through its own processor.
+    virtual bool reads_video() const { return false; }
+    virtual bool encode_video(const std::string& path, double fps, int max_frames, const std::function<bool(const std::vector<float>& rows, int n)>& group,
+                              int& groups, ImageGrid& grid, std::vector<double>& times) {
+        (void) path; (void) fps; (void) max_frames; (void) group; (void) groups; (void) grid; (void) times;
+        return false;
+    }
     /// A request's pictures are encoded: the encoder gives back what it borrowed.
     virtual void pictures_done() {}
     /// Until the next call, which names none: the prompt feed()s find these pictures' rows at their positions, ascending, and
@@ -203,9 +213,13 @@ public:
     virtual const std::string& error() const = 0;
     /// What two cards do together: "peer", or "split:A/B", where A of the B parts that --gpu-share counts are the first card's.
     const std::string& two_cards() const { return two_cards_; }
+    /// The options in force that round more than the exact form, by their flags' names with commas between: a client that
+    /// measures one reads here whether it took effect.
+    const std::string& rounding() const { return rounding_; }
 
 protected:
     std::string two_cards_;   ///< set at the load, empty for one card
+    std::string rounding_;    ///< set at the load, empty for the exact form
 };
 
 /// sample_host's pick after token `row` of the last feed() without its logits on the host; -1 where it takes them.

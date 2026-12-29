@@ -48,7 +48,7 @@ uint64_t ExpertSide::buffer_bytes(const Setup& s, int rows) {
 }
 uint64_t ExpertSide::bytes(const Setup& s) { return core::ExpertCard::ring_bytes(own_parts(s), part(s)) + 4 * scratch(s) + buffer_bytes(s, s.own_rows); }
 uint64_t ExpertSide::lent_bytes(const Setup& s) {
-    return s.own_rows < s.max_rows ? buffer_bytes(s, s.max_rows) + static_cast<uint64_t>(std::max(0, s.parts - own_parts(s))) * part(s) + core::ExpertCache::kReadPast : 0;
+    return s.own_rows < s.max_rows ? buffer_bytes(s, s.max_rows) + static_cast<uint64_t>(more_parts(s)) * part(s) + core::ExpertCache::kReadPast : 0;
 }
 
 /// Buffers for chunks of up to `rows` rows, at `at` or in memory of their own.
@@ -71,16 +71,29 @@ bool ExpertSide::make(Buffers& b, int rows, uint8_t* at, std::string& err) {
 
 bool ExpertSide::lend(uint8_t* at, std::string& err) {
     const core::OnDevice on(s_.device);
-    const int parts = std::max(0, s_.parts - own_parts(s_));
-    return make(lent_, s_.max_rows, at, err) && card.more_parts(at + buffer_bytes(s_, s_.max_rows), parts, err);
+    // the ring's parts first, the last in memory first in the ring: a shorter chunk has fewer of them, and what it borrows
+    // is the end of the memory
+    for (int i = more_parts(s_) - 1; i >= 0; --i)
+        if (!card.more_parts(at + static_cast<size_t>(i) * part(s_), 1, err)) return false;
+    return make(lent_, s_.max_rows, at + static_cast<size_t>(more_parts(s_)) * part(s_), err);
 }
 
-bool ExpertSide::use_lent(bool yes, std::string& err) {
+ExpertSide::Loan ExpertSide::loan(const Setup& s, uint64_t owner_most, uint64_t owner_bytes, int parts) {
+    const int more = more_parts(s);
+    Loan l;
+    l.parts = parts < 0 ? more : std::min(parts, more);
+    l.ring = owner_most + static_cast<uint64_t>(more - l.parts) * part(s);
+    l.begin = l.ring - std::min(owner_bytes, owner_most);
+    l.buffers = owner_most + static_cast<uint64_t>(more) * part(s);
+    return l;
+}
+
+bool ExpertSide::use_lent(int parts, std::string& err) {
     const core::OnDevice on(s_.device);
     for (cudaStream_t s : {s_.stream, back_stream_, landing_stream_})
         if (s != nullptr && !good(cudaStreamSynchronize(s), "the experts' work", err)) return false;
-    now_ = yes ? &lent_ : &own_;
-    return card.use_more(yes, err);
+    now_ = parts >= 0 ? &lent_ : &own_;
+    return card.use_more(std::max(parts, 0), err);
 }
 
 bool ExpertSide::open(const Setup& s, std::string& err) {
@@ -128,6 +141,10 @@ bool ExpertSide::launch(const Rows& r, const std::vector<Group>& g, const std::v
     ExpertProduct::Launch l;
     l.layer = r.layer, l.work = &work, l.packed = s_.helper, l.ram_form = ram_form;
     l.x = s_.helper ? now_->x : r.x;
+    size_t all = 0;
+    for (const Group& group : g) all += group.pairs.size();
+    // rounding a row costs about as much as copying it rounded twice: once for all pays from two pairs a row on
+    if (r.rounded && all >= 2 * static_cast<size_t>(r.rows)) l.rows = r.rows;
     for (size_t at = 0; at < g.size();) {
         const unsigned o = lands ? next_out_++ % kOuts : 0;
         l.out = s_.helper ? now_->out[o] : r.out;

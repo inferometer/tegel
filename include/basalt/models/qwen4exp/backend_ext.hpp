@@ -474,6 +474,12 @@ struct QsaIndexArgs {
 ///   n_bid+1 for every active row, pooled_stride >= idx_dim.
 struct QsaSelectPlan {
     QsaShape shape;
+    bool cores = false;   ///< the scores against finished blocks take the query and the pooled key rounded once to FP16, on a
+                          ///< card with FP16 tensor cores: other bits than the exact scores, the same on those cards and for
+                          ///< any division of the rows
+    float key_norm = 0.0f;   ///< no finished block's pooled key is longer than this, the keys being finite (0: not known).  With it
+                             ///< the rows of a chunk on such a card are scored in FP16 first and exactly near the cut alone: the
+                             ///< ids are those of the exact scores, which goes before `cores`
 };
 
 struct QsaSelectArgs {
@@ -822,14 +828,14 @@ enum class RowPost : uint8_t {
     Plain,       ///< out[r] = s[r]
     ScaledSilu,  ///< out[r] = silu(s[r] * scale)
     GdnConv,     ///< out[r] = silu(conv of channel r's history and s[r]); aux = taps F32 [rows][4], state = history [rows][3],
-                 ///< which the tokens advance in order
+                 ///< which the tokens advance in order.  With null weights x[r] is s[r], and out may be x
     HcMix,       ///< out[d] = scale * sum over c < 4 of aux[c * rows / 4 + d] * sigmoid(s[c * rows / 4 + d])
     SwiGlu,      ///< no weights: out[r] = silu(x[r]) * aux[r]
     Copy,        ///< no weights: out[r] = x[r]
 };
 
 /// One matrix over the activations of `tokens` tokens; its weights are read once.  Token k reads x + token[k] * x_stride
-/// (SwiGlu and Copy: x + k * x_stride) and aux + k * aux_stride (GdnConv: aux as it is) and writes out + k * out_stride.  cols is a multiple of 32, the rows are packed, x and the weights are aligned to 16 bytes.
+/// (SwiGlu, Copy and a GdnConv without weights: x + k * x_stride) and aux + k * aux_stride (GdnConv: aux as it is) and writes out + k * out_stride.  cols is a multiple of 32, the rows are packed, x and the weights are aligned to 16 bytes.
 /// out may be page-locked host memory; the values are there once the stream has passed the launch.
 struct RowProduct {
     const void* data = nullptr;   ///< device weight rows

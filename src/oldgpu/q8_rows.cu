@@ -1,6 +1,7 @@
 // src/oldgpu/q8_rows.cu - see q8_rows.hpp.
 #include "oldgpu/q8_rows.hpp"
 
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "oldgpu/q8_block.cuh"
 #include "oldgpu/q8_fp4.cuh"
 
@@ -21,10 +22,11 @@ __global__ void q8_codes_kernel(const float* __restrict__ x, int n_in, Q8Codes t
     if (s >= n_in) return;
     const float4 a = reinterpret_cast<const float4*>(x + row + s)[2 * lane], b = reinterpret_cast<const float4*>(x + row + s)[2 * lane + 1];
     const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-    float most = 0.0f;
+    uint32_t bits = 0;   // infinity and NaN are the largest: the group's scale, and with it the row's products, is then no number either
 #pragma unroll
-    for (int i = 0; i < 8; ++i) most = fmaxf(most, fabsf(v[i]));
-    most = fmaxf(most, __shfl_xor_sync(0xFFFFFFFFu, most, 1)), most = fmaxf(most, __shfl_xor_sync(0xFFFFFFFFu, most, 2));
+    for (int i = 0; i < 8; ++i) bits = max(bits, kernels::magnitude_bits(v[i]));
+    bits = max(bits, __shfl_xor_sync(0xFFFFFFFFu, bits, 1)), bits = max(bits, __shfl_xor_sync(0xFFFFFFFFu, bits, 2));
+    const float most = __uint_as_float(bits);
     const float to_code = most > 0.0f ? 127.0f / most : 0.0f;
     uint32_t c[2] = {};
 #pragma unroll
@@ -48,11 +50,14 @@ struct Call {
     float* out;
     int64_t ld_out;
     int device;
-    bool tile;   ///< windows of kTileFrom rows and more on the int8 tensor cores
+    bool tile;   ///< windows of kTileFrom<F> rows and more on the int8 tensor cores
     bool few;    ///< windows of few_from<F>() rows and more by q8_few_kernel
+    bool rtx30;  ///< such a card, whichever way was asked for
 };
 
-constexpr int kTileFrom = 7;
+/// The window from which the tile is the faster way on RTX 20 cards, measured on an RTX 2070 at 17,408 x 5,120 and 12,288 x 2,048 (docs/oldgpu/TECHNIQUES.md, 40).
+template <QuantFormat F>
+constexpr int kTileFrom = F == QuantFormat::Q4_K || F == QuantFormat::Q5_K ? 9 : 8;
 /// The window from which q8_few_kernel is the faster way for a type and a shape, measured on an RTX A4000 (docs/oldgpu/TECHNIQUES.md,
 /// 41). Q8_0's chains decode nothing and NVFP4's little (they read a row as fast as the card reads memory), so both hold out to 4
 /// rows on every shape; the kernel's IQ1 decoding costs three chains of one row, so those
@@ -93,7 +98,7 @@ template <QuantFormat F, int V>
 int chains(const Call& c, const uint16_t* t, int at) {
     const int n = std::min(V, c.rows - at);
     const Q8Codes x{c.x.codes + static_cast<int64_t>(at) * c.n_in, c.x.d + static_cast<int64_t>(at) * (c.n_in / kGroup), nullptr};
-    row::q8_chain_kernel<F, V><<<dim3(static_cast<unsigned>(c.n_out)), 128, 0, c.s>>>(c.w, c.row_bytes, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
+    row::q8_chain_launch<F, V>(c.s, c.rtx30, c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
     return at + n;
 }
 
@@ -107,12 +112,12 @@ bool pick(const Call& c) {
         const Q8Codes x{c.x.codes + static_cast<int64_t>(at) * c.n_in, c.x.d + static_cast<int64_t>(at) * (c.n_in / kGroup), c.x.quarters + static_cast<int64_t>(at) * c.n_in};
         if (c.few && n >= few_from<F>(c.n_out, c.n_in)) {
             const dim3 blocks(static_cast<unsigned>((c.n_out + 15) / 16));
-            if (n > 8) row::q8_few_kernel<F, 2><<<blocks, 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
-            else row::q8_few_kernel<F, 1><<<blocks, 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
+            if (n > 8) row::q8_few_kernel<F, 2, Q8Codes><<<blocks, 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
+            else row::q8_few_kernel<F, 1, Q8Codes><<<blocks, 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
             at += n;
             continue;
         }
-        if (c.tile && !c.few && n >= kTileFrom) {   // with the few-row kernel on the card, what it leaves is the chains'
+        if (c.tile && !c.few && n >= kTileFrom<F>) {   // with the few-row kernel on the card, what it leaves is the chains'
             row::q8_tile_kernel<F><<<dim3(static_cast<unsigned>((c.n_out + 31) / 32)), 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
             at += n;
             continue;
@@ -156,6 +161,10 @@ bool dispatch(QuantFormat f, const Call& c) {
 
 }  // namespace
 
+const uint16_t* q8_table(QuantFormat f, int device) {
+    return f == QuantFormat::IQ1_S ? table<QuantFormat::IQ1_S>(device) : f == QuantFormat::IQ1_M ? table<QuantFormat::IQ1_M>(device) : table<QuantFormat::Q8_0>(device);
+}
+
 bool q8_rows_take(QuantFormat f, int64_t n_in) {
     using enum QuantFormat;
     if (n_in <= 0 || n_in % kSpan != 0) return false;
@@ -185,8 +194,9 @@ cudaError_t q8_product_by(cudaStream_t s, QuantFormat f, const uint8_t* w, int n
     if (const cudaError_t e = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device); e != cudaSuccess) return e;
     const bool cores = 10 * major + minor >= 75, copies = major >= 8;   // int8 tensor cores; copies to shared memory without a register
     if ((tile == 1 && !cores) || (tile == 2 && !copies)) return cudaErrorNotSupported;
+    if (reinterpret_cast<uintptr_t>(w) % q8_rows_align(f) != 0) return cudaErrorInvalidValue;
     const Call c{s, w, static_cast<int64_t>(n_in / backend::lowbit::block_elems(f)) * backend::lowbit::block_bytes(f), n_out, n_in, x, rows, out, ld_out, device,
-                 tile == 1 || (tile < 0 && cores), tile == 2 || (tile < 0 && copies)};
+                 tile == 1 || (tile < 0 && cores), tile == 2 || (tile < 0 && copies), copies};
     return dispatch(f, c) ? cudaGetLastError() : cudaErrorInvalidValue;
 }
 

@@ -19,6 +19,7 @@ static void check(bool ok, const char* what) {
 class Summing : public Conversation, public ConversationSlots {
 public:
     explicit Summing(int slots) : chats_(static_cast<size_t>(slots)) {}
+    void loaded_as(const std::string& two_cards, const std::string& rounding) { two_cards_ = two_cards, rounding_ = rounding; }
     bool select(int slot) override {
         if (slot < 0 || slot >= static_cast<int>(chats_.size())) return err_ = "no such slot", false;
         if (slot != now_) ++switches;
@@ -62,6 +63,7 @@ public:
     WeightPlaces weight_places() const override { return {}; }
     const std::string& error() const override { return err_; }
     int slots_rows() const override { return 4; }
+    int chat_rows() const override { return most; }
     bool feed_slots(std::span<const SlotRows> rows) override {
         ++passes;
         for (const SlotRows& r : rows)
@@ -69,7 +71,7 @@ public:
         return true;
     }
     int64_t reading_of(int slot) const { return chats_[static_cast<size_t>(slot)].reading; }
-    int switches = 0, passes = 0;
+    int switches = 0, passes = 0, most = 4;   // `most`: rows of one conversation a pass takes
 
 private:
     struct Chat {
@@ -143,6 +145,14 @@ int main() {
     std::unique_ptr<ModelSession> s = make_conversation_session(*b, "fp16");
     check(s != nullptr && s->max_window() == 4, "a slot serves through the shared session");
 
+    // what the runtime says of its load stands in a slot's INFO words: the status and `tune` read the cards' way there
+    Summing shared(2);
+    shared.loaded_as("split:3/8", "prompt-attention");
+    std::unique_ptr<Conversation> of_two = conversation_slot(shared, shared, 1);
+    const std::string words = make_slot_session(*of_two, shared, 1, "fp16")->info_words() + " ";
+    check(words.find(" two_cards=split:3/8 ") != std::string::npos && words.find(" rounding=prompt-attention") != std::string::npos, "a slot's session names the two cards' way and the rounding");
+    check(make_slot_session(*b, two, 1, "fp16")->info_words().find("two_cards=") == std::string::npos, "and neither where the runtime set none");
+
     // the windows of two slots' sessions go to the runtime as one pass, and each session has the picks of its own rows:
     // those of the same windows one after the other
     const auto windows = [](Summing& rt, bool together, int32_t* picks, int& passes) {
@@ -172,6 +182,12 @@ int main() {
     check(windows(in_turn, false, want, turns) && turns == 0, "windows one after the other are no pass of several");
     check(windows(at_once, true, got, passes) && passes == 2, "two sessions' windows are one pass each time");
     check(std::equal(want, want + 7, got), "and every row has the pick it has in its own window");
+    // a runtime whose pass takes one row of a conversation runs the longer windows each in its turn
+    Summing single(2);
+    single.most = 1;
+    int32_t apart[7] = {-3, -3, -3, -3, -3, -3, -3};
+    check(windows(single, true, apart, passes) && passes == 0, "windows longer than a pass takes are no pass");
+    check(std::equal(want, want + 7, apart), "and have the same picks");
     check(s->batch_rows() == 0, "a session that is not a slot's has no batch");
 
     if (failures) return std::printf("%d failed\n", failures), 1;

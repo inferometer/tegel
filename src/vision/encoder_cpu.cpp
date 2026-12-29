@@ -8,6 +8,7 @@
 #include <thread>
 #include <utility>
 
+#include "basalt/core/long_work.hpp"   // TEGEL
 #include "basalt/platform/compiler.hpp"
 
 #include "cpu_pool.hpp"
@@ -67,7 +68,11 @@ void attend_all(const float* qkv, int n, int E, int H, float kq, std::vector<flo
                 for (int i = 0; i < D; ++i) vt[((size_t) hd * D + i) * n + t] = r[2 * E + i];
             }
     });
-    parallel_for(T, H * nqb, [&](int a0, int a1) {
+    // TEGEL: with someone who waits for a long encode (core/long_work.hpp) the heads go in groups, and each group says that
+    // the work goes on: the attention of a large picture is most of a layer's minutes. Without a listener, all heads at once.
+    const int group = core::long_work_listener() ? std::max(1, H / 8) : H;
+    for (int g0 = 0; g0 < H; g0 += group, core::long_work())   // the body keeps upstream's indent
+    parallel_for(T, std::min(group, H - g0) * nqb, [&](int a0, int a1) {
         const size_t qd_need = static_cast<size_t>(QB) * D;
         const size_t sc_need = static_cast<size_t>(QB) * n;
         thread_local std::vector<float> qc, sc, oc;
@@ -75,7 +80,7 @@ void attend_all(const float* qkv, int n, int E, int H, float kq, std::vector<flo
         if (sc.size() < sc_need) sc.resize(sc_need);
         if (oc.size() < qd_need) oc.resize(qd_need);
         for (int a = a0; a < a1; ++a) {
-            const int hd = a / nqb, q0 = (a % nqb) * QB, rows = std::min(QB, n - q0);
+            const int hd = g0 + a / nqb, q0 = (a % nqb) * QB, rows = std::min(QB, n - q0);
             for (int r = 0; r < rows; ++r) std::memcpy(&qc[(size_t) r * D], &qkv[(size_t) (q0 + r) * 3 * E + hd * D], D * sizeof(float));
             gemm_f32w(qc.data(), &kh[(size_t) hd * n * D], sc.data(), rows, n, D, 1);
             for (int r = 0; r < rows; ++r) {

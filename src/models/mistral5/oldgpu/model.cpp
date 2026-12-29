@@ -13,7 +13,7 @@
 #include "models/mistral5/oldgpu/attend_part.hpp"
 #include "models/mistral5/vision.hpp"
 #include "oldgpu/cells.hpp"
-#include "oldgpu/fit.hpp"
+#include "oldgpu/lay.hpp"
 #include "oldgpu/window.hpp"
 
 #include <algorithm>
@@ -62,10 +62,10 @@ bool rank_experts(const std::string& profile, const Pack& p, std::vector<std::pa
     return true;
 }
 
-/// The pack's output matrix, for the card that takes its last rows.
-HeadPart::Head output_matrix(const Pack& p, const uint8_t* file) {
+/// The pack's output matrix, for the card that takes its last rows, over `rows` rows at most.
+HeadPart::Head output_matrix(const Pack& p, const uint8_t* file, int rows) {
     HeadPart::Head h;
-    h.n_vocab = p.geo.n_vocab, h.n_embd = p.geo.n_embd;
+    h.n_vocab = p.geo.n_vocab, h.n_embd = p.geo.n_embd, h.rows = rows;
     if (const TensorRef* t = p.find("output"); t != nullptr) h.type = t->type, h.host = file + t->offset, h.bytes = t->bytes;
     return h;
 }
@@ -76,56 +76,74 @@ std::string gib(uint64_t b) {
     return t;
 }
 
+bool free_on(int device, uint64_t& free, std::string& err) {
+    const core::OnDevice on(device);
+    size_t f = 0, all = 0;
+    const cudaError_t e = core::gpu_mem_info(&f, &all);
+    free = f;
+    if (e != cudaSuccess) err = std::string("free memory: ") + cudaGetErrorString(e);
+    return e == cudaSuccess;
+}
+
 /// `why` stays empty when the card holds the stage for this context, and the helper, if there is one, enough experts to be worth it.
 bool fits(const Stage::Setup& s, std::string& why, std::string& err) {
     Stage::Need need;
-    if (!Stage::need(s, need, err)) return false;
-    const auto room = [&](int device, uint64_t& free) {
-        const core::OnDevice on(device);
-        size_t f = 0, all = 0;
-        const cudaError_t e = core::gpu_mem_info(&f, &all);
-        free = f;
-        if (e != cudaSuccess) err = std::string("free memory: ") + cudaGetErrorString(e);
-        return e == cudaSuccess;
-    };
     uint64_t main = 0, helper = 0;
-    if (!room(s.device, main) || (s.helper >= 0 && !room(s.helper, helper))) return false;
+    if (!Stage::need(s, need, err) || !free_on(s.device, main, err) || (s.helper >= 0 && !free_on(s.helper, helper, err))) return false;
     const uint64_t experts = static_cast<uint64_t>(s.pack->geo.n_expert) * s.pack->experts.front().blob_bytes;
     if (need.main + s.keep_free > main)
         why = "blocks " + std::to_string(s.first) + " to " + std::to_string(s.last - 1) + " take " + gib(need.main + s.keep_free) + " on card " + std::to_string(s.device) +
               " with a context of " + std::to_string(s.context) + " and " + std::to_string(s.chunk) + " rows of a prompt at a time, and " + gib(main) + " are free";
-    else if (s.helper >= 0 && need.helper + HeadPart::bytes(output_matrix(*s.pack, s.file)) + s.keep_free + experts > helper)
+    else if (s.helper >= 0 && need.helper + HeadPart::bytes(output_matrix(*s.pack, s.file, Stage::logit_rows(s))) + s.keep_free + experts > helper)
         why = "the helper has room for less than a layer's experts, " + gib(helper) + " free";
     return true;
 }
 
-/// Gives the stages the longest prompt chunk with which each fits its card, halves of `chunk` down to `least`. `why` is
-/// empty when there is one.
+/// Gives the stages the longest prompt chunk with which each fits its card, halves of `chunk` down to `least`. `why` is empty
+/// when there is one. A chunk borrows where its card has room for that, too, which takes a little more; a shorter one would
+/// borrow sooner, but every chunk uploads the experts off the card again, and that costs a prompt more than they bring.
 bool fit_chunk(const std::vector<Stage::Setup*>& stages, int chunk, int least, std::string& why, std::string& err) {
     bool read = true;
     (void) basalt::oldgpu::halve_to_fit(chunk, least, [&](int rows) {
         why.clear();
         for (Stage::Setup* s : stages) {
-            s->chunk = rows;
+            s->chunk = rows, s->lends = false;
             read = read && fits(*s, why, err);
             if (!read || !why.empty()) break;
         }
         return !read || why.empty();
     });
-    return read;
+    if (!read || !why.empty()) return read;
+    for (Stage::Setup* s : stages) {
+        std::string no;
+        s->lends = s->chunk > Stage::kPiece;
+        if (s->lends && !fits(*s, no, err)) return false;
+        s->lends = s->lends && no.empty();
+    }
+    return true;
 }
 
-/// Whether `context` fits with prompt chunks of `rows`.
-bool holds_context(std::vector<Stage::Setup> stages, int64_t context, int rows) {
-    std::string why, err;
-    std::vector<Stage::Setup*> v;
-    for (Stage::Setup& s : stages) s.context = context, v.push_back(&s);
-    return fit_chunk(v, rows, kLeastChunk, why, err) && why.empty() && v.front()->chunk == rows;
-}
-
-/// The longest context up to `most` that fits with prompt chunks of `rows`, 0 for none.
-int64_t longest_context(const std::vector<Stage::Setup>& stages, int64_t most, int rows) {
-    return basalt::oldgpu::largest_to_fit(kContextStep, most, [&](int64_t context) { return holds_context(stages, context, rows); });
+/// The line of a start that says which chunk a card has and why: on a card near its limit a few dozen MiB decide it.
+bool say_chunk(const Stage::Setup& s, int asked, std::string& err) {
+    const auto mib = [](uint64_t b) { return static_cast<long long>((b + (1 << 20) - 1) >> 20); };
+    uint64_t free = 0;
+    const auto needs = [&](int rows, bool lends, uint64_t& n) {
+        Stage::Setup t = s;
+        Stage::Need need;
+        t.chunk = rows, t.lends = lends;
+        if (!Stage::need(t, need, err)) return false;
+        n = need.main + s.keep_free;
+        return true;
+    };
+    uint64_t own = 0, lent = 0, longer = 0;
+    const bool may = s.chunk > Stage::kPiece, more = s.chunk < asked;
+    const int next = std::min(asked, 2 * s.chunk);
+    if (!free_on(s.device, free, err) || !needs(s.chunk, false, own) || (may && !needs(s.chunk, true, lent)) || (more && !needs(next, false, longer))) return false;
+    std::string why = s.lends ? "borrowed from the experts, " + std::to_string(mib(lent)) + " MiB needed" : "memory of its own, " + std::to_string(mib(own)) + " MiB needed";
+    if (may && !s.lends) why += " (borrowing needs " + std::to_string(mib(lent)) + ")";
+    if (more) why += "; " + std::to_string(next) + " tokens need " + std::to_string(mib(longer));
+    basalt::log::info("basalt mistral5", "card %d: prompt chunks of %d tokens, %s, %lld MiB free, with the whole K/V and the reserve", s.device, s.chunk, why.c_str(), static_cast<long long>(free >> 20));
+    return true;
 }
 
 /// The first block of the second card: the MoE layers divide as the shares do.
@@ -213,7 +231,8 @@ void SecondStage::work() {
 model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     if (req.paths.empty()) return fail("no model path");
-    if (req.sessions > 1) return {model::Status::Refused, "mistral5: one slot only on this card"};
+    if (req.sessions > kMostChats) return {model::Status::Refused, "mistral5: at most " + std::to_string(kMostChats) + " slots on these cards"};
+    if (req.vision && req.sessions > 1) return {model::Status::Refused, "mistral5: pictures are read with one conversation: --max-running 1, or without --vision"};
     if (!open_pack(req.paths.front(), pack_, err_) || !check_experts(pack_, err_)) return fail(err_);
     const Geometry& g = pack_.geo;
     desc_.arch = kArch;
@@ -235,9 +254,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.last = static_cast<int>(g.blocks.size());
     s.context = context_;
     s.fp8_kv = req.kv == "fp8";
+    s.chats = std::max(1, req.sessions);
     s.window = window_ = std::clamp(req.spec, 1, kWindow);
     // every chunk brings up most of the experts off the card, so a long prompt goes in fewer; a short context keeps the room
-    const int chunk = static_cast<int>(std::min<int64_t>(context_ > kLongChunk ? kLongChunk : kChunk, context_));
+    const bool given = req.prompt_chunk > 0;
+    const int chunk = static_cast<int>(std::min<int64_t>(given ? req.prompt_chunk : context_ > kLongChunk ? kLongChunk : kChunk, context_));
     const int reserve = req.vram_reserve_given ? req.vram_reserve_mib : models::old_gpu_reserve_mib(models::kMistral5Reserve.mib, platform::gpu_memory_pages());
     s.cpu_share = req.prefill_cpu_share;
     backend::common::set_cpu_threads(req.pool_workers);
@@ -257,62 +278,36 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     for (const model::GpuCards::Card& c : req.gpus.cards) devices.push_back(c.device);
     s.half_cores = core::devices_tensor_cores(devices);
     if (two) s.head_rows = HeadPart::first(g.n_vocab);
-    bool helper = req.gpus.mode == program::GpuMode::Peer || (req.gpus.mode == program::GpuMode::Auto && req.gpus.given.empty());
-    if (helper) {
-        if (!req.gpus.given.empty()) return fail("--gpu-share divides a split's layers; a helper card takes the experts its link brings");
-        s.helper = req.gpus.cards.at(1).device;
-        std::string why;
-        // on its own a card that would need chunks shorter than kHelperChunk is better off sharing the layers
-        if (!fit_chunk({&s}, chunk, req.gpus.mode == program::GpuMode::Peer ? kLeastChunk : kHelperChunk, why, err_)) return fail(err_);
-        if (!why.empty() && req.gpus.mode == program::GpuMode::Peer) return fail("--gpu-mode peer: " + why + "; use --gpu-mode split or a smaller --max-context");
-        helper = why.empty();
-        if (req.gpus.mode == program::GpuMode::Auto) {
-            const int64_t shorter = helper ? 0 : basalt::oldgpu::shorter_context(kContextStep, context_, [&](int64_t c) { return holds_context({s}, c, kChunk); });
-            const std::string hint = shorter > 0 ? "; --max-context " + std::to_string(shorter) + " or less leaves room for the second card as a helper, which reads follow-up turns faster" : "";
-            basalt::log::info("basalt mistral5", "gpu-mode auto: %s%s", helper ? "peer" : ("split, " + why).c_str(), hint.c_str());
-        }
-        if (helper && s.chunk <= kHelperChunk)
-            basalt::log::warn("basalt mistral5", "a context of %lld tokens leaves the main card VRAM for %d tokens of a prompt at a time, not %d: a long new prompt is read "
-                              "in short chunks and takes longer; --gpu-mode split reads it faster, and reads short turns and writes slower",
-                              static_cast<long long>(context_), s.chunk, chunk);
-        else if (helper && s.chunk < chunk)
-            basalt::log::info("basalt mistral5", "a context of %lld tokens leaves the main card VRAM for %d tokens of a prompt at a time, not %d",
-                              static_cast<long long>(context_), s.chunk, chunk);
-        if (!helper) s.helper = -1;
-    }
-    const bool split = two && !helper;
-    Stage::Setup later = s;
-    if (split) {
+    using basalt::oldgpu::LayAsk, basalt::oldgpu::Laid;
+    LayAsk ask;
+    ask.chunk = chunk, ask.least_chunk = kLeastChunk, ask.helper_chunk = kHelperChunk, ask.enough = kChunk;
+    ask.context = context_, ask.context_step = kContextStep;
+    ask.two = two, ask.helper_device = two ? req.gpus.cards[1].device : -1;
+    ask.mode = req.gpus.mode == program::GpuMode::Peer ? LayAsk::Mode::peer : req.gpus.mode == program::GpuMode::Auto ? LayAsk::Mode::automatic : LayAsk::Mode::split;
+    ask.share_given = !req.gpus.given.empty(), ask.turns_faster = true;
+    const auto open_rest = [&](int device) {   // the part of the output matrix that the card without the last block reads
+        head_rest_ = std::make_unique<HeadPart>();
+        return head_rest_->open(output_matrix(pack_, map_.data(), Stage::logit_rows(s)), device, err_);
+    };
+    bool rest = true;
+    const auto cut = [&](Stage::Setup& a, Stage::Setup& b) {
         const std::vector<model::GpuCards::Card>& c = req.gpus.cards;
         const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(c[0].free) / static_cast<double>(c[0].free + c[1].free);
-        later.first = s.last = cut_blocks(g, share);
-        later.device = c[1].device;
-    }
-    if (two) {   // before the free memory is read
-        head_rest_ = std::make_unique<HeadPart>();
-        if (!head_rest_->open(output_matrix(pack_, map_.data()), helper ? s.helper : s.device, err_)) return fail(err_);
-    }
-    if (!helper) {
-        std::string why;
-        std::vector<Stage::Setup> setups = {s};
-        std::vector<Stage::Setup*> stages = {&s};
-        if (split) setups.push_back(later), stages.push_back(&later);
-        if (!fit_chunk(stages, chunk, kLeastChunk, why, err_)) return fail(err_);
-        if (!why.empty()) {
-            const int64_t longest = longest_context(setups, context_, kLeastChunk);
-            const int64_t quick = longest_context(setups, context_, chunk);
-            const std::string slow = quick > 0 && quick < longest ? " (above " + std::to_string(quick) + " long prompts are read in shorter chunks and take longer)" : "";
-            return fail(why + (longest > 0 ? ": --max-context " + std::to_string(longest) + " is the most that fits" + slow : ": no context fits") +
-                        ", or free some of the card's memory" + (two ? "" : ", or add a card with --gpu 0,1"));
-        }
-        if (s.chunk < chunk) {
-            const int64_t longest = longest_context(setups, context_, chunk);
-            const std::string better = longest > 0 ? "; --max-context " + std::to_string(longest) + " gives up the longer context and keeps the speed" : "";
-            basalt::log::warn("basalt mistral5", "a context of %lld tokens leaves VRAM for %d tokens of a prompt at a time, not %d: a longer prompt can take several times as long%s",
-                              static_cast<long long>(context_), s.chunk, chunk, better.c_str());
-        }
-    }
+        b.first = a.last = cut_blocks(g, share);
+        b.device = c[1].device;
+        rest = open_rest(a.device);   // before the free memory is read
+    };
+    Laid laid;
+    Stage::Setup later;
+    if (!basalt::oldgpu::lay_chunks(ask, s, later, fit_chunk, cut, laid, err_) || !rest) return fail(err_);
+    if (!laid.refusal.empty()) return fail(laid.refusal);
+    for (const std::string& l : laid.told) basalt::log::info("basalt mistral5", "%s", l.c_str());
+    for (const std::string& l : laid.warned) basalt::log::warn("basalt mistral5", "%s", l.c_str());
+    const bool split = laid.cards == Laid::Cards::split, helper = laid.cards == Laid::Cards::peer;
+    if (helper && !open_rest(s.helper)) return fail(err_);
     chunk_ = s.chunk;
+    if (given && chunk_ < chunk) basalt::log::warn("basalt mistral5", "--prefill %d does not fit: prompt chunks of %d tokens", chunk, chunk_);
+    if (!say_chunk(s, chunk, err_) || (split && !say_chunk(later, chunk, err_))) return fail(err_);
     if (split) two_cards_ = "split:" + std::to_string(g.blocks[static_cast<size_t>(s.last)].moe) + "/" + std::to_string(g.n_moe);
     else if (helper) two_cards_ = "peer";
     if (req.hold_checkpoints) {
@@ -339,6 +334,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                           static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_), t->fp8_kv() ? "fp8" : "fp16",
                           static_cast<double>(t->kv_bytes()) / kGiB, static_cast<double>(t->most_kv_bytes()) / kGiB,
                           static_cast<long long>(t->experts().lendable()), Stage::kPiece);
+    if (s.chats > 1)
+        basalt::log::info("basalt mistral5", "%d conversations: a recurrent state of %.0f MiB each on the cards and as much kept free for its checkpoint; their K/V share one context's room; "
+                          "while several write, each writes a token a pass%s",
+                          s.chats, static_cast<double>(static_cast<uint64_t>(g.gdp_layers()) * state_layout(g.gdp).block() * sizeof(float)) / 1048576.0,
+                          window_ > 1 ? ", and the lookup windows of --spec are for one that writes alone" : "");
     if (helper)
         for (const auto& side : first_->experts().sides())
             basalt::log::info("basalt mistral5", "card %d%s: %lld experts, %.0f%% of a prompt's uploads", side->device(), side->helper() ? " (experts only)" : "",
@@ -346,10 +346,71 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     return {};
 }
 
-model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+model::Result Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (stages_.empty()) return {model::Status::Error, "mistral5: the model is not planned"};
-    sessions.push_back(model::make_conversation_session(*this, first_->fp8_kv() ? "fp8" : "fp16"));
+    const char* kv = first_->fp8_kv() ? "fp8" : "fp16";
+    if (req.sessions <= 1) {   // one conversation: the model itself, and nothing ever selects
+        sessions.push_back(model::make_conversation_session(*this, kv));
+        return {};
+    }
+    chats_.assign(static_cast<size_t>(req.sessions), Chat{});
+    for (int i = 0; i < req.sessions; ++i) {
+        slots_.push_back(model::conversation_slot(*this, *this, i));
+        sessions.push_back(model::make_slot_session(*slots_.back(), *this, i, kv));
+    }
     return {};
+}
+
+bool Model::select(int slot) {
+    if (slot == chat_) return true;
+    if (slot < 0 || slot >= static_cast<int>(chats_.size())) return err_ = "no such conversation", false;
+    if (!settle()) return false;   // a second card runs a chunk behind
+    chats_[static_cast<size_t>(chat_)] = {pos_, read_to_, written_, reading_, rounded_};
+    for (Stage* s : stages_) s->select(slot);
+    const Chat& c = chats_[static_cast<size_t>(slot)];
+    pos_ = c.pos, read_to_ = c.read_to, written_ = c.written, reading_ = c.reading, rounded_ = c.rounded;
+    chat_ = slot;
+    last_rows_ = decoded_ = 0;   // the chunk's buffers hold another conversation's rows by now
+    aside_next_ = -1;
+    return true;
+}
+
+bool Model::feed_slots(std::span<const model::SlotRows> rows) {
+    if (chats_.empty()) return err_ = "this start feeds one conversation at a time", false;
+    if (!end_pictures()) return false;
+    pieces_.clear(), pieces_tokens_.clear();
+    for (const model::SlotRows& r : rows) {
+        const bool twice = std::any_of(pieces_.begin(), pieces_.end(), [&](const Stage::ChatRows& p) { return p.chat == r.slot; });
+        if (r.n != 1 || twice) return err_ = "a feed of several conversations has one written token of each", false;
+        if (!select(r.slot)) return false;
+        if (pos_ + 1 > context_) return err_ = "a feed outside the context", false;
+        read_to_ = 0, ++written_;
+        if (!hold_kv(pos_ + 1, written_ >= kLongAnswer)) return false;   // its room before anything of the feed is computed
+        pieces_.push_back({r.slot, pos_, 1});
+        pieces_tokens_.push_back(r.tokens[0]);
+    }
+    const int n = static_cast<int>(pieces_.size());
+    if (n < 1 || n > kMostChats) return err_ = "a feed of several conversations outside its rows", false;
+    Stage& s = *first_;
+    if (!s.embed(pieces_tokens_.data(), n, 0, err_) || !s.forward(n, 0, false, false, err_, true, pieces_)) return false;
+    if (second_) {   // the rows of all conversations cross in one transfer
+        float* across = second_->buffer(err_);
+        if (across == nullptr || !s.give_streams(across, n, err_)) return false;
+        if (!second_->settle(err_) || !second_->stage.take_streams(across, n, err_) || !second_->stage.forward(n, 0, false, false, err_, true, pieces_)) return false;
+    }
+    together_.assign(chats_.size(), -1);
+    for (int row = 0; const Stage::ChatRows& p : pieces_) {
+        if (!select(p.chat)) return false;   // the stages are on the last conversation, as this is at the end
+        ++pos_;
+        together_[static_cast<size_t>(p.chat)] = row++;
+    }
+    return true;
+}
+
+void Model::trim(int64_t positions) {
+    // one conversation keeps its room until a shorter one has written kLongAnswer tokens (feed): nobody else wants it.
+    // With several, what this one has past `positions` is another's room at once; one that left the cards keeps its first step.
+    if (!chats_.empty()) (void) hold_kv(std::max<int64_t>(positions, 1), true, true);
 }
 
 bool Model::reset() {
@@ -362,11 +423,11 @@ bool Model::reset() {
     return true;
 }
 
-bool Model::hold_kv(int64_t positions, bool give_back) {
+bool Model::hold_kv(int64_t positions, bool give_back, bool left) {
     refused_ = false;
     for (Stage* s : stages_) {
-        if (!s->moves_kv(positions, give_back)) continue;
-        if (!settle() || !s->hold_kv(positions, give_back, refused_, err_)) return false;   // a card before it may keep the cells it has grown
+        if (!s->moves_kv(positions, give_back, left)) continue;
+        if (!settle() || !s->hold_kv(positions, give_back, refused_, err_, left)) return false;   // a card before it may keep the cells it has grown
     }
     return true;
 }
@@ -433,6 +494,7 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
         if (second_ && !second_->settle(dropped) && err_ == model::kReadStopped) err_ = dropped;   // a fault there outweighs the stop here
         return false;
     }
+    together_.clear();
     pos_ += n;
     last_rows_ = n;
     decoded_ = prompt ? 0 : n;
@@ -471,14 +533,22 @@ bool Model::keep(int64_t position) {
 
 double Model::off_card_expert_share() const { return basalt::oldgpu::off_card_share(stages_); }
 
+int Model::fed_row(int row) {
+    // after a feed of several conversations this one's token is one row among theirs
+    const int mine = together_.empty() ? -1 : together_[static_cast<size_t>(chat_)];
+    if (mine >= 0 && row == 0) return mine;
+    if (together_.empty() && row >= 0 && row < last_rows_) return row;
+    return err_ = "logits of a row that was not fed", -1;
+}
+
 bool Model::logits(int row, std::vector<float>& out) {
-    if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
+    if ((row = fed_row(row)) < 0) return false;
     out.resize(static_cast<size_t>(pack_.geo.n_vocab));
     return stages_.back()->logits(row, head_rest_.get(), out.data(), err_);
 }
 
 bool Model::shortlist(int row, int n, float temperature, model::ShortList& out) {
-    if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
+    if ((row = fed_row(row)) < 0) return false;
     return stages_.back()->shortlist(row, head_rest_.get(), n, temperature, out, err_);
 }
 
