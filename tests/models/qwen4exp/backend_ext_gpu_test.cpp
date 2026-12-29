@@ -2254,7 +2254,7 @@ void test_row_gdn(QuantFormat few) {
     p.n_embd = N, p.conv_channels = C, p.k_heads = HK, p.v_heads = HV, p.state_size = S, p.conv_kernel = K, p.eps = 1e-6f;
     const uint64_t sb = ext::gdn_scratch_bytes(M, C, HV, S);
     const auto rows = [&](int n) { return dev_zero<float>(static_cast<size_t>(M * n)); };
-    float *s0 = dev(st0), *s1 = dev(st0), *y0 = rows(N), *y1 = rows(N), *h = rows(C), *z = rows(V), *a0 = rows(HV), *b0 = rows(HV),
+    float *s0 = dev(st0), *s1 = dev(st0), *s2 = dev(st0), *h2 = rows(C), *raw = rows(C), *raw2 = rows(C), *y0 = rows(N), *y1 = rows(N), *h = rows(C), *z = rows(V), *a0 = rows(HV), *b0 = rows(HV),
           *y = rows(V);
     void* scr = dev_zero<uint8_t>(sb);
     for (const bool silu : {false, true})
@@ -2266,8 +2266,17 @@ void test_row_gdn(QuantFormat few) {
             a.x = x, a.out = y0, a.state = s0, a.rows = T, a.scratch = {scr, sb}, a.stream = bstream();
             run(ops->gdn_step(*device, p, a), "gdn_step");
             auto in = product(*qkv, x, h, T, ext::RowPost::GdnConv);
-            in.aux = static_cast<const float*>(conv->d.data), in.state = s1 + S * HV * S;
+            in.aux = static_cast<const float*>(conv->d.data), in.state = s1 + S * HV * S, in.raw = raw;
             products({in, product(*gate, x, z, T), product(*al, x, a0, T), product(*be, x, b0, T)});
+            // the same in two steps, the sums first, in place and with a copy of them
+            float* const sums = T % 2 != 0 ? h2 : raw2;
+            products({product(*qkv, x, sums, T)});
+            auto rest = in;
+            rest.data = nullptr, rest.x = sums, rest.x_stride = rest.out_stride, rest.out = h2, rest.state = s2 + S * HV * S, rest.raw = T % 2 != 0 ? nullptr : raw2;
+            products({rest});
+            bits("row gdn convolution of sums" + tokens_name(T), fetch(h2, static_cast<size_t>(T * C)), fetch(h, static_cast<size_t>(T * C)));
+            bits("row gdn history of sums" + tokens_name(T), fetch(s2 + S * HV * S, static_cast<size_t>(C * (K - 1))), fetch(s1 + S * HV * S, static_cast<size_t>(C * (K - 1))));
+            if (T % 2 == 0) bits("row gdn sums" + tokens_name(T), fetch(raw2, static_cast<size_t>(T * C)), fetch(raw, static_cast<size_t>(T * C)));
             run(ops->row_gdn(*device, p, {h, z, a0, b0, s1, y, bstream(), T}), "row_gdn");
             products({product(*out, y, y1, T)});
             const size_t n = static_cast<size_t>(T * N);

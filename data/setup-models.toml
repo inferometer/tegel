@@ -306,6 +306,22 @@ measured = [
     { on = "an RTX 3070 with an RTX 2070 SUPER", cards = 2, code = [35, 38], chat = [18, 23], stories = [10, 21] },
 ]
 
+# docs/oldgpu/TECHNIQUES.md, 40: it failed the depth test and is here because such trade-offs are to be offered with their price
+[[models.rounding]]
+flag = "row-inputs"
+value = "int8"
+title = "Inputs of written tokens"
+choices = ["not rounded", "in 8 bits"]
+faster = "Rounding the inputs of written tokens' large products to 8 bits"
+speeds = "turn"
+arch-min = 7.5
+cards = "a GTX card writes its rows exactly, and so does an RTX card beside one"
+price = "It changes the output. In chats our tests lost nothing. In long texts the most likely word differed from exact arithmetic in about 3 more positions of 1,000 after 16,000 tokens and 2 more after 32,000, which is outside Tegel's limit of 3 once the uncertainty is counted."
+file = "UD-IQ3_XXS"
+figures = """8 bits minus FP32 inputs; KLD (at most, 95 %) and best token in points (at least): 72 conversations against the BF16 model \
+(+0.0004) and (-0.18); against exact arithmetic throughout, 9 texts at 16,000 tokens +0.0008 (+0.0014) and -0.34 (-0.46), \
+at 32,000 tokens +0.0015 (+0.0034) and -0.23 (-0.37). Tegel's limits are +0.002 and -0.3, so both depths are outside them."""
+
 [[models.sizes]]
 quant = "UD-IQ3_XXS"
 pack-bytes = 13100681623
@@ -346,6 +362,22 @@ measured = [
     { on = "an RTX 3070", cards = 1, code = [41, 45], chat = [34, 40], stories = [18, 34] },
     { on = "an RTX 3070 with an RTX 2070 SUPER", cards = 2, code = [35, 35], chat = [39, 39], stories = [18, 29] },
 ]
+
+# docs/oldgpu/TECHNIQUES.md, 40: it missed the depth test and is here because such trade-offs are to be offered with their price
+[[models.rounding]]
+flag = "row-inputs"
+value = "int8"
+title = "Inputs of written tokens"
+choices = ["not rounded", "in 8 bits"]
+faster = "Rounding the inputs of written tokens' large products to 8 bits"
+speeds = "turn"
+arch-min = 7.5
+cards = "a GTX card writes its rows exactly, and so does an RTX card beside one"
+price = "It changes the output. In chats our tests lost nothing. In texts of 16,000 tokens the model chose another first word in 4 more positions of 1,000, which is outside Tegel's limit of 3; at 32,000 tokens in 2 more."
+file = "GSQ-RCO-IQ3_S"
+figures = """8 bits minus FP32 inputs, both against exact arithmetic throughout; KLD (at most, 95 %) and best token in points (at least): \
+72 conversations, against the BF16 model, (+0.0011) and (-0.22); 6 texts at 16,000 tokens +0.0011 (+0.0020) and -0.40 (-0.57); \
+at 32,000 tokens +0.0003 (+0.0007) and -0.18 (-0.28). Tegel's limits are +0.002 and -0.3, so 16,000 tokens is outside them."""
 
 [[models.sizes]]
 quant = "GSQ-RCO-IQ3_S"

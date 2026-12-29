@@ -182,12 +182,20 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
   drafter's windows have up to 16.
 - **The plan** counts every byte before anything is loaded. It keeps the drafter as long as the model fits with it, by
   moving MLPs to host memory, and says so when it has to decode without it.
-- **Rounding.** Written tokens, drafted windows and prompts of up to 64 new tokens have one of two arithmetics, fixed when the model loads.
-  With every MLP on RTX 20 or RTX 30 cards, the matrices of the types IQ1 to IQ3 meet activations of 8 bits, a scale every 32
-  values, and add up in integers (a window of 7 rows or more on the int8 tensor cores, with the same sums); all other products are
-  FP32. With MLPs in host memory or a GeForce 10 or 16 card in the run, every product is
-  FP32, on the CPU too. In both a row has the same bits alone and in a window, so a drafted text is the plain one, and the cut between the cards
-  changes nothing. The two can differ from each other in a late word: a longer context that moves an MLP to host memory may do that.
+- **Rounding.** Written tokens, drafted windows and prompts of up to 64 new tokens are computed with exact FP32 products, on every
+  card and on the CPU, so a row has the same bits alone and in a window, a drafted text is the plain one, and neither the cut between
+  the cards nor an MLP in host memory changes a word.
+  `--row-inputs int8` is the faster form for a model that lies wholly on RTX 20 or RTX 30 cards: the matrices of the types IQ1
+  to IQ3 meet activations of 8 bits, a scale every 32 values, and add up in integers (a window of 8 rows or more on the int8 tensor
+  cores, with the same sums). Against the 16-bit rows of version 1.3 it wrote 11 % faster without the drafter and 3 to 12 % with
+  it on an RTX A4000 ([techniques, 40](../oldgpu/TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)); against
+  the exact rows of this version it is not timed yet. It **changes the output**:
+  in chats of up to 32,500 tokens it held Tegel's limits, in texts of 16,000 tokens it did not (another first choice in 0.40 % more
+  of the positions than exact rows, limit 0.3; 0.18 % at 32,000). It is off unless asked for, `tegel tune` offers it with that
+  price, and the server's status names it under `rounding` while it is on. With MLPs in host memory or a GeForce 10 or 16 card in
+  the run it does nothing. `--row-inputs int16` rounds to 16 bits instead, about 5e-5 of a product, for every type the
+  rows have (IQ1 to IQ4, the K types, Q8_0); it has no accuracy test for this model yet, so it is not offered by tune.
+  Version 1.3 wrote the types IQ1 to IQ3 with 16-bit activations in another order of sums.
   A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
   which stays FP32 when one of the cards has no tensor cores.
 - **Limits.** One request at a time, FP16 keys and values, no images or video. 8-bit keys and values missed their limits at 60,000 tokens

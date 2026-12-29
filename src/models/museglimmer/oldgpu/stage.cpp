@@ -127,6 +127,7 @@ bool Stage::buffers(std::string& err) {
             return false;
     }
     mem_.room.rows = static_cast<int>(P), mem_.room.few = s_.few_codes ? model::Conversation::kExactRows : 0;
+    if (s_.few_fine) mem_.room.few_fine = true, mem_.room.few_types = basalt::oldgpu::kFewAll;
     return s_.hosted == 0 || mem_.take_host(host_rows_, kDivided * E, err);
 }
 

@@ -112,6 +112,7 @@ struct LoadRequest {
     double prefill_cpu_share = -1.0;  ///< --prefill-cpu-share, 0 to 1 (below 0: not given)
     bool prompt_attention_fast = false;    ///< --prompt-attention fast, for the models whose runtime reads it here
     bool written_attention_cores = false;  ///< --written-attention cores
+    std::string row_inputs;                ///< --row-inputs: fp32, int16 or int8; empty or auto: the model's own rule
     std::string side_queues = "auto";      ///< --side-queues: auto, on or off, for the models whose runtime reads it here
     int prompt_chunk = 0;             ///< program::CommonOptions::prompt_chunk
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)

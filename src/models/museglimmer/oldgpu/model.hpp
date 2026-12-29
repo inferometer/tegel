@@ -77,6 +77,8 @@ private:
     bool have_head(int row);
 
     static constexpr int kChunk = 512, kLongChunk = 2048;   ///< a prompt's rows at a time; more where matrices cross the bus for each
+    /// --row-inputs auto. int8 missed the depth gate here (first choice -0.40 points after 16,000 tokens), int16 has no gate yet.
+    static constexpr std::string_view kRowInputs = "fp32";
     static constexpr int kLookup = 32;                      ///< a window of copies: the widest the server's draft policy prices, exact rows as every window
 
     /// What the drafter takes from a stage's layers; from the first of two cards by way of `slot`.

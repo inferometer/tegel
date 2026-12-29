@@ -64,12 +64,32 @@ of the speed of IQ4_XS ([tensor types](TENSOR_TYPES.md)).
 The arithmetic goes by how many prompt tokens are read in one go, which is what a request adds after the cached beginning of its
 conversation; the server also stops at its checkpoints, so the last few tokens of a long prompt are often read by themselves.
 
-- Up to 64 tokens, and every generated token, have one of two arithmetics, fixed when the model loads. With every MLP on RTX 20 or
-  RTX 30 cards, the matrices of the types IQ1 to IQ4 and Q2_K to Q6_K, the head among them, meet activations of 8 bits, a scale
-  every 32 values, and add up in integers ([40](TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)); all other
-  products are FP32. With MLPs in host memory
-  or a GeForce 10 or 16 card in the run, every product is FP32. Within either, the bits are the same on every card, wherever the
-  layers are cut, and with or without drafting.
+- Up to 64 tokens, and every generated token, are computed with FP32 products, and the bits are the same on every card,
+  wherever the layers are cut, and with or without drafting. `--row-inputs int8` is the faster form for a model that lies wholly
+  on RTX 20 or RTX 30 cards: the matrices of the types IQ1 to IQ4 and Q2_K to Q6_K, the head among them, meet activations of
+  8 bits, a scale every 32 values, and add up in integers
+  ([40](TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)). It **changes the output** and is not the default:
+  it passed on chats (below) and failed on long texts. `--row-inputs int16` rounds to 16 bits instead and has no
+  accuracy test for this model yet. With MLPs in host memory or a GeForce 10 or 16 card in the run every product is FP32
+  whatever the flag says. Windows of 16 copied tokens need the rounded rows on RTX 30 cards; with FP32 rows a copy window has
+  the drafter's 8.
+
+  The depth test of `int8` (29 Dec; against a run that writes every row exactly from the 64th token on, `int8` minus FP32 rows,
+  nine texts of 995 rows, RTX A4000; the texts are not this model's own writing): **failed at both depths, under both readings**.
+
+  | tokens before | KLD | at most (95 %) | first choice, points | at least (95 %) | limits |
+  | --- | --- | --- | --- | --- | --- |
+  | 16,000 | +0.00078 | +0.00139 | -0.34 | -0.46 | +0.002 and -0.3 |
+  | 32,000 | +0.00153 | +0.00340 | -0.23 | -0.37 | +0.002 and -0.3 |
+
+  The first choice is outside the limit at both depths, in eight of nine texts below zero at 16,000. The worst are the manual
+  text (prose_bash_manual, -0.80 points at both depths) and the C++ source (code_cpp_model, -0.60 and -0.30). The KLD at
+  32,000 is outside by one row of one text (+11.4 nats, where the exact run is near a tie). The second reading, fixed before
+  the data (a row's KLD capped at 1 nat, that text left out), fails too: KLD +0.00077 (+0.00133) and +0.00032 (+0.00038),
+  first choice -0.34 (-0.49) and -0.24 (-0.39). Against the exact run the FP32 rows choose the same first token in 99.54 and
+  99.68 % of the rows, `int8` in 99.21 and 99.44 %. `tegel tune` offers `int8` with that price and keeps it only after a yes.
+
+  The figures below are those of `--row-inputs int8`.
   UD-IQ3_XXS wholly on one RTX A4000 (140 W), context 16,896, FP16 keys and values, greedy, prompt read cold and ended where a reply
   starts, 128 tokens written, old new new old (75e4bce9df64 of 87c428d19 against 2c77c83bf262 with the switch): after 2,048 tokens
   55.67 and 56.00 ms a token before, 43.79 and 43.83 with it (-22 %); after 8,192 tokens 56.80 and 56.99 before, 44.75 and 44.78 with
