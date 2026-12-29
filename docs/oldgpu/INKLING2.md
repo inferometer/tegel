@@ -186,6 +186,7 @@ dialogue. **int8 stays the recommendation** wherever it fits; the start says so.
   After 8,000 it was slower: 47.0 and 42.8 against 49.3 and 47.8, read 1,726 and 1,722 against 1,853 and 1,875.
 - **On an RTX 2070 SUPER (8 GB), the same way:** after 100,000 tokens zha wrote 26.1 and 26.6 tok/s against int8's 25.2 and 25.1, and read 985
   and 978 against 970 and 974. After 8,000 it wrote 29.7 and 30.2 against 30.1 and 30.6, and read 1,111 and 1,091 against 1,217 and 1,216.
+  So the gain depends on the card and its PC: about 15 % in writing on the first, 5 % here. What limits it here was not measured.
 - **Not yet:** more than one chat at a time and layers divided between two cards (both stop the start). A second card can compute experts.
 
 The method is CrownedSilverFox's (PolyStrata [#336](https://github.com/simplexai-labs/PolyStrata/pull/336), MIT, after
