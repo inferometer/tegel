@@ -267,6 +267,21 @@ the order threads finish in, so that a chat gives the same logits after a restor
   was read 4.0 % faster (6,586 and 6,584 ms before, 6,307 and 6,355 ms after) and one of 8,191 tokens 4.0 % faster (27.3 and 27.6 s before,
   26.4 and 26.4 s after), with the same tokens and logits and the same speed of writing. On an RTX 3070 alone (PCIe 4.0 x8, Ryzen 5 3600XT,
   `--max-context 16384`) the 8,191 tokens were read 13.5 % faster: 4,823 and 4,895 ms before, 4,284 and 4,280 ms after, same tokens.
+- The controllers' two products have sums of an order of their own since commits a6f43c150 and c294610a7, and the router's product of a
+  chunk runs in tiles since 09c63ddb0. This changes the controllers' bits and so the logits, by rounding noise only: every value stays
+  FP32. The accuracy run that clears it (conversations and prompts of 16,000 and 32,000 tokens against the exact arm) has NOT run yet.
+  The down product gives a warp a tile of rows and outputs (eight rows and four outputs from 32 rows on, four and four below, one output
+  of one row for a written token); a lane adds every 32nd four of a row in order, the lanes' sums are folded in halves as Basalt-Ampere's
+  controllers fold theirs, and the first and the second half of a lane's fours are summed apart. The up product keeps an output's
+  weights in registers for a chunk and adds the rank's 64 products in 16 chains that join as a tree; a written token has a warp an
+  output with a lane a chain. A row has the same bits alone, in a window and in a chunk, and the same on an RTX 3070, an RTX 2070 SUPER
+  and a GTX 1080 (`inkling2_oldgpu_parity` holds a hash of them). Against FP64 the rms error is 2.257e-07 against 2.280e-07 before for
+  the down product and 1.187e-07 against 1.205e-07 for the up product. The kernels alone, three controllers over 8,192 rows, before and
+  after: down product RTX 3070 8.09 to 4.73 ms, RTX 2070 SUPER 10.46 to 4.96 ms, GTX 1080 27.39 to 10.83 ms; up product RTX 3070 4.59
+  to 3.23 ms, GTX 1080 12.77 to 7.13 ms; one row, three controllers, both products: level (down 0.008 to 0.008 ms on the RTX 3070, 0.012
+  to 0.008 on the RTX 2070 SUPER, 0.020 to 0.018 on the GTX 1080; up 0.007 to 0.007 and 0.019 to 0.020). The router's product (128
+  experts, 8,192 rows, the same bits): RTX 3070 2.11 to 1.09 ms, GTX 1080 6.07 to 3.33 ms. In the engine it is not timed yet; from the
+  kernels' shares of a traced read about 3 to 4 % of a prompt on an RTX 3070 (calculated).
 - That FP32 attention computes a cache cell's address by sums and stages the relative table's rows, since commit 855325e68, with the same
   bits over FP16 and over int8 cells. A 64-bit product for an address costs a GTX 10 ten instructions, and the bias read the table from the
   card's memory for every row and key. The kernel alone, 512 rows, before and after: a window layer 8.6-10.0 to 4.6 ms on a GTX 1080 and

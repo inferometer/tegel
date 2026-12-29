@@ -870,6 +870,14 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   faster (27.4 to 26.4 s); on an RTX 3070 the 8,191 tokens 13.5 % faster (4,859 to 4,282 ms); writing unchanged (8f95abf37).
 - **What did not help,** each with the same bits: a thread an output with the weights read from the card's memory row by row (slower, 2.9 to
   4.7 ms on the RTX 3070), more rows for one read of the weights by the old kernel's warps (no gain), outputs written side by side (no gain).
+- **Later, with other bits** (a6f43c150, c294610a7; Inkling's accuracy run still to come): what bounds these products is the order of
+  their sums, not the reading. The down product with every row read once in the old order was slower (2.41 to 3.03 ms for a controller
+  over 8,192 rows on an RTX 3070). With an order made for it, a warp a tile of 8 rows and 4 outputs, the lanes' sums folded in halves
+  (Basalt-Ampere's butterfly) and each sum in two halves, it takes 8.09 to 4.73 ms for three controllers on the RTX 3070 and 27.39 to
+  10.83 ms on a GTX 1080, with no more error against FP64. The up product with an output's weights in registers and sums of 16 chains:
+  4.59 to 3.23 ms and 12.77 to 7.13 ms. Tried and left: one chain a lane (three times as fast on the GTX 1080, 9 % more rms error),
+  even and odd fours (1.8 times), an up product of 8 chains (5 % more error). The fold alone keeps the bits and is what the router's
+  product of a chunk now uses (09c63ddb0: 2.11 to 1.09 ms on the RTX 3070).
 - **How the bits were kept:** a hash of the old kernel's outputs in the kernel test, written before the kernel was changed.
 
 ## Memory for the chat
