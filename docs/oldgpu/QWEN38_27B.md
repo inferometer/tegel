@@ -69,8 +69,10 @@ conversation; the server also stops at its checkpoints, so the last few tokens o
   on RTX 20 or RTX 30 cards: the matrices of the types IQ1 to IQ4 and Q2_K to Q6_K, the head among them, meet activations of
   8 bits, a scale every 32 values, and add up in integers
   ([40](TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)). It **changes the output** and is not the default:
-  it passed on chats (below) and failed on long texts. `--row-inputs int16` rounds to 16 bits instead and has no
-  accuracy test for this model yet. With MLPs in host memory or a GeForce 10 or 16 card in the run every product is FP32
+  it passed on chats (below) and failed on long texts. `--row-inputs int16` rounds to 16 bits instead, every matrix of the layers and the
+  head: on an RTX A4000 it wrote 43.6 ms a token where FP32 rows take 54.3 and `int8` 40.6 (20.1, 31.6 and 18.0 with the drafter),
+  wrote FP32's text in every timed line, and lost nothing that was found on 72 chats and on six long texts after 16,000 and 32,000
+  tokens ([46](TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). It is not the default, and not timed on RTX 20. With MLPs in host memory or a GeForce 10 or 16 card in the run every product is FP32
   whatever the flag says. Windows of 16 copied tokens need the rounded rows on RTX 30 cards; with FP32 rows a copy window has
   the drafter's 8.
 

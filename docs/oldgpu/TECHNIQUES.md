@@ -961,7 +961,8 @@ has the same bits beside any others, in any block and on any card of a run.
   an older card stays in FP32. The flag works on every card, but older ones lose by it. The server's status
   and a community run's record name it (`rounding`: `row-inputs`).
 - **Where:** `src/oldgpu/q16_rows.*` with the kernels of 40 (`q8_block.cuh`), `row_experts_int16.*`, `src/backend/common/cpu_expert_rows_int16.cpp`;
-  `fine()` and `experts_int16()` in Qwen4's runtime. Qwen4-35B-A3B has it; Muse and the 27B take it on request (`Room::few_fine`), on the card only.
+  `fine()` and `experts_int16()` in Qwen4's runtime. Qwen4-35B-A3B has it; Muse and the 27B take it on request (`Room::few_fine`), on the card only
+  (below).
 - **What it costs in accuracy:** nothing was found, Qwen4-35B-A3B-UD-IQ4_XS on an RTX A4000, every scored row by the written tokens' path, 16 bits minus FP32.
   The conversations are scored against the BF16 model, the long texts against exact FP32 arithmetic. The bounds hold at 95 % on one side; the limits, set
   before the runs, were +0.002 and -0.3 points:
@@ -974,6 +975,47 @@ has the same bits beside any others, in any block and on any card of a run.
   | 8 texts at 60,000 tokens | -0.00170 | +0.00102 | +0.050 | -0.021 |
 
   A greedy text can still get another word where two are nearly equal.
+- **Muse Glimmer 1.5 and Qwen3.8-27B** (`--row-inputs int16`, not their default): every matrix of the layers and the head, through `Dense`
+  (`Room::few_fine`), where the whole model lies on RTX 20 or RTX 30 cards. The CPU has no 16-bit rows for these models, so as soon as one
+  MLP lies in host memory every row is FP32 whatever the flag says (`oldgpu::row_inputs()`, `src/oldgpu/row_inputs.hpp`, with its host
+  test). Until b03502f55 the MLP matrices, over half of a written token, stayed FP32 with this flag, because `Dense` kept FP32 rows for a
+  matrix the CPU may compute and both models mark every MLP so: a trace showed 30.4 of 49.8 ms of kernels a token in those FP32 rows
+  (the 27B, RTX A4000).
+  - **Speed,** one RTX A4000 at 140 W, the model wholly on it, FP16 keys and values, cold prompt, 128 tokens written, fp32 / int16 as it
+    was / int16 / int8 / int8 / int16 / int16 as it was / fp32 in one job (669b0464c00e; the old form dca9b99264e5), ms a token, both
+    repeats, in brackets the drafts kept of those tried:
+
+    | | fp32 | int16 before | int16 | int8 |
+    |---|---|---|---|---|
+    | the 27B UD-IQ3_XXS, after 2,048 | 54.35, 54.30 | 51.00, 51.02 | 43.56, 43.60 | 40.58, 40.53 |
+    | after 8,192 | 55.26, 55.25 | 51.92, 51.94 | 44.67, 44.78 | 41.49, 41.45 |
+    | with the drafter, after 2,048 | 31.59, 31.57 (83 of 123) | 30.23, 30.19 (96 of 217) | 20.12, 20.08 (97 of 210) | 17.96, 17.97 (97 of 203, 204) |
+    | with the drafter, after 8,192 | 32.51, 32.23 (84 of 125, 126) | 31.19, 31.13 (90 of 165) | 24.50, 24.39 (91 of 203, 202) | 22.17, 21.95 (91 of 199, 192) |
+    | Muse GSQ-RCO-IQ3_S, after 2,048 | 51.82, 54.67 | 50.55, 51.82 | 45.91, 47.38 | 45.41, 45.63 |
+    | after 8,192 | 52.97, 55.11 | 51.43, 52.50 | 47.10, 48.28 | 45.96, 46.16 |
+    | with the drafter, after 2,048 | 27.63, 27.74 (102 of 142) | 26.89, 25.77 (103, 105 of 155, 150) | 20.06, 20.04 (106 of 197) | 16.43, 17.53 (106 of 136, 149) |
+    | with the drafter, after 8,192 | 41.01, 40.62 (92 of 212, 209) | 46.09, 46.04 (81 of 201) | 28.59, 28.60 (95 of 304, 303) | 24.81, 23.93 (98, 99 of 189, 174) |
+
+    The box's other card was busy during the 27B's arms and from Muse's third arm on; Muse's first fp32 arm ran on a cool card. int16 wrote
+    fp32's text in all eight lines, and each drafted text is its plain one. Of the 27B's drafted gain after 2,048 (31.6 to 20.1 ms),
+    9.1 ms is the wider window that rounded rows open (45 steps become 31; the window of up to 16 rows runs on the int8 tensor cores of
+    RTX 30 only) and 2.4 ms the cheaper step. Under the power limit the card clocked lower with int16 than with int8 or fp32 (the 27B:
+    1,230 to 1,243 MHz against 1,304), which is part of why int8 stays ahead. Not timed on RTX 20; on a GTX card it does nothing.
+  - **Accuracy,** the same program on RTX A4000 cards, int16 minus FP32 written rows; conversations against the BF16 model, long texts
+    (six of 995 rows) against exact FP32 arithmetic; the 27B's replies in the conversations are Muse's words. Limits +0.002 and -0.3 points:
+
+    | | KLD | at most | first choice, points | at least |
+    |---|---:|---:|---:|---:|
+    | the 27B, 72 conversations | -0.0000002 | +0.0000004 | 0.00 | 0.00 |
+    | six texts at 16,000 tokens | -0.000000 | +0.000000 | 0.00 | 0.00 |
+    | six texts at 32,000 tokens | +0.000372 | +0.000928 | 0.00 | 0.00 |
+    | Muse, 72 conversations | +0.000003 | +0.000010 | 0.00 | 0.00 |
+    | six texts at 16,000 tokens | -0.000032 | +0.000039 | +0.02 | -0.01 |
+    | six texts at 32,000 tokens | +0.000000 | +0.000001 | +0.03 | 0.00 |
+
+    The 27B's figure at 32,000 is one row of 5,970 (in chat_a), where the FP32 rows are already 5.8 nats from exact with the same first
+    choice; without it the text's difference is +0.000010, and with rows capped at 1 nat the six texts give 0.000000 at both depths.
+    Six texts are the gate's first look, not all nine. With fp32 asked the same program wrote the reference arms' rows byte for byte.
 - **Faster on RTX 30,** RTX 3060 12 GB held at 100 W, Qwen4-35B-A3B-UD-IQ4_XS, 16-bit K/V, 256 written, side queues (44) in both arms, 4798fa1ab.
   ms a step by its rows, 2,000 tokens read, every draft right, each arm twice (once up and once down the rows, within 0.6 %), equal texts, 95 % of
   the experts found on the card:

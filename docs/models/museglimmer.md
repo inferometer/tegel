@@ -194,7 +194,11 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
   of the positions than exact rows, limit 0.3; 0.18 % at 32,000). It is off unless asked for, `tegel tune` offers it with that
   price, and the server's status names it under `rounding` while it is on. With MLPs in host memory or a GeForce 10 or 16 card in
   the run it does nothing. `--row-inputs int16` rounds to 16 bits instead, about 5e-5 of a product, for every type the
-  rows have (IQ1 to IQ4, the K types, Q8_0); it has no accuracy test for this model yet, so it is not offered by tune.
+  rows have (IQ1 to IQ4, the K types, Q8_0), the MLPs' matrices among them. On an RTX A4000 it wrote 46.6 ms a token where exact rows
+  take 53.2 and `int8` 45.5 (20.0, 27.7 and 17.0 with the drafter), wrote the exact rows' text in every timed line, and lost nothing
+  that was found on 72 chats and on six texts after 16,000 and 32,000 tokens
+  ([techniques, 46](../oldgpu/TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). It is not the default, not timed on
+  RTX 20, and not offered by tune yet.
   Version 1.3 wrote the types IQ1 to IQ3 with 16-bit activations in another order of sums.
   A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
   which stays FP32 when one of the cards has no tensor cores.
