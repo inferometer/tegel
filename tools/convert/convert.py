@@ -296,6 +296,10 @@ def convert(a) -> None:
         # mtp/* sections); the rule renames and re-encodes the source tensors itself.
         from arch import qwen35 as Q35
         return Q35.build(a, paths, out, dry)
+    if arch.name == "qwen35moe":
+        # the routed-expert variant from its GGUF: a qwen35 pack's gguf/meta.tensors and the experts section
+        from arch import qwen35moe as Q36
+        return Q36.build(a, paths, out, dry)
     if arch.name == "mistral5":
         # mistral5 packs carry every tensor in gguf/meta.tensors plus the experts section; the arch rule maps the
         # nemochonk GGUF tensor names and inverse converted forms itself.

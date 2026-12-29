@@ -51,6 +51,10 @@ struct CpuExpertPlan {
     uint32_t flags = 0;
     float relu2_cap = 0.0f;   ///< ungated ReLU2: max(cap tanh(x / cap), 0)^2 (0: no cap)
     float gate_softcap = 0.0f, up_softcap = 0.0f;   ///< gated SwiGLU: a cap tanh(x / cap) of the gate's factor and of up (0: none)
+    /// Gated, for the old cards' tier, whose card kernels take the same functions of expert_math.hpp: silu(min(gate, gate_max)) *
+    /// clamp(up, -up_limit, up_limit) with both limits above 0, or gelu_tanh(gate) * up. Either stands in for `flags`' activation.
+    float gate_max = 0.0f, up_limit = 0.0f;
+    bool gelu_tanh = false;
     QuantFormat gate() const { return gate_fmt == QuantFormat::Unknown ? gate_up_fmt : gate_fmt; }
 };
 

@@ -12,8 +12,15 @@ namespace basalt::oldgpu {
 
 /// Between the products. A gated expert: silu(gate) * up, or with both caps c tanh(gate / c) sigmoid(gate) * c' tanh(up / c').
 /// An ungated one: max(up, 0)^2, or with up_softcap max(c' tanh(up / c'), 0)^2. A cap of 0 is none.
+/// A gated expert of the newer models, each form alone: with hard limits silu(min(gate, gate_max)) * clamp(up, -up_limit,
+/// up_limit) (both limits or none), or gelu_tanh(gate) * up. Card, CPU and a long
+/// chunk's products take them from backend/common/expert_math.hpp; experts with a tail of scales (NVFP4) have neither.
 struct ExpertActivation {
     float gate_softcap = 0.0f, up_softcap = 0.0f;
+    float gate_max = 0.0f, up_limit = 0.0f;
+    bool gelu = false;
+    /// Neither of the newer forms.
+    bool first_forms() const { return !gelu && gate_max == 0.0f && up_limit == 0.0f; }
 };
 
 class RowExperts final : public ExpertModel {
@@ -47,6 +54,9 @@ bool row_experts(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, Exp
 /// Its first half alone: h[i], for a second product of another kind (q4_by_column.hpp).
 bool row_hidden(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const backend::mx::Item* items, backend::mx::Item* on_card,
                 const backend::mx::Runs& runs, const float* x, float* h, std::string& err);
+/// h[rows][n_ff] = the gated activation of gu[rows][2 n_ff], a row's gate values before its up values: a long chunk's, for the
+/// forms that !first_forms().
+bool gated_values(cudaStream_t s, const float* gu, float* h, int64_t rows, int64_t n_ff, ExpertActivation act, std::string& err);
 /// x = max(cap tanh(x / cap), 0)^2, or max(x, 0)^2 with cap 0, n values.
 bool relu2_values(cudaStream_t s, float* x, int64_t n, float cap, std::string& err);
 
