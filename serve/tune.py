@@ -45,6 +45,9 @@ LEAST = 0.03                                # a setting changes only for a turn 
 WRITE, WRITE_MIN, WRITE_S = 256, 64, 20     # tokens written after each question: fewer where a start would write for longer than WRITE_S
 WRITE_FULL = 480                            # and with --full
 CHARS = 4                                   # characters of a token in the texts, about
+# Settings that a trial start leaves out, wherever they stand: its chats are nobody's, so they go to no folder of chats on disk, and
+# it writes into no file that the person named
+NOT_A_TRIALS = ("conversation-cache-disk", "conversation-cache-dir", "draft-log", "trace-dir", "dump-", "diag-", "ppl-out")
 COLD = 2000                                 # tokens of a new chat
 # Tokens of the kept chat and of a follow-up in it. Coding with agents was seen to read about 25 new tokens for each one written, half of
 # its requests bring more than 12,000 new ones, and to chats of 40,000 and more.
@@ -329,11 +332,11 @@ class Tune:
     def measure(self, entry: dict, title: str = "") -> dict:
         """Starts the server with this entry and times the turns: seconds of reading and of writing, and what the server says of itself."""
         chats = text_of(self.use, self.context, self.full)
-        entry = {k: v for k, v in entry.items() if not k.startswith("conversation-cache-disk")}         # these chats are nobody's
+        entry, shared = ({k: v for k, v in some.items() if not k.startswith(NOT_A_TRIALS)} for some in (entry, self.shared))
         with tempfile.TemporaryDirectory(prefix="tegel-tune-") as tmp:
             trial = self.config.with_name(f".{self.config.name}.tune")          # beside the settings, whose paths are relative to them
             try:
-                trial.write_text(json.dumps({"version": 2, "engine": self.shared, "models": [entry]}), encoding="utf-8")
+                trial.write_text(json.dumps({"version": 2, "engine": shared, "models": [entry]}), encoding="utf-8")
                 with bench.OwnServer(self.engine_bin, ["--config", str(trial), "--totals-file", "none"], Path(tmp) / "server.log", quiet) as server:
                     state = {**state_of(server.base), "drafter": (entry.get("mtp"), entry.get("spec"))}
                     if title == "N-gram table":

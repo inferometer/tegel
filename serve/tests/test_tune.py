@@ -318,6 +318,9 @@ def test_a_start_is_timed_with_the_text_of_the_use(tmp_path, monkeypatch):
     asked = asked[4:]
     kept = asked[0][0]
     assert all(chat[:1] == kept and len(chat) == 3 for chat, _ in asked[1:]) and [n for _, n in asked] == [16, 106, 106, 106]
+    shared = {"conversation-cache-disk-mib": 4096, "conversation-cache-dir": "chats", "draft-log": "drafts.txt", "conversation-cache-mib": 512}
+    tune.Tune("tegel", tmp_path / "c.json", "stories", 300, shared, 131072).measure({**entry, "conversation-cache-dir": "mine"})
+    assert given["engine"] == {"conversation-cache-mib": 512} and given["models"] == [{"model": "m.basalt", "mtp": "d.basalt"}]
     asked = []
     tune.Tune("tegel", tmp_path / "c.json", "stories", 300, {}, 131072).measure(entry)
     assert "lighthouse" in asked[3][0][0]["content"] and [n for _, n in asked] == [16, 256, 16, 256] and asked[1][0] != asked[3][0]
