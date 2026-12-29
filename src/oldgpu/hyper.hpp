@@ -1,7 +1,7 @@
 // src/oldgpu/hyper.hpp - hyper-connections on cards without FP8 tensor cores: several residual streams a token, mixed into a
 // sublayer's input by coefficients computed from the streams themselves, and its output spread back over them. Both forms
-// the models have: with a Sinkhorn-normalised mix between the streams (GLM 5.3 Flash, DeepSeek V4.1 Flash, ERNIE 5.5) and
-// the identity form (Hy4 Flash), where a stream keeps its own residual.
+// the models have: with a Sinkhorn-normalised mix between the streams, and the identity form, where a stream keeps its own
+// residual.
 //
 // The formulas are those of Basalt's include/basalt/kernels/mhc.hpp, which adapted them from llama.cpp's build_hc_mixes,
 // build_hc_sinkhorn, build_hc_pre and build_hc_post (MIT, The ggml authors). Basalt's kernels use cp.async and the card's

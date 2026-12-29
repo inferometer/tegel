@@ -1,6 +1,7 @@
 // src/models/museglimmer/oldgpu/kernels_parity.cpp - the attention, the drafter's convolutions and the picks against double
 // references, on every visible card, and each row alone against the same row among others.
 #include "models/museglimmer/oldgpu/kernels.hpp"
+#include "oldgpu/gqa_cores.hpp"
 
 #include <cuda_runtime.h>
 
@@ -210,7 +211,32 @@ void attention(const Case& c, int64_t positions, int rows) {
     for (const int n : {1, 2, 4, 8, seen})
         if (n <= seen) std::printf(" %d rows %.3f ms", n, time([&] { oldgpu::attend_rows(a, n, scratch.p, nullptr); }));
     std::printf("\n");
-    if (c.block || !oldgpu::attend_cores()) return;
+    if (c.block) return;
+    oldgpu::attend_prompt(a, seen, scratch.p, nullptr);
+    const auto tiled = out.host();
+    e = row_error(tiled.data(), want, D);
+    expect(e < 5e-6, std::string(c.name) + ": attend_prompt " + num(e));
+    same = true;
+    for (const int r : {0, 3, seen - 1}) {
+        oldgpu::Attend b = a;
+        const size_t at = static_cast<size_t>(r) * heads * D;
+        b.q += at, b.pos0 += r, b.out = one.p;
+        if (b.gate) b.gate += at;
+        oldgpu::attend_prompt(b, 1, scratch.p, nullptr);
+        same = same && std::memcmp(one.host().data(), tiled.data() + at, heads * D * 4) == 0;
+    }
+    expect(same, std::string(c.name) + ": attend_prompt, a row alone has the bits it has among others");
+    std::printf("       attend_prompt of %d rows: %.3f ms\n", seen, time([&] { oldgpu::attend_prompt(a, seen, scratch.p, nullptr); }));
+    // a whole chunk against the rows' own kernel
+    Dev<uint8_t> more(oldgpu::attend_scratch_bytes(rows, positions + rows, c.sh.n_kv));
+    oldgpu::attend_rows(a, rows, more.p, nullptr);
+    const auto by_rows = out.host();
+    oldgpu::attend_prompt(a, rows, more.p, nullptr);
+    const auto chunk = out.host();
+    double most = 0;
+    for (size_t h = 0; h < R * heads; ++h) most = std::max(most, row_error(chunk.data() + h * D, std::vector<double>(by_rows.begin() + static_cast<std::ptrdiff_t>(h * D), by_rows.begin() + static_cast<std::ptrdiff_t>((h + 1) * D)), D));
+    expect(most < 1e-5, std::string(c.name) + ": attend_prompt of " + std::to_string(rows) + " rows against attend_rows, a head " + num(most));
+    if (!oldgpu::attend_cores()) return;
     oldgpu::attend_chunk(a, rows, nullptr);
     const auto whole = out.host();
     e = row_error(whole.data(), want, D);
@@ -224,6 +250,27 @@ void attention(const Case& c, int64_t positions, int rows) {
         expect(out.host() == whole, std::string(c.name) + ": a prompt's rows have the same bits in two calls");
     }
     std::printf("       attend_chunk of %d: %.3f ms\n", rows, time([&] { oldgpu::attend_chunk(a, rows, nullptr); }));
+    // written rows on the shared kernel of src/oldgpu (--written-attention cores)
+    namespace gqa = basalt::oldgpu::gqa;
+    gqa::Cores sc;
+    sc.q = a.q, sc.pos0 = a.pos0, sc.gate = a.gate, sc.sh = a.sh, sc.kv = a.kv, sc.out = a.out;
+    const char* why = nullptr;
+    if (!gqa::cores_can(sc, why)) return;
+    Dev<float> room(gqa::cores_scratch_floats(sc, seen));
+    gqa::attend_few_on_cores(sc, seen, room.p, nullptr);
+    const auto few = out.host();
+    e = row_error(few.data(), want, D);
+    expect(e < 2e-4, std::string(c.name) + ": attend_few_on_cores " + num(e));
+    bool own = true;
+    for (const int r : {0, seen / 2, seen - 1}) {
+        gqa::Cores b = sc;
+        const size_t at = static_cast<size_t>(r) * heads * D;
+        b.q += at, b.pos0 += r, b.out = one.p;
+        if (b.gate) b.gate += at;
+        gqa::attend_few_on_cores(b, 1, room.p, nullptr);
+        own = own && std::memcmp(one.host().data(), few.data() + at, heads * D * 4) == 0;
+    }
+    expect(own, std::string(c.name) + ": attend_few_on_cores, a row alone has the bits it has in a window");
 }
 
 void picks() {

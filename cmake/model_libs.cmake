@@ -13,7 +13,7 @@ target_link_libraries(artifact INTERFACE platform warnings)
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps
 # shared code from including src/models and models from including each other.
-add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/oldgpu_flags.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp src/model/host_sampler.cpp src/model/conversation_session.cpp)
+add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/oldgpu_flags.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp src/model/host_sampler.cpp src/model/conversation_session.cpp src/model/conversation_slots.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model PUBLIC core artifact warnings)
@@ -54,7 +54,6 @@ if(BASALT_TEGEL_OLDGPU)
   add_library(model_qwen4exp_oldgpu_ext STATIC src/models/qwen4exp/backend_ext_kernels.cu
     src/models/qwen4exp/backend_ext_gemm.cu
     src/models/qwen4exp/backend_ext_bf16_cores.cu
-    src/models/qwen4exp/backend_ext_gdn_chunk.cu
     src/models/qwen4exp/backend_ext_hc_chunk.cu
     src/models/qwen4exp/backend_ext_prompt.cpp
     src/models/qwen4exp/backend_ext_prompt_qsa.cu
@@ -64,13 +63,18 @@ if(BASALT_TEGEL_OLDGPU)
     src/models/qwen4exp/backend_ext_row_products_v2_ahead.cu
     src/models/qwen4exp/backend_ext_row_products_v4.cu
     src/models/qwen4exp/backend_ext_row_products_v4_ahead.cu
+    src/models/qwen4exp/backend_ext_row_products_v8.cu
+    src/models/qwen4exp/backend_ext_row_products_v8_ahead.cu
     src/models/qwen4exp/backend_ext_row_products_v1_rare.cu
     src/models/qwen4exp/backend_ext_row_products_v4_rare.cu
+    src/models/qwen4exp/backend_ext_row_products_v8_rare.cu
     src/models/qwen4exp/backend_ext_row_products_of.cu
     src/models/qwen4exp/backend_ext_row.cu
     src/models/qwen4exp/backend_ext_hc_read.cu
+    src/models/qwen4exp/backend_ext_hc_read_rows.cu
     src/models/qwen4exp/backend_ext_qsa.cu
     src/models/qwen4exp/backend_ext_qsa_select.cu
+    src/models/qwen4exp/backend_ext_qsa_index.cu
     src/models/qwen4exp/oldgpu_history.cu)
   set_target_properties(model_qwen4exp_oldgpu_ext PROPERTIES
     POSITION_INDEPENDENT_CODE ON
@@ -496,6 +500,9 @@ if(BUILD_TESTING)
   target_include_directories(gemma4_vision_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gemma4_vision_parity PRIVATE vision_cuda)
 endif()
+if(BASALT_TEGEL_OLDGPU)   # the model on cards without FP8 tensor cores: Basalt's runtime above is left out (cmake/oldgpu_kept.cmake)
+  include(src/models/gemma4/oldgpu/gemma4_oldgpu.cmake)
+endif()
 endif()
 
 if(BASALT_TEGEL_OLDGPU)
@@ -513,6 +520,10 @@ endif()
 
 if(BASALT_MODEL_MUSEGLIMMER)
   include(src/models/museglimmer/museglimmer.cmake)
+endif()
+if(BASALT_TEGEL_OLDGPU AND BUILD_TESTING AND TARGET gemma4_oldgpu AND TARGET museglimmer_oldgpu)   # the attention kernels alone, with both models' shapes
+  add_executable(oldgpu_attention_bench EXCLUDE_FROM_ALL tests/oldgpu/attention_bench.cpp)
+  target_link_libraries(oldgpu_attention_bench PRIVATE gemma4_oldgpu museglimmer_oldgpu tegel_oldgpu)
 endif()
 
 if(BASALT_MODEL_INKLING2)
@@ -538,7 +549,8 @@ if(BASALT_TEGEL_OLDGPU)   # the model on cards without FP8 tensor cores
   target_include_directories(inkling2_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(inkling2_oldgpu PUBLIC ${_gpu_runtime_target})
   set_target_properties(inkling2_oldgpu PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
-  target_sources(model_inkling2 PRIVATE src/models/inkling2/oldgpu/model.cpp src/models/inkling2/oldgpu/stage.cpp)
+  target_sources(model_inkling2 PRIVATE src/models/inkling2/oldgpu/model.cpp src/models/inkling2/oldgpu/stage.cpp
+    src/models/inkling2/oldgpu/zha_refs.cpp)
   target_link_libraries(model_inkling2 PUBLIC inkling2_oldgpu tegel_oldgpu)
   if(BUILD_TESTING)
     add_executable(inkling2_oldgpu_parity src/models/inkling2/oldgpu/kernels_parity.cpp)
@@ -638,6 +650,13 @@ if(BUILD_TESTING)
   add_executable(inkling2_vision_parity src/models/inkling2/vision_parity.cpp src/models/inkling2/vision.cpp)
   target_include_directories(inkling2_vision_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(inkling2_vision_parity PRIVATE vision_cuda)
+  if(BASALT_TEGEL_OLDGPU)
+    # a card whose experts lend less than the largest picture asks for: the limit, the scaled picture, card against CPU
+    # (the release's projector file as the argument)
+    add_executable(inkling2_pictures_limit_test src/models/inkling2/oldgpu/pictures_limit_test.cpp src/models/inkling2/vision.cpp)
+    target_include_directories(inkling2_pictures_limit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(inkling2_pictures_limit_test PRIVATE tegel_oldgpu warnings)
+  endif()
   # parked conversation round-trip: save_cells / restore_cells + running_state / running_restored + drafter window
   # (Inkling 2 pack: argument or BASALT_INKLING2_PACK; skipped without one)
   add_executable(inkling2_checkpoint_round_trip tests/models/inkling2/checkpoint_round_trip.cpp)
@@ -684,7 +703,8 @@ if(BASALT_TEGEL_OLDGPU AND DEFINED CMAKE_CUDA_ARCHITECTURES)
   set_target_properties(model_qwen35 PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 endif()
 if(BASALT_TEGEL_OLDGPU)
-  target_sources(model_qwen35 PRIVATE src/models/qwen35/oldgpu/model.cpp src/models/qwen35/oldgpu/stage.cpp)
+  target_sources(model_qwen35 PRIVATE src/models/qwen35/oldgpu/model.cpp src/models/qwen35/oldgpu/model_experts.cpp
+    src/models/qwen35/oldgpu/stage.cpp src/models/qwen35/oldgpu/stage_experts.cpp)
   target_link_libraries(model_qwen35 PUBLIC tegel_oldgpu)
 endif()
 # TEGEL-END
@@ -731,6 +751,33 @@ if(BUILD_TESTING)
   basalt_gpu_test(MUST_RUN NAME qwen35_split_test COMMAND qwen35_split_test)
   set_tests_properties(qwen35_split_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 2400)
   # the matrix types and shapes the 27B reads, and the re-convert refusal for a pack older than NVFP4_PLANES (host only)
+  if(BASALT_TEGEL_OLDGPU)
+    # the old cards' runtime of the routed-expert variant on tiny synthetic packs (tools/convert/make_tiny_qwen35moe_packs.py)
+    add_executable(qwen35_oldgpu_moe_test tests/models/qwen35/oldgpu_moe_test.cpp)
+    target_link_libraries(qwen35_oldgpu_moe_test PRIVATE model_qwen35 ${_gpu_runtime_target})
+    # Its packs (three, 134 MB with their GGUFs) are made in the build folder by the script, which needs numpy; without Python
+    # or numpy the test has no folder and skips, and the configure log says so.
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    set(_tiny_moe_dir "")
+    if(Python3_Interpreter_FOUND)
+      execute_process(COMMAND ${Python3_EXECUTABLE} -c "import numpy" RESULT_VARIABLE _no_numpy OUTPUT_QUIET ERROR_QUIET)
+      if(NOT _no_numpy)
+        set(_tiny_moe_dir ${CMAKE_CURRENT_BINARY_DIR}/tiny_qwen35moe)
+        file(GLOB _tiny_moe_deps CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/convert/*.py ${CMAKE_CURRENT_SOURCE_DIR}/tools/convert/arch/*.py)
+        add_custom_command(OUTPUT ${_tiny_moe_dir}/moe.basalt ${_tiny_moe_dir}/same.basalt ${_tiny_moe_dir}/dense.basalt
+                           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/convert/make_tiny_qwen35moe_packs.py ${_tiny_moe_dir}
+                           DEPENDS ${_tiny_moe_deps}
+                           COMMENT "The tiny qwen35moe packs of qwen35_oldgpu_moe_test" VERBATIM)
+        add_custom_target(qwen35_tiny_moe_packs DEPENDS ${_tiny_moe_dir}/moe.basalt)
+        add_dependencies(qwen35_oldgpu_moe_test qwen35_tiny_moe_packs)
+      endif()
+    endif()
+    if(NOT _tiny_moe_dir)
+      message(STATUS "qwen35_oldgpu_moe_test: no Python with numpy, so no packs: the test skips unless BASALT_TINY_QWEN35MOE names a folder of them")
+    endif()
+    basalt_gpu_test(NAME qwen35_oldgpu_moe_test COMMAND qwen35_oldgpu_moe_test ${_tiny_moe_dir})
+    set_tests_properties(qwen35_oldgpu_moe_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+  endif()
   add_executable(qwen35_linear_types_test tests/models/qwen35/linear_types_test.cpp)
   target_include_directories(qwen35_linear_types_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen35_linear_types_test PRIVATE warnings)

@@ -970,6 +970,62 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     constexpr int nrows = warp_size / threads_per_row;
     const int kqsx = threadIdx.x % threads_per_row;
 
+    if constexpr (ggml_cuda_mmq_get_sram_layout(type, J, fallback) == GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0) {
+        // The tile of Q8_0, from llama.cpp ca6e2e460 (ggml-cuda/mmq-load-tiles.cuh, #35144): w = d sc (q - 4) with sc in
+        // [-32, 31] and q in [0, 7] is (-d) (sc (4 - q)), and sc (4 - q) lies in [-128, 124]: a byte, exactly.  The float
+        // scale of all eight blocks of 32 is -d.
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+            int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+            if (fallback) {
+                i = min(i, i_max);
+            }
+
+            const block_q3_K * bxi = (const block_q3_K *) x + kbx0 + i*stride;
+
+            const int x_ql_0 = get_int_b2(bxi->qs,    kqsx);
+            const int x_qh_0 = get_int_b2(bxi->hmask, kqsx % (QI3_K/2)) >> (4 * (kqsx / (QI3_K/2)));
+
+            if (kqsx < 8) {
+                x_df[i*sram_stride + kqsx] = -__half2float(bxi->d);
+            }
+
+            // this thread's block of 16 values: its scale, and the eight bytes sc (4 - q) for q = 0 .. 7
+            const int ksc       = kqsx / 4;
+            const int sc_low    = (get_int_b2(bxi->scales, ksc % 2) >> (4 * (ksc / 2))) & 0x0F0F0F0F;
+            const int sc_high   = ((get_int_b2(bxi->scales, 2) >> (2 * ksc)) << 4) & 0x30303030;
+            const int sc_packed = __vsub4(sc_low | sc_high, 0x20202020);
+            const int sc        = (int) (int8_t) (sc_packed >> (8 * (kqsx % 4)));
+            const int sc2       = sc  + sc;
+            const int sc3       = sc2 + sc;
+            const int sc4       = sc2 + sc2;
+            const uint32_t lo01   = __byte_perm(sc4,  sc3,  0x0040);
+            const uint32_t lo23   = __byte_perm(sc2,  sc,   0x0040);
+            const uint32_t lut_lo = __byte_perm(lo01, lo23, 0x5410);
+            const uint32_t hi01   = __byte_perm(0,    -sc,  0x0040);
+            const uint32_t hi23   = __byte_perm(-sc2, -sc3, 0x0040);
+            const uint32_t lut_hi = __byte_perm(hi01, hi23, 0x5410);
+
+#pragma unroll
+            for (int l = 0; l < QR3_K; ++l) {
+                const int k = (kqsx/8)*32 + l*8 + kqsx % 8;
+                const int s = k / 4;   // the block of 16 of the values 4 k .. 4 k + 3; its bytes are on lane s of this row's 16
+
+                const uint32_t lut_lo_l = __shfl_sync(0xFFFFFFFFu, lut_lo, s, 16);
+                const uint32_t lut_hi_l = __shfl_sync(0xFFFFFFFFu, lut_hi, s, 16);
+
+                const int x_ql_k =  (x_ql_0 >> (2*l))       & 0x03030303;
+                const int x_qh_k = ((x_qh_0 >>    l)  << 2) & 0x04040404;
+                const int x_q_u  = x_ql_k | x_qh_k;
+
+                const int sel = __byte_perm(x_q_u | (x_q_u >> 4), 0, 0x0020);
+                x_qs[i*sram_stride + k] = __byte_perm(lut_lo_l, lut_hi_l, sel);
+            }
+        }
+        return;
+    }
+
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
         int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;

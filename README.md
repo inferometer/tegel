@@ -26,7 +26,9 @@ computes with them. A second card can take part of the work.
 | [Qwen3.8-27B](docs/oldgpu/QWEN38_27B.md) | GTX 10, RTX 20 and RTX 30 | Not a mixture of experts, so it should fit in VRAM: two 8 GB cards wrote 21 tok/s, 34 with drafting; one wrote 5 to 8 |
 | [Muse Glimmer 1.5](docs/models/museglimmer.md#cards-without-fp4-tensor-cores) | GTX 10, RTX 20 and RTX 30 | The same: two 8 GB cards wrote 21 tok/s, 37 with drafting on code; one wrote 4 to 8 |
 
-**Not yet**: the other models, images and video. GTX 16 cards have run Qwen4 and small Qwen3.5 models only.
+Qwen4-35B-A3B and Qwen3.8-Flash-Next also read [pictures and video](docs/oldgpu/PICTURES.md). Inkling 2 Mini reads [pictures](docs/oldgpu/INKLING2.md#pictures): three drawn test pictures were answered right on RTX A4000 cards, none has been read on a GTX 10 or RTX 20 yet. NemoChonk's pictures are written and have not run with the model. The other models above read text only.
+
+Two more models run and are not in setup: [Gemma 4 26B A4B](docs/oldgpu/GEMMA4.md) answers as llama.cpp does on two RTX A4000 with one file (UD-IQ2_XXS) and is slower than llama.cpp except on short prompts; [Qwen3.6-35B-A3B](docs/oldgpu/QWEN36_35B.md) was run with one file (UD-IQ2_M) on an RTX 3060 12 GB and a GTX 1080 and answers as llama.cpp does. **Not yet**: the other models. GTX 16 cards have run Qwen4 and small Qwen3.5 models only.
 
 Which quantization types to use for each: [tensor types on old GPUs](docs/oldgpu/TENSOR_TYPES.md). Volta (sm_70, sm_72) compiles but
 has never run on a card.
@@ -38,16 +40,13 @@ has never run on a card.
 - Linux x86-64 (Ubuntu 22.04, Debian 12, Fedora 36 or newer), a CPU with AVX2, and an NVIDIA card with this driver: 580 or newer for GTX
   16, RTX 20 and RTX 30, 535 or newer for GTX 10. Windows is experimental: the program is built for it, but nobody has run a model with
   it on a card yet. WSL2 has not been tried.
-- 32 GB of RAM for the size of Qwen4 that setup recommends on most PCs. With 16 GB setup takes a smaller
-  one, UD-IQ1_S, which is less accurate.
+- 32 GB of RAM for the size of Qwen4 that setup recommends on most PCs. With 16 GB setup takes a smaller one, UD-IQ3_XXS, unless the card
+  has 16 GB. With less than 12 GB of VRAM a part of its experts is then read from the SSD, which is slower.
+  UD-IQ1_S is clearly less accurate, for PCs where nothing larger starts.
   [What the RAM does](docs/oldgpu/MEMORY.md).
 - 70 GB of free disk for that model: 32 GB of downloads and Tegel's own file made from them. The downloads can go afterwards.
 
 ### Start
-
-This page describes the next release. The archives of v0.10.0-tegel.1 have no setup and no Python of their own: for them follow
-[the page of that release](https://github.com/inferometer/tegel/blob/v0.10.0-tegel.1/README.md#quickstart), or build this version
-[from source](#build-from-source).
 
 1. Download the archive for your card from the [releases](https://github.com/inferometer/tegel/releases): `gtx16-rtx20-rtx30` or `gtx10`,
    for Linux or Windows.
@@ -175,7 +174,7 @@ Either run belongs there. [What is measured, what is sent, and the options](docs
 
 ## Documentation
 
-- **On old cards:** [long chats](docs/oldgpu/LONG_CONTEXT.md), [memory](docs/oldgpu/MEMORY.md), [tensor types](docs/oldgpu/TENSOR_TYPES.md),
+- **On old cards:** [long chats](docs/oldgpu/LONG_CONTEXT.md), [a long prompt's rounding](docs/oldgpu/PROMPT_ATTENTION.md), [memory](docs/oldgpu/MEMORY.md), [tensor types](docs/oldgpu/TENSOR_TYPES.md),
   [SSD wear](docs/oldgpu/SSD_WEAR.md), [speed](docs/oldgpu/SPEED.md).
 - **Settings:** [the setup](docs/setup.md), [configuration](docs/configuration/index.md), [several cards](docs/configuration/gpus.md), [API](docs/api.md).
 - **Develop:** [the old-GPU build](docs/oldgpu/BUILD.md), [speed techniques by model](docs/oldgpu/TECHNIQUES.md),
@@ -200,6 +199,8 @@ and most of the engine are theirs. For an RTX 50 card, use Basalt. The program i
 - **Basalt-Ada:** [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (MIT), Basalt for RTX 40 cards, whose ZHA attention is ported here.
   The idea to use ZHA ([arXiv 2610.42112](https://arxiv.org/abs/2610.42112)) came from CrownedSilverFox's index for Inkling 2 in
   PolyStrata ([#336](https://github.com/simplexai-labs/PolyStrata/pull/336)).
+- **strata-relic:** [KyokoTanaami/strata-relic](https://github.com/KyokoTanaami/strata-relic) (MIT), a Strata fork for one RTX 3060, whose wide
+  windows for copied text gave the idea of `--copy-window`. No code of it is used.
 - **Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), where Basalt started; [Infernix](https://github.com/Wallawalla47/Infernix)
   (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
   (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert

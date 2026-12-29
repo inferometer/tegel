@@ -78,7 +78,7 @@ int main() {
         in.p_cores = 8; in.e_cores = 0; in.worker_cores = 7;
         CHECK(choose_auto(in).pool_workers == 7 && choose_auto(in).pool_workers_low == 0);   // plain CPU: every worker core
         in.cpu_quota = 4.5;
-        CHECK(choose_auto(in).pool_workers == 3);   // quota fit
+        CHECK(choose_auto(in).pool_workers == 2);   // quota fit: 85 % of it, less the host thread
         in.cpu_quota = 1.0;
         CHECK(choose_auto(in).pool_workers == 1);
         in.cpu_quota = 16.0;
@@ -86,10 +86,10 @@ int main() {
         in = base(128, false);
         in.hybrid = true; in.p_cores = 8; in.e_cores = 16; in.worker_cores = 23;
         in.cpu_quota = 5.0;
-        CHECK(choose_auto(in).pool_workers == 4 && choose_auto(in).pool_workers_low == 0);   // hybrid: the quota fit caps both counts
+        CHECK(choose_auto(in).pool_workers == 3 && choose_auto(in).pool_workers_low == 0);   // hybrid: the quota fit caps both counts
         in.given.pool_affinity = true; in.given.pool_affinity_value = AutoAffinity::All;
-        CHECK(choose_auto(in).pool_workers == 4);   // and the all-cores count
-        CHECK(auto_pool_workers(in, AutoAffinity::PCores) == 4);
+        CHECK(choose_auto(in).pool_workers == 3);   // and the all-cores count
+        CHECK(auto_pool_workers(in, AutoAffinity::PCores) == 3);
         in.cpu_quota = 0;
         CHECK(auto_pool_workers(in, AutoAffinity::All) == 23 && auto_pool_workers(in, AutoAffinity::Auto) == 23);
         CHECK(auto_pool_workers(in, AutoAffinity::PCores) == 7);

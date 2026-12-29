@@ -13,6 +13,25 @@
 
 namespace basalt::vision {
 
+/// A build's own products and attention in place of cuBLAS and the tensor-core kernel: for a card or an archive without
+/// them. Everything is device memory and an enqueue on `stream` (a cudaStream_t).
+struct Products {
+    /// y [m][n] = x [m][k] w [n][k]^T, x and w BF16. `top`: the largest biased exponent of the tower's BF16 weights, at
+    /// least 16. `work`: scratch of the encoder's region.
+    bool (*bf16)(void* stream, const uint16_t* x, const uint16_t* w, int top, float* y, int m, int n, int k, uint8_t* work,
+                 size_t work_bytes, std::string& err) = nullptr;
+    /// The same with x and w FP32.
+    bool (*f32)(void* stream, const float* x, const float* w, float* y, int m, int n, int k, std::string& err) = nullptr;
+    /// launch_attention's contract (vision_kernels.cuh); null: that kernel.
+    void (*attention)(const void* q, const void* k, const void* v, void* out, int n, int q_begin, int q_end, int head_dim,
+                      float scale_log2, void* stream) = nullptr;
+    /// The region holds two of the tower's layers at a time; the others come from page-locked RAM while the layer before
+    /// runs, as the pooled tower's always do. Not for the class-token tower.
+    bool stream_layers = false;
+};
+/// Every encoder made after it uses them. Once, before the first stage().
+void set_products(const Products& p);
+
 class CudaEncoder {
 public:
     CudaEncoder();

@@ -1,7 +1,7 @@
 // src/models/qwen4exp/backend_ext_prompt.cpp - see backend_ext_prompt.hpp.
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "models/qwen4exp/backend_ext_bf16_cores.hpp"
-#include "models/qwen4exp/backend_ext_gdn_chunk.hpp"
+#include "oldgpu/gdn_chunk.hpp"
 #include "models/qwen4exp/backend_ext_gemm.hpp"
 #include "models/qwen4exp/backend_ext_hc_chunk.hpp"
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
@@ -38,6 +38,7 @@ struct Products {
     PromptProductsArgs size;
     bool gdn_chunks = false;       ///< size.gdn_chunks on a card with FP16 tensor cores, when no card of the run lacks them
     bool hc_cores = false;         ///< size.hc_cores likewise
+    bool hc_tall = false;          ///< hc_tall_tiles() of the card
     /// size.bf16_cores likewise, where `low` holds a BF16 product's partial sums: 8-bit rows leave it to them
     bool bf16_cores = false;
 
@@ -86,6 +87,7 @@ void load_prompt(const Products& p) {
         // the activations' rounding, by one row of what the buffer holds
         const float* x = reinterpret_cast<const float*>(static_cast<const char*>(p.low) + p.activation_bytes / 2);
         mmq::quantize(x, nullptr, p.activations, type, 256, 256, 1, nullptr, wide ? p.low : nullptr);
+        if (experts) mmq::gather_q8(p.activations, 1, p.identity, p.low, 1, 256, nullptr);
         if (experts) mmq::swiglu_clamped_quantize(x, x, p.activations, type, 1, 256, 0.0f, nullptr, nullptr, true);
     };
     for (const auto& [f, rows] : a.matrices) {
@@ -94,12 +96,12 @@ void load_prompt(const Products& p) {
     }
     for (const RoutedExpertsPlan& e : a.experts) {
         if (!prompt_experts_cover(e, false)) continue;   // the FP16 products of MXFP8 load at their first launch
-        tiles(e.gate_up_fmt, 2 * e.n_ff, true);
+        if (e.mixed()) tiles(e.gate(), e.n_ff, true);
+        tiles(e.gate_up_fmt, e.mixed() ? e.n_ff : 2 * e.n_ff, true);
         tiles(e.down_fmt, e.n_embd, true);
     }
     load_block_kernels();
-    if (p.gdn_chunks) load_gdn_chunk();
-    if (p.hc_cores) load_hc_chunk();
+    if (p.gdn_chunks) basalt::oldgpu::load_gdn_chunk();
     if (p.bf16_cores) load_bf16_cores();
     load_qsa_kernels(a.kv_mode);
     load_prompt_qsa(a.kv_mode, core::device_tensor_cores() && !a.fp32, a.one_rounding);
@@ -138,6 +140,7 @@ Result prompt_products_op(backend::Device&, const PromptProductsArgs& args) {
     if (e == cudaSuccess) e = cudaMemcpy(p->spans, spans.data(), spans.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     if (e == cudaSuccess) e = cudaMemcpy(p->identity, identity.data(), identity.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     if (e != cudaSuccess) return failed(e, "prompt products");
+    if (p->hc_cores && (e = load_hc_chunk(p->hc_tall = hc_tall_tiles(major))) != cudaSuccess) return failed(e, "prompt products");
     p->context = std::make_unique<mmq::Context>();
     if (!args.matrices.empty()) load_prompt(*p);
     here = std::move(p);
@@ -161,6 +164,11 @@ bool prompt_gdn_chunks() {
 bool prompt_hc_cores() {
     const Products* p = prompt_arithmetic() ? products_here() : nullptr;
     return p != nullptr && p->hc_cores;
+}
+
+bool prompt_hc_tall() {
+    const Products* p = products_here();
+    return p != nullptr && p->hc_tall;
 }
 
 bool prompt_bf16_cores(const detail::MatView& w, const float* x, int64_t rows) {
@@ -211,7 +219,9 @@ bool prompt_experts_cover(const RoutedExpertsPlan& plan, bool half_cores) {
     const auto takes = [&](QuantFormat f, int64_t rows, int64_t cols, int64_t step) {
         return f == QuantFormat::MXFP8 ? half_cores && cols % 128 == 0 : packed(f, step) && mmq::fits(static_cast<int>(f), rows);
     };
-    return takes(plan.gate_up_fmt, 2 * plan.n_ff, plan.n_embd, plan.n_embd) && takes(plan.down_fmt, plan.n_embd, plan.n_ff, 256);
+    // two types are two products, in integers both
+    if (plan.mixed() && (plan.gate_up_fmt == QuantFormat::MXFP8 || !packed(plan.gate(), plan.n_embd) || !mmq::fits(static_cast<int>(plan.gate()), plan.n_ff))) return false;
+    return takes(plan.gate_up_fmt, plan.mixed() ? plan.n_ff : 2 * plan.n_ff, plan.n_embd, plan.n_embd) && takes(plan.down_fmt, plan.n_embd, plan.n_ff, 256);
 }
 
 Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const PromptExpertsArgs& args) {
@@ -224,8 +234,9 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
     if (args.n_items < 0 || args.n_items > p->size.items || std::max(N, F) > p->size.cols || args.n_experts <= 0 ||
         args.max_rows <= 0)
         return backend::error("qwen4exp extension: prompt_experts: invalid sizes");
-    if (args.x == nullptr || args.rows == nullptr || args.bounds == nullptr || args.gate_up == nullptr ||
-        args.down == nullptr || args.out == nullptr || args.scratch.data == nullptr || (gu_half && args.gate_up_parts == nullptr) || (down_half && args.down_parts == nullptr) ||
+    const bool alike = !plan.mixed() || mmq::activation_layout(static_cast<int>(plan.gate())) == mmq::activation_layout(static_cast<int>(plan.gate_up_fmt));
+    if ((args.x == nullptr && (args.rounded == nullptr || !alike)) || args.rows == nullptr || args.bounds == nullptr || args.gate_up == nullptr ||
+        args.down == nullptr || args.out == nullptr || args.scratch.data == nullptr || (plan.mixed() && args.up == nullptr) || (gu_half && args.gate_up_parts == nullptr) || (down_half && args.down_parts == nullptr) ||
         args.scratch.bytes < static_cast<uint64_t>(args.n_items * 2 * F) * sizeof(float))
         return backend::error("qwen4exp extension: prompt_experts: null argument or scratch too small");
     const auto stream = static_cast<cudaStream_t>(args.stream.handle);
@@ -249,15 +260,24 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
     if (gu_half) {
         if (!mx::to_half(stream, args.x, args.rows, half, items, static_cast<int>(N), err) || !parts(args.gate_up_parts, 2 * F, N, gu)) return backend::error("qwen4exp extension: " + err);
     } else {
-        mmq::quantize(args.x, args.rows, p->activations, gu_type, N, N, args.n_items, stream);
-        m.type = gu_type;
-        m.w_rows = 2 * F;
+        m.w_rows = plan.mixed() ? F : 2 * F;
         m.w_cols = N;
-        m.expert_bytes = mmq::matrix_bytes(gu_type, 2 * F, N);
-        m.w_ptrs = args.gate_up;
-        m.dst = gu;
         m.ld_dst = 2 * F;
-        p->context->run(m, stream);
+        const auto product = [&](int type, const void* const* w, float* out) {
+            m.type = type;
+            m.expert_bytes = mmq::matrix_bytes(type, m.w_rows, N);
+            m.w_ptrs = w;
+            m.dst = out;
+            p->context->run(m, stream);
+        };
+        const int gate_type = static_cast<int>(plan.gate());
+        if (args.rounded != nullptr) mmq::gather_q8(args.rounded, args.x_rows, args.rows, p->activations, args.n_items, N, stream);
+        else mmq::quantize(args.x, args.rows, p->activations, gate_type, N, N, args.n_items, stream);
+        product(gate_type, args.gate_up, gu);
+        if (plan.mixed()) {
+            if (!alike) mmq::quantize(args.x, args.rows, p->activations, gu_type, N, N, args.n_items, stream);
+            product(gu_type, args.up, gu + F);
+        }
     }
     if (down_half) {
         if (!mx::swiglu_to_half(stream, gu, half, items, static_cast<int>(F), err) || !parts(args.down_parts, N, F, args.out)) return backend::error("qwen4exp extension: " + err);

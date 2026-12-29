@@ -14,6 +14,7 @@ because most of a token's work is there.
 | NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4, or the types of the next table | Q8_0, MXFP8 and BF16, or the types of the next table | tuned for MXFP4 with Q8_0; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
 | Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0, and NVFP4 with MXFP8 of the public pack; the others of the shared tier have not been run | Q8_0; output head also BF16 | runs on one card, or with a second one for experts; not tuned, no drafter: [its page](INKLING2.md) |
+| Gemma 4 (`gemma4`) | as the GGUF stores them (unsloth: IQ2_XXS, IQ2_S, IQ3_S, IQ4_XS gate/up with IQ4_NL or Q8_0 down); run with unsloth's UD-IQ2_XXS file of the 26B A4B only | as the GGUF stores them: Q8_0 of any width, the other row types in widths of 256s; token table Q4_K, Q8_0 | the 26B A4B in UD-IQ2_XXS runs on two RTX A4000 and answers as llama.cpp does, slower than llama.cpp except on short prompts; no RTX 20 or GTX card, no other size or file yet: [its page](GEMMA4.md) |
 | Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, IQ1 to IQ4; the converter refuses Q2_0 | run with IQ1_S to IQ4_XS and Q3_K to Q6_K, on 8 GB alone and split over two; the public NVFP4 pack tried once: [its page](QWEN38_27B.md) |
 | Muse Glimmer 1.5 (`museglimmer`) | none (dense) | the GGUF's own types; run with GSQ-RCO-IQ3_S, and the public NVFP4 pack tried on one card | runs on one card with MLPs in host memory, or split over two; not tuned: [its page](../models/museglimmer.md#cards-without-fp4-tensor-cores) |
 | Every other model | | | not brought up on old GPUs yet |
@@ -139,8 +140,10 @@ decoder.
 | NVFP4 | fast | fast | refused | yes, short texts |
 | MXFP8 | fast in generation; prompts over 64 tokens on the FP16 tensor cores, and slow in FP32 rows when a card of the run is a GTX 10 or GTX 16 | fast | refused | yes, 1,000 tokens |
 
-- "Refused" means that the program stops at the start and names the type. So it does for a layer whose gate and up rows differ in
-  type. Every type that loads runs with messages of any length: the kernel tests compute each expert type on the card and
+- "Refused" means that the program stops at the start and names the type.
+- The gate, up and down rows of a layer's experts may each have a type of their own (Unsloth's UD-IQ1_S has gate rows in IQ1_S
+  and up rows in IQ2_XS). NVFP4 goes only with itself. MXFP8 for one of gate and up reads long prompts in FP32 rows, which is slow.
+- Every type that loads runs with messages of any length: the kernel tests compute each expert type on the card and
   compare it with the CPU.
 - Dense matrices in Q3_K, Q4_0, Q4_1, Q5_0 and Q5_1: the kernels are tested, but no model that has them has been started.
   Flash-Next GSQ-RCO-Q2_0 is such a file, with Q3_K and a little Q4_0 and Q5_0.
@@ -240,14 +243,30 @@ and repacks it to Q8_0 on GTX 10.
 ## Choosing a pack
 
 - Qwen4 and Flash-Next: experts in IQ2, IQ3, IQ4, Q4_K or Q2_0. The smaller the experts, the more of them fit on the card.
-- UD-IQ1_S of Flash-Next does not load on old cards: in one of its layers the gate rows are in IQ2_S and the up rows in IQ2_XXS.
+- UD-IQ1_S of Flash-Next has one layer whose gate rows are in IQ2_S and up rows in IQ2_XXS. These cards read that, but nobody has run the file on them.
+- The UD-IQ1_S of Qwen4 that unsloth published on 28 December 2026 has gate rows in IQ1_S or IQ1_M and up rows in IQ2_XS in 20 of its 40 layers.
+  It gave the same logits on an RTX 3070, on an RTX 2070 SUPER and on both. `tegel setup` downloads this one (22.6 GB). Speeds and the comparison
+  with llama.cpp for UD-IQ1_S, here and on other pages, are of the file before it, at revision `3260a77d6` (22.0 GB).
+- How far four sizes of Qwen4 are from the unrounded model (BF16), on the same 17,408 answer tokens of 136 conversations of 800 to 32,000
+  tokens, one RTX A4000, K/V in fp16, ± one standard error over the conversations:
+
+  | Pack | Size | Mean KLD | Loss a token (BF16: 0.150) | Same most likely token | Commit |
+  |---|---|---|---|---|---|
+  | UD-Q4_K_XL (v3.5) | 37.2 GB | 0.0349 ± 0.0039 | 0.165 | 95.7 % ± 0.4 | ebbd340a8 |
+  | UD-IQ4_XS | 32.6 GB | 0.0484 ± 0.0052 | 0.180 | 94.8 % ± 0.4 | fe9596796 |
+  | UD-IQ3_XXS (v3.5) | 29.5 GB | 0.0636 ± 0.0064 | 0.197 | 93.9 % ± 0.5 | ebbd340a8 |
+  | UD-IQ1_S (v3.5) | 22.6 GB | 0.293 ± 0.024 | 0.455 | 85.9 % ± 0.9 | ebbd340a8 |
+
+  UD-IQ1_S is clearly the least accurate, and this file has not been compared with another program. On UD-IQ4_XS llama.cpp b13759 has KLD 0.0493
+  and the same first choice in 94.66 %, Tegel's release arithmetic 0.0488 and 94.70 % (same conversations): a difference within the noise
+  (KLD -0.0005 ± 0.0009). llama.cpp read UD-IQ3_XXS with nearly the same result on five of the conversations (640 tokens: the same first choice
+  in 98.3 %, the loss here 0.006 ± 0.004 higher).
 - UD-Q6_K and Q8_0 of Qwen4 (51 and 60 GB) have run on an RTX 3070 with an RTX 2070 SUPER, split, in a PC with 60 GB of RAM and with prompts up to 8,046
   tokens (v0.10.0-tegel.1). They have not been run on one card or on GTX 10 and GTX 16.
-- UD-IQ1_S of Qwen4 is meant for small cards: an RTX 3070 holds 72 % of its experts. As the smallest of unsloth's files it is the
-  less accurate one; by how much has not been measured. On a card of 6 GB take UD-IQ4_XS when the RAM is there (32 GB), since the
-  small file gains little speed. With 16 GB take UD-IQ1_S, which fits in that RAM: UD-IQ4_XS runs there too, but
-  [reads experts from the SSD](MEMORY.md#qwen4-35b-a3b-on-a-pc-with-16-gb-of-ram). GTX 1660 SUPER, context 17,000,
-  prompts of 2,047 and 15,999 tokens, 128 written, two runs each (b1aa53c65):
+- UD-IQ1_S of Qwen4, the smallest of unsloth's files, is clearly less accurate than the larger ones: take it only where nothing larger starts. On a
+  card of 6 GB take UD-IQ4_XS when the RAM is there (32 GB), since the small file gains little speed. With 16 GB take UD-IQ3_XXS: what does not fit
+  in RAM and VRAM is [read from the SSD](MEMORY.md#qwen4-35b-a3b-on-a-pc-with-16-gb-of-ram), less than with UD-IQ4_XS. GTX 1660 SUPER, context
+  17,000, prompts of 2,047 and 15,999 tokens, 128 written, two runs each (b1aa53c65):
 
   | Pack | Size | Experts on the card | Experts in RAM | Reading, tok/s | Writing, tok/s |
   |---|---|---|---|---|---|
@@ -264,20 +283,20 @@ and repacks it to Q8_0 on GTX 10.
   | 10 GiB | in the mapped file | 557, 583 | 51.9, 51.8 | 9 GiB |
   | 8 GiB | in the mapped file | 215, 425 | 48.2, 47.9 | 77 GiB |
 
-- NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16`
-  ([download and commands](../model-file/mistral5.md#gguf-conversion-nemochonk)). An IQ3 build only when the RAM is too small for
-  that one (less than 64 GB): it is clearly less accurate, and on an RTX 3070 with an RTX 2070 SUPER no gain in speed is expected
-  (inferred from the kernels' times; no timed run yet). The one in the table is `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf`
-  (40 GB) of [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF).
+- NemoChonk: MXFP4 experts with Q8_0 dense matrices, converted without `--compat-bf16` ([download and
+  commands](../model-file/mistral5.md#gguf-conversion-nemochonk)). An IQ3 build only when the RAM is too small for that one (less than 64 GB): it is
+  clearly less accurate, and on an RTX 3070 with an RTX 2070 SUPER no gain in speed is expected (inferred from the kernels' times; no timed run
+  yet). The one in the table is `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` (40 GB) of
+  [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF).
 
   | Pack | Size | Mean KLD | Same most likely token | Perplexity above the original | Commit |
   |---|---|---|---|---|---|
   | UD-Q4_K_XL, dense matrices in Q8_0 | 49.7 GiB | 0.0070 ± 0.0005 | 96.9 % | +0.65 % | 37503f2d8 with uncommitted changes |
   | GSQ-RCO-IQ3_S | 37.2 GiB | 0.0499 ± 0.0035 | 92.1 % | +5.80 % | 85dcb1c3d |
 
-  Measured against the released weights in vLLM, on 61,830 answer tokens of the same 60 conversations, RTX 3070 with the RTX
-  2070 SUPER as helper. The two scores come from different builds. On two prompts (64 and 706 tokens) the first
-  build's logits are the same, bit for bit, as those of bf9d4acaf, which is newer than the second build.
+  Measured against the released weights in vLLM, on 61,830 answer tokens of the same 60 conversations, RTX 3070 with the RTX 2070 SUPER as helper. The
+  two scores come from different builds. On two prompts (64 and 706 tokens) the first build's logits are the same, bit for bit, as those of
+  bf9d4acaf, which is newer than the second build.
 - Inkling 2 Mini: IQ4_NL, converted without `--compat-bf16`, which keeps the head in Q8_0.
 
 The lists are in `linear_format_supported` (`src/models/qwen4exp/backend_ext.cpp`), `src/oldgpu/row_types.hpp`,

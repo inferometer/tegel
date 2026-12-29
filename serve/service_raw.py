@@ -67,23 +67,16 @@ class ServiceRaw:
                 return
             turn = contextlib.ExitStack()
             if not par:
-                got = False
                 try:
-                    while not got and not cancel.is_set():
-                        got = self.fifo.acquire(timeout=QUEUE_BEAT_S)
-                        if got:
-                            turn.callback(self.fifo.release)
-                        elif cancel.is_set():
-                            break
-                        else:
-                            yield "ping", None
+                    got = yield from self._single_turn(cancel, wait_key, turn, ids, session)
                 except BaseException:
+                    turn.close()
                     with self.status_lock:
                         self.status["queued"] -= 1
                         self.waiting.pop(id(wait_key), None)
                     raise
-                if not got or cancel.is_set():
-                    turn.close()                        # cancellation may win while the FIFO is acquired
+                if not got:
+                    turn.close()
                     with self.status_lock:
                         self.status["queued"] -= 1
                         self.waiting.pop(id(wait_key), None)
@@ -106,6 +99,7 @@ class ServiceRaw:
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)
                         self.last_request_at = time.time()
+                        self.ahead.turns += 1
                         rate.clear()
                     if not takes_stamps:
                         stamps["admitted"] = st["started"]

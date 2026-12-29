@@ -2,14 +2,15 @@
 // every runtime that is built from a `Stage`: the feeds of a prompt and of decoded windows, the second card behind the
 // first, room for the K/V before a feed, kept rows of a window, logits, the running state and the counts a server asks for.
 // A model fills in a Stage (its layers on one card) and a Model that opens its pack and lays the stages (lay.hpp); it
-// writes none of this again. The pattern is that of the Nemotron, Inkling and NemoChonk runtimes, whose Model classes each
-// carry these lines; they stay as they are.
+// writes none of this again. A Model with a conversation of its own takes the same lines as the free functions below.
+// The pattern is that of the first runtimes with stages, whose Model classes each carry these lines; they stay as they are.
 //
 // No CUDA here: the cards are behind `Stage` and `Second`, so tests/oldgpu/staged_test.cpp runs the whole of it on the host.
 // staged_model.hpp names the cards' Second and the copies.
 #pragma once
 
 #include "model/conversation_session.hpp"
+#include "oldgpu/side_ways.hpp"
 #include "oldgpu/window.hpp"
 
 #include <algorithm>
@@ -66,13 +67,72 @@ concept StageOfLayers = requires(S s, const S c, const typename S::Setup& setup,
     { c.copy_cells(to, from, size_t{0}, false) } -> std::same_as<bool>;   // oldgpu::copy_cells on its stream
 };
 
+/// Tokens written after which a short chat gets back the experts' room a long one took (hold_kv's give_back).
+inline constexpr int64_t kLongAnswer = 64;
+
+// What a model asks of all its stages, for StagedOn and for a Model class that keeps its own conversation (qwen35's, with its
+// drafter). `stages`: a range of pointers to stages, plain or owning.
+
+/// The share of the routed experts without a place on any card.
+template <class Stages>
+double off_card_expert_share(const Stages& stages) {
+    int64_t places = 0, all = 0;
+    for (const auto& s : stages) {
+        const ExpertTally t = s->tally();
+        places += t.places, all += t.total;
+    }
+    return all > 0 ? 1.0 - static_cast<double>(std::min(places, all)) / static_cast<double>(all) : 0.0;
+}
+
+template <class Stages>
+model::ModelSession::ExpertCounts expert_counts(const Stages& stages) {
+    model::ModelSession::ExpertCounts c;
+    for (const auto& s : stages) {
+        const ExpertTally t = s->tally();
+        c.hits += t.hits, c.lookups += t.lookups;
+    }
+    return c;
+}
+
+template <class Stages>
+std::vector<model::ModelSession::CardExperts> card_experts(const Stages& stages) {
+    std::vector<model::ModelSession::CardExperts> v;
+    for (const auto& s : stages)
+        for (const model::ModelSession::CardExperts& c : s->tally().cards) v.push_back(c);
+    return v;
+}
+
+/// Room in every stage's caches for the first `positions` positions, before anything of a feed is computed. `settle()`: waits
+/// for the card behind the first; `refused`: the last stage asked lacked only room.
+template <class Stages, class Settle>
+bool hold_kv(const Stages& stages, int64_t positions, bool give_back, Settle&& settle, bool& refused, std::string& err) {
+    refused = false;
+    for (const auto& s : stages) {
+        if (!s->moves_kv(positions, give_back)) continue;
+        if (!settle() || !s->hold_kv(positions, give_back, refused, err)) return false;   // a card before it may keep the cells it has grown
+    }
+    return true;
+}
+
+/// The room a feed asks for and whether a long answer gives the experts' room back: the whole read's before its first chunk
+/// (nothing of a feed may run beside cells on their way), a decoded window's as it comes. Moves `read_to` and `written`.
+struct FeedRoom {
+    int64_t positions = 0;
+    bool give_back = false;
+};
+inline FeedRoom feed_room(int64_t pos, int n, bool prompt, int64_t context, int64_t& read_to, int64_t& written) {
+    if (!prompt) read_to = 0;
+    written = prompt ? 0 : written + n;
+    return {std::min(std::max(pos + n, read_to), context), written >= kLongAnswer};
+}
+
 /// `Second`: the stage behind the first one, as SecondStage<Stage> (second_stage.hpp): open(setup, floats, err), buffer(err),
 /// queue(rows, pos, how), settle(err) and the member `stage`.
 template <class Stage, class Second>
 class StagedOn : public model::Conversation {
 public:
     static_assert(Stage::kFewRows == model::Conversation::kExactRows, "exact and rounded part where the kernels do");
-    static constexpr int64_t kLongAnswer = 64;   ///< tokens written after which a short chat gets back the experts' room a long one took
+    static constexpr int64_t kLongAnswer = oldgpu::kLongAnswer;
 
     int64_t max_context() const override { return context_; }
     int64_t position() const override { return pos_; }
@@ -82,16 +142,9 @@ public:
     bool refused() const override { return refused_; }
     bool settle() override { return !second_ || second_->settle(err_); }
     void reading(int64_t tokens, bool rounded) override { rounded_ = rounded, read_to_ = pos_ + tokens; }
-    void restored(int64_t position) override { pos_ = position, decoded_ = last_rows_ = 0, read_to_ = 0; }
+    void restored(int64_t position) override { pos_ = position, decoded_ = last_rows_ = 0, read_to_ = 0, side_.drop(); }
     bool hold(int64_t positions) override { return hold_kv(positions, false); }
-    double off_card_expert_share() const override {
-        int64_t places = 0, all = 0;
-        for (const Stage* s : stages_) {
-            const ExpertTally t = s->tally();
-            places += t.places, all += t.total;
-        }
-        return all > 0 ? 1.0 - static_cast<double>(std::min(places, all)) / static_cast<double>(all) : 0.0;
-    }
+    double off_card_expert_share() const override { return oldgpu::off_card_expert_share(stages_); }
     void stop_when(std::function<bool()> stop) override {
         for (Stage* s : stages_) s->stop_when(stop);
     }
@@ -101,6 +154,7 @@ public:
         if (second_) (void) second_->settle(dropped);
         pos_ = read_to_ = written_ = 0;
         last_rows_ = decoded_ = 0;
+        side_.drop();
         for (Stage* s : stages_)
             if (!s->reset(err_)) return false;
         return true;
@@ -110,16 +164,20 @@ public:
         if (stages_.empty()) return err_ = "the model is not open", false;
         if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
         if (!prompt && n > window_) return err_ = "this runtime decodes up to " + std::to_string(window_) + " tokens at a time", false;
-        if (!prompt) read_to_ = 0;
-        written_ = prompt ? 0 : written_ + n;
-        // room for the whole read before its first chunk: nothing of a feed may run beside cells on their way
-        if (!hold_kv(std::min(std::max(pos_ + n, read_to_), context_), written_ >= kLongAnswer)) return false;
+        const FeedRoom room = feed_room(pos_, n, prompt, context_, read_to_, written_);
+        side_.drop();
+        bool grows = false;   // a K/V block backed in this step is not a token's work
+        if (!prompt && side_.on())
+            for (const Stage* s : stages_) grows = grows || s->moves_kv(room.positions, room.give_back);
+        if (!hold_kv(room.positions, room.give_back)) return false;
         last_rows_ = decoded_ = 0;
+        if (!prompt) begin_step(n, grows);
         const Feed how = !prompt ? Feed::decoded : rounded_ || n > Stage::kFewRows ? Feed::long_prompt : Feed::prompt;
         if (!advance(tokens, n, how)) {
             // the second card may still be at an earlier chunk, and a checkpoint that comes back next must not meet its writes
             std::string dropped;
             if (second_ && !second_->settle(dropped) && err_ == model::kReadStopped) err_ = dropped;   // a fault there outweighs the stop here
+            side_.drop();
             return false;
         }
         pos_ += n;
@@ -142,11 +200,15 @@ public:
     bool logits(int row, std::vector<float>& out) override {
         if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
         out.resize(static_cast<size_t>(vocab()));
-        return stages_.back()->logits(row, head_rest_, out.data(), err_);
+        if (!stages_.back()->logits(row, head_rest_, out.data(), err_)) return false;
+        end_step();
+        return true;
     }
     bool shortlist(int row, int n, float temperature, model::ShortList& out) override {
         if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
-        return stages_.back()->shortlist(row, head_rest_, n, temperature, out, err_);
+        if (!stages_.back()->shortlist(row, head_rest_, n, temperature, out, err_)) return false;
+        end_step();
+        return true;
     }
 
     void running_state(core::RunningState& s) const override {
@@ -165,20 +227,8 @@ public:
     }
 
     uint64_t weights_in_file() const override { return weight_places().experts_file; }
-    model::ModelSession::ExpertCounts expert_counts() const override {
-        model::ModelSession::ExpertCounts c;
-        for (const Stage* s : stages_) {
-            const ExpertTally t = s->tally();
-            c.hits += t.hits, c.lookups += t.lookups;
-        }
-        return c;
-    }
-    std::vector<model::ModelSession::CardExperts> card_experts() const override {
-        std::vector<model::ModelSession::CardExperts> v;
-        for (const Stage* s : stages_)
-            for (const model::ModelSession::CardExperts& c : s->tally().cards) v.push_back(c);
-        return v;
-    }
+    model::ModelSession::ExpertCounts expert_counts() const override { return oldgpu::expert_counts(stages_); }
+    std::vector<model::ModelSession::CardExperts> card_experts() const override { return oldgpu::card_experts(stages_); }
     std::vector<model::ModelSession::CardKv> card_kv() const override {
         std::vector<model::ModelSession::CardKv> v;
         for (const Stage* s : stages_) v.push_back({s->device(), static_cast<uint64_t>(s->kv_bytes())});
@@ -208,14 +258,23 @@ protected:
         return true;
     }
 
+    /// For a model whose stages run decoded rows in two ways that give the same bits (a side queue): the faster one is found
+    /// on the replies' own tokens (SideTrial, side_ways.hpp), for single rows and for windows apart. From plan(), once the
+    /// stages are open. A step is a decoded feed up to the first logits or shortlist asked of it; a window counts at the full
+    /// width (window_rows()), a narrower one runs the windows' prior way until they are decided and their way after. A step in
+    /// which a K/V block was backed or an expert took a place on a card counts for neither way.
+    /// `prior_single`, `prior_windows`: the way each keeps when its trial stays inside the margin (SideTrial::Rule::prior).
+    void try_side_ways(bool single, bool windows, int prior_single = 0, int prior_windows = 0) {
+        side_.set(single, windows && window_ > 1, prior_single, prior_windows);
+    }
+    /// The way of the feed that follows: 0 the plain one. `window`: of several rows.
+    virtual void side_way(bool window, int way) { (void) window, (void) way; }
+    /// A trial has ended; its way is the one side_way() gets from now on.
+    virtual void side_decided(bool window, const SideTrial& trial) { (void) window, (void) trial; }
+
     /// Room in every stage's caches for the first `positions` positions, before anything of a feed is computed.
     bool hold_kv(int64_t positions, bool give_back) {
-        refused_ = false;
-        for (Stage* s : stages_) {
-            if (!s->moves_kv(positions, give_back)) continue;
-            if (!settle() || !s->hold_kv(positions, give_back, refused_, err_)) return false;   // a card before it may keep the cells it has grown
-        }
-        return true;
+        return oldgpu::hold_kv(stages_, positions, give_back, [this] { return settle(); }, refused_, err_);
     }
 
     // set by the model's plan()
@@ -238,6 +297,27 @@ protected:
     std::string err_;
 
 private:
+    /// Experts that took places on the cards so far, where the stages' tiers count them.
+    int64_t arrivals() const {
+        int64_t n = 0;
+        for (const Stage* s : stages_)
+            if constexpr (requires { s->experts().arrivals(); }) n += s->experts().arrivals();
+        return n;
+    }
+    void begin_step(int n, bool grows) {
+        const int way = side_.begin(n, window_);
+        if (way >= 0) side_way(n > 1, way);
+        if (side_.timed()) step_clean_ = !grows, step_arrivals_ = arrivals();
+    }
+    void end_step() {
+        bool window = false;
+        if (const SideTrial* decided = side_.end(step_clean_ && arrivals() == step_arrivals_, window)) side_decided(window, *decided);
+    }
+
+    SideSteps side_;   ///< the trial of two ways (try_side_ways)
+    bool step_clean_ = true;        ///< the step under way backed no K/V block
+    int64_t step_arrivals_ = 0;     ///< arrivals() at its begin
+
     bool advance(const int32_t* tokens, int n, Feed how) {
         Stage& s = *first_;
         if (!s.embed(tokens, n, pos_, err_) || !s.forward(n, pos_, how, err_)) return false;

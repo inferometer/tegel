@@ -4,6 +4,7 @@
 // independent scalar dequantizer from include/basalt/artifact/dequant.hpp.
 #include "basalt/backend/stages/cpu.hpp"
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "backend/common/cpu_expert_kernels.hpp"
 #include "backend/common/cpu_expert_quant.hpp"
 #include "backend/common/expert_math.hpp"
@@ -189,6 +190,8 @@ struct Layout {
     int n_expert = 0;
     QuantFormat up_fmt = QuantFormat::F32;
     QuantFormat down_fmt = QuantFormat::F32;
+    QuantFormat gate_fmt = QuantFormat::Unknown;   ///< Unknown: up_fmt
+    QuantFormat gate() const { return gate_fmt == QuantFormat::Unknown ? up_fmt : gate_fmt; }
     bool gated = false;
     bool fused = false;
     bool split = false;
@@ -207,6 +210,7 @@ CpuExpertPlan make_plan(const Layout& l) {
     p.n_ff = l.n_ff;
     p.n_expert = l.n_expert;
     p.gate_up_fmt = l.up_fmt;
+    p.gate_fmt = l.gate_fmt;
     p.down_fmt = l.down_fmt;
     p.gated = l.gated;
     p.flags = static_cast<uint32_t>(l.act);
@@ -226,7 +230,7 @@ CpuExpertPlan make_plan(const Layout& l) {
         p.down_expert_stride = l.down_expert_bytes > 0 ? l.down_expert_bytes : down_matrix;
     } else if (l.split) {
         p.gate_weights = l.gate_blob.data();
-        p.gate_expert_stride = l.gate_expert_bytes > 0 ? l.gate_expert_bytes : up_matrix;
+        p.gate_expert_stride = l.gate_expert_bytes;
         p.up_weights = l.up_blob.data();
         p.up_expert_stride = l.up_expert_bytes > 0 ? l.up_expert_bytes : up_matrix;
         p.down_weights = l.down_blob.data();
@@ -240,12 +244,13 @@ std::vector<float> reference(const Layout& l, const CpuExpertPlan& p, const floa
     std::vector<float> out(static_cast<size_t>(rows) * static_cast<size_t>(l.n_embd), 0.0f);
     std::vector<float> ff(static_cast<size_t>(l.n_ff));
     const int64_t gu_row = common::cpu_detail::format_row_bytes(l.up_fmt, l.n_embd);
+    const int64_t gate_row = common::cpu_detail::format_row_bytes(l.gate(), l.n_embd), gate_matrix = l.n_ff * gate_row;
     const int64_t dn_row = common::cpu_detail::format_row_bytes(l.down_fmt, l.n_ff);
     const int64_t up_matrix = static_cast<int64_t>(l.n_ff) * gu_row;
     const int64_t down_matrix = static_cast<int64_t>(l.n_embd) * dn_row;
     const int64_t up_stride = p.up_expert_stride > 0 ? p.up_expert_stride : up_matrix;
-    const int64_t gu_stride = p.gate_up_expert_stride > 0 ? p.gate_up_expert_stride : 2 * up_matrix;
-    const int64_t gate_stride = p.gate_expert_stride > 0 ? p.gate_expert_stride : up_matrix;
+    const int64_t gu_stride = p.gate_up_expert_stride > 0 ? p.gate_up_expert_stride : gate_matrix + up_matrix;
+    const int64_t gate_stride = p.gate_expert_stride > 0 ? p.gate_expert_stride : gate_matrix;
     const int64_t down_stride = p.down_expert_stride > 0 ? p.down_expert_stride : down_matrix;
     const uint8_t* up_blob = static_cast<const uint8_t*>(p.up_weights);
     const uint8_t* gate_blob = static_cast<const uint8_t*>(p.gate_weights);
@@ -267,15 +272,15 @@ std::vector<float> reference(const Layout& l, const CpuExpertPlan& p, const floa
             } else if (l.fused) {
                 const uint8_t* gu = gu_blob + static_cast<int64_t>(e) * gu_stride;
                 for (int f = 0; f < l.n_ff; ++f) {
-                    const float g = ref_dot(l.up_fmt, gu + static_cast<int64_t>(f) * gu_row, l.n_embd, xr);
-                    const float u = ref_dot(l.up_fmt, gu + static_cast<int64_t>(l.n_ff + f) * gu_row, l.n_embd, xr);
+                    const float g = ref_dot(l.gate(), gu + static_cast<int64_t>(f) * gate_row, l.n_embd, xr);
+                    const float u = ref_dot(l.up_fmt, gu + gate_matrix + static_cast<int64_t>(f) * gu_row, l.n_embd, xr);
                     ff[static_cast<size_t>(f)] = act_gated(l.act, g, u);
                 }
             } else {
                 const uint8_t* gate = gate_blob + static_cast<int64_t>(e) * gate_stride;
                 const uint8_t* up = up_blob + static_cast<int64_t>(e) * up_stride;
                 for (int f = 0; f < l.n_ff; ++f) {
-                    const float g = ref_dot(l.up_fmt, gate + static_cast<int64_t>(f) * gu_row, l.n_embd, xr);
+                    const float g = ref_dot(l.gate(), gate + static_cast<int64_t>(f) * gate_row, l.n_embd, xr);
                     const float u = ref_dot(l.up_fmt, up + static_cast<int64_t>(f) * gu_row, l.n_embd, xr);
                     ff[static_cast<size_t>(f)] = act_gated(l.act, g, u);
                 }
@@ -334,19 +339,24 @@ void run_layout_case(const char* name, Layout& l, int rows, int top_k, int n_thr
     l.gate_expert_bytes = 0;
     const int64_t up_row = common::cpu_detail::format_row_bytes(l.up_fmt, l.n_embd);
     const int64_t up_matrix = static_cast<int64_t>(l.n_ff) * up_row;
+    const int64_t gate_matrix = l.n_ff * common::cpu_detail::format_row_bytes(l.gate(), l.n_embd);
     const int64_t dn_row = common::cpu_detail::format_row_bytes(l.down_fmt, l.n_ff);
     const int64_t down_matrix = static_cast<int64_t>(l.n_embd) * dn_row;
     if (!l.gated) {
         l.up_expert_bytes = up_matrix;
         l.up_blob = make_weights(l.up_fmt, l.n_expert * l.n_ff, l.n_embd);
     } else if (l.fused) {
-        l.up_expert_bytes = 2 * up_matrix;
-        l.up_blob = make_weights(l.up_fmt, l.n_expert * 2 * l.n_ff, l.n_embd);
+        l.up_expert_bytes = gate_matrix + up_matrix;
+        l.up_blob.clear();
+        for (int m = 0; m < 2 * l.n_expert; ++m) {
+            const std::vector<uint8_t> rows_of = make_weights(m % 2 == 0 ? l.gate() : l.up_fmt, l.n_ff, l.n_embd);
+            l.up_blob.insert(l.up_blob.end(), rows_of.begin(), rows_of.end());
+        }
     } else {
         l.up_expert_bytes = up_matrix;
-        l.gate_expert_bytes = up_matrix;
+        l.gate_expert_bytes = gate_matrix;
         l.up_blob = make_weights(l.up_fmt, l.n_expert * l.n_ff, l.n_embd);
-        l.gate_blob = make_weights(l.up_fmt, l.n_expert * l.n_ff, l.n_embd);
+        l.gate_blob = make_weights(l.gate(), l.n_expert * l.n_ff, l.n_embd);
     }
     l.down_expert_bytes = down_matrix;
     l.down_blob = make_weights(l.down_fmt, l.n_expert * l.n_embd, l.n_ff);
@@ -489,6 +499,21 @@ void test_gated_formats() {
         l.fused = true;
         l.act = ActivationKind::SwiGLU;
         run_layout_case("IQ4_XS/Q4_K gated fused SwiGLU rows=2", l, 2, 2, 2, 2e-4f);
+    }
+    for (const bool fused : {true, false}) {   // gate, up and down rows of three types, with gate rows longer and shorter than up rows
+        for (const auto& [gate, up] : {std::pair{QuantFormat::Q8_0, QuantFormat::IQ4_XS}, std::pair{QuantFormat::IQ4_XS, QuantFormat::Q8_0}}) {
+            Layout l;
+            l.n_embd = l.n_ff = 256;
+            l.n_expert = 3;
+            l.gate_fmt = gate;
+            l.up_fmt = up;
+            l.down_fmt = QuantFormat::Q4_K;
+            l.gated = true;
+            l.fused = fused;
+            l.split = !fused;
+            l.act = ActivationKind::SwiGLU;
+            run_layout_case((std::string(backend::quant_format_name(gate)) + " + " + backend::quant_format_name(up) + (fused ? " fused" : " split")).c_str(), l, 2, 2, 3, 2e-4f);
+        }
     }
 }
 
@@ -686,7 +711,7 @@ void check_avx2_rows(QuantFormat fmt, const std::vector<uint8_t>& w, int rows, c
 // random payloads under block scales of either sign, zero and subnormal ones included.
 void test_avx2_rows_have_the_oracle_bits() {
 #if defined(__GNUC__) && (defined(__x86_64__))
-    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) return;
+    if (!basalt::platform::cpu_has_avx2()) return;
     const int rows = 33;
     const uint16_t scales[] = {0x0C00, 0x8C00, 0x3C01, 0xBFFF, 0x0001, 0x83FF, 0x0000, 0x8000, 0x2ABC};
     const std::vector<float> x = avx_rows();
@@ -735,7 +760,7 @@ void test_avx2_rows_have_the_oracle_bits() {
 // Last, so the cases before it keep their random weights.
 void test_mxfp4_rows() {
 #if defined(__GNUC__) && (defined(__x86_64__))
-    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) return;
+    if (!basalt::platform::cpu_has_avx2()) return;
     const std::vector<uint8_t> w = make_weights(QuantFormat::MXFP4, 33, kAvxCols);
     check_avx2_rows(QuantFormat::MXFP4, w, 33, avx_rows());
 #endif
@@ -866,7 +891,7 @@ void test_down_by_column(QuantFormat fmt) {
         check(std::memcmp(&by_row, &got[static_cast<size_t>(r)], sizeof by_row) == 0, "scalar by column has the bits of by row");
     }
 #if defined(__GNUC__) && (defined(__x86_64__))
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c")) {
+    if (basalt::platform::cpu_has_avx2()) {
         const std::vector<float> scalar = got;
         check(common::cpu_expert_rows_by_column_avx2(fmt, turned.data(), n_embd, n_ff, &act, 1, &out, 32, n_embd - 32), "by column runs");
         check(std::memcmp(got.data(), scalar.data(), got.size() * sizeof(float)) == 0, "the AVX2 kernel has the scalar's bits");

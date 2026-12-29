@@ -5,7 +5,9 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/on_device.hpp"
 #include "backend/common/lowbit_decode.hpp"
+#include "model/conversation_session.hpp"
 #include "oldgpu/blocks.hpp"
+#include "oldgpu/gqa_cores.hpp"
 #include "oldgpu/pack_form.hpp"
 #include "oldgpu/rows.hpp"
 
@@ -124,7 +126,7 @@ bool Stage::buffers(std::string& err) {
             !mem_.take_host(logits_h_, V, err))
             return false;
     }
-    mem_.room.rows = static_cast<int>(P);
+    mem_.room.rows = static_cast<int>(P), mem_.room.few = s_.few_codes ? model::Conversation::kExactRows : 0;
     return s_.hosted == 0 || mem_.take_host(host_rows_, kDivided * E, err);
 }
 
@@ -221,12 +223,12 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
            good(cudaEventRecord(emb_ev_[i], stream_), "the embeddings", err);
 }
 
-bool Stage::take(const float* from, int rows, cudaEvent_t after, std::string& err) {
+bool Stage::take(const float* from, int rows, int given, cudaEvent_t after, std::string& err) {
     const core::OnDevice on(s_.device);
     const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(g_.n_embd);
     return good(cudaStreamWaitEvent(stream_, after, 0), "the residual", err) &&
            good(cudaMemcpyAsync(x_, from, n * 4, cudaMemcpyHostToDevice, stream_), "the residual", err) &&
-           good(cudaMemcpyAsync(xn_, from + n, n * 4, cudaMemcpyHostToDevice, stream_), "the residual", err);
+           good(cudaMemcpyAsync(xn_, from + static_cast<size_t>(given) * static_cast<size_t>(g_.n_embd), n * 4, cudaMemcpyHostToDevice, stream_), "the residual", err);
 }
 bool Stage::give(float* to, int rows, cudaEvent_t done, std::string& err) {
     const core::OnDevice on(s_.device);
@@ -250,6 +252,17 @@ bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int6
     a.q = q_, a.pos0 = pos0, a.gate = gate_, a.sh = l.sh, a.kv = l.kv, a.out = gate_;
     if (cores && s_.half_cores) {
         attend_chunk(a, rows, stream_);
+    } else if (!cores && s_.few_cores) {
+        basalt::oldgpu::gqa::Cores c;
+        c.q = a.q, c.pos0 = pos0, c.gate = a.gate, c.sh = l.sh, c.kv = l.kv, c.out = a.out;
+        const int most = std::max(1, static_cast<int>(scratch_bytes_ / 4 / basalt::oldgpu::gqa::cores_scratch_floats(c, 1)));
+        const size_t width = static_cast<size_t>(g_.n_head) * g_.hd;
+        for (int r = 0; r < rows; r += most) {
+            basalt::oldgpu::gqa::Cores part = c;
+            part.q += static_cast<size_t>(r) * width, part.gate += static_cast<size_t>(r) * width, part.out += static_cast<size_t>(r) * width;
+            part.pos0 += r;
+            basalt::oldgpu::gqa::attend_few_on_cores(part, std::min(most, rows - r), static_cast<float*>(scratch_), stream_);
+        }
     } else {
         const int64_t keys = l.sh.window > 0 ? std::min<int64_t>(l.sh.window, pos0 + rows) : pos0 + rows;
         const int most = std::max(1, static_cast<int>(scratch_bytes_ / attend_scratch_bytes(1, keys + rows, g_.n_kv)));
@@ -258,7 +271,7 @@ bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int6
             Attend part = a;
             part.q += static_cast<size_t>(r) * width, part.gate += static_cast<size_t>(r) * width, part.out += static_cast<size_t>(r) * width;
             part.pos0 += r;
-            attend_rows(part, std::min(most, rows - r), scratch_, stream_);
+            (cores ? attend_prompt : attend_rows)(part, std::min(most, rows - r), scratch_, stream_);
         }
     }
     return dense_.run(stream_, l.o, gate_, out, rows, cores, err);

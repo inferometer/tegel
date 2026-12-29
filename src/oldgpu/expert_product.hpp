@@ -16,12 +16,15 @@ namespace basalt::oldgpu {
 
 /// One layer's experts: an expert is its gate rows (a gated model's), its up rows, then its down rows.
 struct ExpertLayer {
-    int up_type = -1;              ///< of the gate rows too
+    int up_type = -1;              ///< of the gate rows too, unless gate_type says otherwise
     int down_type = -1;
     uint64_t file_at = 0;          ///< the layer's first expert in the experts section
     size_t bytes = 0;              ///< an expert's, and from one to the next in the file
     size_t up_at = 0, down_at = 0; ///< in an expert; the gate rows, if any, come first
     size_t tail = 0;               ///< zeros a card keeps after an expert, for products that read on past its last row
+    int gate_type = -1;            ///< a gated model's, -1: up_type
+    int gate() const { return gate_type < 0 ? up_type : gate_type; }
+    bool mixed() const { return gate() != up_type; }
 };
 
 struct ExpertShape {
@@ -44,6 +47,7 @@ public:
         int layer = 0;
         const std::vector<Work>* work = nullptr;      ///< at most open()'s `most` pairs
         const float* x = nullptr;                     ///< [rows][n_in]
+        int rows = 0;                                 ///< rounded(): x's rows, where they are in enough of the layer's pairs to be rounded once; 0: a pair at a time
         float* out = nullptr;                         ///< [n_in] a pair, unweighted: pair p in row p,
         bool packed = false;                          ///< or the i-th pair of the work in row i
         bool ram_form = false;                        ///< the experts lie as ExpertModel::ram_form() says (exact and beside)

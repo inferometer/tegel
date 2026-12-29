@@ -7,8 +7,8 @@ layer, dense SwiGLU FFNs, and optionally the next-n (MTP) block either embedded 
 `--mtp-source` GGUF. Tested: registration under `qwen35`; engine-form GGUF conversion (copy Q8_0/BF16/F32, block_count
 trim and mtp.* renaming, meta/tensors/license/sampling); `--compat-bf16` rounding paths (BF16/F32 source -> Q8_0,
 Q8_0 -> BF16, Q8_0 embedding -> BF16); missing-compat refusal; separate MTP GGUF with ignored duplicate globals;
-refusals (missing/extra tensor, wrong shape, bad metadata); dry run; vision projector; and --verify (including a
-flipped byte)."""
+refusals (missing/extra tensor, wrong shape, bad metadata); dry run; vision projector; --verify (including a
+flipped byte); and a DFlash 2 drafter's GGUF beside the model (--drafter)."""
 import json
 import math
 import sys
@@ -22,9 +22,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import arch as A  # noqa: E402
 import convert  # noqa: E402
+import dflash_gguf  # noqa: E402
 import ggufq  # noqa: E402
 import model_sections as S  # noqa: E402
 import verify_pack  # noqa: E402
+from gguf_reader import BLOCK_GEOMETRY  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
 
@@ -590,6 +592,105 @@ class Qwen35Test(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             convert.convert(self.args(gguf, mmproj=str(bad), force=True))
         self.assertIn("qwen3vl_merger", str(cm.exception))
+
+    # ------------------------------------------------------------------ the drafter
+    def drafter(self, name="dflash.gguf", *, patch=None, types=None):
+        """A DFlash 2 GGUF of one layer for the tiny model: 2 heads, 1 KV head, two target layers. Matrices are Q4_K but for `types`."""
+        rng = np.random.default_rng(11)
+        kv = {"general.architecture": ("dflash", "string"), "tokenizer.ggml.tokens": (list(TOKENS), "array:string"),
+              "tokenizer.ggml.mask_token_id": (3, "u32"), "dflash.target_layers": ([1, 2], "array:i32"),
+              "dflash.attention.causal": (False, "bool"), "dflash.rope.freq_base": (500000.0, "f32"),
+              "dflash.attention.layer_norm_rms_epsilon": (0.5, "f32"),
+              "dflash.attention.sliding_window_pattern": ([True], "array:bool")}
+        for k, v in {"block_count": 1, "embedding_length": H, "feed_forward_length": FF, "attention.head_count": 2,
+                     "attention.head_count_kv": 1, "attention.key_length": HD, "block_size": 8, "conv_kernel_size": 2,
+                     "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 16,
+                     "attention.sliding_window": 2048}.items():
+            kv["dflash." + k] = (v, "u32")
+        kv.update(patch or {})
+        tensors = {"fc.weight": [2 * H, H], "enc.output_norm.weight": [H], "output_norm.weight": [H],
+                   "selector_hidden.weight": [H, 256], "selector_predecessor.weight": [256, VOCAB],
+                   "selector_successor.weight": [256, VOCAB], "blk.0.attn_q.weight": [H, 2 * HD],
+                   "blk.0.attn_k.weight": [H, HD], "blk.0.attn_v.weight": [H, HD], "blk.0.attn_output.weight": [2 * HD, H],
+                   "blk.0.ffn_gate.weight": [H, FF], "blk.0.ffn_up.weight": [H, FF], "blk.0.ffn_down.weight": [FF, H],
+                   "blk.0.attn_norm.weight": [H], "blk.0.ffn_norm.weight": [H], "blk.0.attn_q_norm.weight": [HD],
+                   "blk.0.attn_k_norm.weight": [HD], "blk.0.attn_conv_base": [H, 2, 2], "blk.0.ffn_conv_base": [H, 2, 2],
+                   "blk.0.attn_conv_proj.weight": [H, 32], "blk.0.ffn_conv_proj.weight": [H, 32]}
+        g, held = GGUFWriter(), {}
+        for k, (v, ty) in kv.items():
+            g.add(k, v, ty)
+        for tname, shape in tensors.items():
+            ty = (types or {}).get(tname, "Q4_K") if len(shape) == 2 else "F32"
+            values, size = BLOCK_GEOMETRY[ty]
+            data = rng.bytes(math.prod(shape) // values * size)
+            g.add_raw(tname, shape, ty, data)
+            held[tname] = (shape, ty, data)
+        path = self.t / name
+        g.write(path)
+        return path, held
+
+    def test_drafter_beside_the_model(self):
+        gguf, raw = self.gguf("qwen35-q8.gguf")
+        convert.convert(self.args(gguf))
+        plain = json.loads(ModelFile(str(self.t / "out.basalt")).read("meta"))
+        types = {"selector_predecessor.weight": "BF16", "blk.0.ffn_down.weight": "Q6_K", "blk.0.attn_v.weight": "MXFP8"}
+        drafter, held = self.drafter(types=types)
+        out = self.t / "with.basalt"
+        convert.convert(self.args(gguf, out=str(out), drafter=str(drafter)))
+        m = ModelFile(str(out))
+        meta = json.loads(m.read("meta"))
+        gg, tens = m.read("gguf"), meta["tensors"]
+        names = {k: "dflash." + v[0] for k, v in dflash_gguf.DRAFTER_TENSORS.items()}
+        names.update({"blk.0." + k: "dflash.blk.0." + v[0] for k, v in dflash_gguf.DRAFTER_LAYER.items()})
+        self.assertEqual(names["fc.weight"], "dflash.fc.weight")
+        self.assertEqual(names["blk.0.attn_conv_base"], "dflash.blk.0.attn_conv.base")
+        self.assertEqual(set(tens), set(plain["tensors"]) | set(names.values()))
+        for tname, (shape, ty, data) in held.items():
+            t = tens[names[tname]]
+            self.assertEqual((t["type"], t["shape"]), (ty, shape), tname)
+            self.assertEqual(gg[t["offset"]:t["offset"] + t["bytes"]], data, tname)
+        self.assertEqual(tens["dflash.blk.0.attn_v.weight"]["type_id"], 46)
+        # the model's own tensors are the ones of a pack without the drafter, in front of the drafter's
+        for tname, t in plain["tensors"].items():
+            self.assertEqual(tens[tname], t, tname)
+        kv = meta["gguf_kv"]
+        self.assertEqual({k: v for k, v in kv.items() if ".dflash." not in k}, plain["gguf_kv"])
+        self.assertEqual({k[len(P + "dflash."):]: v for k, v in kv.items() if k.startswith(P + "dflash.")}, {
+            "block_count": 1, "block_size": 8, "conv_kernel": 2, "conv_group": 16, "selector_rank": 256,
+            "selector_top_k": 16, "feed_forward_length": FF, "sliding_window": 2048, "attention.head_count": 2,
+            "attention.head_count_kv": 1, "attention.key_length": HD, "mask_token_id": 3, "rope.freq_base": 500000.0,
+            "attention.layer_norm_rms_epsilon": 0.5, "target_layers": [0, 1]})
+        self.assertFalse([k for k in kv if k.startswith("dflash.")])
+        self.assertEqual([s["path"] for s in meta["sources"]], ["qwen35-q8.gguf", "dflash.gguf"])
+        recs = {r["name"]: r for r in meta["conversions"]["tensors"] if r["name"].startswith("dflash.")}
+        self.assertEqual(set(recs), set(names.values()))
+        self.assertEqual(recs["dflash.selector.pred"], {
+            "name": "dflash.selector.pred", "shard": "dflash.gguf", "src_type": "BF16", "dst_type": "BF16",
+            "method": "copied as stored", "exact": True, "source_name": "selector_predecessor.weight"})
+        self.assertTrue(verify_pack.verify(str(out), str(gguf), 2, drafter=str(drafter)))
+        self.assertFalse(verify_pack.verify(str(out), str(gguf), 2))
+        self.assertFalse(verify_pack.verify(str(self.t / "out.basalt"), str(gguf), 2, drafter=str(drafter)))
+        other, _ = self.drafter("other.gguf", types={"fc.weight": "Q8_0"})
+        self.assertFalse(verify_pack.verify(str(out), str(gguf), 2, drafter=str(other)))
+
+    def test_refuses_a_drafter_that_does_not_fit(self):
+        gguf, _ = self.gguf("qwen35-q8.gguf")
+        out = self.t / "bad.basalt"
+        for needle, patch in (
+            ("width or vocabulary", {"dflash.embedding_length": (2 * H, "u32")}),
+            ("width or vocabulary", {"tokenizer.ggml.tokens": (TOKENS[:-1] + ["e"], "array:string")}),
+            ("width or vocabulary", {"tokenizer.ggml.tokens": (TOKENS[:-1], "array:string")}),
+            ("a target layer past the model's 2 layers", {"dflash.target_layers": ([1, 3], "array:i32")}),
+            ("not dflash", {"general.architecture": ("qwen35", "string")}),
+        ):
+            drafter, _ = self.drafter("bad-dflash.gguf", patch=patch)
+            with self.assertRaises(SystemExit) as cm:
+                convert.convert(self.args(gguf, out=str(out), drafter=str(drafter)))
+            self.assertIn(needle, str(cm.exception))
+            self.assertFalse(out.exists())
+        with self.assertRaises(SystemExit) as cm:
+            convert.convert(self.args(gguf, out=str(out), drafter=str(self.t / "none.gguf")))
+        self.assertIn("no such file", str(cm.exception))
 
 
 if __name__ == "__main__":

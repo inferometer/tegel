@@ -1,4 +1,4 @@
-// src/models/qwen4exp/backend_ext_gdn_chunk.cu - see backend_ext_gdn_chunk.hpp.
+// src/oldgpu/gdn_chunk.cu - see gdn_chunk.hpp.
 //
 // With G_i the sum of the log decays up to token i of a chunk, S the state before it and L_ij = beta_i exp(G_i - G_j) k_i.k_j
 // for j < i, the rows of a chunk are
@@ -11,18 +11,17 @@
 // which RTX 20 cards have, and plain copies in place of its pipeline.  As there, the convolution runs inside the kernels
 // that read its output (gdn_prepare_kernel's q and k, gdn_chunk_kernel's values at Basalt-Ampere 4aaccf2ab, MIT), with
 // the arithmetic of the kernels it replaces here, so the bits are theirs.
-#include "models/qwen4exp/backend_ext_gdn_chunk.hpp"
+#include "oldgpu/gdn_chunk.hpp"
 
-#include "models/qwen4exp/backend_ext_math.cuh"
 #include "oldgpu/load_kernels.hpp"
+#include "oldgpu/row_math.cuh"   // the row kernels' functions, whose bits the convolution here keeps
 
 #include <cstddef>
 
 #include <cuda_fp16.h>
 
-namespace basalt::models::qwen4exp::backend_ext::cuda {
+namespace basalt::oldgpu {
 namespace {
-
 constexpr int S = 128;      ///< the state size
 constexpr int CK = kGdnChunk;
 constexpr int DV = 32;      ///< value columns of a block
@@ -49,11 +48,11 @@ __host__ __device__ constexpr int at(int row, int col) { return row * S + (col ^
 /// each half of the columns the pairs of rows row and row + 8.
 __host__ __device__ constexpr int frag(int row, int col) { return (((row % 8) * 4 + (col % 8) / 2) * 4 + (col / 8) * 2 + row / 8) * 2 + col % 2; }
 
-__device__ __forceinline__ unsigned shared_address(const void* p) { return static_cast<unsigned>(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ uint16_t half_of(float v) { return __half_as_ushort(__float2half_rn(fminf(fmaxf(v, -kMost), kMost))); }
 __device__ __forceinline__ unsigned halves(float lo, float hi) { return half_of(lo) | (static_cast<unsigned>(half_of(hi)) << 16); }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+__device__ __forceinline__ unsigned shared_address(const void* p) { return static_cast<unsigned>(__cvta_generic_to_shared(p)); }
 /// acc[16 x 8] += A[16 x 16] B[16 x 8]: a[0], a[1] the rows 0-7 and 8-15 of A's first eight columns, a[2], a[3] of the others.
 __device__ __forceinline__ void product(float (&acc)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
@@ -102,6 +101,11 @@ __device__ __forceinline__ void matrix_x(float (&acc)[4], const uint16_t* m, con
 
 constexpr int kTaps = 4, kBefore = kTaps - 1;   ///< the convolution's rows, and those of them before a row
 
+/// Row `k` of the three before the first, of channel c of C.
+__device__ __forceinline__ float& before_first(float* history, bool by_row, int C, int64_t c, int k) {
+    return history[by_row ? static_cast<int64_t>(k) * C + c : c * kBefore + k];
+}
+
 /// silu(sum over the taps of w[k] * the row k - 3 before): h holds a channel's rows from three before `row` on.
 __device__ __forceinline__ float convolved(const float* h, const float* w) {
     float sum = 0.0f;
@@ -132,14 +136,14 @@ __global__ void __launch_bounds__(256) gdn_chunk_prepare_kernel(GdnChunkArgs a) 
     float own[CK];   // the thread's column of q or k over the chunk, convolved
     {
         const int64_t c = (which == 0 ? 0 : HK * S) + qh * S + col;
-        const uint8_t* cw = a.conv.data + c * a.conv.row_bytes;
+        const uint8_t* cw = a.conv + c * a.conv_row_bytes;
         float w[kTaps], h[kBefore + CK];
 #pragma unroll
-        for (int k = 0; k < kTaps; ++k) w[k] = math::load_elem(cw, a.conv.fmt, k);
+        for (int k = 0; k < kTaps; ++k) w[k] = math::load_elem(cw, a.conv_format, k);
 #pragma unroll
         for (int r = 0; r < kBefore + CK; ++r) {
             const int row = start - kBefore + r;
-            h[r] = row < 0 ? a.history[c * kBefore + row + kBefore] : row < a.rows ? a.qkv[static_cast<int64_t>(row) * C + c] : 0.0f;
+            h[r] = row < 0 ? before_first(a.history, a.history_by_row, C, c, row + kBefore) : row < a.rows ? a.qkv[static_cast<int64_t>(row) * C + c] : 0.0f;
         }
 #pragma unroll
         for (int r = 0; r < CK; ++r) sm.rows[which][r][col] = own[r] = r < length ? convolved(h + r, w) : 0.0f;
@@ -166,7 +170,7 @@ __global__ void __launch_bounds__(256) gdn_chunk_prepare_kernel(GdnChunkArgs a) 
         const int j = tid / CK, i = tid % CK, head = qh + j * HK;
         const int live = min(32, CK * G - 32 * warp);
         const unsigned mask = live == 32 ? 0xffffffffu : (1u << live) - 1u;
-        const int64_t off = static_cast<int64_t>(start + i) * HV + head;
+        const int64_t off = static_cast<int64_t>(start + i) * (a.gate_step > 0 ? a.gate_step : HV) + head;
         float g = i < length ? math::softplus(a.alpha[off] + a.dt_bias[head]) * a.ssm_a[head] : 0.0f;
         sm.beta[j][i] = i < length ? math::sigmoid(a.beta[off]) : 0.0f;
 #pragma unroll
@@ -251,9 +255,9 @@ __global__ void __launch_bounds__(NW * 32) gdn_chunk_solve_kernel(GdnChunkArgs a
     const QkTile* qk = reinterpret_cast<const QkTile*>(a.work) + static_cast<int64_t>(head % HK) * chunks;
     const Control* controls = reinterpret_cast<const Control*>(a.work + static_cast<int64_t>(chunks) * HK * sizeof(QkTile)) + static_cast<int64_t>(head) * chunks;
     const float* values = a.qkv + (2 * HK + head) * S + first;
-    const float* history = a.history + static_cast<int64_t>((2 * HK + head) * S + first) * kBefore;
+    const int64_t channel = (2 * HK + head) * S + first;   // of the block's first column
     for (int i = tid; i < DV * kTaps; i += NW * 32)
-        taps[i / kTaps][i % kTaps] = math::load_elem(a.conv.data + static_cast<int64_t>((2 * HK + head) * S + first + i / kTaps) * a.conv.row_bytes, a.conv.fmt, i % kTaps);
+        taps[i / kTaps][i % kTaps] = math::load_elem(a.conv + (channel + i / kTaps) * a.conv_row_bytes, a.conv_format, i % kTaps);
     __syncthreads();
     const auto copy = [&](int chunk) {
         Stage& to = stage[chunk & 1];
@@ -273,8 +277,9 @@ __global__ void __launch_bounds__(NW * 32) gdn_chunk_solve_kernel(GdnChunkArgs a
                 if (from >= 0) {
                     if (from < a.rows) v = *reinterpret_cast<const float4*>(values + static_cast<int64_t>(from) * C + col);
                 } else {
-                    const float* before = history + static_cast<int64_t>(col) * kBefore + from + kBefore;
-                    v = make_float4(before[0], before[kBefore], before[2 * kBefore], before[3 * kBefore]);
+                    const int k = from + kBefore;
+                    v = make_float4(before_first(a.history, a.history_by_row, C, channel + col, k), before_first(a.history, a.history_by_row, C, channel + col + 1, k),
+                                    before_first(a.history, a.history_by_row, C, channel + col + 2, k), before_first(a.history, a.history_by_row, C, channel + col + 3, k));
                 }
                 h[0][k] = v.x, h[1][k] = v.y, h[2][k] = v.z, h[3][k] = v.w;
             }
@@ -344,17 +349,17 @@ __global__ void __launch_bounds__(NW * 32) gdn_chunk_solve_kernel(GdnChunkArgs a
 }
 
 /// A thread a channel: its last three rows, after the kernels that read the ones before.
-__global__ void gdn_chunk_history_kernel(const float* qkv, float* history, int rows, int C) {
+__global__ void gdn_chunk_history_kernel(const float* qkv, float* history, int rows, int C, bool by_row) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float h[kBefore];
 #pragma unroll
     for (int k = 0; k < kBefore; ++k) {
         const int row = rows - kBefore + k;
-        h[k] = row < 0 ? history[c * kBefore + row + kBefore] : qkv[static_cast<int64_t>(row) * C + c];
+        h[k] = row < 0 ? before_first(history, by_row, C, c, row + kBefore) : qkv[static_cast<int64_t>(row) * C + c];
     }
 #pragma unroll
-    for (int k = 0; k < kBefore; ++k) history[c * kBefore + k] = h[k];
+    for (int k = 0; k < kBefore; ++k) before_first(history, by_row, C, c, k) = h[k];
 }
 
 }  // namespace
@@ -368,9 +373,9 @@ void gdn_chunk_solve(cudaStream_t stream, const GdnChunkArgs& a) {
     gdn_chunk_prepare_kernel<<<chunks * static_cast<unsigned>(a.k_heads), 256, 0, stream>>>(a);
     gdn_chunk_solve_kernel<<<static_cast<unsigned>(a.v_heads) * (S / DV), NW * 32, 0, stream>>>(a);
     const int C = (2 * a.k_heads + a.v_heads) * S;
-    gdn_chunk_history_kernel<<<static_cast<unsigned>((C + 255) / 256), 256, 0, stream>>>(a.qkv, a.history, a.rows, C);
+    gdn_chunk_history_kernel<<<static_cast<unsigned>((C + 255) / 256), 256, 0, stream>>>(a.qkv, a.history, a.rows, C, a.history_by_row);
 }
 
 void load_gdn_chunk() { oldgpu::load_kernels(gdn_chunk_prepare_kernel, gdn_chunk_solve_kernel, gdn_chunk_history_kernel); }
 
-}  // namespace basalt::models::qwen4exp::backend_ext::cuda
+}  // namespace basalt::oldgpu

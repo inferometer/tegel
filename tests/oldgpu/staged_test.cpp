@@ -6,8 +6,10 @@
 #include "oldgpu/lay.hpp"
 #include "oldgpu/staged.hpp"
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -216,14 +218,126 @@ void laying() {
     expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::split, "lay: a forced split");
     ask.mode = LayAsk::Mode::peer, ask.share_given = true;
     expect(run(ask, 2000000, out, a, b) && !out.refusal.empty(), "lay: --gpu-share with a helper is refused");
+    // a model that reads in longer chunks where it can: the shorter one it calls enough is no warning, and the hint names its context
+    ask = {}, ask.context = 131072, ask.chunk = 8192;
+    expect(run(ask, 1500000, out, a, b) && out.chunk == 4096 && out.warned.size() == 1, "lay: half the asked chunk warns");
+    ask.enough = 4096;
+    expect(run(ask, 1500000, out, a, b) && out.chunk == 4096 && out.warned.empty() && run(ask, 1150000, out, a, b) && out.chunk == 2048 && out.warned.size() == 1,
+           "lay: and does not where it is enough, only below that");
+    ask.two = true, ask.helper_device = 1, ask.helper_chunk = 4096, ask.turns_faster = true;
+    expect(run(ask, 1200000, out, a, b) && out.cards == Laid::Cards::split && out.told.size() == 1 &&
+               out.told.front().find("--max-context 97280 or less leaves room for the second card as a helper, which reads follow-up turns faster") != std::string::npos,
+           "lay: the context that leaves the helper a chunk that is enough");
+    // a model's own choice of a chunk
+    a = {}, b = {};
+    std::string err;
+    const auto thirds = [](const std::vector<Setup*>& stages, int chunk, int least, std::string& why, std::string&) {
+        for (Setup* t : stages) t->chunk = std::max(chunk / 3, least);
+        why.clear();
+        return true;
+    };
+    expect(lay_chunks(ask, a, b, thirds, cut, out, err) && out.cards == Laid::Cards::peer && out.chunk == 4096 && a.chunk == 4096, "lay: a chunk by a rule of the model's");
+}
+
+/// The lines a Model with a conversation of its own takes (qwen35's): the same answers as StagedOn's.
+void shared_lines() {
+    std::printf("the free functions\n");
+    std::string err;
+    FakeStage::Setup setup;
+    setup.context = 100, setup.kv_room = 10;
+    std::vector<std::unique_ptr<FakeStage>> stages;
+    for (int i = 0; i < 2; ++i) {
+        stages.push_back(std::make_unique<FakeStage>());
+        setup.device = i;
+        if (!stages.back()->open(setup, err)) return expect(false, "the fake stages open: " + err);
+    }
+    expect(off_card_expert_share(stages) == 0.75, "two stages with 3 of 12 experts on a card each: three quarters off the cards");
+    expect(expert_counts(stages).hits == 10 && expert_counts(stages).lookups == 20, "the counts of both stages");
+    expect(card_experts(stages).size() == 2 && card_experts(stages)[1].device == 1, "a line a card");
+    int64_t read_to = 0, written = 0;
+    FeedRoom r = feed_room(0, 8, true, 100, read_to = 40, written = 5);
+    expect(r.positions == 40 && !r.give_back && written == 0, "a prompt's first chunk asks for the whole read's room");
+    r = feed_room(40, 4, false, 100, read_to, written);
+    expect(r.positions == 44 && read_to == 0 && written == 4 && !r.give_back, "a window asks for its own rows");
+    written = kLongAnswer - 1;
+    r = feed_room(98, 4, false, 100, read_to, written);
+    expect(r.positions == 100 && r.give_back, "never past the context; a long answer gives the experts' room back");
+    bool refused = true;
+    int settled = 0;
+    const auto settle = [&] { return ++settled, true; };
+    expect(hold_kv(stages, 5, false, settle, refused, err) && settled == 0 && !refused, "room that is there moves nothing and waits for nothing");
+    expect(hold_kv(stages, 50, false, settle, refused, err) && settled == 2, "each stage that grows waits for the card behind the first");
+    expect(!hold_kv(stages, 101, false, settle, refused, err) && refused, "past the context: refused, with the reason");
+}
+
+/// A model whose stages have two ways for decoded rows: what the driver asks of it.
+class Trying final : public StagedOn<FakeStage, FakeSecond> {
+public:
+    bool open(int window, int64_t kv_room) {
+        FakeStage::Setup a;
+        a.first = 0, a.last = 5, a.context = 8192, a.kv_room = kv_room;
+        context_ = 8192, chunk_ = 512, window_ = window;
+        if (!open_stages(a, nullptr, static_cast<size_t>(512) * kWidth, err_)) return false;
+        try_side_ways(true, true);
+        return true;
+    }
+    int64_t vocab() const override { return kWidth; }
+    bool write(int rows, bool ask) {
+        const std::vector<int32_t> t = tokens(rows);
+        std::vector<float> out;
+        return feed(t.data(), rows, false) && (!ask || logits(rows - 1, out));
+    }
+    std::vector<int> ways[2];   ///< the ways asked for: single rows, windows
+    int decided[2] = {0, 0};
+    int kept[2] = {-1, -1};
+
+private:
+    void side_way(bool window, int way) override { ways[window ? 1 : 0].push_back(way); }
+    void side_decided(bool window, const basalt::oldgpu::SideTrial& t) override { ++decided[window ? 1 : 0], kept[window ? 1 : 0] = t.way(); }
+};
+
+void trial() {
+    const auto turns = [](const std::vector<int>& w, size_t from) { return w.size() >= from + 8 && w[from] == 0 && w[from + 1] == 1 && w[from + 2] == 1 && w[from + 3] == 0 && w[from + 4] == 0 && w[from + 5] == 1; };
+    Trying a;
+    const std::vector<int32_t> prompt = tokens(40);
+    expect(a.open(4, 8192) && a.feed(prompt.data(), 40, true) && a.settle() && a.ways[0].empty() && a.ways[1].empty(), "the trial: a prompt asks for no way");
+    bool ok = true;
+    for (int i = 0; i < 6 && ok; ++i) ok = a.write(1, false);
+    expect(ok && a.ways[0] == std::vector<int>(6, 0), "the trial: a step whose logits nobody asked for is not counted, and the turn stays");
+    a.ways[0].clear();
+    for (int i = 0; i < 255 && ok; ++i) ok = a.write(1, true);
+    expect(ok && turns(a.ways[0], 0) && a.decided[0] == 0, "the trial: the ways take turns over the written rows, and 255 of them decide nothing");
+    int steps = 255;
+    for (; steps < 512 && ok && a.decided[0] == 0; ++steps) ok = a.write(1, true);
+    expect(ok && a.decided[0] == 1 && steps % 256 == 0, "the trial: decided at a check, 128 steps a way or a doubling of that");
+    const size_t at = a.ways[0].size();
+    for (int i = 0; i < 40 && ok; ++i) ok = a.write(1, true);
+    expect(ok && a.decided[0] == 1 && std::all_of(a.ways[0].begin() + static_cast<std::ptrdiff_t>(at), a.ways[0].end(), [&](int w) { return w == a.kept[0]; }),
+           "the trial: the way that was kept is asked for from then on, and the decision is told once");
+    for (int i = 0; i < 20 && ok; ++i) ok = a.write(2, true);
+    expect(ok && a.ways[1] == std::vector<int>(20, 0) && a.decided[1] == 0, "the trial: a window narrower than the full width runs the plain way and counts for nothing");
+    a.ways[1].clear();
+    for (int i = 0; i < 8 && ok; ++i) ok = a.write(4, true);
+    expect(ok && turns(a.ways[1], 0) && a.decided[0] == 1, "the trial: full windows take turns, apart from the single rows");
+    expect(a.reset() && a.write(4, true) && a.ways[1].back() == 0 && a.write(4, true) && a.ways[1].back() == 1, "the trial: its counts last over a new conversation");
+
+    // every step backs K/V here: none is clean, so the trial ends after 512 steps with the prior, one queue
+    Trying b;
+    ok = b.open(4, 0) && b.feed(prompt.data(), 40, true) && b.settle();
+    for (int i = 0; i < 600 && ok; ++i) ok = b.write(1, true);
+    expect(ok && b.decided[0] == 1 && b.kept[0] == 0 && turns(b.ways[0], 0) && turns(b.ways[0], 504) &&
+               std::all_of(b.ways[0].begin() + 512, b.ways[0].end(), [](int w) { return w == 0; }),
+           "the trial: steps in which the K/V grew count for neither way, and the turns end after 512 steps with the prior");
 }
 
 }  // namespace
 
 int main() {
+    trial();
     conversation(false);
     conversation(true);
     laying();
+    shared_lines();
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

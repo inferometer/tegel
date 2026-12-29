@@ -13,6 +13,7 @@
 #include "models/nemotronh/adapter.hpp"
 
 #include "basalt/model/flag_table.hpp"
+#include "basalt/model/flags.hpp"
 #include "basalt/model/kv_formats.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/program/options.hpp"
@@ -63,6 +64,10 @@ public:
     program::GpuModes gpu_modes() const override { return {0, 0, 0, false}; }
     void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "nemotronh: no dry run for its runtime"; }
 #endif
+    // --prefill: the longest prompt chunk
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue&, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
+        return row.id == model::Flag::prefill && model::read_prompt_chunk(row, args, o.prompt_chunk, code);
+    }
 
     // One sequence: the Mamba-2 state and conv history are per sequence and there is no batch window yet.
     int max_slots() const override { return 1; }

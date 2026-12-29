@@ -92,7 +92,8 @@ class Setup:
         self.link = ""
         self.found: list[dict] = []             # the sizes behind the link
         self.use: str | None = None             # the person's answers: what the model is for,
-        self.drafts = False                     # and whether it is used with its drafter
+        self.drafts = False                     # whether it is used with its drafter,
+        self.pictures = False                   # and whether it is to read pictures
         self.verified: list[Path] = []          # the source files of the packs that this run compared with them
         self._read: dict[tuple, dict | None] = {}   # what each file in the folder is, by name, size and time
         self.progress: Progress | None = None
@@ -112,7 +113,7 @@ class Setup:
 
     def begin(self, model_id: str) -> None:
         """Gets the chosen model ready: ends in `settings`, in `failed`, or in `choose` after cancel(). One behind a link, whose needs are
-        only guessed, ends in `confirm` first; chosen again there, it is downloaded. One with a drafter ends in `use`, and answer() goes on.
+        only guessed, ends in `confirm` first; chosen again there, it is downloaded. One with something to ask ends in `use`, and answer() goes on.
         A pack that is there already needs no work."""
         if self.busy() or not self.report:
             raise SetupError("the setup is not at this step")
@@ -122,29 +123,37 @@ class Setup:
             raise SetupError("there is no such model")
         self._get(model)
 
-    def answer(self, use: str, drafts: bool) -> None:
-        """What the model is for, and whether it is to use its drafter."""
+    def answer(self, use: str, drafts: bool, pictures: bool = False) -> None:
+        """What the model is for, whether it is to use its drafter, and whether it is to read pictures."""
         if self.busy() or self.state != USE:
             raise SetupError("the setup is not at this step")
-        if use not in words.USES:
+        if use not in words.USES or drafts and "drafter" not in self.model or pictures and "pictures" not in self.model:
             raise SetupError("there is no such answer")
-        self.use, self.drafts = use, drafts
-        self._go()
+        # a model without a drafter was not asked what it is for: tune asks then
+        self.use, self.drafts, self.pictures = use if "drafter" in self.model else None, drafts, pictures
+        asked = self.model
+        if pictures:
+            self.model = table.with_pictures(asked)
+        try:
+            self._go()
+        except SetupError:
+            self.model, self.use, self.drafts, self.pictures = asked, None, False, False       # the question is open again
+            raise
 
     def _get(self, model: dict) -> None:
-        self.use, self.drafts = None, False
+        self.use, self.drafts, self.pictures = None, False, False
         self._refuse(model)
         self.model, self.verified = model, []
         if model.get("estimate") and model["pack"] not in self._packs():
             self._run(INSPECT, self._inspect)
-        elif "drafter" in model:
+        elif table.asks(model):
             self.state, self.step, self.error = USE, USE, None
         else:
             self._go()
 
     def _go(self) -> None:
         self._refuse(self.model)
-        if self._missing():
+        if self._missing() or self._to_add() or self._undo().exists():
             self._run(DOWNLOAD, self._prepare)
         else:
             self._run(VERIFY, self._settle)
@@ -331,8 +340,12 @@ class Setup:
             out["chosen"] = self._size(self.model, self._fit(self.model), False)
         if state == USE:
             out["chosen"] = self._size(self.model, self._fit(self.model), self._pack().exists())
-            out["uses"] = words.uses(self.model["drafter"].get("measured") and table.gains(self.model, self._cards()))
-            out["drafter"] = {**words.drafter(self.model["drafter"].get("source")), "downloads": [self._download_text(on) for on in (False, True)]}
+            if drafter := self.model.get("drafter"):
+                out["uses"] = words.uses(drafter.get("measured") and table.gains(self.model, self._cards()))
+                out["drafter"] = words.drafter(drafter.get("source"))
+            if part := self.model.get("pictures"):
+                out["pictures"] = words.pictures(table.download_bytes(part), part["card-mib"], setup_packs.reads_pictures(self._pack()))
+            out["downloads"] = [[self._download_text(drafts, pictures) for pictures in (False, True)] for drafts in (False, True)]
         if state in WORKING and self.progress:
             out["progress"] = self.progress.view()
             out["progress"]["numbers"] = words.progress(out["progress"])
@@ -414,7 +427,7 @@ class Setup:
 
     def _agree(self) -> str:
         """The step that asks for the yes to the download of a model behind a link."""
-        return USE if "drafter" in self.model else CONFIRM
+        return USE if table.asks(self.model) else CONFIRM
 
     def _wanted(self) -> list[dict]:
         """The model, and its drafter where that is a pack of its own and the person wants it."""
@@ -424,9 +437,35 @@ class Setup:
         ready = self._packs()
         return [m for m in self._wanted() if not (self._pack(m).exists() and (m is not self.model or m["pack"] in ready))]
 
+    def _undo(self) -> Path:
+        """Where the converter keeps what the pack was before something is added to it, while it does that."""
+        return self.models_dir / f".{self.model['pack']}.undo"
+
+    def _to_add(self) -> bool:
+        """Whether the pack still needs the part for pictures."""
+        return self.pictures and not setup_packs.reads_pictures(self._pack())
+
+    def _add_pictures(self) -> None:
+        """Adds the part to the pack, in which nothing moves. A try that did not end is taken back."""
+        part, pack, undo = self.model["pictures"], self._pack(), self._undo()
+        self._download(part)
+        self._enter(CONVERT, f"Adding the part for pictures to {pack.name}")
+        try:
+            code, lines = self._tool(["--mmproj", str(self._sources(part)[0]), "--into", str(pack), "--undo-dir", str(undo)], lambda: None)
+            if code != 0:
+                raise SetupError(f"the part for pictures was not added: {lines[-1]}")
+        except BaseException:
+            if undo.exists():
+                setup_packs.take_back(pack, undo)
+            raise
+        setup_packs.forget(undo)
+        self.verified += self._sources(part)
+
     def _prepare(self) -> None:
         self.models_dir.mkdir(parents=True, exist_ok=True)
         with only_one(self.models_dir):
+            if self._undo().exists():
+                setup_packs.take_back(self._pack(), self._undo())
             for part in self._missing():
                 pack, new = self._pack(part), self._unchecked(part)
                 must_not_exist(pack)
@@ -438,6 +477,8 @@ class Setup:
                 must_not_exist(pack)
                 new.rename(pack)
                 self.verified += self._sources(part)
+            if self._to_add():
+                self._add_pictures()
         self._settle()
 
     def _settle(self) -> None:
@@ -565,7 +606,7 @@ class Setup:
             raise SetupError("there is no such choice of settings")
         drafter = self.model.get("drafter", {}).get("on" if self.drafts else "off", {})
         drafter = {k: self._named(self.models_dir / v) if k == "mtp" else v for k, v in drafter.items()}
-        return {**found["settings"], **drafter, "port": self.port}
+        return {**found["settings"], **drafter, **({"vision": "dynamic"} if self.pictures else {}), "port": self.port}
 
     def _cards(self) -> list[dict]:
         return table.cards_for(self.model, self.report)
@@ -623,7 +664,9 @@ class Setup:
 
     def _fit(self, model: dict) -> dict:
         parts = self._wanted() if model is self.model else [model]
-        return table.fit(model, self.report, sum(map(self._still_needed, parts)), self._disk_free())
+        part = model["pictures"] if model is self.model and self._to_add() else None
+        more = self._to_download(part) + table.download_bytes(part) if part else 0           # what is left of its file, and the file again in the pack
+        return table.fit(model, self.report, sum(map(self._still_needed, parts)) + more, self._disk_free())
 
     def _refuse(self, model: dict) -> None:
         if (fit := self._fit(model))["fit"] == table.NO:
@@ -688,16 +731,18 @@ class Setup:
 
     def _size(self, model: dict, fit: dict, installed: bool) -> dict:
         row = {"id": model["id"], "name": model["name"], "quant": model["quant"], "title": words.size_title(model["quant"], model["source"]["repo"]),
-               "fit": fit["fit"], "takes": words.takes(fit), "verdict": words.verdict(fit), "installed": installed,
-               "ask": words.against(model["name"], fit) if fit["fit"] == table.POOR else "",
-               "estimate": bool(model.get("estimate")), "drafter": "drafter" in model,
+               "fit": fit["fit"], "takes": words.takes(fit), "verdict": words.verdict(fit) + (f". {model['note']}" if "note" in model else ""), "installed": installed,
+               "ask": words.against(model["name"], fit, table.whole(model, self.report)) if fit["fit"] == table.POOR else "",
+               "estimate": bool(model.get("estimate")), "asks": table.asks(model),
                "download_bytes": self._to_download(model), "pack_bytes": model["pack-bytes"]}
         return {**row, "size": words.size(row), "download_text": words.download(row, str(self.models_dir))}
 
-    def _download_text(self, drafts: bool) -> str:
-        """What the answer to the drafter leads to; empty when all is there."""
-        parts = [self.model, *([self.model["drafter"]] if drafts and "source" in self.model["drafter"] else [])]
-        return words.downloads([(self._to_download(p), p["pack-bytes"]) for p in parts if not self._pack(p).exists()])
+    def _download_text(self, drafts: bool, pictures: bool) -> str:
+        """What the answers to the drafter and to pictures lead to; empty when all is there."""
+        parts = [self.model, *([self.model["drafter"]] if drafts and "source" in self.model.get("drafter", {}) else [])]
+        adds = pictures and "pictures" in self.model and not setup_packs.reads_pictures(self._pack())
+        return words.downloads([(self._to_download(p), p["pack-bytes"]) for p in parts if not self._pack(p).exists()],
+                               self._to_download(self.model["pictures"]) if adds else None)
 
 
 def doctor_report(engine_bin: str, *words: str) -> dict:

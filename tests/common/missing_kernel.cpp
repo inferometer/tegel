@@ -11,7 +11,7 @@
 
 #include <atomic>
 #include <cstdio>
-#include <unistd.h>
+#include <cstdlib>
 
 extern "C" {
 cudaError_t __real___cudaLaunchKernel(cudaKernel_t, dim3, dim3, void**, size_t, cudaStream_t);
@@ -37,7 +37,7 @@ cudaError_t check(cudaError_t e) {
     const bool skip = before == 0 && !kMustRun && basalt::test::g_failed_checks == 0;
     std::printf("%s: kernel launch %ld: %s\n", skip ? "SKIP" : "FAIL", before + 1, cudaGetErrorString(e));
     std::fflush(stdout);
-    _exit(skip ? 77 : 1);
+    std::_Exit(skip ? 77 : 1);
 }
 
 }  // namespace

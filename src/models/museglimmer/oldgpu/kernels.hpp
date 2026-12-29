@@ -11,7 +11,7 @@ using LayerShape = basalt::oldgpu::gqa::Shape;
 using RopeTab = basalt::oldgpu::gqa::Rope;
 using SegKv = basalt::oldgpu::gqa::Cells;
 using basalt::oldgpu::gqa::Attend, basalt::oldgpu::gqa::Prepare, basalt::oldgpu::gqa::TopPart;
-using basalt::oldgpu::gqa::attend_rows, basalt::oldgpu::gqa::attend_scratch_bytes, basalt::oldgpu::gqa::block_conv, basalt::oldgpu::gqa::prepare;
+using basalt::oldgpu::gqa::attend_prompt, basalt::oldgpu::gqa::attend_rows, basalt::oldgpu::gqa::attend_scratch_bytes, basalt::oldgpu::gqa::block_conv, basalt::oldgpu::gqa::prepare;
 using basalt::oldgpu::gqa::top_parts, basalt::oldgpu::gqa::top_rows;
 using basalt::oldgpu::gqa::kKeys, basalt::oldgpu::gqa::kTopRow;
 

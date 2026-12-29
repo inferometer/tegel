@@ -18,10 +18,12 @@
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/model/adapter.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -49,9 +51,11 @@ public:
         bool fp8_kv = false;               ///< the K/V in the release's FP8 rows, else FP16
         int chunk = 0;                     ///< rows a prompt chunk has at most
         int window = 1;                    ///< rows a decoded forward has at most; keep() drops all but the first
+        int chats = 1;                     ///< conversations side by side: a recurrent state each, and caches that grow each for itself
         uint64_t keep_free = 0;
         double cpu_share = -1.0;           ///< RoutedExperts::Setup's
-        bool lends = false;                ///< chunks over kPiece rows borrow places of experts; open() decides it
+        uint64_t picture_bytes = 0;        ///< RoutedExperts::Setup's: what a picture encoder may borrow of this card
+        bool lends = false;                ///< chunks over kPiece rows borrow places of experts; for a longer `chunk` only
         bool half_cores = true;            ///< every card of the run has FP16 tensor cores, so its long prompts may use them
         int64_t head_rows = 0;             ///< of the output matrix, the first ones; 0: all
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
@@ -62,14 +66,21 @@ public:
     bool open(const Setup& s, std::string& err);
     /// Device bytes open() takes on the stage's card, and on the helper, without the experts it keeps there.
     struct Need {
-        uint64_t main = 0, helper = 0;     ///< with Setup::lends, what long chunks borrow as well
-        uint64_t later = 0;                ///< what the server takes on the stage's card afterwards
+        uint64_t main = 0, helper = 0;     ///< with Setup::lends, what long chunks borrow and the server takes afterwards as well
     };
     static bool need(const Setup& s, Need& n, std::string& err);
     bool reset(std::string& err);
 
     /// The rows' streams from their tokens, or as the stage before left them (host memory). They begin a chunk.
-    bool embed(const int32_t* tokens, int rows, std::string& err);
+    bool embed(const int32_t* tokens, int rows, int64_t pos0, std::string& err);
+    /// Conversation::pictures(): embed() takes a picture's rows in place of the token rows of its cells.
+    void pictures(std::span<const model::PrefillImageSpan> spans) { spans_ = spans; }
+    /// With no feed under way: the experts' last places for a picture encoder (RoutedExperts::lend_pictures), until
+    /// end_pictures() gives them back and the chunk's buffers are where they were.
+    uint8_t* lend_pictures(uint64_t bytes, std::string& err);
+    bool end_pictures(std::string& err);
+    /// Token `id`'s embedding as the pack stores it, in FP32.
+    bool token_row(int32_t id, float* out, std::string& err) const;
     bool take_streams(const float* host, int rows, std::string& err);
     bool give_streams(float* host, int rows, std::string& err);
     /// Waits for the queued work.
@@ -79,7 +90,15 @@ public:
     /// The blocks over `rows` rows from position pos0, moving the state past them. `cores`: by the prompt's products, whose
     /// sums round otherwise than a single row's; a longer prompt has them for all its rows, so its chunks leave no trace.
     /// `stops`: a stopped read may end it between two blocks.
-    bool forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops = true);
+    /// `chats`: the rows are written tokens of several conversations, one after the other, each at its own position: the
+    /// mixers run each conversation's rows on its state and its caches, all else once for all rows, and the stage works
+    /// on the last of them afterwards.
+    struct ChatRows {
+        int chat = 0;
+        int64_t pos = 0;
+        int rows = 0;
+    };
+    bool forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops = true, std::span<const ChatRows> chats = {});
     /// The recurrent state after the first `kept` rows of the last forward, a decoded one. The cells past them are written
     /// again by the rows that come.
     bool keep(int kept, std::string& err);
@@ -100,12 +119,15 @@ public:
     int device() const { return s_.device; }
     int blocks() const { return s_.last - s_.first; }
     /// What the K/V has on the card now, and at the full context.
-    uint64_t kv_bytes() const { return kv_.backing(); }
+    uint64_t kv_bytes() const;
     uint64_t most_kv_bytes() const { return kv_.backing() + kv_.growth(kv_positions()); }
-    /// Room in the K/V for the first `positions` positions (RoutedExperts::hold_kv), with nothing of the stage under way;
-    /// moves_kv(): whether anything has to move for it.
-    bool moves_kv(int64_t positions, bool give_back) const { return experts_.moves_kv(positions, give_back); }
-    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err);
+    /// Room in the K/V of the conversation the stage works on for its first `positions` positions (RoutedExperts::hold_kv),
+    /// with nothing of the stage under way; moves_kv(): whether anything has to move for it. `left`: the conversation left
+    /// the card, and what it has past them is another one's at once.
+    bool moves_kv(int64_t positions, bool give_back, bool left = false) const { return experts_.moves_kv(positions, give_back, &kv_now(), left); }
+    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, bool left = false);
+    /// The stage works on conversation `chat` from here on: its recurrent state and its caches. Nothing is copied.
+    void select(int chat);
     bool fp8_kv() const { return s_.fp8_kv; }
     /// A sparse-attention layer's cache, 0 to n_caches() - 1.
     Cache cache(int layer) const { return caches_[static_cast<size_t>(layer)]; }
@@ -173,10 +195,18 @@ private:
         float *streams = nullptr, *upd = nullptr, *routed = nullptr, *xr = nullptr, *xa = nullptr;
         float *lat = nullptr, *weights = nullptr, *pairs = nullptr, *rlog = nullptr;
         int32_t *pos = nullptr, *ids = nullptr;
+        float* second = nullptr;           ///< the second piece's, where the buffers above are too short to hold it
         int rows = 0;
         uint64_t bytes = 0;
     };
-    ChunkRows chunk_rows(uint8_t* at, int rows) const;
+    ChunkRows chunk_rows(uint8_t* at, int rows, bool second = false) const;
+    /// What a chunk of `held` rows borrows, with a second piece where the longest chunk has one.
+    ChunkRows lent_rows(uint8_t* at, int held) const;
+    /// The rows that the buffers of a chunk of `rows` rows hold: its own, in whole pieces, so that a turn of a chat takes few
+    /// experts off the card.
+    int held_rows(int rows) const;
+    /// Floats of the second piece in the one of its two buffers, and in the other.
+    std::pair<size_t, size_t> second_piece() const;
     void use_rows(const ChunkRows& c);
     /// A chunk of `rows` rows comes: its buffers are the stage's own, or lent ones.
     bool ready(int rows, std::string& err);
@@ -195,9 +225,11 @@ private:
     /// Copies the recurrent state to `before_`, or back.
     bool copy_state(bool back, std::string& err);
     int64_t kv_positions() const { return s_.context + basalt::oldgpu::kKvPast; }
-    /// The caches, with room for the first positions; a count takes that of the whole context.
-    bool caches(std::string& err);
-    bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
+    /// A conversation's caches in `kv`, with room for the first positions; a count takes that of the whole context for the
+    /// first conversation, which all of them share on the card, and the first positions for a further one.
+    bool caches(core::PooledKv& kv, std::vector<Cache>& list, bool first, std::string& err);
+    /// `row0`: the first of the rows among the forward's.
+    bool attention(const Block& b, const float* x, float* out, int rows, int64_t pos0, int row0, bool cores, std::string& err);
     bool route_rows(const Block& b, int rows, bool cores, std::string& err);
     bool experts_done(const Block& b, int rows, bool prompt, bool cores, std::string& err);
 
@@ -206,6 +238,7 @@ private:
     bool counting_ = false;              ///< take() counts and gives nothing (need)
     backend::WeightMemory::Count counted_;
     basalt::oldgpu::ReadStop stop_;
+    std::span<const model::PrefillImageSpan> spans_;   ///< of the read under way
     cudaStream_t stream_ = nullptr;
     cudaStream_t beside_ = nullptr;      ///< a long chunk's recurrence and its routes on the way to the host
     cudaStream_t expert_stream_ = nullptr;   ///< the routed experts' products on this card
@@ -215,7 +248,6 @@ private:
     std::vector<Block> blocks_;
     int n_gdp_ = 0, n_sdsa_ = 0, first_moe_ = -1, n_moe_ = 0;
     int idx_kw_cols_ = 0;                ///< floats a row of idx_kw, or of idx_k and idx_w, has
-    int64_t chunk_pos_ = 0;
     Matrix head_;
     Dense dense_;
     Dense::Room dense_room_;
@@ -227,7 +259,16 @@ private:
     std::vector<Cache> caches_;          ///< by layer
     RoutedExperts experts_;
 
-    // the conversation
+    // the conversation the stage works on, and the others where it holds several
+    struct Chat {
+        core::PooledKv kv;
+        float* state = nullptr;
+        std::vector<Cache> caches;
+    };
+    std::vector<std::unique_ptr<Chat>> chats_;   ///< by conversation; the first one's caches stay kv_
+    int chat_ = 0;
+    core::PooledKv& kv_now() { return chat_ == 0 ? kv_ : chats_[static_cast<size_t>(chat_)]->kv; }
+    const core::PooledKv& kv_now() const { return chat_ == 0 ? kv_ : chats_[static_cast<size_t>(chat_)]->kv; }
     float* gdp_state_ = nullptr;
     StateLayout state_at_;
     // a decoded window: the state before it and, by mixer, the window's rows of what its recurrence read (keep)
