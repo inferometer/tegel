@@ -304,12 +304,7 @@ bool Stage::buffers(std::string& err) {
             (!counting_ && !good(cudaMemsetAsync(chat.state, 0, state * sizeof(float), stream_), "clearing a further conversation's state", err)))
             return false;
     }
-    if (s_.window > 1) {
-        const size_t records = static_cast<size_t>(n_gdp_) * s_.window;
-        if (!(take(before_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float), "a window's state", err) && take(rec_in_, records * cc, "a window's state", err) &&
-              take(rec_conv_, records * cc, "a window's state", err) && take(rec_ab_, records * d.heads * (1 + d.n), "a window's state", err)))
-            return false;
-    }
+    if (s_.window > 1 && !take(before_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float), "a window's state", err)) return false;
     if (before_ != nullptr && s_.last - s_.first < static_cast<int>(g_.blocks.size())) {
         // of two cards: a second copy set aside, so that checkpoints at two chunk ends in a row both have one. need() counts
         // it; a card that refuses it all the same goes on with one.
@@ -322,11 +317,15 @@ bool Stage::buffers(std::string& err) {
     // the attention's rows: enough scores for one row over the whole context
     score_cap_ = std::max<int64_t>(s_.context, int64_t{4} << 20);
     const int own = s_.lends ? kPiece : s_.chunk;
-    if (!(take(own_rows_, chunk_rows(nullptr, own).bytes, what, err) && take(proj_, P * widest, what, err) && take(conv_, P * cc, what, err) &&
-          take(ab_, P * d.heads * (1 + d.n), what, err) && take(mix_, P * std::max(q, static_cast<size_t>(d.out_cols())) * 2, what, err) &&
+    // what the recurrence read of a window (keep) lies in a piece's rows behind those a decoded feed uses: 32 mixers with 16 rows
+    // each need 16 rows more than a piece has, the blocks of one of two cards none
+    const size_t decoded = static_cast<size_t>(logit_rows(s_)), Q = s_.window > 1 ? std::max(P, decoded + static_cast<size_t>(n_gdp_) * s_.window) : P;
+    if (!(take(own_rows_, chunk_rows(nullptr, own).bytes, what, err) && take(proj_, Q * widest, what, err) && take(conv_, Q * cc, what, err) &&
+          take(ab_, Q * d.heads * (1 + d.n), what, err) && take(mix_, P * std::max(q, static_cast<size_t>(d.out_cols())) * 2, what, err) &&
           (counting_ || dense_.open(dense_room_, err))))
         return false;
     use_rows(chunk_rows(own_rows_, own));
+    rec_in_ = conv_ + decoded * cc, rec_conv_ = proj_ + decoded * widest, rec_ab_ = ab_ + decoded * d.heads * (1 + d.n);
     codes_ = mix_ + P * std::max(q, static_cast<size_t>(d.out_cols()));
     piece_[0].proj = proj_, piece_[0].conv = conv_, piece_[0].ab = ab_, piece_[0].mix = mix_, piece_[0].codes = codes_;
     if (n_sdsa_ > 0) {

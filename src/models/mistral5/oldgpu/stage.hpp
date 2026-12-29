@@ -273,7 +273,7 @@ private:
     const core::PooledKv& kv_now() const { return chat_ == 0 ? kv_ : chats_[static_cast<size_t>(chat_)]->kv; }
     float* gdp_state_ = nullptr;
     StateLayout state_at_;
-    // a decoded window: the state before it and, by mixer, the window's rows of what its recurrence read (keep)
+    // a decoded window: the state before it and, by mixer, the window's rows of what its recurrence read (keep), in conv_, proj_ and ab_
     uint8_t* before_ = nullptr;
     uint8_t* aside_ = nullptr;           ///< set_aside()'s second copy
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
