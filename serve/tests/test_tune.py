@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from serve import bench, setup_models as table, tune
-from serve.tests.test_setup import ENGINE, G1080, R2070, R3070, posix, report
+from serve.tests.test_setup import ENGINE, G1080, R2070, R3070, card, posix, report
 from serve.util import vram
 
 QWEN, NEMO, MUSE = (next(m for m in table.load() if m["id"].startswith(name)) for name in ("qwen4/UD-IQ4_XS", "nemochonk", "muse"))
@@ -95,6 +95,46 @@ def test_the_cards_are_tried_where_there_is_a_choice(tmp_path):
     assert (split["Second card"], split["Layer cut"]) == (["helps with the experts"], ["11 of 12", "7 of 12"])
     assert peer["Second card"] == ["takes a part of the layers"] and "do not share" in peer["Layer cut"]
     assert tried(NEMO, nemo, tmp_path, R3070, R2070, state={"two_cards": "split:11/12"})["Layer cut"] == ["9 of 12"]
+
+
+def size(name):
+    return next(m for m in table.load() if m["id"] == name)
+
+
+@pytest.mark.parametrize("name, context, main_alone", [
+    # (24 + 8 GB, 16 + 8 GB, 12 + 12 GB): with experts the main card alone is always a choice, since RAM holds the others
+    ("qwen4/UD-IQ4_XS", 0, (True, True, True)), ("qwen4/UD-IQ1_S", 0, (True, True, True)), ("nemochonk/UD-Q4_K_XL", 0, (True, True, True)),
+    # a model without experts: where the main card holds as much of it as both, which 12 GB do not
+    ("muse/GSQ-RCO-IQ3_S", 0, (True, True, False)),
+    # the 27B's chat is large: 16 GB hold the model with 32,768 tokens of it and not with 131,072
+    ("qwen38-27b/UD-IQ3_XXS", 0, (True, False, False)), ("qwen38-27b/UD-IQ3_XXS", 32768, (True, True, False)),
+    ("qwen38-27b/UD-Q3_K_XL", 32768, (True, True, False))])
+def test_the_main_card_alone_is_tried_where_it_holds_as_much(tmp_path, name, context, main_alone):
+    model = size(name)
+    entry = {"model": model["pack"], "gpu": "0,1", "gpu-mode": model["two-cards"], **({"max-context": context} if context else {})}
+    pairs = ((card(0, "RTX 3090", "8.6", 24), R2070), (card(0, "RTX A4000", "8.6", 16), R2070),
+             (card(0, "RTX 3060", "8.6", 12), card(1, "RTX 2060", "7.5", 12)))
+    for (main, second), offered in zip(pairs, main_alone):
+        found = tried(model, entry, tmp_path, main, second)["Cards"]
+        assert found == [f"{main['name']} alone"] if offered else "less of the model" in found, (name, main["name"], found)
+        back = tried(model, {**entry, "gpu": "0"} | {"gpu-mode": None}, tmp_path, main, second)["Cards"]    # and from one card to both
+        assert back == [f"{main['name']} and {second['name']}"]
+
+
+def test_a_setting_of_the_cards_counts_the_chats_first_reading():
+    """Two cards that read a long chat faster and a question in it slower: the long reading decides with the rest, only for the cards."""
+    one, two = ([{"read": r, "write": 3.0, "long": long} for _ in range(2)] for r, long in ((0.5, 5.0), (0.6, 4.0)))
+    assert tune.decide([one, two])["pick"] == 0 and tune.decide([one, two], whole=True) == {"pick": 1, "decided": True, "gain": pytest.approx(0.9 / 8.5)}
+    assert tune.turn(one[0]) == 3.5 and tune.turn(one[0], True) == 8.5 and tune.turn({"read": 1.0, "write": 2.0}, True) == 3.0
+    assert tune.seconds(one, True) == {"read": 5.5, "write": 3.0} and tune.seconds(one) == {"read": 0.5, "write": 3.0}
+    assert {"Cards", "First card", "Second card", "Layer cut"} == tune.WHOLE <= set(tune.SETTINGS)
+    r = {"title": "Cards", "arms": (("RTX 3070 alone", {}), ("RTX 3070 and RTX 2070 SUPER", {})), "runs": (one, two), "whole": True, "pick": 1,
+         "decided": True, "gain": 0.1}
+    for run in one + two:
+        run["turns"] = [{}]
+    text = tune.result_text(r)
+    assert "A turn and the chat's first reading took 7.60 s, and 8.50 s with RTX 3070 alone. Reading 4.60 against 5.50 s" in text
+    assert "A turn took 3.60 s, and 3.50 s" in tune.result_text({**r, "whole": False})
 
 
 def test_drafter_and_lookup_are_tried_alone_and_together(tmp_path):
@@ -306,16 +346,18 @@ def test_a_start_is_timed_with_the_text_of_the_use(tmp_path, monkeypatch):
     def request(_base, chat, count):
         nonlocal asked
         asked.append((chat, count))
-        return {"read": 1.0, "write": 1.0, "prompt": 9, "kept": 0, "written": min(count, 16)}
+        long = len(chat) == 1 and len(chat[0]["content"]) > 4 * tune.COLD and not chat[0]["content"].startswith("Read this.")
+        return {"read": 5.0 if long else 1.0, "write": 1.0, "prompt": 16000 if long else 9, "kept": 0, "written": min(count, 16)}
     monkeypatch.setattr(bench, "OwnServer", Server)
     monkeypatch.setattr(tune, "request", request)
     entry = {"model": "m.basalt", "conversation-cache-disk-mib": 100, "mtp": "d.basalt"}
     monkeypatch.setattr(tune, "state_of", lambda _base: {"lookup": 3})
     found = tune.Tune("tegel", tmp_path / "c.json", "mix", 300, {}, 131072).measure(entry)
-    assert (found["read"], found["write"]) == (3.0, 3.0) and list(tmp_path.iterdir()) == []
+    assert (found["read"], found["write"], found["long"]) == (3.0, 3.0, 5.0) and list(tmp_path.iterdir()) == []
     assert given["models"] == [{"model": "m.basalt", "mtp": "d.basalt"}] and given["words"][2:] == ["--totals-file", "none"]
-    assert [n for _, n in asked[:4]] == [16, 106, 106, 106]      # the first start of all answers them once before
-    asked = asked[4:]
+    assert [n for _, n in asked[:5]] == [16, 16, 106, 106, 106]  # the first start of all answers them once before, the kept chat too
+    assert asked[1][0][0]["content"].startswith("Read this.") and asked[5][0][0]["content"] in asked[1][0][0]["content"]
+    asked = asked[5:]
     kept = asked[0][0]
     assert all(chat[:1] == kept and len(chat) == 3 for chat, _ in asked[1:]) and [n for _, n in asked] == [16, 106, 106, 106]
     shared = {"conversation-cache-disk-mib": 4096, "conversation-cache-dir": "chats", "draft-log": "drafts.txt", "conversation-cache-mib": 512}
@@ -323,10 +365,10 @@ def test_a_start_is_timed_with_the_text_of_the_use(tmp_path, monkeypatch):
     assert given["engine"] == {"conversation-cache-mib": 512} and given["models"] == [{"model": "m.basalt", "mtp": "d.basalt"}]
     asked = []
     tune.Tune("tegel", tmp_path / "c.json", "stories", 300, {}, 131072).measure(entry)
-    assert "lighthouse" in asked[3][0][0]["content"] and [n for _, n in asked] == [16, 256, 16, 256] and asked[1][0] != asked[3][0]
+    assert "lighthouse" in asked[4][0][0]["content"] and [n for _, n in asked] == [16, 16, 256, 16, 256] and asked[2][0] != asked[4][0]
     asked = []
     tune.Tune("tegel", tmp_path / "c.json", "code", 300, {}, 131072, full=True).measure(entry, "N-gram table")
-    assert [n for _, n in asked] == [1, 16, 480, 16, 480]         # other text first
+    assert [n for _, n in asked] == [1, 16, 16, 480, 16, 480]     # other text first
 
 
 @pytest.mark.parametrize("context, full, kept, new", [(131072, False, 16000, 4000), (131072, True, 60000, 12000), (32768, True, 16000, 4000),
