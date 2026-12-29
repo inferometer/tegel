@@ -322,9 +322,11 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
     if (!grid_blocks(rows * N, kThreads, mix_blocks, e, "hc_read mix")) return e;
 
     cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
-    // a long prompt on FP16 tensor cores: the normalized rows in FP16, the weights' own codes
-    const bool cores = cuda::prompt_hc_cores() && cuda::hc_chunk_covers(hc, N, LR) && down.fmt == QuantFormat::Q8_0 && up.fmt == QuantFormat::Q6_K &&
-                       (!has_inject || inject.fmt == QuantFormat::Q8_0) && down.row_bytes == math::row_bytes(down.fmt, D) &&
+    // a long prompt on FP16 tensor cores: the normalized rows in FP16, the weights as they lie
+    const bool bf16 = down.fmt == QuantFormat::BF16 && up.fmt == QuantFormat::BF16 &&
+                      (reinterpret_cast<uintptr_t>(down.data) | reinterpret_cast<uintptr_t>(up.data) | reinterpret_cast<uintptr_t>(has_inject ? inject.data : nullptr)) % 16 == 0;
+    const bool cores = cuda::prompt_hc_cores() && cuda::hc_chunk_covers(hc, N, LR, bf16) && (bf16 || (down.fmt == QuantFormat::Q8_0 && up.fmt == QuantFormat::Q6_K)) &&
+                       (!has_inject || inject.fmt == down.fmt) && down.row_bytes == math::row_bytes(down.fmt, D) &&
                        up.row_bytes == math::row_bytes(up.fmt, LR) && (!has_inject || inject.row_bytes == down.row_bytes);
     HcNormKernelArgs na{norm, args.R, args.bo_prev, args.inj_prev, args.apply, args.rs, xn, cores ? reinterpret_cast<uint16_t*>(xn) : nullptr, hc, N, D, plan.eps};
     if (cuda::prompt_arithmetic() && hc == 4 && N == 256 * kHcNormPer && norm.fmt == QuantFormat::F32)
@@ -336,7 +338,7 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
     if (cores) {
         const bool injects = has_inject && args.inject_out != nullptr;
         cuda::hc_chunk_products(stream, {down.data, injects ? inject.data : nullptr, up.data, na.half, args.lo, injects ? args.inject_out : nullptr, args.mixed, upv,
-                                         static_cast<int>(rows), static_cast<int>(hc), static_cast<int>(N), static_cast<int>(LR), cuda::prompt_hc_tall()});
+                                         static_cast<int>(rows), static_cast<int>(hc), static_cast<int>(N), static_cast<int>(LR), cuda::prompt_hc_tall(), bf16});
         return launch_check("hc_read on the cores");
     }
     if (has_inject && args.inject_out != nullptr && cuda::prompt_hc_in_one(down, inject, rows)) {

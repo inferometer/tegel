@@ -181,7 +181,7 @@ NemoChonk's experts run on `src/oldgpu/experts.*`, which other models can join. 
   lie behind each expert;
 - prompts over 64 tokens on the integer products, MXFP8 on the FP16 tensor cores, generation in FP32 with the CPU's bits. The
   server may read a prompt in parts, up to a checkpoint and then the rest; each part counts by its own length. The rows of a
-  dense product are rounded to 8 bits for the 35B-A3B and to 16 bits for Flash-Next, whose outputs with 8 bits are not measured.
+  dense product are rounded to 8 bits, for Flash-Next to 16 bits, or to 8 with `--prompt-products fast` on runs whose cards are all RTX ([measured](../precision/qwen38-flash-next.md#old-gpu-prompts)).
   The 35B-A3B's GDN recurrence then takes 16 rows at once on the FP16 tensor cores of RTX cards, the state in FP32, and its
   hyper-connections' Q8_0 and Q6_K matrices are multiplied there as FP16 values.
 
