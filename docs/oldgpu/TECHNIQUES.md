@@ -873,9 +873,10 @@ has the same bits beside any others, in any block and on any card of a run.
 - **Output:** same bits; every value's sum keeps its order.
 
 ### 46 Written tokens with inputs in 16 bits
-- **What:** `--row-inputs int16`, off by default: **it changes output** a little. The large products of written tokens and draft windows read
-  their inputs in FP32: every weight becomes a float, is multiplied and added. With this option 32 neighbouring inputs share a step, a 32,639th of
-  their largest, and are whole numbers of 16 bits. Byte dot products (tensor cores for the wider windows on RTX 30) then add a group's weights
+- **What:** `--row-inputs int16`, Qwen4-35B-A3B's default where every card of the run is an RTX 30. **It changes output** a little: some replies
+  are worded differently. `--row-inputs fp32` is the way back. Without it the large products of written tokens and draft windows read their inputs in FP32:
+  every weight becomes a float, is multiplied and added. With this option 32 neighbouring inputs share a step, a 32,639th of their largest, and
+  are whole numbers of 16 bits. Byte dot products (tensor cores for the wider windows on RTX 30) then add a group's weights
   times inputs up exactly, and one float step follows per group. A product moves by about 5e-5 of its size; the 8 bits of 40 move one by 5e-3.
 - **Which products:** the layers' matrices with 2,048 outputs or more and up to 8,192 inputs, the output matrix, and the routed experts, in 15 types from
   IQ1 to Q8_0. The hyper-connections, the router, the shared expert and the prompt's arithmetic stay as they are.
@@ -883,9 +884,11 @@ has the same bits beside any others, in any block and on any card of a run.
   lies, by the card, or by the rows of a window. The kernel tests compare every type on the card with the CPU's rows. In the model, 63 tokens read and
   200 written gave the same logits on a GTX 1080, an RTX 2070 and an RTX 3070, plain and in windows, with 70 to 92 % of the experts found on the card. A CPU
   without AVX2 keeps the experts in FP32, on the cards too; the start says so.
-- **When:** `auto` takes it where every card of the run is an RTX 30, else FP32 (`rows_in_int16()`). `tegel tune` times it on such cards. The flag works on every card, but older ones lose by it.
+- **When:** Qwen4's `auto`, the default, takes it where every card of the run is an RTX 30, else FP32 (`rows_in_int16()`), so a pair with
+  an older card stays in FP32. The flag works on every card, but older ones lose by it. The server's status
+  and a community run's record name it (`rounding`: `row-inputs`).
 - **Where:** `src/oldgpu/q16_rows.*` with the kernels of 40 (`q8_block.cuh`), `row_experts_int16.*`, `src/backend/common/cpu_expert_rows_int16.cpp`;
-  `fine()` and `experts_int16()` in Qwen4's runtime. Qwen4-35B-A3B has it.
+  `fine()` and `experts_int16()` in Qwen4's runtime. Qwen4-35B-A3B has it; Muse and the 27B take it on request (`Room::few_fine`), on the card only.
 - **What it costs in accuracy:** nothing was found, Qwen4-35B-A3B-UD-IQ4_XS on an RTX A4000, every scored row by the written tokens' path, 16 bits minus FP32.
   The conversations are scored against the BF16 model, the long texts against exact FP32 arithmetic. The bounds hold at 95 % on one side; the limits, set
   before the runs, were +0.002 and -0.3 points:
@@ -898,6 +901,25 @@ has the same bits beside any others, in any block and on any card of a run.
   | 8 texts at 60,000 tokens | -0.00170 | +0.00102 | +0.050 | -0.021 |
 
   A greedy text can still get another word where two are nearly equal.
+- **Faster on RTX 30,** RTX 3060 12 GB held at 100 W, Qwen4-35B-A3B-UD-IQ4_XS, 16-bit K/V, 256 written, side queues (44) in both arms, 4798fa1ab.
+  ms a step by its rows, 2,000 tokens read, every draft right, each arm twice (once up and once down the rows, within 0.6 %), equal texts, 95 % of
+  the experts found on the card:
+
+  | rows | FP32 | int16 | steps a second |
+  |---:|---:|---:|---:|
+  | 1 | 14.8 | 13.7 | +7.9 % |
+  | 2 | 19.6 | 17.7 | +10.7 % |
+  | 3 | 24.2 | 22.0 | +9.8 % |
+  | 4 | 28.6 | 25.0 | +14.2 % |
+  | 5 | 38.1 | 29.3 | +30.2 % |
+  | 8 | 47.6 | 38.1 | +24.7 % |
+
+  With the block drafter, 12 texts, 2,048 read, every text read once before the timing, each arm twice in turn: 95.0 to 105.4 tok/s, +10.9 %; each
+  text gained, +6.5 to +18.9 %, and five of the twelve replies went another way after 123 to 236 tokens. Without drafts after 32,000 tokens, one
+  text: 66.0 to 71.2 tok/s, +7.9 %. Prompts are read as fast as before.
+- **With few experts on the card it gains less:** the CPU's products in 16 bits take a little longer than its FP32 ones. RTX A4000 with 8 GiB held
+  back, 81 to 85 % of the experts found on the card, before 44: 25.2 to 23.3 ms a step of 4 rows (+7.9 %) and 41.4 to 36.0 of 8 (+15 %), of which the
+  CPU's experts lose 0.4 and 0.3 ms. Measured with one kind of CPU.
 - **Slower on GTX 10 and RTX 20,** ms a step by its rows, Qwen4-35B-A3B-UD-IQ4_XS, 2,000 tokens read, 256 written, every draft right, each arm twice (once up
   and once down the rows), equal texts, 84 to 90 % of the experts found on the card, the kernels of 461d46427:
 
@@ -911,7 +933,8 @@ has the same bits beside any others, in any block and on any card of a run.
   | 8 | 55.6 | 65.2 | +17 % | 91.9 | 202.7 | +121 % |
 
   So do not turn it on there in the hope of speed.
-- **Gap:** the other models on `RowExperts` and `Dense` could have it, each after an accuracy test of its own.
+- **Gap:** no accuracy test for Muse and the 27B yet, whose `auto` is FP32. The other models on `RowExperts` and `Dense` could have it, each after
+  a test of its own.
 
 ### 30 Recurrence in chunks on tensor cores
 - **What:** a delta-rule recurrence takes a row after the other, each a walk over the state. 16 rows can be solved at once: their

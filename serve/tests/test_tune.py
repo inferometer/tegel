@@ -12,7 +12,7 @@ from serve.util import vram
 
 QWEN, NEMO, MUSE = (next(m for m in table.load() if m["id"].startswith(name)) for name in ("qwen4/UD-IQ4_XS", "nemochonk", "muse"))
 CORES = {"cores": 6, "performance_cores": 6, "l3_cores": [3, 3], "expert_threads": 6}
-ATTENTION, INPUTS, MATRIX = QWEN["rounding"]
+ATTENTION, MATRIX = QWEN["rounding"]
 
 
 @pytest.fixture
@@ -272,7 +272,7 @@ def test_nothing_left_is_one_line(pc, monkeypatch, capsys):
     monkeypatch.setitem(tune.SETTINGS, "Drafting", lambda *_: "the model has no drafter")
     (pc.path.parent / "report").write_text(json.dumps(report(R3070, free=20)))
     doc = json.loads(pc.path.read_text())
-    doc["models"][0] = {"model": doc["models"][0]["model"], "prompt-attention": "accurate", "row-inputs": "fp32"}
+    doc["models"][0] = {"model": doc["models"][0]["model"], "prompt-attention": "accurate"}
     pc.path.write_text(json.dumps(doc))
     (pc.path.parent / "models" / QWEN["drafter"]["pack"]).unlink()
     assert pc.tune() == 0
@@ -413,10 +413,10 @@ def test_what_rounds_more_is_tried_where_the_cards_and_the_file_can_run_it(tmp_p
     assert "already" in found(ATTENTION, {**entry, "prompt-attention": "accurate"}, R3070)
     assert "already" in found(ATTENTION, entry, R3070, shared={"prompt-attention": "fast"})
     assert "does not have it" in found({**ATTENTION, "flag": "no-such-flag"}, entry, R3070)
-    assert found(INPUTS, entry, R3070) == [("in 16 bits", {"row-inputs": "int16"})]
-    assert "already" in found(INPUTS, {**entry, "row-inputs": "auto"}, R3070)
+    newer = {**ATTENTION, "arch-min": 8.0, "cards": "it is slower there"}
+    assert found(newer, entry, R3070) == [("one rounding", {"prompt-attention": "fast"})]
     for cards in ((G1080,), (R2070,), (R3070, R2070)):
-        assert "slower" in found(INPUTS, {**entry, "gpu": ",".join(str(c["index"]) for c in cards)}, *cards)
+        assert "slower" in found(newer, {**entry, "gpu": ",".join(str(c["index"]) for c in cards)}, *cards)
     assert "Q6_K" in found(MATRIX, entry, G1080)                # the file does not say
     monkeypatch.setattr(tune, "tensor_type", lambda _pack, name: {"output.weight": "Q6_K"}[name])
     assert found(MATRIX, entry, G1080) == [("the likeliest words only", {"head-shortlist": True})]
@@ -428,7 +428,6 @@ def test_only_a_model_with_an_accuracy_test_has_what_rounds_more():
     rows8, = next(m for m in table.load() if m["model"] == "muse")["rounding"]      # it missed a depth: the price has to say so
     assert (rows8["flag"], rows8["value"]) == ("row-inputs", "int8") and "outside Tegel's limit" in rows8["price"] and "-0.40 (-0.57)" in rows8["figures"]
     assert "60,000 tokens +0.0016 (+0.0030)" in ATTENTION["figures"] and "17,408 test positions" in MATRIX["price"]
-    assert "8 texts at 60,000 tokens -0.0017 (+0.0010)" in INPUTS["figures"]
 
 
 @posix
