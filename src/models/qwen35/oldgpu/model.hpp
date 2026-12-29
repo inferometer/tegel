@@ -13,6 +13,7 @@
 #include "oldgpu/behind.hpp"
 #include "oldgpu/cell_copies.hpp"
 #include "oldgpu/dflash2.hpp"
+#include "oldgpu/row_inputs.hpp"
 
 #include <memory>
 #include <string>
@@ -82,7 +83,7 @@ private:
     static constexpr int kChunk = 512, kLongChunk = 2048;
     static constexpr int kLookup = 16;   ///< a window of copies where the few-row kernel runs: the rows it takes in one pass, exact rows as every window
     /// --row-inputs auto. int8 passed on chats and failed at depth (first choice -0.34 points after 16,000 tokens); int16 has no gate yet.
-    static constexpr std::string_view kRowInputs = "fp32";
+    static constexpr basalt::oldgpu::RowInputs kRowInputs = basalt::oldgpu::RowInputs::Fp32;
     static_assert(kLookup >= Stage::kWindow);
 
     bool split() const { return stages_.size() > 1; }

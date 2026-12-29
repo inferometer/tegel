@@ -68,8 +68,9 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         free.push_back(static_cast<int64_t>(f) - static_cast<int64_t>(reserve + kKernels));
     }
     half_cores_ = core::devices_tensor_cores({setups.front().device, setups.back().device});
-    const std::string_view inputs = req.row_inputs.empty() || req.row_inputs == "auto" ? kRowInputs : std::string_view(req.row_inputs);   // --row-inputs
-    const bool rounded = half_cores_ && inputs != "fp32";
+    using basalt::oldgpu::RowInputs;
+    const RowInputs asked = basalt::oldgpu::row_inputs_of(req.row_inputs, kRowInputs);   // --row-inputs
+    const bool rounded = basalt::oldgpu::row_inputs(asked, half_cores_, 0) != RowInputs::Fp32;
     few_rows_ = rounded;
     for (const Stage::Setup& s : setups) {   // q8_few_kernel's copies to shared memory: sm_80 and newer
         int major = 0;
@@ -78,7 +79,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     // a window of copies needs no drafter and may be wider than a drafted one where the few-row kernel takes 16 rows in a pass
     lookup_ = few_rows_ && window_ > 1 && !mtp_ ? std::max(window_, static_cast<int>(std::min<int64_t>(kLookup, setups.front().chunk))) : window_;
     for (Stage::Setup& s : setups) s.window = lookup_;
-    for (Stage::Setup& s : setups) s.half_cores = half_cores_, s.few_codes = rounded, s.few_fine = inputs == "int16";   // few_codes: unless an MLP goes to host memory, below
+    for (Stage::Setup& s : setups) s.half_cores = half_cores_, s.few_codes = rounded, s.few_fine = asked == RowInputs::Int16;   // few_codes: unless an MLP goes to host memory, below
     if (block_.present) {   // beside the last stage
         uint64_t bytes = 0;
         if (!basalt::oldgpu::Dflash2::need(drafter(nullptr), bytes, err_)) return false;
@@ -139,8 +140,9 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         }
         s.hosted = lo;
     }
-    // the CPU's rows are FP32, and an MLP's arithmetic must not hang on where it lies
-    if (std::any_of(setups.begin(), setups.end(), [](const Stage::Setup& s) { return s.hosted > 0; })) {
+    int hosted = 0;
+    for (const Stage::Setup& s : setups) hosted += s.hosted;
+    if (basalt::oldgpu::row_inputs(asked, half_cores_, hosted) == RowInputs::Fp32) {
         for (Stage::Setup& s : setups) s.few_codes = false, s.window = window_;
         few_rows_ = false, lookup_ = window_;
     }
