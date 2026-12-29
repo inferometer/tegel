@@ -65,7 +65,7 @@ void keys_and_scores(const index::Shape& s, int rows, int ring, bool pictures, u
     for (int r0 = 0; r0 < rows; r0 += piece) {
         const int n = std::min(piece, rows - r0), n_groups = n / s.pool;
         index::raw_rows(ds, d_k.p + static_cast<size_t>(r0) * D, d_kn.p, d_wv.p, d_wg.p, d_pos.p + r0, n, ring, d_val.p, d_gate.p, nullptr);
-        index::pool(ds, d_val.p, d_gate.p, d_ape.p, d_nw.p, ring, first_pos + r0, n_groups, d_pool.p + static_cast<size_t>(g0 + r0 / s.pool) * D, nullptr);
+        index::pool(ds, d_val.p, d_gate.p, d_ape.p, d_nw.p, ring, first_pos + r0, n_groups, d_pool.p, nullptr);
         cu(cudaDeviceSynchronize(), "raw rows and pooled keys");
         const std::vector<float> val = d_val.get(), gate = d_gate.get();
         const std::vector<uint16_t> keys = d_pool.get();
