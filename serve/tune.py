@@ -240,6 +240,9 @@ SETTINGS = {"Cards": cards, "First card": first_card, "Drafting": drafting, "Sec
             "CPU threads": threads, "N-gram table": ngram_table, "Long chats": long_chats}
 ONLY_FULL = {"Long chats"}                  # a start takes minutes there
 TOLD = {"Drafting", "Second card", "Layer cut"}     # the server says what it made of these, so a choice without effect shows after one start
+# What the cards do decides how fast a long prompt is read, and two cards can lose a short one that they win at length: for these the
+# first reading of the kept chat counts in the turn, beside the question in it and the writing
+WHOLE = {"Cards", "First card", "Second card", "Layer cut"}
 
 
 # ---- what rounds more
@@ -347,13 +350,15 @@ class Tune:
                         hello = request(server.base, [user("Say hello.")], 16)
                         each = WRITE_S / (len(chats) - 1) * hello["written"] / hello["write"]
                         self.count = WRITE_FULL if self.full else int(max(WRITE_MIN, min(WRITE, each)))
+                        request(server.base, [user("Read this.\n\n" + chats[0][-1]["content"])], 16)
                         for chat in chats[1:]:
                             request(server.base, [user("Read this.\n\n" + chat[-1]["content"])], self.count)
-                    request(server.base, chats[0], 16)
+                    first = request(server.base, chats[0], 16)
                     turns = [request(server.base, chat, self.count) for chat in chats[1:]]
             finally:
                 trial.unlink(missing_ok=True)
-        return {"read": sum(t["read"] for t in turns), "write": sum(t["write"] for t in turns), "turns": turns, "state": state}
+        long = first["read"] if first["prompt"] - first["kept"] >= COLD else 0.0    # the kept chat, read for the first time by this start
+        return {"read": sum(t["read"] for t in turns), "write": sum(t["write"] for t in turns), "long": long, "turns": turns, "state": state}
 
     def timed(self, title: str, label: str, entry: dict) -> dict:
         """measure() with its line on the screen."""
@@ -367,7 +372,8 @@ class Tune:
             print(f": {failure(e)}", flush=True)
             raise
         self.longest = max(self.longest, time.monotonic() - began)
-        print(f": reading {run['read']:.2f} s, writing {run['write']:.2f} s", flush=True)
+        chat = f", the chat before it {run['long']:.2f} s" if title in WHOLE and run.get("long") else ""
+        print(f": reading {run['read']:.2f} s, writing {run['write']:.2f} s{chat}", flush=True)
         return run
 
     def present(self, title: str, label: str, entry: dict, starts: int) -> dict | None:
@@ -386,27 +392,28 @@ class Tune:
         """Two choices of a setting, in the order A B B A: what was measured, with what decide() says. It ends as soon as the other one
         cannot win any more. One that this PC cannot run, or whose server fails in a question, loses. `option`: the other one rounds more
         (a row of the model's table). Its server must say that the option is in force, else nothing was compared. One that speeds
-        reading is judged by its reading time alone, and gets all four runs: the writing of one run differs by more than it gains."""
-        reading = bool(option) and option["speeds"] == "reading"
-        out = {"title": title, "arms": (now, other), "runs": ([], [])}
+        reading is judged by its reading time alone, and gets all four runs: the writing of one run differs by more than it gains.
+        A setting of WHOLE is judged by the turn with the kept chat's first reading."""
+        reading, whole = bool(option) and option["speeds"] == "reading", title in WHOLE
+        out = {"title": title, "arms": (now, other), "runs": ([], []), "whole": whole}
         a, b = out["runs"]
         try:
             if (first := self.present(title, *now, 3)) is None:
-                return {**out, **decide(out["runs"], reading)}
+                return {**out, **decide(out["runs"], reading, whole)}
             a.append(first)
             b.append(self.timed(title, *other))
             if title in TOLD and b[0]["state"] == first["state"]:
                 return {**out, "pick": 0, "decided": True, "gain": None, "failed": "changes nothing here"}
             if option and option["flag"] not in b[0]["state"].get("rounding", ()):
                 return {**out, "pick": 0, "decided": True, "gain": None, "failed": "the server did not turn it on, so its time says nothing"}
-            if reading or turn(b[0]) < turn(first):
+            if reading or turn(b[0], whole) < turn(first, whole):
                 b.append(self.timed(title, *other))
                 a.append(self.timed(title, *now))
         except (bench.BenchError, TuneError) as e:
             other = len(a) == 1 and len(b) < 2              # else it was the present choice, which worked before
             why = failure(e) if other else f"not decided, since the present choice did not work again: {failure(e)}"
             return {**out, "pick": 0, "decided": other, "gain": None, "failed": why}
-        out |= decide(out["runs"], reading)
+        out |= decide(out["runs"], reading, whole)
         if title != "N-gram table":
             self.last = out["arms"][out["pick"]][1], out["runs"][out["pick"]][-1]
         return out
@@ -426,8 +433,9 @@ def state_of(base: str) -> dict:
     return {"two_cards": status.get("two_cards"), "lookup": (status.get("drafting") or {}).get("lookup"), "rounding": status.get("rounding") or []}
 
 
-def turn(run: dict) -> float:
-    return run["read"] + run["write"]
+def turn(run: dict, whole: bool = False) -> float:
+    """Seconds of reading and writing; `whole`: with the kept chat's first reading, where the start made one."""
+    return run["read"] + run["write"] + (run.get("long", 0.0) if whole else 0.0)
 
 
 def forget_table(pack: Path) -> None:
@@ -442,11 +450,11 @@ def forget_table(pack: Path) -> None:
         os.close(fd)
 
 
-def decide(runs: tuple[list[dict], list[dict]], reading: bool = False) -> dict:
+def decide(runs: tuple[list[dict], list[dict]], reading: bool = False, whole: bool = False) -> dict:
     """The choice to keep: the other one than the present only if both of its runs are shorter than both of the present one, by more than
     twice what the runs of one choice differ and by LEAST. `gain`: the part of the time that it saves. `reading`: the time of reading is
-    compared in place of the turn's, and the turn may not get longer by more than its runs differ."""
-    a, b = ([r["read"] if reading else turn(r) for r in arm] for arm in runs)
+    compared in place of the turn's, and the turn may not get longer by more than its runs differ. `whole`: as turn() has it."""
+    a, b = ([r["read"] if reading else turn(r, whole) for r in arm] for arm in runs)
     if not reading and a and b and b[0] >= a[0] and len(b) == 1:    # it cannot win any more
         gain = 1 - b[0] / a[0]
         return {"pick": 0, "decided": gain <= -LEAST, "gain": gain}
@@ -461,8 +469,9 @@ def decide(runs: tuple[list[dict], list[dict]], reading: bool = False) -> dict:
     return {"pick": int(clear and gain > 0), "decided": clear, "gain": gain}
 
 
-def seconds(runs: list[dict]) -> dict:
-    return {k: sum(r[k] for r in runs) / len(runs) for k in ("read", "write")}
+def seconds(runs: list[dict], whole: bool = False) -> dict:
+    """The mean of reading and of writing; `whole`: the reading with the kept chat's first one."""
+    return {"read": sum(turn(r, whole) - r["write"] for r in runs) / len(runs), "write": sum(r["write"] for r in runs) / len(runs)}
 
 
 def instead(now: float, then: float) -> str:
@@ -490,9 +499,11 @@ def result_text(r: dict) -> str:
         return f"{what}. {other[0].upper()}{other[1:]}: {r['failed']}"
     if r["gain"] is None:
         return f"{what}. {other[0].upper()}{other[1:]} was not measured: the time was up; tegel tune --full measures it"
-    a, b = seconds(r["runs"][r["pick"]]), seconds(r["runs"][1 - r["pick"]])
+    whole = bool(r.get("whole")) and any(run.get("long") for arm in r["runs"] for run in arm)
+    a, b = seconds(r["runs"][r["pick"]], whole), seconds(r["runs"][1 - r["pick"]], whole)
     count = len(r["runs"][0][0]["turns"])
-    times = (f"{'A turn' if count == 1 else f'{count} turns'} took {sum(a.values()):.2f} s, and {sum(b.values()):.2f} s with {other}. "
+    turns = ("A turn" if count == 1 else f"{count} turns") + (" and the chat's first reading" if whole else "")
+    times = (f"{turns} took {sum(a.values()):.2f} s, and {sum(b.values()):.2f} s with {other}. "
              f"Reading {a['read']:.2f} against {b['read']:.2f} s, writing {a['write']:.2f} against {b['write']:.2f} s")
     return f"{what}. {times}" + ("" if r["decided"] else ". That is too close to decide, so nothing was changed")
 

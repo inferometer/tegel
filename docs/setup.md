@@ -162,6 +162,10 @@ that changes nothing on this PC, is not run again.
 - **Coding and a mix:** a question with about 4,000 new tokens in a chat of about 16,000. With `--full` it is 12,000 new tokens in a chat of
   60,000, which is what agents send most. For a mix it is one turn each of code, chat and story, and the last two bring about 300 tokens.
 - **Chat and stories:** a new chat of about 2,000 tokens.
+- **The four settings about cards**, for coding and a mix: the first reading of that chat counts in the turn too, 16,000 tokens read
+  anew by every start (60,000 with `--full`). Two cards can read a short prompt slower than one of them and a long one faster
+  ([measured](oldgpu/SPEED.md) on an unequal pair), and agents send long ones. For chat and stories only the new chat of 2,000 tokens
+  and its writing are timed.
 - It writes 256 tokens after each, fewer on a slow PC, and 480 with `--full`.
 - **N-gram table:** each start first reads about 30,000 tokens of other text, so that the system's page cache holds what earlier chats leave
   there. The result says how much RAM the table keeps.
