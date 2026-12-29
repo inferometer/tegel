@@ -607,8 +607,10 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
 - **Where:** `rounds_once()`, `kItemsPerLongSum` and `fill_sums()` in Qwen4's runtime, `PromptExpertsArgs::rounded`, `RoutedAddArgs::gate`.
 - **Measured,** Qwen4 UD-IQ4_XS, RTX 3070, 8,192 tokens, read in tok/s, two arms each: 3,996 and 3,989 before, 4,075 and 4,057 rounded once, 4,111
   and 4,101 with three sums (trial build). Two sums brought 4,130 and 4,127 for 168 MB more: not taken. All of the same-bit
-  parts together (this one, 33's pairs, 31's tiles; b9dbe03a7 against ab6fe2ca8), RTX 3060 at 100 W, four cold processes each: 2,369 to 2,439 at 8,192
-  tokens (+2.9 %) and 2,256 to 2,322 at 16,384 (+3.0 %); writing the same.
+  parts together (this one, 33's pairs, 31's tiles), cold processes, before and after, writing the same in all. RTX 3070, two each (e62e794c7 against
+  ab6fe2ca8): 3,947 and 3,933 to 4,067 and 4,046 at 8,192 tokens (+3.0 %), 3,754 and 3,772 to 3,882 and 3,906 at 16,384 (+3.5 %). With an RTX 2070
+  SUPER beside it, layers split, 8,192 tokens: 4,604 to 4,724 and 4,721 (+2.6 %; a second run before had other expert places and read 4,447). RTX 3060
+  at 100 W, four each (b9dbe03a7): 2,369 to 2,439 (+2.9 %) and 2,256 to 2,322 (+3.0 %).
 - **Gap:** `RowExperts`, which NemoChonk, Nemotron and Inkling use, rounds in every launch (read in the code, not measured).
 
 ### 16 Recurrence beside the next products
