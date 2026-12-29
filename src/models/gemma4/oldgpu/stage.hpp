@@ -139,6 +139,8 @@ private:
         Cells kv;
         Rope rope;
         Matrix q, k, v, o, gate, up, down;
+        /// q, k and v, and gate and up, as one matrix each where they lie one behind the other in one type (as_one); w null: not so
+        Matrix qkv, gate_up;
         const float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
         const float *post_ffw1 = nullptr, *post_ffw2 = nullptr, *pre_ffw2 = nullptr, *scalar = nullptr;
         const float *router = nullptr, *expert_scale = nullptr;
@@ -206,6 +208,7 @@ private:
     int32_t* ids_ = nullptr;
     // a piece's rows
     float *q_ = nullptr, *qp_ = nullptr, *k_ = nullptr, *v_ = nullptr, *gate_ = nullptr, *up_ = nullptr;
+    float* one_ = nullptr;   ///< a single row's outputs of a matrix made of several: [q | k | v], then [gate | up]
     float* scratch_ = nullptr;
     float* logits_ = nullptr;
     basalt::oldgpu::RowList list_;

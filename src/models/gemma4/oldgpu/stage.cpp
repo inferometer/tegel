@@ -40,6 +40,20 @@ std::string scalar_name(const Pack& pack, const std::string& layer) {
 
 constexpr uint64_t kPage = uint64_t{2} << 20;   // what a growing cache rounds a layer's cells up to
 
+
+/// Matrices that read the same input and lie one behind the other in one type are one matrix with the rows of all: a single
+/// row then takes one launch where it took one a matrix, and each output's sum is the same sum. Empty where they are not so.
+Matrix as_one(const std::vector<Matrix>& parts) {
+    Matrix one = parts.front();
+    const uint8_t* next = one.w;
+    for (const Matrix& m : parts) {
+        if (m.type != one.type || m.n_in != one.n_in || m.scale != one.scale || m.scales != nullptr || m.by_column || m.on_cpu || m.w != next) return {};
+        if (m.w != nullptr) next = m.w + basalt::oldgpu::matrix_bytes(m.type, m.n_out, m.n_in);
+        if (&m != &parts.front()) one.n_out += m.n_out, one.top = std::max(one.top, m.top);
+    }
+    one.int8 = false, one.tail = 0;
+    return one;
+}
 }  // namespace
 
 std::string Stage::refusal(const Pack& pack) {
@@ -102,8 +116,17 @@ bool Stage::load(std::string& err) {
         const int64_t qd = static_cast<int64_t>(l.sh.n_head) * l.sh.hd, kd = static_cast<int64_t>(l.sh.n_kv) * l.sh.hd;
         const auto m = [&](const char* name, int64_t n_out, int64_t n_in, Matrix& to) { return mem_.matrix(pack_, b + name + ".weight", n_out, n_in, to, err); };
         const auto n = [&](const char* name, int64_t count, const float*& to) { return f32(b + name + ".weight", count, to, err); };
-        if (!m("attn_q", qd, E, l.q) || !m("attn_k", kd, E, l.k) || (!l.sh.one && !m("attn_v", kd, E, l.v)) || !m("attn_output", E, qd, l.o) ||
-            !m("ffn_gate", F, E, l.gate) || !m("ffn_up", F, E, l.up) || !m("ffn_down", E, F, l.down) || !n("attn_norm", E, l.attn_norm) ||
+        // q, k and v read the same rows, and so do gate and up: each group lies one behind the other for as_one()
+        std::vector<basalt::oldgpu::MatrixName> names = {{b + "attn_q.weight", qd}, {b + "attn_k.weight", kd}};
+        if (!l.sh.one) names.push_back({b + "attn_v.weight", kd});
+        std::vector<Matrix> qkv, gate_up;
+        if (!mem_.join(pack_, names, E, qkv, err) || !m("attn_output", E, qd, l.o) ||
+            !mem_.join(pack_, {{b + "ffn_gate.weight", F}, {b + "ffn_up.weight", F}}, E, gate_up, err))
+            return false;
+        l.q = qkv[0], l.k = qkv[1], l.gate = gate_up[0], l.up = gate_up[1];
+        if (!l.sh.one) l.v = qkv[2];
+        if (!mem_.counting) l.qkv = as_one(qkv), l.gate_up = as_one(gate_up);
+        if (!m("ffn_down", E, F, l.down) || !n("attn_norm", E, l.attn_norm) ||
             !n("attn_q_norm", l.sh.hd, l.q_norm) || !n("attn_k_norm", l.sh.hd, l.k_norm) || !n("post_attention_norm", E, l.post_attn) ||
             !n("ffn_norm", E, l.ffn_norm) || !n("post_ffw_norm", E, l.post_ffw) || !f32(scalar_name(p, b), 1, l.scalar, err))
             return false;
@@ -171,7 +194,7 @@ bool Stage::buffers(std::string& err) {
     }
     if (!(mem_.take(q_, P * qd, what, err) && mem_.take(qp_, P * qd, what, err) && mem_.take(k_, P * kd, what, err) && mem_.take(v_, P * kd, what, err) &&
           mem_.take(gate_, P * static_cast<size_t>(g_.n_ff), what, err) && mem_.take(up_, P * static_cast<size_t>(g_.n_ff), what, err) &&
-          mem_.take(scratch_, kScratch / 4, what, err)))
+          mem_.take(one_, std::max(qd + 2 * kd, 2 * static_cast<size_t>(g_.n_ff)), what, err) && mem_.take(scratch_, kScratch / 4, what, err)))
         return false;
     if (head_.w != nullptr || (mem_.counting && s_.last == g_.n_layers)) {
         const size_t listed = static_cast<size_t>(basalt::oldgpu::top_room(basalt::oldgpu::kMostTop));
@@ -390,8 +413,12 @@ bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::s
     for (int r0 = 0; r0 < rows; r0 += kPiece) {
         const int n = std::min(kPiece, rows - r0);
         const float* x = in_ + static_cast<size_t>(r0) * E;
-        if (!dense_.run(stream_, l.q, x, q_, n, cores, err) || !dense_.run(stream_, l.k, x, k_, n, cores, err, true) ||
-            (!sh.one && !dense_.run(stream_, l.v, x, v_, n, cores, err, true)))
+        // a single row in FP32: one launch for q, k and v, each output the sum its own matrix gives
+        const bool one = rows == 1 && !cores && l.qkv.w != nullptr;
+        float *q = one ? one_ : q_, *k = one ? one_ + qd : k_, *v = one ? one_ + qd + kd : v_;
+        if (one ? !dense_.run(stream_, l.qkv, x, one_, 1, false, err)
+                : !dense_.run(stream_, l.q, x, q_, n, cores, err) || !dense_.run(stream_, l.k, x, k_, n, cores, err, true) ||
+                      (!sh.one && !dense_.run(stream_, l.v, x, v_, n, cores, err, true)))
             return false;
         for (int at = 0; at < n;) {
             Attend a;
@@ -407,18 +434,18 @@ bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::s
                 group = static_cast<int>(std::clamp<size_t>(kScratch / 4 / a_row, 1, static_cast<size_t>(group)));
             }
             Prepare p;
-            p.q = q_ + static_cast<size_t>(at) * qd, p.k = k_ + static_cast<size_t>(at) * kd, p.v = v_ + static_cast<size_t>(at) * kd;
+            p.q = q + static_cast<size_t>(at) * qd, p.k = k + static_cast<size_t>(at) * kd, p.v = v + static_cast<size_t>(at) * kd;
             p.q_norm = l.q_norm, p.k_norm = l.k_norm, p.eps = g_.rms_eps, p.pos0 = a.pos0, p.rope = l.rope, p.sh = sh, p.kv = l.kv;
             p.q_out = qp_ + static_cast<size_t>(at) * qd;
             prepare(p, group, stream_);
-            a.out = q_ + static_cast<size_t>(at) * qd;   // over the projection's rows, which prepare() has read
+            a.out = q + static_cast<size_t>(at) * qd;   // over the projection's rows, which prepare() has read
             c.out = a.out;
             if (one_pass) basalt::oldgpu::gqa::attend_on_cores(c, group, stream_);
             else if (cores_) basalt::oldgpu::gqa::attend_few_on_cores(c, group, scratch_, stream_);
             else attend(a, group, scratch_, stream_);
             at += group;
         }
-        if (!dense_.run(stream_, l.o, q_, y_ + static_cast<size_t>(r0) * E, n, cores, err)) return false;
+        if (!dense_.run(stream_, l.o, q, y_ + static_cast<size_t>(r0) * E, n, cores, err)) return false;
     }
     return true;
 }
@@ -428,9 +455,13 @@ bool Stage::mlp(const Layer& l, int rows, bool cores, std::string& err) {
     for (int r0 = 0; r0 < rows; r0 += kPiece) {
         const int n = std::min(kPiece, rows - r0);
         const float* x = in_ + static_cast<size_t>(r0) * E;
-        if (!dense_.run(stream_, l.gate, x, gate_, n, cores, err) || !dense_.run(stream_, l.up, x, up_, n, cores, err, true)) return false;
-        gelu_mul(gate_, up_, static_cast<int64_t>(n) * g_.n_ff, gate_, stream_);
-        if (!dense_.run(stream_, l.down, gate_, y_ + static_cast<size_t>(r0) * E, n, cores, err)) return false;
+        const bool one = rows == 1 && !cores && l.gate_up.w != nullptr;   // as q, k and v of the attention
+        float *gate = one ? one_ : gate_, *up = one ? one_ + g_.n_ff : up_;
+        if (one ? !dense_.run(stream_, l.gate_up, x, one_, 1, false, err)
+                : !dense_.run(stream_, l.gate, x, gate_, n, cores, err) || !dense_.run(stream_, l.up, x, up_, n, cores, err, true))
+            return false;
+        gelu_mul(gate, up, static_cast<int64_t>(n) * g_.n_ff, gate, stream_);
+        if (!dense_.run(stream_, l.down, gate, y_ + static_cast<size_t>(r0) * E, n, cores, err)) return false;
     }
     return true;
 }
