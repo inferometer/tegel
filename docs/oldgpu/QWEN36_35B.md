@@ -118,6 +118,10 @@ Q5_K and Q6_K), converted to a pack of the same size whose every section verifie
 - The kernel tests passed on that card: `oldgpu_kernels_test` 176 checks, `oldgpu_dense_parity` 532, `oldgpu_hybrid_parity` 60,
   `oldgpu_experts_test` 120, `qwen35_oldgpu_moe_test` 25, `oldgpu_routing_parity`.
 
+llama.cpp ran on the CPU in that run: its CUDA libraries were not on the library path, and it then falls back without a message (read
+from its log afterwards: 65 tokens a second read, no line of a CUDA device). Its answers and rows are a valid reference, and "llama.cpp with
+itself" above is the CPU against the CPU; the same rows computed on the card have not come back.
+
 The speeds in that run's log come from prompts of a few dozen tokens and are not benchmarks.
 
 ## Checked
