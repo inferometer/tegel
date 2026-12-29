@@ -64,8 +64,11 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
   expert is ever left out. The router's result goes to the host first and the dense MLP of the same layer is computed while
   the host divides the experts.
 - **Cards.** One card; a second as the experts' helper (`--gpu 0,1 --gpu-mode peer`); or the layers divided over two
-  (`--gpu-mode split`); `--gpu-mode auto` chooses by what fits. A dense Gemma 4 has no experts for a helper: its second card
-  takes layers.
+  (`--gpu-mode split`). `--gpu-mode auto` chooses by what fits: the helper where it would hold experts that the main card
+  has no room for and the main card reads a prompt in chunks of 1,024 tokens or more, else the split. Where the main card
+  holds every expert a helper computes nothing; on two RTX A4000 the split then read and wrote faster (the table of both
+  cards below). On two cards of unequal speed that is not measured, and `--gpu-mode peer` or one card stays a flag away.
+  A dense Gemma 4 has no experts for a helper: its second card takes layers.
 - **A written token's launches.** A single row's q, k and v are one launch and its gate and up another (the matrices lie one
   behind the other; each output is the sum its own matrix gives). With `--side-queues` the dense MLP of a layer runs in a
   queue of its own beside that layer's router and experts, which need nothing of it; the sums and their order stay, so the
@@ -150,10 +153,23 @@ experts in VRAM (7.67 GiB), K/V in FP16. llama.cpp is its public release build f
   Rounded against exact, both scored on llama.cpp's rows, paired over the 40 texts: KLD difference -0.0002, standard
   error 0.0014, one-sided 95 % upper bound +0.0021; first choice +0.20 points, lower bound -0.14. The bar of the other
   models is +0.002 and -0.3, so the KLD bound is not under the bar with 40 texts.
+- **The scale at depth.** llama.cpp against itself (b13708, its usual batches against 8 tokens at a time), 8 replies of
+  160 tokens after prompts of 8,031 and of 16,031 tokens of one manual, the last 128 rows of each (1,024 rows a depth):
+
+  | Prompt tokens | KLD | Same first choice | Mean NLL of the two |
+  |---|---|---|---|
+  | 450 to 680 (the table above) | 0.0130 | 97.48 % | |
+  | 8,031 | 0.0081 | 97.27 % | 0.1175 / 0.1143 |
+  | 16,031 | 0.0099 | 96.78 % | 0.1322 / 0.1283 |
+
+  So two correct programs are about 0.01 KLD and 97 % apart for this file at every depth tried, and a verdict on a Tegel
+  path, which is a paired difference against the exact FP32 path with the bars above, is read beside these figures and
+  not against zero. No error bar was computed for the two deep rows, and their prompts overlap, so whether 0.0081 and
+  0.0099 differ is not known. For 80 more short texts llama.cpp's rows are there (10,240 rows); Tegel's are owed.
 - **What this gate cannot see.** Two arithmetics of the same file are 0.01 KLD apart here on text the model wrote
   itself, and 0.23 to 0.30 on five conversations it would not have written (NLL 1 to 7), llama.cpp against itself
   included. The other models' gates resolve 0.001. So a gross fault of the rounded path is excluded, a small cost is
-  not, and nothing is known beyond 700 tokens of prompt except one text of 8,526 tokens.
+  not, and of Tegel's own paths nothing is known beyond 700 tokens of prompt except one text of 8,526 tokens.
 - One card, the layers divided over two cards (`--gpu-mode split`), the second card as the experts' helper (`peer`) and
   the other card alone write the same 64 and the same 1,785 tokens (the model ended its text there); windows of drafted
   rows (`--spec 8`, `--spec 16`: 188 of 401 and 191 of 407 drafts kept) write them too.
@@ -169,6 +185,33 @@ of each engine in turns (Tegel, llama.cpp, llama.cpp, Tegel); commit 17d37ee1e a
 | 2,048 | 2,613 / 2,611 | 2,426 / 2,427 | 68.0 / 67.9 | 93.8 / 94.4 |
 | 8,192 | 2,053 / 2,045 | 2,572 / 2,573 | 61.6 / 61.4 | 90.9 / 90.7 |
 | 16,384 | 1,590 / 1,587 | 2,463 / 2,462 | 52.3 / 52.2 | 87.7 / 86.8 |
+
+Both cards, same file and flags, in the order split, peer, llama.cpp, llama.cpp, peer, split (commit 17d37ee1e):
+
+| Prompt tokens | Tegel `split` reads | Tegel `peer` reads | llama.cpp reads | `split` writes | `peer` writes | llama.cpp writes |
+|---|---|---|---|---|---|---|
+| 2,048 | 2,631 / 2,627 | 2,505 / 2,483 | 3,007 / 3,010 | 72.9 / 72.4 | 68.2 / 68.0 | 99.8 / 99.2 |
+| 8,192 | 2,690 / 2,651 | 1,983 / 1,972 | 4,234 / 4,207 | 66.7 / 66.6 | 61.7 / 61.6 | 95.6 / 95.5 |
+| 16,384 | 2,519 / 2,493 | 1,552 / 1,548 | 4,371 / 4,365 | 55.8 / 55.8 | 52.5 / 52.4 | 91.3 / 91.2 |
+
+`peer` is one card's speed here: every expert of this file is on the first card already. Both engines read faster on
+two cards than on one although the layers run one card after the other. That is odd; the suspected cause, not tested,
+is the 140 W limit of these cards (one card alone read at 133 to 137 W with its clock held down, two cards each work
+half the time), and the other card ran somebody else's job during the one-card runs. So compare engine with engine in
+one table, not one table with the other.
+
+What `--gpu-mode auto` takes there, old rule against new, same two cards and flags (`--spec 0 --max-context 16896`), in
+the order old, new, new, old; the old rule took the helper, the new one the split ("gpu-mode auto: split, card 0 has
+room for every expert and a helper card none to compute"), and both wrote the same texts:
+
+| `--gpu-mode auto` | Reads 2,048 | Reads 8,192 | Writes after 2,048 | Writes after 8,192 |
+|---|---|---|---|---|
+| old: the helper | 2,533 / 2,492 | 2,008 / 1,980 | 68.9 / 68.1 | 62.1 / 61.6 |
+| new: the split | 2,612 / 2,597 | 2,653 / 2,642 | 72.7 / 72.4 | 66.5 / 66.4 |
+
+Tokens a second, prompts read cold, 128 written, two loads each. The rule is asked through the shared layout
+(`LayAsk::helper_idle` in `src/oldgpu/lay.hpp`), which Gemma 4 alone answers so far; a forced `--gpu-mode peer` is not
+asked. On the home pair of 8 GB cards, where the main card has no room for every expert, `auto` still takes the helper.
 
 **Where the time goes.** A kernel trace of 8,192 read and 128 written, before the ring grew (microseconds a token on
 the card, Tegel against llama.cpp): reading: attention of the window layers 171 against 16, of the full layers 145
