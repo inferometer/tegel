@@ -3053,7 +3053,6 @@ void OldGpuQwen4Runtime::ask_ple_rows(const uint32_t* ids, size_t n) const {
 bool OldGpuQwen4Runtime::take_ple_rows(const uint32_t* ids, size_t n, uint8_t* to, std::string& err) const {
     const size_t bytes = static_cast<size_t>(ple_table_row_bytes_);
     for (size_t i = 0; i < n; ++i) {
-        if (i % 64 == 0) core::progress_beat();   // each row may wait for a slow or busy drive, which is no stall
         if (static_cast<int64_t>(ids[i]) >= ple_table_rows_) {
             err = "PLE n-gram row id " + std::to_string(ids[i]) + " is outside the table (" + std::to_string(ple_table_rows_) + " rows)";
             return false;
