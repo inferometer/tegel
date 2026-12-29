@@ -72,8 +72,10 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         free.push_back(static_cast<int64_t>(f) - static_cast<int64_t>(reserve + kKernels));
     }
     half_cores_ = core::devices_tensor_cores({setups.front().device, setups.back().device});
-    const std::string_view inputs = req.row_inputs.empty() || req.row_inputs == "auto" ? kRowInputs : std::string_view(req.row_inputs);   // --row-inputs
-    const bool rounded = half_cores_ && inputs != "fp32";
+    using basalt::oldgpu::RowInputs;
+    cards_ = {half_cores_, core::devices_least_cc({setups.front().device, setups.back().device})};
+    const RowInputs asked = basalt::oldgpu::row_inputs_of(req.row_inputs, basalt::oldgpu::own_row_inputs(cards_));   // --row-inputs
+    const bool rounded = basalt::oldgpu::row_inputs(asked, half_cores_, 0) != RowInputs::Fp32;
     few_rows_ = rounded;
     for (const Stage::Setup& s : setups) {   // q8_few_kernel's copies to shared memory: sm_80 and newer
         int major = 0;
@@ -82,7 +84,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     // a window of copies needs no drafter and may be wider than a drafted one where the few-row kernel takes 16 rows in a pass
     lookup_ = few_rows_ && window_ > 1 && !mtp_ ? std::max(window_, static_cast<int>(std::min<int64_t>(kLookup, setups.front().chunk))) : window_;
     for (Stage::Setup& s : setups) s.window = lookup_;
-    for (Stage::Setup& s : setups) s.half_cores = half_cores_, s.few_codes = rounded, s.few_fine = inputs == "int16";   // few_codes: unless an MLP goes to host memory, below
+    for (Stage::Setup& s : setups) s.half_cores = half_cores_, s.few_codes = rounded, s.few_fine = asked == RowInputs::Int16;   // few_codes: unless an MLP goes to host memory, below
     if (block_.present) {   // beside the last stage
         uint64_t bytes = 0;
         if (!basalt::oldgpu::Dflash2::need(drafter(nullptr), bytes, err_)) return false;
@@ -143,8 +145,10 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         }
         s.hosted = lo;
     }
-    // the CPU's rows are FP32, and an MLP's arithmetic must not hang on where it lies
-    if (std::any_of(setups.begin(), setups.end(), [](const Stage::Setup& s) { return s.hosted > 0; })) {
+    int hosted = 0;
+    for (const Stage::Setup& s : setups) hosted += s.hosted;
+    rows_why_ = basalt::oldgpu::choose_row_inputs(req.row_inputs, cards_, hosted).why;
+    if (basalt::oldgpu::row_inputs(asked, half_cores_, hosted) == RowInputs::Fp32) {
         for (Stage::Setup& s : setups) s.few_codes = false, s.window = window_;
         few_rows_ = false, lookup_ = window_;
     }
@@ -217,8 +221,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                                   s.device, static_cast<long long>(t.experts().slots()), static_cast<long long>(t.experts().total()));
             continue;
         }
-        basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, %s KV %s, row inputs %s%s", s.device, s.first, s.last - 1, s.hosted,
-                          static_cast<long long>(context_), kv_name(), gib(stages_.back()->kv_bytes()).c_str(), !s.few_codes ? "fp32" : s.few_fine ? "int16" : "int8",
+        basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, %s KV %s, row inputs %s (%s)%s", s.device, s.first, s.last - 1, s.hosted,
+                          static_cast<long long>(context_), kv_name(), gib(stages_.back()->kv_bytes()).c_str(), !s.few_codes ? "fp32" : s.few_fine ? "int16" : "int8", rows_why_,
                           s.mtp && s.last == pack_.geo.n_layers ? ", the drafter" : "");
     }
     if (split()) {

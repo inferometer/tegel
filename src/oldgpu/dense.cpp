@@ -171,7 +171,7 @@ bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out
         if (e != cudaSuccess) err = std::string("a product by columns: ") + cudaGetErrorString(e);
         return e == cudaSuccess;
     }
-    if (!cores && few_rows_ > 0 && !(few_fine_ && m.on_cpu) && m.type >= 0 && m.type < 64 && ((few_types_ >> m.type) & 1) != 0 && q8_rows_take(static_cast<backend::QuantFormat>(m.type), m.n_in))
+    if (!cores && few_rows_ > 0 && m.type >= 0 && m.type < 64 && ((few_types_ >> m.type) & 1) != 0 && q8_rows_take(static_cast<backend::QuantFormat>(m.type), m.n_in))
         return few_codes(s, m, x, out, rows, err, same_x, ld_out);
     if ((m.on_cpu && !cores) || (!on_half(m.type) && !(cores && m.int8))) {
         if (m.type == kQ8 && !m.on_cpu && rows > 1) {   // one read of the weights for the rows

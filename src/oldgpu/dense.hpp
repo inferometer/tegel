@@ -82,7 +82,7 @@ public:
         int columns_out = 0;  ///< the most outputs of a matrix by columns
         int few = 0;          ///< above 0: rows without `cores` go through q8_rows.hpp, so many at a time, for the types of few_types
         uint64_t few_types = kFewLow;   ///< a bit a type
-        bool few_fine = false;   ///< their activations in 16 bits (q16_rows.hpp) instead of 8; a matrix the CPU may compute keeps FP32
+        bool few_fine = false;   ///< their activations in 16 bits (q16_rows.hpp) instead of 8
         void need(int type, int width);
         uint64_t bytes() const;   ///< on the card
     };

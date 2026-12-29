@@ -11,6 +11,7 @@
 #include "oldgpu/card_clock.hpp"
 #include "oldgpu/cell_copies.hpp"
 #include "oldgpu/dflash2.hpp"
+#include "oldgpu/row_inputs.hpp"
 #include "oldgpu/lent_cells.hpp"
 #include "oldgpu/work_ahead.hpp"
 
@@ -100,8 +101,8 @@ private:
     const float* picture_row(int64_t position) const;
 
     static constexpr int kChunk = 512, kLongChunk = 2048;   ///< a prompt's rows at a time; more where matrices cross the bus for each
-    /// --row-inputs auto. int8 missed the depth gate here (first choice -0.40 points after 16,000 tokens), int16 has no gate yet.
-    static constexpr std::string_view kRowInputs = "fp32";
+    // --row-inputs auto is oldgpu::own_row_inputs(): int16 passed this model's accuracy run (docs/oldgpu/TECHNIQUES.md, 46); int8 missed
+    // the depth gate (first choice -0.40 points after 16,000 tokens).
     static constexpr int kLookup = 32;                      ///< a window of copies: the widest the server's draft policy prices, exact rows as every window
 
     /// What the drafter takes from a stage's layers; from the first of two cards by way of `slot`.
@@ -126,6 +127,7 @@ private:
     int window_ = 1, lookup_ = 1, chunk_ = 0;      ///< a drafted window's rows, a copied one's, a prompt chunk's
     bool long_ = false;                           ///< the prompt tokens read together take the prompt arithmetic
     bool half_cores_ = false;                     ///< every card has FP16 tensor cores
+    basalt::oldgpu::RowCards cards_;              ///< what the run's cards give rounded rows (--row-inputs)
     std::vector<std::unique_ptr<Stage>> stages_;
     std::unique_ptr<basalt::oldgpu::Dflash2> drafter_;
     Crossing crossing_[2];
