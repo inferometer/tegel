@@ -67,6 +67,7 @@ The last two are dense: they have no experts.
 | [44 Experts of a few tokens in several queues](#44-experts-of-a-few-tokens-in-several-queues) | yes | yes (f) | **COULD** | **COULD** | **COULD** | - | - |
 | [46 Written tokens with inputs in 16 bits](#46-written-tokens-with-inputs-in-16-bits) (option) | yes | **COULD** | **COULD** | **COULD** | **COULD** | - | - |
 | [47 A prompt's last layer stops at the keys and values](#47-a-prompts-last-layer-stops-at-the-keys-and-values) | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** | yes | yes |
+| [48 An invalid number ends the run](#48-an-invalid-number-ends-the-run) | yes | yes | yes | yes | yes | yes | yes |
 | [44 One attention kernel on tensor cores for wide heads, written rows in two terms](#44-one-attention-kernel-on-tensor-cores-for-wide-heads-written-rows-in-two-terms) (RTX) | (n) | (n) | (n) | (n) | (n) | (n) | (r) |
 
 - (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
@@ -1758,6 +1759,22 @@ it. The CPU's experts in 3 use AVX2 at most.
 - **Reads of the drive:** once a layer's routes are known, `FileStream::only()` drops the reads ahead that no row needs.
 - **Cost:** the experts that stay cannot make room for others.
 - **Output:** same bits.
+
+### 48 An invalid number ends the run
+- **What:** a damaged file, or a page of it that the system read wrongly, can put infinity or NaN into a calculation. The run then ends with an
+  error that says so, instead of a text that looks right.
+- **Why it needs care:** a rounding takes the largest value of a group. `fmaxf` skips NaN, and a limit of 65,504 turns infinity into an ordinary
+  scale, so both came out as plausible numbers.
+- **Roundings:** compare magnitudes by their bits (`kernels::magnitude_bits`), where infinity lies above every finite value and NaN above that. The
+  group's scale is then no number, and neither are the row's products. `kernels::half_held` holds finite values only.
+- **Routers:** a row with such a logit gets the expert -1, and `RoutedExperts::run` ends the run. So each expert layer checks every row.
+- **Dense models:** the norm before each sublayer sums a row's squares anyway. `add_norm` sets an `InvalidFlag` when that sum is not finite, and the
+  stage reads it at the next chunk and before any result leaves the card.
+- **Draws:** the host's sampler, the short list (17) and the picks on the card refuse such a row. In a drafter it costs only the draft; one with
+  routed experts of its own (Qwen3.6) ends the run at its router.
+- **N-gram table:** a start reads little of it, so each row is checked when it is read, by its scales alone (`oldgpu_table_check.hpp`). The error names
+  the file, the row and the byte.
+- **Output:** same bits for finite values.
 
 ## For a new model
 

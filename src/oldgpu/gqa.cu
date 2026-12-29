@@ -235,6 +235,14 @@ __global__ void top_kernel(const float* __restrict__ logits, int64_t ld, int64_t
     float v[kHeld];
 #pragma unroll
     for (int i = 0; i < kHeld; ++i) v[i] = base + i * kThreads < vocab ? row[base + i * kThreads] : -INFINITY;
+    bool bad = false;
+#pragma unroll
+    for (int i = 0; i < kHeld; ++i) bad |= v[i] != v[i];
+    if (__syncthreads_or(bad)) {   // a part with NaN has no best token
+        if (t == 0)
+            for (int k = 0; k < kTopRow; ++k) to.value[k] = NAN, to.id[k] = -1;
+        return;
+    }
     for (int k = 0; k < kTopRow; ++k) {
         int at = 0;
 #pragma unroll

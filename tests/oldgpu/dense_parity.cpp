@@ -166,6 +166,34 @@ void parity(const Type& t, int n_in, int n_out) {
         same = same && std::memcmp(out.host().data(), chunk.data() + static_cast<size_t>(at) * n_out, static_cast<size_t>(n) * n_out * 4) == 0;
     }
     expect(same, std::string(t.name) + "     a chunk's row has the same bits in chunks of 1, 40, 3 and 23");
+    // An infinite input or a NaN leaves no number in its row's outputs, and the other rows as they were, in every arithmetic.
+    Dense codes;   // few rows by 8-bit activations, for the types that have them
+    Dense::Room low = room;
+    low.few = rows, low.few_types = ~uint64_t{0};
+    if (!codes.open(low, err)) return expect(false, err);
+    ran = codes.run(nullptr, m, dx.p, out.p, rows, false, err);
+    const std::vector<float> coded = out.host();
+    struct Way {
+        const char* name;
+        Dense& by;
+        const std::vector<float>& clean;
+        bool cores;
+    };
+    for (const Way& way : {Way{"rows", d, few, false}, {"rows by 8 bits", codes, coded, false}, {"chunk", d, chunk, true}})
+        for (const float bad : {INFINITY, -INFINITY, NAN}) {
+            const int row = 41, at = n_in - 5;
+            cudaMemcpy(dx.p + static_cast<size_t>(row) * n_in + at, &bad, 4, cudaMemcpyHostToDevice);
+            ran = way.by.run(nullptr, m, dx.p, out.p, rows, way.cores, err);
+            cudaMemcpy(dx.p + static_cast<size_t>(row) * n_in + at, &x[static_cast<size_t>(row) * n_in + at], 4, cudaMemcpyHostToDevice);
+            const std::vector<float> got = out.host();
+            int numbers = 0, others = 0;
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (i / n_out == static_cast<size_t>(row)) numbers += std::isfinite(got[i]);
+                else others += std::memcmp(&got[i], &way.clean[i], 4) != 0;
+            }
+            std::snprintf(line, sizeof line, "%s, %s  with an input of %g: %d outputs of its row still a number, %d of others changed", shape.c_str(), way.name, bad, numbers, others);
+            expect(ran && numbers == 0 && others == 0, line);
+        }
     const std::vector<float> factors = normal(n_out);
     Dev<float> each(factors);
     Matrix scaled = m;

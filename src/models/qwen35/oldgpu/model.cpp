@@ -503,6 +503,10 @@ bool Model::draft(int32_t anchor, int n, const std::function<bool(int, int)>& ne
     if (!catch_up(anchor)) return false;
     for (;;) {
         if (!s.drafted(ids[made], chance[made], err_)) return false;
+        if (ids[made] < 0) {   // it costs the draft alone
+            if (!std::exchange(draft_told_, true)) basalt::log::warn("basalt qwen35", "%s", "the drafter's logits held an invalid number: replies go on without such drafts");
+            return true;
+        }
         if (++made == n || !need(made, n)) return true;
         few_h_.resize(static_cast<size_t>(pack_.geo.n_embd));
         if (!embed(ids + made - 1, 1, few_h_.data()) || !s.chain(few_h_.data(), pos_ - 1 + made, err_)) return false;

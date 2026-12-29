@@ -73,7 +73,7 @@ __global__ void collect_kernel(const float* x, int cols, int room, float tempera
         if (i >= cols) break;
         const float v = from[i];
         if (scale > 0.0) sum += exp((static_cast<double>(v) - static_cast<double>(least)) * scale);
-        if (!(v >= least)) continue;
+        if (v < least) continue;   // NaN is listed: the draw refuses it
         const int to = kTopHead + atomicAdd(&head->index, 1);
         if (to < room) head[to] = {v, i};
     }
