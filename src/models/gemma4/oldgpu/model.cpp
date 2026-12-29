@@ -171,6 +171,18 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
                   std::to_string(s.context) + " tokens and " + std::to_string(s.chunk) + " tokens of a prompt at a time, and " + gib(free_of(s.device)) + " are free";
         return true;
     };
+    // a helper is worth it by the experts it holds: where the main card has room for every one, the helper computes nothing
+    // and the pair runs as one card; dividing the layers was the faster then (docs/oldgpu/GEMMA4.md)
+    if (g.moe())
+        ask.helper_idle = [&](std::string& why, std::string& e) {
+            Stage::Need n;
+            Stage::Residents r;
+            if (!Stage::need(first, n, e)) return false;
+            const uint64_t room = n.all() + kDriverRounding + first.keep_free;
+            if (!Stage::residents(first, free_of(first.device) - room, free_of(first.helper), r, e)) return false;
+            if (r.helper_n == 0) why = "card " + std::to_string(first.device) + " has room for every expert and a helper card none to compute";
+            return true;
+        };
     const auto cut = [&](Stage::Setup& a, Stage::Setup& b) {
         // the layers divide as the shares do, or as the cards' free memory
         const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(free.front()) / static_cast<double>(free.front() + free[1]);
