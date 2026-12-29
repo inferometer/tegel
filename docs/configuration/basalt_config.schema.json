@@ -193,7 +193,7 @@
     "control-vector-layer-range": {"type": "array", "items": {"type": ["string", "number"]}, "minItems": 2, "maxItems": 2, "description": "Flash-Next only. Layers it applies to, inclusive."},
     "cvec-mode": {"enum": ["project", "add"], "description": "Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v."},
     "cvec-dir": {"type": ["string", "number"], "description": "Flash-Next only. Each layer's own direction, or layer L's everywhere."},
-    "prefill": {"type": ["string", "number"], "description": "Flash-Next only. Prompt chunk size."},
+    "prefill": {"type": ["string", "number"], "description": "Prompt chunk size. Flash-Next, on newer cards only; on GTX 10 to RTX 30 cards NemoChonk and Nemotron Cascade 3: `auto`, or the longest chunk in tokens, 512 or more, rounded down to a multiple of 512. A longer chunk reads a long prompt faster and may keep fewer experts in VRAM. The start shortens one that does not fit and says so."},
     "no-pool": {"type": "boolean", "description": "Skip the CPU expert pool: the GPU-only floor."},
     "dump-mixed": {"type": ["string", "number"], "description": "Write residual or head inputs as f32, for bisecting."},
     "dump-final-r": {"type": ["string", "number"], "description": "Write residual or head inputs as f32, for bisecting."},
