@@ -100,15 +100,37 @@ A window of copies needs no drafter (the server's prompt lookup, `--suffix-draft
 kernel it may hold 16 rows, the rows that kernel takes in one pass; elsewhere it ends at the drafter's 8 as before. The rows are the
 written rows' arithmetic at every width, so the reply is the plain one. Checking 9 rows costs 80 ms, 11 rows 82, 16 rows 86 after
 2,048 tokens (63 for 8): from 9 rows on the kernel holds two rows a thread, so the price steps there and is nearly level to 16. The
-wider buffers take 38 MiB of the card. UD-IQ3_XXS wholly on one RTX A4000 (140 W), FP16 keys and values, 2,048 tokens read cold, then
-the same 32 tokens of the reply given and 256 written, `--spec 8`, nine texts, by the mean of the times, copies of 16, of 8, llama.cpp
-b13708 with its draft model and `ngram-mod`, the same with `ngram-simple`, each twice in the order 16, 8, mod, simple, simple, mod, 8,
-16 (job dense-look2, 45bc9486251f against the same tree without the change; the pairs within 0.5 %; another job used the box's
-processor during part of the run): 63.8 tok/s with copies of 16 and 61.3 with 8, llama.cpp 64.3 and 60.7; without the lookup 59.4.
-By text, 16 against 8: the Go text 117.3 and 96.8, the CUDA text 108.9 and 92.8, the bash manual 95.9 and 87.4, the Python reference
-67.9 and 63.8, code_cpp 48.8 and 47.9, docs 66.9 and 66.2, the novel and the legal text unchanged (40.5, 39.2), chat_a 79.0 and 80.6:
-there long matches break at the first token of a wide window. All twelve replies are those of `--suffix-draft 0`, token for token. The
-run is from before the policy stopped timing a round of one row ahead of a copy window where the model states its prices.
+wider buffers take 38 MiB of the card. A request earns the width: its first copy stays within the drafter's 8 rows, a copy that held
+opens 16, and a wide one that broke off closes it again for two rounds (the server's draft policy), because a wide window that keeps
+one token costs a third more than a narrow one and chats lost by it before.
+
+UD-IQ3_XXS wholly on one RTX A4000 (140 W), FP16 keys and values, 2,048 tokens read cold, then the same 32 tokens of the reply given
+and up to 256 written, `--spec 8`, twelve texts, copies of 8 (the tree before, 8e0cf7418e39) against earned copies of 16
+(2b1b7e35ef56), each twice in the order 8, 16, 16, 8, then once the policy without the 16 rows and once without the lookup (job
+dense-look3; the two runs of an arm within 0.5 % on every text). All written tokens over all the time: 62.4 tok/s with copies of 8
+and 64.7 with 16 (+3.7 %); the policy alone 62.5; without the lookup 60.6. Over the nine texts that write all 256: 61.2 and 63.7,
+without the lookup 59.2. By text, tok/s with 8, with 16, without the lookup:
+
+| text | written | copies of 8 | copies of 16 | no lookup |
+| --- | --- | --- | --- | --- |
+| code_go_http | 256 | 96.8 | 119.6 | 91.6 |
+| code_cuda | 256 | 92.7 | 109.4 | 86.4 |
+| prose_bash_manual | 256 | 87.3 | 96.1 | 78.5 |
+| prose_python_reference | 256 | 63.7 | 68.8 | 54.6 |
+| chat_a | 256 | 80.3 | 80.3 | 80.6 |
+| chat_b | 63 | 81.0 | 81.0 | 81.2 |
+| chat_c | 95 | 89.5 | 89.5 | 96.1 |
+| code_python | 50 | 63.7 | 63.7 | 63.8 |
+| code_cpp_model | 256 | 47.8 | 47.7 | 48.3 |
+| prose_docs | 256 | 66.2 | 65.9 | 66.8 |
+| prose_novel_en | 256 | 40.4 | 40.3 | 40.4 |
+| prose_legal | 256 | 39.1 | 39.1 | 39.1 |
+
+The four texts that repeat long stretches gain 8 to 24 %; no text loses more than 0.5 %. All twelve replies are those of
+`--suffix-draft 0`, token for token, in every arm. On the same nine full texts llama.cpp b13708 with its draft model wrote 64.3 tok/s
+with `ngram-mod` and 60.7 with `ngram-simple` in an earlier job on this card (dense-look2; its replies differ from ours on some
+texts, so only the texts with equal replies compare exactly). The lookup itself costs where it finds nothing to keep: chat_c writes
+96.1 tok/s without it and 89.5 with it.
 
 Where every MLP is on cards with the few-row kernel (RTX 30 and newer), the model hands the server's draft policy the price of a step
 by the rows it checks, so the first request already offers the widest window that pays. The prices are measured on one RTX A4000 at 140 W
