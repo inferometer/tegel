@@ -14,7 +14,7 @@
 #include "models/hy4flash/oldgpu/kernels.hpp"
 #include "oldgpu/cells.hpp"
 #include "oldgpu/lay.hpp"
-#include "oldgpu/table_row.hpp"
+#include "oldgpu/token_rows.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -107,9 +107,9 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     const EngramInfo& en = pack_.engram;
     if (en.present) {
         // 43 is the GGUF's id of E4M3 rows, 44 the pack's; the rows are the same bytes
-        engram_fmt_ = en.type == 43 ? backend::QuantFormat::F8_E4M3 : backend::quant_format_from_type(static_cast<uint16_t>(en.type));
+        engram_type_ = en.type == 43 ? static_cast<int>(backend::QuantFormat::F8_E4M3) : en.type;
         const bool typed = en.type == 43 || en.type == 44 || en.type == 30 || en.type == 20;
-        if (!typed || en.row_values != Stage::kEngramValues || basalt::oldgpu::table_row_bytes(engram_fmt_, en.row_values) != static_cast<int64_t>(en.row_bytes))
+        if (!typed || en.row_values != Stage::kEngramValues || basalt::oldgpu::TokenRows{engram_type_, nullptr, 1, en.row_values}.row_bytes() != en.row_bytes)
             return fail("the Engram table's rows (type " + std::to_string(en.type) + ", " + std::to_string(en.row_bytes) + " bytes) are not E4M3, BF16 or IQ4_NL rows of 96 values");
         for (const int l : en.layers) {
             const TensorRef* t = pack_.find(l, "engram_lookup_norm.weight");
@@ -226,13 +226,14 @@ bool Model::engram_rows(const int32_t* tokens, int rows, int64_t pos0, float* ou
     // every layer's rows at once: the ids need the tokens only, so no layer waits for the table
     const ngram::PleReader::Ticket t = engram_->issue(ids_.data(), ids_.size(), raw_.data());
     if (!engram_->collect(t, err)) return err = "the Engram table: " + err, false;
+    const basalt::oldgpu::TokenRows read{engram_type_, raw_.data(), static_cast<int64_t>(ids_.size()), static_cast<int>(W)};
     float v[Stage::kEngramValues];
     for (size_t e = 0; e < layers; ++e) {
         const float* valid = out + e * block + static_cast<size_t>(chunk_) * cols * W;
         for (size_t r = 0; r < R; ++r)
             for (size_t c = 0; c < cols; ++c) {
                 const size_t i = (e * R + r) * cols + c;
-                if (!basalt::oldgpu::table_row(engram_fmt_, raw_.data() + i * en.row_bytes, static_cast<int64_t>(W), en.row_bytes, v, err)) return err = "the Engram table: " + err, false;
+                read.row(static_cast<int64_t>(i), 1.0f, v);
                 engram_norm_row(v, lookup_norm_[e] + c * W, valid[r], static_cast<int>(W), out + e * block + (r * cols + c) * W);
             }
     }

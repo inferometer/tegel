@@ -96,6 +96,7 @@ set(TEGEL_KEPT_SOURCES
   src/models/qwen4exp/decode/native_dense.cpp
   src/models/qwen4exp/flags.cpp
   src/models/qwen4exp/host_routing.cpp
+  src/models/qwen4exp/host_rows.cpp
   src/models/qwen4exp/kernels/kv_disk.cpp
   src/models/qwen4exp/kernels/ngram.cpp
   src/models/qwen4exp/load/engine_run.cpp

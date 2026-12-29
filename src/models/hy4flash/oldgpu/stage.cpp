@@ -1,20 +1,17 @@
 // src/models/hy4flash/oldgpu/stage.cpp - see stage.hpp.
 #include "models/hy4flash/oldgpu/stage.hpp"
 
-#include "backend/common/cpu_expert_quant.hpp"
 #include "backend/common/weight_memory.hpp"
 #include "basalt/backend/types.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
-#include "basalt/prefill/moe_mmq.hpp"
 #include "models/hy4flash/oldgpu/kernels.hpp"
 #include "oldgpu/blocks.hpp"
 #include "oldgpu/cells.hpp"
 #include "oldgpu/chunk_buffers.hpp"
+#include "oldgpu/experts_layout.hpp"
 #include "oldgpu/routing.hpp"
-#include "oldgpu/row_types.hpp"
 #include "oldgpu/staged_model.hpp"
-#include "oldgpu/table_row.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -26,7 +23,7 @@ namespace basalt::models::hy4flash::oldgpu {
 namespace hyper = basalt::oldgpu::hyper;
 namespace mla = basalt::oldgpu::mla;
 namespace index = basalt::oldgpu::index;
-using basalt::oldgpu::add_norm, basalt::oldgpu::good, basalt::oldgpu::kBf16, basalt::oldgpu::kQ8;
+using basalt::oldgpu::add_norm, basalt::oldgpu::good;
 
 namespace {
 
@@ -57,22 +54,9 @@ bool expert_shape(const Pack& p, int first, int n, basalt::oldgpu::ExpertShape& 
         const ExpertLayer& x = p.experts[static_cast<size_t>(l)];
         const std::string layer = "experts.layout: layer " + std::to_string(l);
         if (!x.present) return err = layer + " has no experts", false;
-        if (const std::string why = basalt::oldgpu::experts_refused(x.gu_type, x.d_type, true); !why.empty()) return err = layer + "'s " + why, false;
-        const auto row = [](int type, int cols) {
-            return backend::common::cpu_detail::format_row_bytes(backend::quant_format_from_type(static_cast<uint16_t>(type)), cols);
-        };
-        const int64_t up_row = row(x.gu_type, g.n_latent), down_row = row(x.d_type, g.n_ff_exp);
-        if (up_row <= 0 || down_row <= 0) return err = layer + ": rows of " + std::to_string(g.n_latent) + " values are not whole blocks of its types", false;
-        const uint64_t one = static_cast<uint64_t>(g.n_ff_exp) * static_cast<uint64_t>(up_row);
-        const uint64_t want = 2 * one + static_cast<uint64_t>(g.n_latent) * static_cast<uint64_t>(down_row) + basalt::oldgpu::scale_tail(x.gu_type, x.d_type);
+        if (!basalt::oldgpu::add_expert_layer(out, l, x.gu_type, x.d_type, x.offset, x.blob_bytes, err)) return err = "experts.layout: " + err, false;
         const uint64_t all = x.blob_bytes * static_cast<uint64_t>(g.n_expert);
-        if (x.blob_bytes != want) return err = layer + "'s experts have " + std::to_string(x.blob_bytes) + " bytes; their matrices take " + std::to_string(want), false;
         if (all > p.experts_range.bytes || x.offset > p.experts_range.bytes - all) return err = layer + " reaches past the experts section", false;
-        basalt::oldgpu::ExpertLayer e;
-        e.up_type = x.gu_type, e.down_type = x.d_type, e.file_at = x.offset, e.bytes = static_cast<size_t>(x.blob_bytes);
-        e.up_at = static_cast<size_t>(one), e.down_at = 2 * static_cast<size_t>(one);
-        e.tail = prefill::mmq::read_past_bytes(e.down_type, g.n_ff_exp);
-        out.layers.push_back(e);
     }
     return true;
 }
@@ -176,6 +160,12 @@ bool Stage::load(std::string& err) {
                 return false;
         }
         layers_.push_back(l);
+    }
+    if (s_.first == 0) {   // the token table stays in the mapped file: a row a token, decoded on the host
+        const TensorRef* t = s_.pack->find("token_embd.weight");
+        if (t == nullptr) return err = "the pack lacks token_embd.weight", false;
+        table_ = {static_cast<int>(t->type), s_.file != nullptr ? s_.file + t->offset : nullptr, g_.n_vocab, static_cast<int>(E)};
+        if (!table_.known(t->bytes, err)) return false;
     }
     if (s_.last != g_.n_layers) return true;
     return mem_.matrix(pack, "output.weight", g_.n_vocab, E, head_, err) && mem_.f32(pack, "output_norm.weight", E, output_norm_, err) &&
@@ -393,19 +383,13 @@ bool Stage::drain(std::string& err) {
 
 bool Stage::embed(const int32_t* tokens, int rows, int64_t pos0, std::string& err) try {
     const core::OnDevice on(s_.device);
-    const TensorRef* t = s_.pack->find("token_embd.weight");
     const int E = g_.n_embd;
-    const uint64_t row = t != nullptr ? basalt::oldgpu::matrix_bytes(t->type, 1, E) : 0;
-    if (t == nullptr || (t->type != kQ8 && t->type != kBf16) || t->bytes != row * static_cast<uint64_t>(g_.n_vocab))
-        return err = "the pack's token_embd.weight is neither Q8_0 nor BF16 [n_vocab][n_embd]", false;
+    if (table_.at == nullptr) return err = "the stage does not hold the model's first layers", false;
     if (rows < 1 || rows > s_.chunk) return err = "rows outside the stage's chunk", false;
     if (!good(cudaStreamSynchronize(stream_), "the stage's work", err) || !ready(rows, err)) return false;   // the last chunk may still read the host rows
     for (int r = 0; r < rows; ++r) {
         if (tokens[r] < 0 || tokens[r] >= g_.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
-        const uint8_t* src = s_.file + t->offset + static_cast<uint64_t>(tokens[r]) * row;
-        float* dst = emb_h_ + static_cast<size_t>(r) * E;
-        if (!basalt::oldgpu::table_row(t->type == kQ8 ? backend::QuantFormat::Q8_0 : backend::QuantFormat::BF16, src, E, static_cast<int64_t>(row), dst, err))
-            return err = "the token embedding: " + err, false;
+        table_.row(tokens[r], 1.0f, emb_h_ + static_cast<size_t>(r) * E);
     }
     if (eng_h_ != nullptr && (!s_.engram || !s_.engram(tokens, rows, pos0, eng_h_, err))) return err.empty() ? (err = "the Engram rows have no reader", false) : false;
     if (!good(cudaMemcpyAsync(c_.y, emb_h_, static_cast<size_t>(rows) * E * 4, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;

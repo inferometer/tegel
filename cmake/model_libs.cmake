@@ -93,6 +93,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/oldgpu_block_pack.cpp
   src/models/qwen4exp/oldgpu_session.cpp
   src/models/qwen4exp/host_routing.cpp
+  src/models/qwen4exp/host_rows.cpp
   src/models/qwen4exp/oldgpu_prompt_rows.cpp
   # TEGEL-END
   src/models/qwen4exp/load/engine_local.cpp
@@ -282,6 +283,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_host_routing_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_host_routing_test PRIVATE model warnings)
   basalt_cpu_test(NAME qwen4exp_host_routing_test COMMAND qwen4exp_host_routing_test)
+  # rows of the embedding and n-gram tables decoded whole against element by element (host only)
+  add_executable(qwen4exp_host_rows_test tests/models/qwen4exp/host_rows_test.cpp src/models/qwen4exp/host_rows.cpp)
+  target_include_directories(qwen4exp_host_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_host_rows_test PRIVATE basalt_backend_common warnings)
+  basalt_cpu_test(NAME qwen4exp_host_rows_test COMMAND qwen4exp_host_rows_test)
   # which n-gram rows a prompt's chunks ask for, and when (host only)
   add_executable(qwen4exp_oldgpu_prompt_rows_test tests/models/qwen4exp/oldgpu_prompt_rows_test.cpp src/models/qwen4exp/oldgpu_prompt_rows.cpp)
   target_include_directories(qwen4exp_oldgpu_prompt_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src

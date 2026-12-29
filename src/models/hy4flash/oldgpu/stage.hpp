@@ -25,6 +25,7 @@
 #include "oldgpu/read_stop.hpp"
 #include "oldgpu/row_experts.hpp"
 #include "oldgpu/staged.hpp"
+#include "oldgpu/token_rows.hpp"
 #include "oldgpu/top_logits.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
@@ -189,6 +190,7 @@ private:
     bool has_engram_ = false;
     Dense dense_;
     Matrix head_;
+    basalt::oldgpu::TokenRows table_;   ///< the first stage's: the token embedding, in the mapped file
     const float *out_hc_fn_ = nullptr, *out_hc_scale_ = nullptr, *out_hc_base_ = nullptr, *output_norm_ = nullptr;
     std::unique_ptr<basalt::oldgpu::RowExperts> expert_model_;
     core::SharedKvPool kv_pool_;

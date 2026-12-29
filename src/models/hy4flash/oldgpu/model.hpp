@@ -46,7 +46,7 @@ private:
     std::vector<int32_t> history_;
     std::vector<uint32_t> ids_;
     std::vector<uint8_t> raw_;
-    backend::QuantFormat engram_fmt_ = backend::QuantFormat::F8_E4M3;   ///< the Engram table's rows as the pack has them
+    int engram_type_ = -1;   ///< the Engram table's rows as the pack has them, a backend::QuantFormat
 };
 
 }  // namespace basalt::models::hy4flash::oldgpu

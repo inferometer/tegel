@@ -92,8 +92,8 @@ The sparse layers' rows start small and grow into the places of experts as the c
 
 `hy4flash_oldgpu_parity`, `oldgpu_mla_parity`, `oldgpu_heads_product_parity` and `oldgpu_pooled_index_parity` hold each new
 kernel against a double-precision host reference with a tolerance, and check on the card that a row alone and the same row in a
-batch give the same bits. `oldgpu_table_row_test` holds the rows of the embedding and the Engram table (Q8_0, BF16, IQ4_NL,
-E4M3) against the formats' definitions on the host. `tools/convert/test_convert_hy4flash_small.py` converts a tiny file with Q1_0 experts and an IQ4_NL or
+batch give the same bits. `oldgpu_token_rows_test` holds the rows of the embedding and the Engram table (Q8_0, BF16, IQ4_NL,
+E4M3 among its types) against the formats' definitions on the host. `tools/convert/test_convert_hy4flash_small.py` converts a tiny file with Q1_0 experts and an IQ4_NL or
 BF16 Engram table and verifies the pack against its source.
 
 ## Sources

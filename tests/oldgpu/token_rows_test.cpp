@@ -93,9 +93,9 @@ int main() {
     std::mt19937 rng(20261229);
 #define ROW(F) same_as_decode(#F, QuantFormat::F, rng);
     // the fast paths
-    ROW(F32) ROW(F16) ROW(BF16) ROW(Q8_0) ROW(Q4_K) ROW(Q5_K) ROW(Q6_K) ROW(Q3_K) ROW(NVFP4) ROW(MXFP8)
+    ROW(F32) ROW(F16) ROW(BF16) ROW(Q8_0) ROW(Q4_K) ROW(Q5_K) ROW(Q6_K) ROW(Q3_K) ROW(IQ4_NL) ROW(NVFP4) ROW(MXFP8)
     // through decode_elem itself: the row's bytes and block walk are what is checked
-    ROW(Q2_K) ROW(Q4_0) ROW(Q5_0) ROW(IQ4_NL) ROW(IQ4_XS) ROW(IQ2_XXS) ROW(IQ2_S) ROW(IQ3_XXS) ROW(IQ3_S) ROW(I8) ROW(F8_E4M3)
+    ROW(Q2_K) ROW(Q4_0) ROW(Q5_0) ROW(IQ4_XS) ROW(IQ2_XXS) ROW(IQ2_S) ROW(IQ3_XXS) ROW(IQ3_S) ROW(I8) ROW(F8_E4M3)
 #undef ROW
     all_codes("NVFP4", QuantFormat::NVFP4);
     all_codes("MXFP8", QuantFormat::MXFP8);
