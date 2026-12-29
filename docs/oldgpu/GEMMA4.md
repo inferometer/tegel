@@ -4,12 +4,15 @@ An old-GPU build has a runtime of its own for Gemma 4, `src/models/gemma4/oldgpu
 The upstream runtime needs FP8 and FP4 tensor cores.
 
 **State: the 26B A4B runs and answers as llama.cpp does; it is slower than llama.cpp except for reading short prompts.**
-Run so far on one kind of card only: two RTX A4000 (sm_86, 16 GB) with unsloth's UD-IQ2_XXS file. The exact path (up to
+Run with one file, unsloth's UD-IQ2_XXS. The comparison with the reference and with llama.cpp was made on one kind of card only, two
+RTX A4000 (sm_86, 16 GB); speed was also measured on an RTX 3060, and on an RTX 2070 and an RTX 3070 with about half of the experts in RAM
+([Measured](#measured)). The exact path (up to
 64 rows, and every written token) agrees with an independent reference layer by layer and writes llama.cpp's tokens; the
 rounded path for long prompts is inside llama.cpp's own spread between two batch sizes on the texts tried, which is a
-wide yardstick for a 2-bit file ([Measured](#measured)). No Gemma 4 has run on an RTX 20 or a GTX card: the code
-compiles for sm_61 and sm_75 and its kernel test passed there before the first real run found two faults, so those
-cards are owed. The 31B, the dense sizes, a file larger than UD-IQ2_XXS and experts in RAM have not run either.
+wide yardstick for a 2-bit file. No Gemma 4 has run on a GTX card, and on the RTX 2070 its answers were compared only among
+its own settings, not with the reference: the code compiles for sm_61 and sm_75 and its kernel test passed there before the first real
+run found two faults, so the accuracy check on sm_75 and the first run on sm_61 are owed. The 31B, the dense sizes and a file larger
+than UD-IQ2_XXS have not run either.
 
 ## Pack
 
@@ -206,7 +209,7 @@ same cards (the A4000's as means of two). Both reference texts (64 and 2,119 tok
 with `off`, `on` and `auto`, with `--spec 0` and with `--spec 4`. In windows, one run each on the A4000: the 2,119 tokens
 took 24.98 s with `off`, 24.04 s with `on` and 24.01 s with `auto` (which timed a window of 4 rows at 16.13 against
 17.16 ms); the windows' widths are timed too, so the three runs did not draft alike (232 of 523, 242 of 576, 243 of 572
-drafts kept). Not measured: RTX 20 and GTX cards, two cards, experts in RAM. llama.cpp still writes 9 to 19 % faster on
+drafts kept). Not measured in this job: RTX 20 and GTX cards, two cards, experts in RAM (the next table has 8 GB cards). llama.cpp still writes 9 to 19 % faster on
 these two cards, more the longer the context.
 
 **With experts in RAM** (8 GB cards, the same file, `--spec 0 --max-context 8704`, FP16 K/V, prompts read cold, 128 tokens
@@ -230,7 +233,8 @@ time of every written token taken as its line arrived):
 | 500 tokens after 8,192 (94 %) | 14.235 | 13.855 | 13.888 | 14.293 | 2.8 % less |
 
 By the medians of the steps it is 3.7 to 4.0 % and 3.0 to 3.3 %; two runs of the same way were 0.0 to 0.4 % apart. Windows
-were not measured there, nor any GTX card; `auto` finds out on the card it runs on.
+were not measured there and keep one queue under `auto`; no GTX card was measured either, and there `auto` finds out for single rows
+on the card it runs on.
 
 A timing at the start does not answer for these cards. With one fixed token (the first form, which found the experts of
 that token all on the card) it promised 7 to 10 % on both. With the 24 spread tokens it said the side queue was slower:
@@ -258,11 +262,11 @@ decisions fits those figures; a step's MAD is 1.1 to 2.3 % of its median.
 
 ## Owed before it is called working
 
-1. The kernel test and a first run on an RTX 20 card (sm_75) and a GTX 10 card (sm_61) with the shared Q8_0 repair;
-   logits of short prompts equal on the three card families, and with every expert forced to the CPU.
+1. The kernel test on an RTX 20 card (sm_75) and a GTX 10 card (sm_61) with the shared Q8_0 repair, and a first run on the GTX 10
+   card; logits of short prompts equal on the three card families, and with every expert forced to the CPU.
 2. The accuracy gate with more texts until its bound decides, and with prompts of 8,000 and 16,000 tokens; if the
    rounded prompt path does not stay inside llama.cpp's own spread there, it goes behind a flag.
-3. A file larger than UD-IQ2_XXS, experts in RAM, the 31B and a dense size.
+3. A file larger than UD-IQ2_XXS, the 31B and a dense size.
 4. Rewind and prefix reuse across the window layers' rings; park and restore.
 5. `--gpu-plan` against the peak of a long prompt.
 6. `verify_pack.py` does not know this pack's form (experts fused as gate and up, the folded router, rows left out): it

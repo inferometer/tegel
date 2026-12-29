@@ -4,8 +4,9 @@ An old-GPU build has [Qwen3.6-35B-A3B](../models/qwen36-35b-a3b.md) (`qwen35moe`
 files, with the routed experts in the shared expert tier of `src/oldgpu`. Upstream needs FP4 tensor cores and 24 GB.
 
 **Status:** unsloth's UD-IQ2_M file was converted and verified, answers as llama.cpp does and has speed tables from an RTX 3060 12 GB
-and a GTX 1080 ([On the real file](#on-the-real-model), [Speed](#speed)), with the [drafter](#drafting) on the RTX 3060. Two GPUs
-together and the other file sizes are untested. Numbers on this page that are not from those tests or from the synthetic one are
+and a GTX 1080, and from an RTX 2070 and an RTX 3070 with part of the experts in RAM ([On the real file](#on-the-real-model),
+[Speed](#speed)), with the [drafter](#drafting) on the RTX 3060. Two cards: a split over an RTX 3070 and an RTX 2070 SUPER read and wrote
+the same bytes; the helper card, `--gpu-mode auto` and two cards' speeds are owed. The other file sizes are untested. Numbers on this page that are not from those tests or from the synthetic one are
 calculated from tensor sizes, and say so.
 
 ## Pack
