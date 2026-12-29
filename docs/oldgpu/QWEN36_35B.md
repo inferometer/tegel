@@ -1,12 +1,12 @@
 # Qwen3.6-35B-A3B on GTX 10, RTX 20 and RTX 30 cards
 
-An old-GPU build runs [Qwen3.6-35B-A3B](../models/qwen36-35b-a3b.md) (`qwen35moe`) on the runtime of the dense Qwen models,
-`src/models/qwen35/oldgpu`, with the routed experts in the shared expert tier of `src/oldgpu`. The upstream runtime needs FP4 tensor cores and
-a 24 GB card.
+An old-GPU build has [Qwen3.6-35B-A3B](../models/qwen36-35b-a3b.md) (`qwen35moe`) in `src/models/qwen35/oldgpu`, beside the dense Qwen
+files, with the routed experts in the shared expert tier of `src/oldgpu`. Upstream needs FP4 tensor cores and 24 GB.
 
-**Status: the real model answers and matches llama.cpp, and one card has a speed table.** Unsloth's UD-IQ2_M file was converted, verified and run on
-an RTX 3060 ([On the real model](#on-the-real-model)). There is a [first speed table](#speed) from that card. The [drafter](#drafting) ran on that card too. Two cards, the other file sizes and GTX 10 cards have not run.
-Numbers on this page that are not from that run or from the synthetic test are calculated from tensor sizes, and say so.
+**Status:** unsloth's UD-IQ2_M file was converted and verified, answers as llama.cpp does and has speed tables from an RTX 3060 12 GB
+and a GTX 1080 ([On the real file](#on-the-real-model), [Speed](#speed)), with the [drafter](#drafting) on the RTX 3060. Two GPUs
+together and the other file sizes are untested. Numbers on this page that are not from those tests or from the synthetic one are
+calculated from tensor sizes, and say so.
 
 ## Pack
 
