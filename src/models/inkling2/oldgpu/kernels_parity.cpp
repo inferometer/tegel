@@ -402,10 +402,10 @@ uint64_t fold(uint64_t h, const Floats& v) {
     return h;
 }
 
-/// The controllers' bits, as the down product in tiles gives them: every card computes the same.
+/// The controllers' bits, as the tiles of the down product and the chains of the up product give them: every card computes the same.
 void test_control_bits() {
     constexpr int count = 4, rows = 6;
-    constexpr uint64_t kBits = 0xcc8427a1391dd320ull;
+    constexpr uint64_t kBits = 0xdd25cde26dac59e3ull;
     uint32_t state = 7;
     const auto values = [&](size_t n, float scale) {
         Floats v(n);
