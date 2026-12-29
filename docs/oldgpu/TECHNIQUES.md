@@ -1186,6 +1186,10 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
     one alone. The token behind the copy is drawn from that row, with the draw the window gave it; a window that held to its end ends the same
     way unless the copy goes on with the token its last row chose. Log probabilities and a guard's second draw read the rows before it as the
     window computed them.
+    A copy that was cut can be cut again at an earlier row, when the reply's end token lies inside the kept rows. The rows read again
+    therefore keep no state-before of their own, as a lookup window would: the set-aside copy stays the one from before the copy window, and
+    the second cut gives the bits of a single cut there (`qwen4exp_copy_cut_test`, on a card). The server's status names the option under
+    `rounding`, with the others that change output.
   - **Measured, the earlier form** (windows only, no single rows after a break; not what the flag does now), Qwen4 UD-IQ4_XS, a file written
     again with small changes, greedy, the server, one timed run, tokens a second, first ask / second ask (7f505a359 with the runtime's
     change; single card a9d777965040, pair 212cca9897ae):

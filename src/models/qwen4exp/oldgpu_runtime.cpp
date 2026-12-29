@@ -834,7 +834,7 @@ private:
     int copy_rows_ = 0;                  // the most rows of such a window; 0 without them
     bool copied_ = false;                // the last feed was one, on every card
     int cut_rows_ = 0;                   // the rows kept of a copy window that was cut, until the next feed; 0: none
-    bool cutting_ = false;               // keep_copy() feeds the rows behind the whole blocks
+    bool cutting_ = false;               // keep_copy() feeds the rows behind the whole blocks, on every card
     bool again_ = false;                 // the feed under way reads a copy window's kept rows again
     int64_t copy_windows_ = 0, copy_tokens_ = 0, copy_broke_ = 0, copy_dropped_ = 0, copy_again_ = 0;   // since the last report
     int64_t copy_checked_ = 0, copy_differ_ = 0;                                       // --diag-copy-check
@@ -3171,7 +3171,7 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
     }
     if (!mark(kStageHost)) return false;
     backend_ext::cuda::prompt_arithmetic(long_);
-    window_open_ = windows_ && !prompt && few && rows > 1;
+    window_open_ = windows_ && !prompt && few && rows > 1 && !cutting_;   // a cut keeps the state before its copy window
     window_ = window_open_ ? rows : 0;
     std::fill(std::begin(row_write_), std::end(row_write_), backend_ext::RowHcOpenArgs{});
     logits_rows_ = logits_under_way_ = 0;
@@ -5848,11 +5848,12 @@ bool OldGpuQwen4Runtime::keep_copy(int64_t position) {
             told_check(whole, first, second);
         }
     }
-    cutting_ = true;
+    OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
+    cutting_ = last.cutting_ = true;
     bool ok = true;
     for (int done = whole; ok && done < all - 1; done += kRowTokens) ok = feed(kept.data() + done, std::min(kRowTokens, all - 1 - done), false);
     ok = ok && feed(kept.data() + all - 1, 1, false);
-    cutting_ = false;
+    cutting_ = last.cutting_ = false;
     window_ = cut_rows_ = all;
     return ok;
 }
@@ -6472,6 +6473,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     if (head_short_.is_open() || (next != nullptr && next->head_short_.is_open())) rounding_ += rounding_.empty() ? "head-shortlist" : ",head-shortlist";
     usual_rows_ = std::min(kChunkRows, chunk_rows_);
     if (windows_ && o_.serve) copy_rows_ = static_cast<int>(std::min<int64_t>(o_.copy_window, usual_rows_));
+    if (lookup_held()) rounding_ += rounding_.empty() ? "copy-window" : ",copy-window";
     if (next != nullptr) {
         chunk_rows_ = next->chunk_rows_ = std::min(chunk_rows_, next->chunk_rows_);
         usual_rows_ = std::min(kSplitChunkRows, chunk_rows_);
