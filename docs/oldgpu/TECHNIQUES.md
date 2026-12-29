@@ -211,7 +211,10 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   needs room for that apart. Split over an RTX 3070 and an RTX 2070 SUPER, fp16, context 262,144, a chat of 41,000 tokens: 1,000 new
   tokens read in 2.26 and 2.21 s in place of 2.36, the 64 tokens after them written in 1.18 and 1.19 s in place of 1.25 (42dd11b88 against
   6e8b81369, whose first run is left out: it paid for the cold file cache). Turns of 300, 616 and 4,000 tokens and cold prompts: no gain
-  beyond the spread. Same bits. Nemotron passes its whole size, as before.
+  beyond the spread. Same bits.
+  Nemotron does it too (c0f70b261 against 69afe601b). RTX 2070 SUPER alone, fp16, context 65,536, a chat of 17,000 tokens: 1,000 new tokens
+  and 64 written took 2.35 and 2.31 s in place of 2.39 and 2.39. Turns of 300, 616 and 4,000 tokens and cold prompts of 8,000 and 16,000:
+  no difference beyond the spread. Same bits.
 - **After the loan (Inkling):** when a chunk's loan ends, every place a loan can take is given out anew, not only those it took
   (`Setup::reply_places`). Nothing is copied for it: the written tokens' first misses are streamed to the card anyway and stay in the
   empty places, which are full again after about four tokens. Elsewhere a miss must show 1.5 times a resident's use, and after a read
