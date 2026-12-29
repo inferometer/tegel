@@ -64,13 +64,17 @@ of the speed of IQ4_XS ([tensor types](TENSOR_TYPES.md)).
 The arithmetic goes by how many prompt tokens are read in one go, which is what a request adds after the cached beginning of its
 conversation; the server also stops at its checkpoints, so the last few tokens of a long prompt are often read by themselves.
 
-- Up to 64 tokens, and every generated token, are computed with FP32 products, and the bits are the same on every card,
+- Up to 64 tokens, and every generated token, are computed with FP32 products unless their inputs are rounded (`--row-inputs`,
+  below, the default on RTX 30 cards that hold the whole model), and with FP32 products the bits are the same on every card,
   wherever the layers are cut, and with or without drafting. `--row-inputs int8` is the faster form for a model that lies wholly
   on RTX 20 or RTX 30 cards: the matrices of the types IQ1 to IQ4 and Q2_K to Q6_K, the head among them, meet activations of
   8 bits, a scale every 32 values, and add up in integers
   ([40](TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)). It **changes the output** and is not the default:
-  it passed on chats (below) and failed on long texts. `--row-inputs int16` rounds to 16 bits instead and has no
-  accuracy test for this model yet. With MLPs in host memory or a GeForce 10 or 16 card in the run every product is FP32
+  it passed on chats (below) and failed on long texts. `--row-inputs int16` rounds to 16 bits instead, every matrix of the layers and the
+  head: on an RTX A4000 it wrote 43.6 ms a token where FP32 rows take 54.3 and `int8` 40.6 (20.1, 31.6 and 18.0 with the drafter),
+  wrote FP32's text in every timed line, and lost nothing that was found on 72 chats and on six long texts after 16,000 and 32,000
+  tokens ([46](TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). It is the default (`auto`) where every card of the run is an RTX 30 and the whole model lies on the cards; it is not timed on
+  RTX 20, where `auto` stays FP32, and `--row-inputs fp32` is the way back. With MLPs in host memory or a GeForce 10 or 16 card in the run every product is FP32
   whatever the flag says. Windows of 16 copied tokens need the rounded rows on RTX 30 cards; with FP32 rows a copy window has
   the drafter's 8.
 

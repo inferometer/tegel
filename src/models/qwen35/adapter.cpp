@@ -82,7 +82,7 @@ public:
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt qwen35")) return code;
-        if (own()) {   // auto, the default: the model's rule (oldgpu Model::kRowInputs)
+        if (own()) {   // auto, the default: the model's rule (oldgpu::own_row_inputs)
             if (!model::own_choice(model::Flag::row_inputs, {"auto", "fp32", "int16", "int8"}, o.row_inputs, "basalt qwen35")) return 2;
             if (o.row_inputs == "int16" || o.row_inputs == "int8")
                 o.lossy.push_back({"--row-inputs " + o.row_inputs, "--row-inputs " + o.row_inputs + " rounds the inputs of written tokens' large products"});
