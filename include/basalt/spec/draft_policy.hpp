@@ -71,6 +71,7 @@ public:
     char plain_why() const { return probing_plain_ ? 'p' : 'r'; }
     /// The drafts to ask for where a loop would ask for `n` of a drafter and a window has room for `most`. With whole tiles: those of a
     /// window up to `rows`, as a drafter's further rows cost time too, or a tile's once the last windows kept every row they had.
+    /// With a model's own prices: at least the drafts of the widest window that pays when every draft holds.
     int drafts(int n, int most);
 
     struct Pick {

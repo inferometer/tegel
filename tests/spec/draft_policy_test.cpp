@@ -644,7 +644,9 @@ int run_wide_copy_test() {
         check(shaped.window(all, 7) == 8 && line.window(all, 7) < 8, "the first window takes all the drafts where 8 rows cost what 3 do");
         check(std::abs(shaped.cost_ms(8) / shaped.cost_ms(1) - 73.0 / 49.0) < 1e-9 && std::abs(shaped.cost_ms(2) / shaped.cost_ms(1) - 58.0 / 49.0) < 1e-9,
               "a width's price is the model's before any round");
+        check(shaped.drafts(2, 7) == 7 && line.drafts(2, 7) == 2, "and every draft is asked for from the first step");
         reply(shaped, plain, between, probes);
+        check(shaped.drafts(2, 7) == 7, "also after windows that broke off");
         check(plain == 0, "no plain step while the drafts are kept");
         check(between == 0, "no window of 3 to 7 rows where 8 cost the same");
         check(probes == 0, "no width is tried only for its price");
