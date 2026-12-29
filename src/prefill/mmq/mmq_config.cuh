@@ -6,15 +6,9 @@
 // Only affects speed, register pressure and shared memory use, not results.  GGML_TYPE_COUNT in the result
 // means no configuration for that (type, J, fallback).
 
-// Q3_K's tile is the Q8_0 one on the int8 tensor cores, half the products of its own layout, from llama.cpp ca6e2e460:
-// the loader multiplies each value by its block's scale and stores a byte, which is exact for this type.
-// Cards without those cores keep their layouts: the legacy profile's build (MMQ_KEEP_LAYOUTS, host code included) and the
-// byte-dot instances of an sm_75 card (MMQ_DOTS).
-#if defined(MMQ_KEEP_LAYOUTS) || defined(MMQ_DOTS)
-#define MMQ_BYTES_OR(layout) layout
-#else
-#define MMQ_BYTES_OR(layout) GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0
-#endif
+// Q3_K's tile is the Q8_0 one, half the products of its own layout, from llama.cpp ca6e2e460: the loader multiplies each
+// value by its block's scale and stores a byte, which is exact for this type.  On every card: the byte dots of cards
+// without int8 tensor cores gain as the cores do (a GTX 1080 computes a chunk of 512 rows 1.33 times as fast).
 
 static constexpr __host__ __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(ggml_type type, int J, bool fallback) {
     CASE(GGML_TYPE_Q2_0, 256, 1, 128,   8, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, true);
@@ -152,22 +146,22 @@ static constexpr __host__ __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_conf
     CASE(MMQ_TYPE_Q2_K_BYTES, 256, 1, 128, 112, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, false);
     CASE(MMQ_TYPE_Q2_K_BYTES, 256, 1, 128, 128, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, false);
 
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128,   8, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, true);
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  16, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, true);
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  32, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, true);
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  64, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, true);
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128, 128, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, true);
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128,   8, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, false);
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  16, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, false);
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  24, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, false);
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  32, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, false);
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  40, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, false);
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  48, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, false);
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  64, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, false);
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  80, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, false);
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  96, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, false);
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128, 112, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, false);
-    CASE(GGML_TYPE_Q3_K, 256, 1, 128, 128, MMQ_BYTES_OR(GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K), MMQ_ITER_K, true, false);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128,   8, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, true);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, true);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  32, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, true);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  64, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, true);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128, 128, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, true);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128,   8, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, false);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, false);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  24, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, false);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  32, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, false);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  40, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, false);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  48, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, false);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  64, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, false);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  80, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, false);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128,  96, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, false);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128, 112, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, false);
+    CASE(GGML_TYPE_Q3_K, 256, 1, 128, 128, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, true, false);
 
     CASE(GGML_TYPE_Q4_K, 256, 1, 128,   8, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, true, true);
     CASE(GGML_TYPE_Q4_K, 256, 1, 128,  16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, true, true);
