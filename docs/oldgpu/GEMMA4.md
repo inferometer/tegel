@@ -68,7 +68,8 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
   queue of its own beside that layer's router and experts, which need nothing of it; the sums and their order stay, so the
   text does. `auto` (the default) does not go by the kind of card: when the model has opened it writes the same token 24
   times each way (after 4 warm steps, in the order one queue, beside, beside, one queue) and takes the side queue where its
-  median step is 1 % or more shorter; with `--spec` above 1 the same for windows of 4 rows, decided on their own. A start
+  median step is 1 % or more shorter; with `--spec` above 1 the same for windows of 4 rows, decided on their own. Where the
+  two ways are more than 3 % apart after the first 12 steps of each, the way back is left out and the line says 12. A start
   line gives each way's median and 90th percentile (`--side-queues auto: a single row: the MLP beside; ms a step, median
   and 90th percentile of 24: one queue ..., the MLP beside ...`). The timing is `time_side_ways()` in
   `src/oldgpu/side_ways.hpp`, written for every model. `on` and `off` skip it. Long prompts are not touched.
