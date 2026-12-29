@@ -74,6 +74,7 @@ private:
     int feed_rows() const override { return chunk_; }
     static_assert(Stage::kFewRows == model::Conversation::kExactRows, "exact and rounded part where the kernels do");
     void reading(int64_t tokens, bool rounded) override { reading_ = tokens, rounded_ = rounded, read_to_ = pos_ + tokens; }
+    bool gains_ahead() const override { return true; }   // two cards, a chat of 16K: a reply of 473 tokens costs 1.2 s, the turn without it 0.2
     void stop_when(std::function<bool()> stop) override {
         for (Stage* s : stages_) s->stop_when(stop);
     }

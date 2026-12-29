@@ -148,6 +148,10 @@ public:
                         const std::function<bool()>& stop = {});
     bool park_current(size_t held, int64_t kept) override;
     bool shares_starts();
+    bool reads_ahead() const;
+    void read_ahead() override;
+    void put_back() override;
+    void settle_ahead(const std::vector<int64_t>& ids, bool other) override;
     const ConvCheckpoint* start_root();
     void thin_checks(int64_t kept, uint64_t cells);
     bool park_untiered(bool handoff);

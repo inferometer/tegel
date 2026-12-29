@@ -903,6 +903,14 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   kernels' own constants), and a start ends at a multiple of it: at most 15 tokens are read again. The other models' kernels give a row the
   same bits wherever a prompt is divided, which their kernel tests check. `shared_start_bits_test` sends whole requests to a model whose rows
   are digests of all this. Tegel's own.
+- **A dropped reply is read ahead:** a client that sends replies back without their thinking makes each turn read the last one again: on NemoChonk
+  (two cards, a chat of 16K, a reply of 473 tokens) the turn's prompt takes 1,168 ms, without the reply 207. The idle engine reads it half a second after the
+  reply. The server renders how the next prompt will begin; the engine puts the cells past the turn's checkpoint and the running state aside, reads, and
+  either the next request goes on from there or all of it is put back. Bits: only a piece of more than 64 tokens is begun, so its arithmetic is
+  certain, and the part ends at a multiple of the kernels' block from the checkpoint. `read_ahead_test` compares cells, state and answers
+  with a server that does not read ahead. Another chat's short request that comes into the read had its first token after 309, 330 and 369 ms, against
+  304, 318 and 344 after a cancelled read: within the spread, but three runs do not rule out about 10 ms more. Who gains: the chat page, which drops the thinking; not opencode over chat completions,
+  which sends it back. Not on Qwen4: its server always has a batch slot. Tegel's own.
 - **Gap:** a chat read back from disk has its cells to itself, and so has one that read the same words on its own.
 
 ## Drafting
