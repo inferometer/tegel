@@ -215,22 +215,6 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   Nemotron does it too (c0f70b261 against 69afe601b). RTX 2070 SUPER alone, fp16, context 65,536, a chat of 17,000 tokens: 1,000 new tokens
   and 64 written took 2.35 and 2.31 s in place of 2.39 and 2.39. Turns of 300, 616 and 4,000 tokens and cold prompts of 8,000 and 16,000:
   no difference beyond the spread. Same bits.
-- **After the loan (Inkling):** when a chunk's loan ends, every place a loan can take is given out anew, not only those it took
-  (`Setup::reply_places`). Nothing is copied for it: the written tokens' first misses are streamed to the card anyway and stay in the
-  empty places, which are full again after about four tokens. Elsewhere a miss must show 1.5 times a resident's use, and after a read
-  every resident has the prompt's rows behind it, so without emptied places a reply's own experts hardly get on the card. Counted on an
-  RTX 2070 (8 GB, 175 W, PCIe 3.0 x16), Inkling 2 Mini IQ4_NL, context 36,864, a chat of about 7,300 tokens read cold and turns of 2,400,
-  800, 2,298 and 762 new tokens: a loan took 349 of 750 places for the cold read, 188 and 140 for the turns, and the share of a 64-token
-  reply's experts found on the card was 68.4 % where the whole 365 places were emptied a turn (before loans went by rows), 66.6 % with 140
-  and 64.0 % with about 60 (a trial with fewer of the ring's parts). With the setting, 5457efcff against 972d2cf6e, each twice in the
-  order old, new, new, old, 64 tokens written a turn: the first 32 tokens of the four replies found 64.1, 67.3, 67.1 and 68.9 % in
-  place of 60.8, 62.5, 64.5 and 65.7 %, a written piece took 38.9, 37.8, 37.1 and 36.4 ms in place of 40.9, 39.4, 37.7 and 37.4, and
-  the whole turns 4,586, 3,534, 4,540 and 3,572 ms in place of 4,700, 3,601, 4,573 and 3,614 (0.7 to 2.4 %). A conversation of six
-  turns with 256 tokens written each took 60,141 and 59,418 ms in place of 63,829 and 62,509; one turn of the first old arm stalled
-  for two seconds, and without that turn it is 50,327 in place of 52,203 (3.6 %). A trial build before it, measured the same way, had
-  62,427 in place of 63,177 (1.2 %), so between 1 and 4 %, with no turn slower in either. The gain is in a reply's first hundred
-  tokens, after which the tier has caught up by itself. The cold read is as before. Same texts in every turn of every arm; the places
-  decide where an expert is computed, never what.
 - **The ring as a parameter:** the lent memory is the owner's buffers, then the ring's parts beside the side's own, then the side's
   buffers (`ExpertSide::loan()`). `ready()` takes the number of those parts a chunk wants; with fewer its loan begins later, the owner's
   rows lying up against the parts it has. The default is all of them: see "Tried, no gain".
@@ -273,6 +257,37 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 - **What:** `core::ExpertHeat` counts uses, and hot experts replace cold ones. A profile in `data/profiles` says which start on the card.
 - **Where:** the shared tier; `src/oldgpu/expert_ranking.hpp` reads the profile. NemoChonk and Inkling have copies of that code.
 - **Gap, Nemotron:** no profile is recorded, so it starts with experts by number. That costs only the first answers.
+- **A prompt's use counts less (Inkling):** an expert off the card takes a place only with 1.5 times the use of the coldest one there,
+  and after a read every resident has the prompt's rows behind it, so a reply's own experts hardly got on the card. `Setup::prompt_use`
+  is what a prompt row's use counts beside a written token's; Inkling sets 0.3 and keeps the half-life of 300 tokens. Same bits: the
+  places decide where an expert is computed, never what.
+  Timed, Inkling 2 Mini IQ4_NL on an RTX 2070 (8 GB, 175 W, PCIe 3.0 x16), context 36,864, a chat of about 7,300 tokens read cold and
+  continued, c4d8f65c9 as first and last arm of each job and the form twice between: four turns of 2,400, 800, 2,298 and 762 new
+  tokens with 64 written each 15,886 and 15,824 ms in place of 16,038 and 16,130 (1.4 %), their four reads 7,395 and 7,374 in place
+  of 7,381 and 7,389; six turns with questions of about 20 to 600 tokens and 128 written each 27,445 and 27,649 in place of 28,251
+  and 28,304 (2.6 %); the cold turn 2.0 % shorter with 128 written and 1.0 % with 64, where the cold read is three quarters of the
+  turn. A first job with a trial build had shown 6.6 % for the short questions and 5.5 % for the cold turn: its two reference arms
+  were 7 % apart (30,367 and 28,234 ms), and the job above, whose reference arms agree to 0.2 %, replaces it. Six turns with 256
+  written each: 57,380 and 57,429 ms under the reference's 61,597 and 59,079, whose two arms are 4 % apart, so 2.8 % against the
+  nearer one and no firm figure; the reads 10,500 and 10,516 beside that arm's 10,510. (A trial build with the same weight had lain
+  between its reference arms, 59,618 and 60,003 between 62,369 and 58,468.)
+  The half-life was chosen by a replay of Inkling's recorded routing (which experts each of the 48 visits of a row chose, read or
+  written) through `core::ExpertHeat`, for the places of several cards; those of 6, 12 and 16 GB are calculated from the 8 GB card's 750
+  and the expert's 4.35 MiB. Shares of expert uses found on the card: a reply's first 32 tokens / up to 128 / later ones, then the
+  reads of over 512 rows. "Before" is c4d8f65c9.
+
+  | Places | Before | 0.3, half-life 50 | 0.3, 150 | 0.3, 300 | 0.3, 600 |
+  |---|---|---|---|---|---|
+  | 280 (6 GB) | 29 / 34 / 37, reads 24.5 | 44 / 45 / 47, 16.6 | 40 / 42 / 45, 19.9 | 36 / 40 / 42, 22.6 | 34 / 38 / 40, 24.9 |
+  | 750 (8 GB) | 59 / 62 / 63, 54.2 | 69 / 71 / 74, 43.6 | 65 / 68 / 71, 50.0 | 62 / 66 / 69, 54.2 | 61 / 65 / 66, 57.1 |
+  | 1,690 (12 GB) | 87 / 89 / 90, 85.2 | 92 / 93 / 94, 76.2 | 90 / 92 / 93, 81.5 | 89 / 91 / 93, 84.2 | 89 / 91 / 92, 86.2 |
+  | 2,355 (RTX 3070 with RTX 2070 SUPER) | 97.0 / 97.9 / 98.3, 94.9 | 97.9 / 98.5 / 98.4, 90.4 | 97.6 / 98.3 / 98.6, 93.1 | 97.5 / 98.1 / 98.4, 94.5 | 97.6 / 98.0 / 98.5, 95.5 |
+  | 2,630 (16 GB) | 98.6 / 99.4 / 99.8, 97.5 | 99.0 / 99.5 / 99.4, 95.3 | 99.0 / 99.5 / 99.6, 96.8 | 99.0 / 99.4 / 99.8, 97.4 | 99.1 / 99.4 / 99.7, 97.9 |
+
+  A shorter half-life moves hits from the reads to the replies at every size, and reading comes first: 300 keeps the reads within two
+  points everywhere. The replay's shares lie about 7 points under the engine's (it starts from the recording's own counts, not the
+  start profile); what it has in common with timed runs it orders alike. Qwen4, with 2,600 places for its experts on 8 GB, uses 25 to
+  50 tokens and the same weight (its own tier).
 
 ### 8 Divide a hosted MLP between CPU and link
 - **What:** a dense model that does not fit keeps MLPs in RAM. The CPU computes a part of the rows, the card the rest.
@@ -1865,6 +1880,10 @@ it. The CPU's experts in 3 use AVX2 at most.
 | What | Result | Why |
 |---|---|---|
 | A shorter chunk borrows fewer of the upload ring's parts (5): none beside the side's own at 1,024 rows, one at 2,560, in place of five | Inkling 2 Mini, RTX 2070, the turns of (5), old new new old: whole turns 4,593 / 3,540 / 4,470 / 3,540 ms before, 4,612 / 3,532 / 4,545 / 3,548 with it; the replies found 1.4 to 2.5 points fewer experts on the card | the reads of the short turns were about 50 ms faster with fewer experts off the card, and the replies lost as much: fewer emptied places are fewer places for a reply's own experts |
+| When a chunk's loan ends, every place a loan can take given out anew, to the experts the reply misses first (972d2cf6e; replaced by the prompt's use at 0.3, see 7) | Inkling 2 Mini, RTX 2070, 5457efcff against it: a reply's first 32 tokens found 64 to 69 % of their experts on the card in place of 61 to 66, turns with 64 written 0.7 to 2.4 % shorter | a gain, but only for turns whose read is long enough to borrow, and the weight gives more: against it 1.3 % on the same turns and 6.6 % where the questions are short |
+| All uses so far scaled under one new use at the first written token after every read | same card, against 972d2cf6e: 74 to 84 % of a reply's experts on the card in place of 67 to 71; turns with 128 written 4.8 % shorter, with 64 level; the read of a short addition 90 to 110 ms later; after a question of 20 tokens the turn 6 to 8 % longer | the places change hands again after every read, and the next read wants the prompt's experts back |
+| A half-life of 150, 50 or 25 tokens with the prompt's use at 0.3 | same card, against c4d8f65c9: turns with 64 written 2.5 / 5.1 / 5.2 % shorter; a read of 800 new tokens 0.6 / 3.6 / 5.7 % longer, and at 150 the reads after replies of 256 tokens 1.5 to 4.5 % longer; short questions with 25: level | the reads pay for the replies; see the table in 7 |
+| The read's experts brought back while the card idles between a reply and the next prompt, so that replies could use a half-life of 25 (replay and a calculation, not built) | about 3 % of a turn with a long read by the replay; but the half-life of 25 that it would make affordable writes 31 to 33 ms a token in place of 29 to 30 where questions are short | 12 place changes a written token cost the replies more than the hits bring; swapping 64 experts would take 46 ms on PCIe 3.0 x8 and 28 ms on 4.0 x8 (calculated) |
 | The places a loan gives back kept for the experts that left, unless a miss shows 1.5 times the use of the coldest of them | same card and turns: 47 to 58 % of a reply's experts on the card in place of 60 to 68 %, a written piece 41 to 45 ms in place of 37 to 40 | the experts that left are mostly not the reply's, and after a read no miss shows 1.5 times a resident's use, so the places stayed empty |
 | The router's top k by rank: every thread counts the keys that beat its own, in place of k rounds of a block-wide maximum | RTX 3060, same bits: 256 experts, one row 6.95 to 9.52 us, 512 rows 34 to 129; 128 experts level at one row, twice as slow from 64 rows | 256 comparisons for each of 256 threads are more work than 8 rounds; a partial selection in each warp is the next attempt |
 | Qwen3.6's shared expert: its two input products queued before the router, so the card works while the host launches the routes and their copies | GTX 1080 (PCIe 3.0 x8, 180 W), UD-IQ2_M, loads old, new, new, old, 128 written after 2,048 / 8,192 / 16,384: 51.86 and 51.57 / 51.30 and 51.02 / 49.22 and 48.76 tok/s before, 51.51 and 51.37 / 50.86 and 50.85 / 48.92 and 48.68 after; same bits | not traced; likely the card was not waiting for the host there |

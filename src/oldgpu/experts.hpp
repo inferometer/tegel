@@ -40,14 +40,12 @@ public:
         int max_rows = 0;
         int own_rows = 0;                                    ///< chunks of more rows borrow places (ready); 0: none does
         uint64_t lent_bytes = 0;                             ///< what the owner's buffers for such a chunk take on the main card (lent)
-        /// When a chunk's loan ends, every place a loan can take is given out anew, not only those it took: to the experts the
-        /// written tokens miss first, which are streamed to the card anyway. Elsewhere a miss needs 1.5 times a resident's use,
-        /// and after a read every resident has the prompt's rows behind it, so a reply's own experts get on the card through
-        /// emptied places only. Measured on an RTX 2070: 2 to 4.5 points more of a 64-token reply's experts on the card.
-        bool reply_places = false;
         uint64_t picture_bytes = 0;                          ///< what the owner's picture encoder may borrow of the main card at most (lend_pictures; the experts of those places keep a copy in RAM); 0: it has none
         bool full_chunks = false;                            ///< the context holds more than one chunk of max_rows
         double half_life = core::ExpertHeat::kHalfLife;      ///< tokens in which a use of an expert loses half its weight
+        /// What a use by a prompt's row counts beside a written token's. A read leaves its experts with hundreds of uses, and
+        /// one the reply misses needs 1.5 times a resident's: under 1, a reply's own experts get on the card while it is written.
+        double prompt_use = 1.0;
         int device = 0;
         int helper = -1;                                     ///< the helper card
         std::vector<std::pair<int32_t, int32_t>> ranked;     ///< (layer here, expert), most used first, every pair

@@ -289,11 +289,6 @@ bool RoutedExperts::lend(Loan to, uint64_t need, int ring, std::string& err) {
             !good(cudaStreamSynchronize(side.stream()), "clearing the lent places", err))
             return false;
         if (from > was) heat_.reclaim(was, from);
-        if (s_.reply_places && to == Loan::None && loan_ == Loan::Chunk && all < was) {
-            heat_.lend(all, was);
-            std::fill(owner_.begin() + all, owner_.begin() + was, kNobody);
-            heat_.reclaim(all, was);
-        }
         side.lent_now = static_cast<int32_t>(from);
     }
     loan_ = to, lent_now_ = need, ring_now_ = ring;
@@ -735,7 +730,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
     const bool counted = !uncounted_;
     if (counted) lookups_ += pairs;
     for (int r = 0; counted && r < c.rows; ++r) {
-        const double w = heat_.use_weight(r);
+        const double w = heat_.use_weight(r) * (c.prompt ? s_.prompt_use : 1.0);
         for (int j = 0; j < k_; ++j) heat_.use(c.layer, c.ids[r * k_ + j], w);
     }
     for (Group& g : all) {
