@@ -221,6 +221,7 @@ basalt::oldgpu::Dflash2::Setup Model::drafter(const Stage* last) {
         return t != nullptr;
     };
     d.context = context_, d.chunk = static_cast<int>(std::min<int64_t>(chunk_, context_)), d.half_cores = half_cores_;
+    if (half_cores_) d.few_types = basalt::oldgpu::kFewLow | basalt::oldgpu::kFewMore;   // a checked window's taps, as the stage's own rows
     d.embed = [this](const int32_t* tokens, int rows, float* out, std::string& err) {
         if (embed(tokens, rows, out)) return true;
         err = err_;
