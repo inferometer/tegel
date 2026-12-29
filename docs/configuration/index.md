@@ -270,7 +270,7 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `stall-seconds` | entry or engine | seconds | 60 (`0` = never) | End the engine when a served request's heartbeat (a token, a prompt chunk, a verify window) stops for this long, so the server starts it again instead of a stuck kernel holding the GPU. Raise it on a pack whose prompt layers read experts from the SSD: such a layer can take longer than a decode step, and at the default it is ended mid-read (#1076). On an RTX 30 or older, the models with experts give a heartbeat for every layer of a prompt chunk; Muse Glimmer and Qwen3.8-27B give one for each chunk only, 512 tokens as a rule. |
+| `stall-seconds` | entry or engine | seconds | 60 (`0` = never) | End the engine when a served request's heartbeat (a token, a prompt chunk, a verify window) stops for this long, so the server starts it again instead of a stuck kernel holding the GPU. Raise it on a pack whose prompt layers read experts from the SSD: such a layer can take longer than a decode step, and at the default it is ended mid-read (#1076). On an RTX 30 or older, the models with experts give a heartbeat for every layer of a prompt chunk; where such a layer waits for rows of an n-gram table on a slow drive, every group of 256 rows that arrives is one too; Muse Glimmer and Qwen3.8-27B give one for each chunk only, 512 tokens as a rule. |
 
 ## Conversation cache
 
