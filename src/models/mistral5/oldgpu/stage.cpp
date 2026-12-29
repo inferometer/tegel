@@ -413,9 +413,9 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     if (!t.load(err) || !t.buffers(err)) return false;
     const RoutedExperts::Setup e = t.experts_setup();
     n.main = t.counted_.bytes() + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1);
-    // the count leaves out what the driver rounds each of the tier's allocations up to
+    // what fill() keeps free for the server, and what the driver rounds each of the tier's allocations up to
     constexpr uint64_t kRounding = 8 * backend::WeightMemory::kPage;
-    if (s.lends) n.main += e.later_bytes + kRounding;
+    n.main += e.later_bytes + kRounding;
     return true;
 }
 
