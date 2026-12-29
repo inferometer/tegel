@@ -64,6 +64,7 @@ The last two are dense: they have no experts.
 | [39 Windows of 16-bit rows on the int8 tensor cores](#39-windows-of-16-bit-rows-on-the-int8-tensor-cores) | - | - | - | - | - | - | replaced by 40 |
 | [40 Written rows in 8 bits, read where the weights lie](#40-written-rows-in-8-bits-read-where-the-weights-lie) | (m) | (m) | (m) | (m) | (m) | yes | yes |
 | [43 A chunk's rows rounded once for its experts](#43-a-chunks-rows-rounded-once-for-its-experts) | yes | yes | **COULD** | **COULD** | **COULD** | - | - |
+| [44 Experts of a few tokens in several queues](#44-experts-of-a-few-tokens-in-several-queues) | yes | yes (f) | **COULD** | **COULD** | **COULD** | - | - |
 
 - (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
 - (b) Windows of up to 64 rows. From 8 or 9 rows the CPU was too slow on the two machines measured, and the window crosses the link whole.
@@ -420,6 +421,9 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   for 128 to 1,024 rounds where it was dearer for its tokens than 4. A drafter's drafts cost time as well: it is asked for 3, and for 7 after three
   windows in a row that kept every row. Asking for 7 every round cost the GTX 1080 1.5 ms a round, 4 % on code and prose. As it is now, same card,
   block drafter, 300 tokens, two runs a side in the order A B B A against e3696ee09: code 42.2 to 42.4 tok/s, prose 59.6 to 59.8, a copy 69.9 to 72.7.
+  With the RTX cards at home, the same file and drafter in the server, 384 tokens, order A B B A, texts equal, means in tok/s, wide windows and the read of the
+  hyper-connections in one launch together: RTX 3070 code 127.1 to 136.9, prose 99.4 to 107.2, a copy 147.8 to 165.2; RTX 2070 SUPER 111.6 to 116.2, 87.1 to
+  90.8, 123.3 to 132.4; both cards 151.6 to 160.9, 101.8 to 105.2 (its two new runs, 108.5 and 101.9, are 6 % apart), 185.9 to 216.6.
 - **A hyper-connection read in one launch** (Qwen4 and Flash-Next, `backend_ext_hc_read_rows.cu`). The open, the down product and the up product were three
   launches for more than one token. Now the blocks of one launch wait for each other: a block holds its weights in registers when the step before it
   ends and takes one token after the other. RTX A4000, us for 1, 2, 3, 4 and 8 tokens, Qwen4-35B's shape: 24.2 27.6 33.6 39.0 69.1 by the steps, 17.1 20.4 23.9
@@ -662,6 +666,60 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   SUPER beside it, layers split, 8,192 tokens: 4,604 to 4,724 and 4,721 (+2.6 %; a second run before had other expert places and read 4,447). RTX 3060
   at 100 W, four each (b9dbe03a7): 2,369 to 2,439 (+2.9 %) and 2,256 to 2,322 (+3.0 %).
 - **Gap:** `RowExperts`, which NemoChonk, Nemotron and Inkling use, rounds in every launch (read in the code, not measured).
+
+### 44 Experts of a few tokens in several queues
+- **What:** the launches of a written token's or a draft window's experts are short of blocks, and in one queue (a CUDA stream) each waits for the
+  one before to end. Launches that need nothing of each other now go into queues of their own, and the card works on several at once: the shared
+  expert beside the routed ones, and the experts that 4, 2 and 1 tokens share each with their two products in a queue. Events tie them to the
+  main queue: the shared expert starts when the router is done, and the next launch of the main queue waits for all of them.
+- **When** (`--side-queues auto`, the default): a queue for each length of run on RTX 30 and GTX 10 cards, for types whose runs need a
+  launch each (IQ4, K types, Q8_0, FP); IQ1 to IQ3 have one launch for all lengths (15). The shared expert beside on RTX cards only, on RTX 20
+  for a single token alone, and not for a single token whose experts are IQ1 to IQ3. GTX 16 has not been measured and does neither. `on` and `off` set both by hand.
+- **Not** the big dense products or the hyper-connections: such a launch fills the card or its memory link alone.
+- **Where:** `src/oldgpu/side_queues.hpp`, the choice in its `side_use()`; `row_experts()` takes the queues as an argument; `run_row_moe()` in
+  Qwen4's runtime.
+- **RTX 20 and 30,** Qwen4-35B-A3B-UD-IQ4_XS, 384 tokens written, order base new new base, equal texts, means in tok/s; windows with every draft
+  right after 2,000 tokens, the block drafter after 1,500. Base ab6fe2ca8:
+
+  | | RTX A4000, 140 W | RTX 3060, 100 W, 54 % of the experts in VRAM |
+  |---|---|---|
+  | plain | 79.8 to 82.5 | 66.5 to 68.0 |
+  | windows of 2 | 128.4 to 135.9 | 99.6 to 102.8 |
+  | windows of 4 | 178.7 to 188.4 | 135.5 to 140.2 |
+  | windows of 8 | 230.3 to 240.2 | 166.0 to 169.9 |
+  | drafter: code | 132.8 to 139.2 | 102.6 to 106.2 |
+  | drafter: chat | 91.4 to 95.6 | 72.9 to 75.2 |
+  | drafter: documentation | 169.8 to 177.9 | 127.9 to 132.0 |
+  | drafter: a novel | 85.5 to 89.4 | 69.0 to 71.0 |
+
+- **GTX 1080** (PCIe x8), the same file, 300 tokens, the arms of one program in turn, there and back, equal texts, tok/s:
+
+  | | all in one queue | queues for the runs | the shared expert beside too | the shared expert in its queue, the experts wait for it |
+  |---|---|---|---|---|
+  | plain | 47.4, 47.4 | (no runs) | 45.2 | 44.6, 44.6 |
+  | drafter: prose | 59.9, 60.0 | 60.9, 61.1 | | 58.1 |
+  | drafter: code | 42.8, 42.9 | 43.3, 43.4 | | 41.5 |
+
+  Tying the queues with all work left in one cost nothing (45.88 and 45.85 against 45.92 and 45.86). So it is the launch into a second queue that
+  costs there, about 30 us a layer, and not two kernels at once. Why is not known. Leaving the shared expert in the main queue only where the CPU had
+  computed experts of that layer the last time still lost 1.7 %.
+  A bench of the kernels alone does not show this: with the queues always full the shared expert beside is faster there too (119.1 to 112.7 us a
+  layer at one row, IQ4_XS and Q4_K). `auto` against `off` in the order off auto auto off: plain 47.42 and 47.53 to 47.47 and 47.52, prose 59.96
+  and 60.19 to 61.00 and 61.14, code 42.89 and 43.02 to 43.34 and 43.40.
+- **Output:** same bits (97 tokens' logits, plain and in windows of 2, 4 and 8 rows).
+- **RTX 3070 and two RTX 20,** the same file, prompts of 60 to 781 tokens, 256 written, `off` against the queues, 4 to 8 runs a side in turned
+  order, equal texts, means in tok/s; the last line is the mean gain of neighbouring starts with the drafter and its 95 % bounds:
+
+  | | RTX 3070 | RTX 2070 SUPER | RTX 2070, 175 W |
+  |---|---|---|---|
+  | plain: code | 86.8 to 87.0 | 77.0 to 78.4 | 72.0 to 72.9 |
+  | plain: prose | 94.1 to 95.7 | 83.2 to 85.1 | 75.6 to 77.3 |
+  | drafter: code | 131.9 to 135.2 | 114.5 to 115.1 | 105.1 to 104.9 |
+  | drafter: a copy | 164.4 to 161.8 | 138.2 to 136.4 | 124.7 to 123.1 |
+  | drafter, pairs | | -0.4 % (-1.3 to +0.5) | -0.7 % (-3.9 to +2.5) |
+
+  So on RTX 20 a draft window keeps to one queue. Steps timed at the start, all experts on the card, had promised 4 % there and 6 % on the RTX 3070.
+- **Gap:** no figure for two cards yet. Models on `RowExperts` could pass the queues to `row_experts()` too.
 
 ### 16 Recurrence beside the next products
 - **What:** a recurrence has few threads and long waits. On a second stream the next piece's products fill the card.
@@ -1365,6 +1423,7 @@ it. The CPU's experts in 3 use AVX2 at most.
 | Flash-Next on a split reads 3,048 tokens in one chunk instead of two | 4,314 against 3,606 to 3,614 ms, one run (6addbdbee) | a chunk of over 2,048 rows has neither the CPU's part nor the other card's help |
 | Nemotron's split cut by measured rates (11): 30 + 22 layers in place of 28 + 24, RTX 3070 with RTX 2070 SUPER | cold reads 8 % faster, but a turn of 600 new tokens and 500 written in a kept chat took 4,129 ms against 4,080 at 8,000 tokens and 3,661 against 3,611 at 16,000 (two runs each) | the second card keeps fewer of its experts, and writing is most of a turn; not merged (f4c270b48) |
 | A long prompt's expert product by columns, skipping the 91 % of hidden values that round to zero (1) | 512 rows: 0.99 (RTX 3070) and 1.25 (RTX 2070 SUPER) of today's time; 2,048: 2.2 and 2.0; 4,096: 2.4 and 2.2 (kernel bench, not merged) | today's product runs on the int8 tensor cores; the scales alone cost the column product as much |
+| Qwen4's n-gram rows of the known token asked for before the drafter runs, and those of the drafts a window leaves out with them | same bits. RTX 3070, UD-IQ4_XS with the block drafter, four texts of 256 tokens, rows not in RAM, an NVMe drive, two starts each in the order A C B B C A, mean of the texts: 110.5 tok/s before (A), 110.7 with the known token's (B), 106.9 with the drafts' too (C); a text differed by up to 19 % between two starts of the same program, as the windows are chosen by timing (40553aa94, not merged) | the drive answers while the first layers run. On a hard disk the rows of drafts that are left out would add up to 16 reads a token |
 | Four weight rows for one read of the activations in a window's dense products (15), in place of two | RTX 3070, 8,192 x 2,048, 3, 4, 5 and 8 rows, us: Q5_K 41 46 76 88 to 63 73 271 305, IQ4_XS 42 46 74 82 to 79 90 163 189; Q4_K and BF16 equal or slower (kernel bench, not merged) | likely the registers: more sums a thread leave room for fewer blocks on the card (not looked at) |
 | Other shapes of the FP32 kernel for a window's dense products (15): fewer activations held, a read ahead of its use, three blocks an SM in place of two, three or four weight rows a read | RTX 3060 at 100 W, Q5_K, 12,288 x 2,048, us: 4 rows 93 to 99, the best of ten others 106; 8 rows 149 to 176, the best of six others 174 (kernel bench, not merged) | not looked at |
 | A window's dense products with activations in 8 bits (40) on today's 8-bit row kernels | RTX 3060 at 100 W, Q5_K, 12,288 x 2,048, us for 1, 4 and 8 rows: 96, 151 to 156, 176 to 184 against 61 to 80, 93 to 99, 149 to 176 in FP32; in Qwen4 a window of 4 rows 28.0 to 28.1 ms against 27.8 to 28.0, one of 8 45.0 against 46.2 (trial build, not merged; the text changes) | those kernels read one weight row a block and are made for the wide rows of a 27B |
