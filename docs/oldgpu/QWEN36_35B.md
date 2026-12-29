@@ -116,6 +116,16 @@ then `--spec 4`:
   3 ms more than a token of a load without the drafter (12 ms): the drafter's layer over the kept token and the next proposals.
   Limits of 8, 4, 3 and 2 wrote 127.7 / 122.8 / 103.6, 129.9 / 127.9 / 107.4, 123.2 / 119.5 / 103.7 and 116.5 / 115.7 / 104.4 tok/s
   (one run each), so the window of 4 that a load without `--spec` takes is the best of them.
+- A load without `--spec` and one with `--spec 4` are the same (RTX 3060, `e5597727d`, loads in the order 4, none, none, 4): 130.0 and
+  129.7 against 130.2 and 129.2 tok/s after 2,048, 127.4 and 127.1 against 127.1 and 127.1 after 8,192, 107.7 and 107.2 against 107.3
+  and 106.8 after 16,384; no window wider than 4 in either step log, 150 windows each. The first load of a pack after a cold start
+  measured 6 % low once (121.3 after 2,048).
+- Where a one-row step's time goes (two traced loads at 8,192, RTX 3060, `e5597727d`; a trace gives shares, not speeds): a token of the
+  load without drafts keeps the card busy 11.0 of 12.3 ms with 794 launches; a one-row step that follows a step without proposals has
+  839 launches, 12.1 of 13.6 ms: the 45 more are the drafter's layer over the kept token (31 launches, 0.7 to 0.8 ms) and 14 launches
+  of the delta-net layers' states. The two proposals after it are 0.7 to 0.8 ms each. The experts' launches cost the same in both
+  loads, and the experts the drafter keeps off the card are not it: 155 of 48,968 lookups missed against 44 of 40,960, and the time
+  the card idles in a pass grows by 0.15 ms. Only three such steps were in the trace.
 
 **Against llama.cpp with the same layer, over kinds of text.** llama.cpp b13759 drafts with bartowski's file (`--spec-type draft-mtp -md
 FILE --spec-draft-ngl 99`). With the drafter it does not fit the 12 GB card at `-ngl 99`; its fastest placement that loads is `-ngl 99
@@ -210,16 +220,30 @@ apart. The mean of each one's two loads:
   A B B A run; the table has its faster placement.
 - The load average was 7.7 when the first load of the A B B A run began and 2.9 by the last, so the machine had not been idle before it.
 
-**The same card with room for fewer experts** (`--vram-reserve-mib`, one load each, 256 tokens written; a 12 GB card held back, which is
-not an 8 GB card: its link and CPU are its own):
+**The same card with room for fewer experts** (`--vram-reserve-mib`, one load each, 256 tokens written; a 12 GB card held back: its link and CPU are its own):
 
 | experts on the card | read 16,384 | read 8,192 | written after 16,384 | after 8,192 | written tokens' experts found on the card |
 |---|---|---|---|---|---|
 | 10,240 of 10,240 | 2,099 tok/s | 2,410 | 78.4 tok/s | 80.8 | 99.9 % |
-| 4,704 (the room of an 8 GB card) | 2,238 | 2,445 | 77.6 | 81.5 | 87.5 to 90.8 % |
-| 2,615 (the room of a 6 GB card) | 2,231 | 2,443 | 73.7 | 78.5 | 66.8 to 73.4 % |
+| 4,704 (6,500 MiB of the card in use) | 2,238 | 2,445 | 77.6 | 81.5 | 87.5 to 90.8 % |
+| 2,615 (4,600 MiB in use) | 2,231 | 2,443 | 73.7 | 78.5 | 66.8 to 73.4 % |
 
 - A second load with 4,704 experts gave the first one's figures within 0.2 %.
+
+**The memory of a 6 GB card, not such a card:** the same RTX 3060 with `--vram-reserve-mib 6656`, which leaves it 6,144 MiB less the
+512 the model keeps free: 3,750 of 10,240 experts on the card. Ryzen 7 3700X (8 cores), loads in the order all, six, six, all, then
+the six-sized load with 4 and with 2 CPU workers (`--pool-workers`); 128 tokens written, cold, FP16 K/V, no drafter, `e5597727d`:
+
+| | read 2,048 / 8,192 / 16,384 | written | written tokens' experts found on the card |
+|---|---|---|---|
+| every expert on the card | 2,614 / 2,422 / 2,207 tok/s | 83.5 / 82.8 / 78.2 tok/s | 99.9 % |
+| 3,750 experts, 8 CPU workers | 2,686 / 2,498 / 2,246 | 81.7 / 80.5 / 77.9 | 75 to 80 % |
+| 3,750 experts, 4 workers | 2,660 / 2,473 / 2,229 | 78.1 / 76.4 / 74.8 | 75 to 80 % |
+| 3,750 experts, 2 workers | 2,649 / 2,463 / 2,219 | 72.2 / 69.7 / 69.6 | 75 to 80 % |
+
+- With a quarter of a token's experts computed by the CPU, writing is 0 to 3 % slower with eight workers, 4 to 8 % with four and 11 to
+  16 % with two. Reading is 2 to 3 % faster than with every expert on the card (see below for why).
+- A real 6 GB card has its own link and usually an older CPU; none has run this model.
 - With experts in RAM the link carried up to 6.2 GB/s (4,704) and 10.4 GB/s (2,615) to the card while reading, and 8 to 9 cores of the
   CPU were busy in both phases, against 1 to 4 with every expert on the card.
 - The load with every expert read slower than those with fewer. It is not the order of the loads: in three reads of 16,384 each, every
