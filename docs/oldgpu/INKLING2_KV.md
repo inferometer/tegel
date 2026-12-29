@@ -145,7 +145,7 @@ the order threads finish in, so that a chat gives the same logits after a restor
   server. RTX A4000 (2,157 of 3,072 experts on the card): four chats of 3,700 to 4,000 tokens, 200 written each, through
   the engine's own lines, on a rented PC whose second card may have run another job; the two cards together held all
   3,072 experts and ran nothing else. On the GTX 1080 a start with three
-  slots is about a tenth slower for one chat than a start without: fewer experts are on the card. With cold prompts of
+  slots is about a seventh slower (18.3 against 21.4 tokens a second) for one chat than a start without: fewer experts are on the card. With cold prompts of
   3,253 to 4,649 tokens that start together, the reads (477 to 610 tokens a second, one after the other) stop the
   writers, and the third chat's first token comes after all three reads.
 - **The caches share one context:** all chats together hold at most the K/V of one whole `--max-context` in the experts'

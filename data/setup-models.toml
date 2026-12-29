@@ -177,6 +177,9 @@ repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
 revision = "230bd63684ec5070de38c6feecec8ce2767de429"
 licence = "mistral-5-ecosystem-open-weight-license"
 takes = { context-kib = 9, card-mib = 1280, lent-mib = 1380 }
+# card-mib: measured for the second chat on an RTX 3070 with an RTX 2070 SUPER, layers divided, 32,768 tokens, the same with fp16 and
+# fp8. It holds for that case only: one card, other contexts and a third or fourth chat are not measured.
+chats = { most = 4, card-mib = 338 }
 disk = { state-mib = 14 }
 convert = []
 two-cards = "auto"
