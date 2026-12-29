@@ -59,8 +59,8 @@ public:
         uint64_t buffers = 0;                    ///< the side's buffers, the longest chunk's for every loan
         int parts = 0;
     };
-    /// A chunk's loan. `parts`: the ring's parts beside the side's own (-1: all the longest chunk has). Fewer for a shorter chunk empties fewer places, and did not pay with Inkling 2 Mini on an RTX
-    /// 2070: with none at 1,024 rows and one at 2,560 the turns took as long, and the replies found 1.4 to 2.5 points fewer
+    /// A chunk's loan. `parts`: the ring's parts beside the side's own (-1: all the longest chunk has). Fewer for a shorter chunk empties fewer places, and did not pay
+    /// on an RTX 2070: with none at 1,024 rows and one at 2,560 the turns took as long, and the replies found 1.4 to 2.5 points fewer
     /// experts on the card.
     static Loan loan(const Setup& s, uint64_t owner_most, uint64_t owner_bytes, int parts = -1);
     Loan loan(uint64_t owner_most, uint64_t owner_bytes, int parts = -1) const { return loan(s_, owner_most, owner_bytes, parts); }

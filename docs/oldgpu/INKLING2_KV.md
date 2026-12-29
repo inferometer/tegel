@@ -117,7 +117,8 @@ the order threads finish in, so that a chat gives the same logits after a restor
 ## Several chats at once
 
 - **`--max-running N`** (2 to 4, with `--serve`) holds N conversations on the cards and runs their requests at the same
-  time. Without the flag, or with 1, nothing changes: one conversation, the same bits, the same memory.
+  time. Without the flag, or with 1, nothing changes: one conversation, the same bits, the same memory. A larger N runs 4,
+  with a warning.
 - **What a chat owns:** its position, its convolution inputs, its windows' rings and its caches of the full layers. A change
   of chat swaps which of them the layers work on and copies nothing.
 - **How they run:** chats that write at the same time go through the weights together, a token of each in one pass:

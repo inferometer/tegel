@@ -15,7 +15,8 @@ browser, as long as there is no `basalt_config.json` in Tegel's folder; with one
    straight to step 5, or to step 3 if it has a drafter or can read pictures. A `.basalt` file you made yourself is listed too, if its model family is one that setup knows. Below that, each
    model comes in one or more sizes, called quants, with the Hugging Face account that made the file. Each size shows its download, what it
    takes of this PC's VRAM and RAM for a chat of up to 128K tokens, and whether it fits. [Which one is recommended](#which-size-is-recommended).
-   A model that Tegel cannot run on your cards is not in the list.
+   A model that Tegel cannot run on your cards is not in the list. A model that still owes a test stands behind all the others that
+   run, and its line says which: now [Qwen3.6-35B-A3B](oldgpu/QWEN36_35B.md#ud-iq3_xxs), not measured in chats past 6,000 tokens.
 3. **What it is for,** only for a model with a drafter: coding, chat, writing stories or a mix. The answer sets whether the
    [drafter](#the-drafter) is recommended; the next question lets you change that. For Qwen4-35B-A3B and Qwen3.8-Flash-Next this step
    also asks whether the model is to read [pictures](#pictures).
