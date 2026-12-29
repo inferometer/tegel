@@ -158,7 +158,7 @@ bool Stage::routed_buffers(std::string& err) {
 bool Stage::ready(int rows, std::string& err) {
     const bool lent = rows > kPiece;
     if (!lends_ || lent == lent_now_) return true;
-    if (!drain(err) || !experts_.ready(rows, err)) return false;
+    if (!drain(err) || !experts_.ready(rows, routed_rows(nullptr, s_.chunk).bytes, err)) return false;
     use_rows(lent ? routed_rows(experts_.lent(), s_.chunk) : routed_rows(own_routed_, kPiece));
     lent_now_ = lent;
     return true;

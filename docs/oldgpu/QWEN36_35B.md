@@ -110,6 +110,12 @@ then `--spec 4`:
   draft would pay has not been measured.
 - With the drafter the card holds 10,156 of 10,496 experts (the drafter's 256 included) at this context; without it, all 10,240.
 - One text a length: these figures say nothing about kinds of text; the next table does.
+- What a step costs by its width (the checked token and its drafts; step logs of `--spec 8`, `4`, `3` and `2`, RTX 3060, `cdb348c25`,
+  at 2,048 and 8,192; about 2 ms more at 16,384): one row 15 ms, two 16 to 17, three 19 to 21, four 23.5 to 25, five 31 to 33, for
+  1, 1.5 to 1.9, 2.3 to 2.6, 3.3 to 3.8 and 4 to 5 tokens. A row more costs more the wider the window is, and a step of one row costs
+  3 ms more than a token of a load without the drafter (12 ms): the drafter's layer over the kept token and the next proposals.
+  Limits of 8, 4, 3 and 2 wrote 127.7 / 122.8 / 103.6, 129.9 / 127.9 / 107.4, 123.2 / 119.5 / 103.7 and 116.5 / 115.7 / 104.4 tok/s
+  (one run each), so the window of 4 that a load without `--spec` takes is the best of them.
 
 **Against llama.cpp with the same layer, over kinds of text.** llama.cpp b13759 drafts with bartowski's file (`--spec-type draft-mtp -md
 FILE --spec-draft-ngl 99`). With the drafter it does not fit the 12 GB card at `-ngl 99`; its fastest placement that loads is `-ngl 99
@@ -218,7 +224,11 @@ not an 8 GB card: its link and CPU are its own):
   CPU were busy in both phases, against 1 to 4 with every expert on the card.
 - The load with every expert read slower than those with fewer. It is not the order of the loads: in three reads of 16,384 each, every
   expert on the card gave 2,185 to 2,198 tok/s, 9,748 of them 2,194 to 2,201, 8,868 of them 2,205 to 2,213 and 4,704 of them 2,226 to
-  2,238. Room for the K/V does not explain it either (9,748 leave more room than the K/V takes). Not explained.
+  2,238. Room for the K/V does not explain it either (9,748 leave more room than the K/V takes). Two traces of a read of 8,192 show
+  what does: with experts in RAM the CPU computes a share of the chunk's rounded products beside the card, and the card's own products
+  take 1,868 ms in place of 2,043 (traced, so only the ratio counts). With every expert on the card the CPU has no share, because that
+  share is taken from the experts on their way to the card. Giving the CPU a share of the residents' pairs too would bring at most this
+  2 % and may cost on a slower CPU; it is not built.
 
 **A real 8 GB card: GTX 1080** (Pascal, no tensor cores; PCIe 3.0 x8, 180 W, Ryzen 5 2600, DDR4; `9f3ba7cc2`, UD-IQ2_M, FP16 K/V, no
 drafter, cold, two loads; 6,273 of 10,240 experts on the card, 9.10 GiB in RAM, 6 CPU workers):
