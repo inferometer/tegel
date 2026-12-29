@@ -235,9 +235,9 @@ timing 3,518 were computed by the CPU and 1,456 sent up the link, 37 % off the c
 without a text route unlike a text, and as the timing must not move experts, none of theirs comes onto the card.
 
 Measured with the trial on the RTX 2070 (8 GB, about 1,810 to 1,860 of 3,840 experts in RAM, `--prompt-attention fast`,
-cold, 624 tokens written after 2,048 and 500 after 8,192): nine starts, each decided for the side queue at the first
+cold, 624 tokens written after 2,048 and 500 after 8,192): ten starts, each decided for the side queue at the first
 check, 128 steps a way, with gains of +3.7 to +5.4 % (standard errors 0.3 to 0.5) and medians such as 12.74 ms in one
-queue against 12.17 beside it. `auto`, `on` and `off` wrote the same text in each job. Two of the starts had `--spec 4`:
+queue against 12.17 beside it. `auto`, `on` and `off` wrote the same text in each job. Three of the starts had `--spec 4`:
 their 33 to 53 windows of mixed widths were too few for the windows' own trial, which was therefore not seen to decide
 on a card. Whole replies cannot be compared from these jobs: one arm ran 6 % slower than its neighbour in both ways.
 
