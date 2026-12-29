@@ -3027,13 +3027,12 @@ bool OldGpuQwen4Runtime::load_plans() {
 /// them from there.
 bool OldGpuQwen4Runtime::fill_expert_tier() {
     if (ram_held_ && !ram_whole_ && link_rate_ == 0.0) (void) link_speed();
-    core::RunningState state;   // the server takes a copy of it on the card after the load, for checkpoints
+    core::RunningState state;   // the server takes one copy of it on the card after the load, for every conversation's checkpoints
     if (o_.serve && o_.prompt_cache > 0) running_state(state);
     // what a later pin of the experts off the card takes here
     const uint64_t pin = ram_whole_ ? 0 : core::pin_mapping_bytes(model_file_.range("experts").bytes);
-    // a conversation's copy each
     const uint64_t reserve = (static_cast<uint64_t>(std::max(0, o_.vram_reserve_mib)) << 20) + pin + core::ExpertCache::kReadPast +
-                             state.regions_bytes() * static_cast<uint64_t>(std::max<size_t>(1, chats_.size()));
+                             state.regions_bytes();
     std::vector<int64_t> slot_bytes;
     uint64_t used = 0, later = kv_.growth(kv_cells_);   // of the K/V, at the full context
     uint64_t every = later;   // and of every conversation's
