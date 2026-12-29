@@ -251,6 +251,11 @@ the windows' own trial, which that program still had, did not decide in them, no
 drafted tokens a reply), and was taken out. Whole replies cannot be compared from these jobs: one arm ran 6 % slower
 than its neighbour in both ways.
 
+On the RTX 3070 (8 GB, 2,216 of 3,840 experts on the card, the same flags and text, 624 written after 2,048): two
+starts, both decided for the side queue at the first check, +2.8 % +- 0.3 (10.55 ms against 10.26) and +3.0 % +- 0.2
+(10.43 against 10.11); `auto`, `off` and `auto` wrote the same text. That is more than the 1.5 to 1.7 % of the 128-token
+arms above, which compared whole arms.
+
 The gain depends on how many experts are in RAM. One start on the same card with `--vram-reserve-mib 2048`, which left
 about 1,220 experts on the card instead of about 2,000, overturned the family's rule: one queue, after 256 steps a way,
 14.10 ms against 14.25 beside (90th percentiles 15.44 and 15.88), gain -1.0 % +- 0.7. That is the case the trial is
