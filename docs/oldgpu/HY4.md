@@ -60,6 +60,15 @@ Counts from the published files' headers, not measurements:
 The dense part and the K/V of a long context do not fit one 8 GB card together, so on two such cards the split is tried before
 the helper.
 
+Measured on an RTX 3070 with an RTX 2070 SUPER (8 GB each, split) and the GSQ-RCO IQ2_XXS pack of Hy4.1-flash (52.8 GB, the
+table left in its GGUF): the cards hold 3,398 of the 20,992 experts, and the program holds 37.3 GiB of RAM that cannot give way
+at an 8K context and 39.0 GiB at 128K (the experts off the cards, 2 GiB of page-locked rows and the program itself; the load
+takes about two minutes from a SATA SSD). The shared tier of experts takes the available RAM less `--ram-reserve-mib`, so on a
+PC with 60 GB a larger reserve than the default 2,048 keeps the desktop usable; experts beyond it are read from the SSD.
+
+The start order of the experts comes from `data/profiles/hy41flash-42x512.prof` (Hy4-flash: `hy4flash-42x512.prof`), for a pack
+made from a GGUF as for one made from the checkpoint.
+
 ## Cards
 
 - **One card:** every layer on it. Where the context does not fit beside the dense matrices (128K on 8 GB), the start is
