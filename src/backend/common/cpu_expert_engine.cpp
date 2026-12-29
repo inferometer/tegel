@@ -62,7 +62,15 @@ std::atomic<int> g_asked_threads{0};   // set_cpu_threads()
 
 int default_threads() {
     if (const int asked = g_asked_threads.load(std::memory_order_relaxed); asked > 0) return std::min(asked, static_cast<int>(pool_cores().size()));
-    static const int n = cpu_pool_threads(static_cast<int>(pool_cores().size()), kernels::cpu::cgroup_cpu_quota());
+    static const int n = [] {
+        const int cores = static_cast<int>(pool_cores().size());
+        const double quota = kernels::cpu::cgroup_cpu_quota();
+        const int fit = cpu_pool_threads(cores, quota);
+        if (fit < cores)
+            log::info("basalt", "the CPU computes its experts on %d threads, not on all %d cores: this group may use %.2f CPUs (--pool-workers sets another number)",
+                      fit, cores, quota);
+        return fit;
+    }();
     return n;
 }
 

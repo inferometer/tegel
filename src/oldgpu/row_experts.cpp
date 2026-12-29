@@ -61,6 +61,13 @@ size_t rounded_bytes(const ExpertShape& s, int most) {
     return std::max(mmq::q8_bytes(most, width), on_half(s) ? static_cast<size_t>(most) * static_cast<size_t>(width) * 2 : 0);
 }
 
+/// A chunk's rows as a layer's first products take them, rounded once for all the pairs they are in (Launch::rows): `total`
+/// pairs are total / n_used rows. Nothing where no layer's first product takes rows of 8 bits.
+size_t once_bytes(const ExpertShape& s, int total) {
+    const bool any = std::any_of(s.layers.begin(), s.layers.end(), [](const ExpertLayer& l) { return l.gate() != kMxfp8; });
+    return any ? mmq::q8_bytes(total / s.n_used, s.n_in) : 0;
+}
+
 /// A layer's rounded launches' tables, for `total` pairs in launches of `n_expert` experts together: two rows and a scale tail a
 /// pair, two pointers (three where gate and up rows have two types) and a bound an expert, one more bound a launch (4 bytes,
 /// and no launch is without an expert), and what a launch leaves unused: up to 4 bytes before the next one's pointers, or up
@@ -86,18 +93,19 @@ public:
     }
 
     /// The buffers' bytes: the items, the hidden values, by_column's sums, the rounded rows, i at i, the hidden values of the CPU's pairs,
-    /// the tables.
-    static std::array<size_t, 7> sizes(const ExpertShape& s, int most, int total, bool rounded, bool by_column) {
+    /// the tables, a chunk's rows rounded once.
+    static std::array<size_t, 8> sizes(const ExpertShape& s, int most, int total, bool rounded, bool by_column) {
         return {static_cast<size_t>(total) * sizeof(mx::Item), static_cast<size_t>(most) * hidden_width(s, rounded) * 4, by_column ? by_column_sums(s.n_in) * 4 : 0,
                 rounded ? rounded_bytes(s, most) : 0, rounded ? static_cast<size_t>(most) * 4 : 0,
-                rounded ? beside_hidden_bytes(s, static_cast<size_t>(most)) : 0, rounded ? card_table_bytes(s, most, total) : 0};
+                rounded ? beside_hidden_bytes(s, static_cast<size_t>(most)) : 0, rounded ? card_table_bytes(s, most, total) : 0, rounded ? once_bytes(s, total) : 0};
     }
     static size_t aligned(size_t bytes) { return (bytes + 255) / 256 * 256; }
 
     bool open(int most, int total, bool rounded, uint8_t* at, std::string& err) {
         most_ = static_cast<size_t>(most);
         shared_ = at != nullptr;
-        const std::array<size_t, 7> n = sizes(s_, most, total, rounded, by_column_);
+        const std::array<size_t, 8> n = sizes(s_, most, total, rounded, by_column_);
+        once_rows_ = total / s_.n_used;
         cudaError_t e = cudaHostAlloc(reinterpret_cast<void**>(&items_h_), n[0], cudaHostAllocDefault);
         const auto take = [&](auto*& p, size_t bytes) {
             if (e != cudaSuccess || bytes == 0) return;
@@ -106,7 +114,7 @@ public:
             else if ((e = backend::WeightMemory::instance().alloc(&got, bytes)) == cudaSuccess) owned_.push_back(got);
             p = static_cast<std::remove_reference_t<decltype(p)>>(got);
         };
-        take(items_d_, n[0]), take(hidden_, n[1]), take(sums_, n[2]), take(rounded_, n[3]), take(same_, n[4]), take(b_hidden_, n[5]), take(tables_card_, n[6]);
+        take(items_d_, n[0]), take(hidden_, n[1]), take(sums_, n[2]), take(rounded_, n[3]), take(same_, n[4]), take(b_hidden_, n[5]), take(tables_card_, n[6]), take(once_, n[7]);
         if (rounded) {
             const size_t bytes = table_room_ = table_bytes(s_, total);
             if (e == cudaSuccess) e = cudaHostAlloc(reinterpret_cast<void**>(&tables_), bytes, cudaHostAllocMapped);
@@ -126,7 +134,7 @@ public:
         return open_beside(err);
     }
 
-    void begin() override { n_items_ = 0, used_ = 0, stale_ |= shared_; }
+    void begin() override { n_items_ = 0, used_ = 0, stale_ |= shared_, once_of_ = nullptr; }
 
     bool exact(cudaStream_t s, const Launch& l, std::string& err) override {
         const ExpertLayer& at = s_.layers[static_cast<size_t>(l.layer)];
@@ -202,6 +210,11 @@ public:
         m.w_ptrs = up;
         float* product = hidden_ + (s_.gated ? most_ * static_cast<size_t>(s_.n_ff) : 0);
         m.ids = same_, m.dst = product, m.ld_dst = up_rows();
+        // rows that are in several of the layer's pairs: rounded once, here, and a launch copies its pairs' rows from there
+        if (l.rows > 0 && l.rows <= once_rows_ && once_ != nullptr && m.type != kMxfp8 && once_of_ != l.x) {
+            mmq::quantize(l.x, nullptr, once_, m.type, s_.n_in, s_.n_in, l.rows, s);
+            once_of_ = l.x, once_n_ = l.rows, once_layout_ = mmq::activation_layout(m.type);
+        }
         if (!run(s, m, l.x, from, err)) return false;
         if (mixed) {
             const bool as_rounded = mmq::activation_layout(at.up_type) == mmq::activation_layout(at.gate());
@@ -311,7 +324,9 @@ private:
     bool run(cudaStream_t s, const mmq::Product& m, const float* x, const int32_t* from, std::string& err) {
         const int cols = static_cast<int>(m.w_cols), rows = static_cast<int>(m.total_rows);
         if (m.type != kMxfp8) {
-            if (x != nullptr) mmq::quantize(x, from, rounded_, m.type, cols, cols, rows, s);
+            const bool once = x != nullptr && x == once_of_ && from != nullptr && mmq::activation_layout(m.type) == once_layout_;
+            if (once) mmq::gather_q8(once_, once_n_, from, rounded_, rows, cols, s);
+            else if (x != nullptr) mmq::quantize(x, from, rounded_, m.type, cols, cols, rows, s);
             products_->run(m, s);
             return true;
         }
@@ -368,6 +383,9 @@ private:
     float* sums_ = nullptr;       ///< mxfp4_by_column's
     std::unique_ptr<mmq::Context> products_;
     void* rounded_ = nullptr;
+    void* once_ = nullptr;             ///< once_n_ rows of once_of_ as a first product of once_layout_ takes them; null: no layer has such
+    const float* once_of_ = nullptr;   ///< null: none since begin()
+    int once_rows_ = 0, once_n_ = 0, once_layout_ = 0;
     int32_t* same_ = nullptr;     ///< i at i
     std::vector<void*> owned_;    ///< device memory of its own
     bool shared_ = false;         ///< or none: others write into the buffers between two layers

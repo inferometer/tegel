@@ -1,8 +1,9 @@
 # Volta backend (`cuda-volta`, sm_70 / sm_72)
 
 Fork-owned Tegel backend for NVIDIA Volta GPUs (**sm_70 V100**, **sm_72 Xavier**), provided as family compile
-coverage + generic correctness fallbacks. **It has never run on a Volta card**: it is verified by source compile, host
-tests and `cuobjdump` coverage only. Ampere/Turing/Pascal have
+coverage + generic correctness fallbacks. On 29 December 2026 the 13 kernel test programs of the legacy build passed on a Tesla V100 (sm_70, commit 103acc477),
+and Qwen4-35B-A3B gave the logits of a GTX 1080 there; sm_72 is verified by source compile, host tests and `cuobjdump`
+coverage only. Ampere/Turing/Pascal have
 their own backend families; Ada sm_89 and Blackwell sm_120/121 are unsupported targets (D1/D3) and refused by
 `supports_device` (sm_71 is also refused).
 

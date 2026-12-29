@@ -14,7 +14,7 @@ because most of a token's work is there.
 | NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4, or the types of the next table | Q8_0, MXFP8 and BF16, or the types of the next table | tuned for MXFP4 with Q8_0; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
 | Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0, and NVFP4 with MXFP8 of the public pack; the others of the shared tier have not been run | Q8_0; output head also BF16 | runs on one card, or with a second one for experts; not tuned, no drafter: [its page](INKLING2.md) |
-| Gemma 4 (`gemma4`) | as the GGUF stores them (unsloth: IQ2_XXS, IQ2_S, IQ3_S, IQ4_XS gate/up with IQ4_NL or Q8_0 down); none has been run | as the GGUF stores them: Q8_0 of any width, the other row types in widths of 256s; token table Q4_K, Q8_0 | written and compiled, never run on a model: [its page](GEMMA4.md) |
+| Gemma 4 (`gemma4`) | as the GGUF stores them (unsloth: IQ2_XXS, IQ2_S, IQ3_S, IQ4_XS gate/up with IQ4_NL or Q8_0 down); run with unsloth's UD-IQ2_XXS file of the 26B A4B only | as the GGUF stores them: Q8_0 of any width, the other row types in widths of 256s; token table Q4_K, Q8_0 | the 26B A4B in UD-IQ2_XXS runs on two RTX A4000 and answers as llama.cpp does, slower than llama.cpp except on short prompts; no RTX 20 or GTX card, no other size or file yet: [its page](GEMMA4.md) |
 | Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, IQ1 to IQ4; the converter refuses Q2_0 | run with IQ1_S to IQ4_XS and Q3_K to Q6_K, on 8 GB alone and split over two; the public NVFP4 pack tried once: [its page](QWEN38_27B.md) |
 | Muse Glimmer 1.5 (`museglimmer`) | none (dense) | the GGUF's own types; run with GSQ-RCO-IQ3_S, and the public NVFP4 pack tried on one card | runs on one card with MLPs in host memory, or split over two; not tuned: [its page](../models/museglimmer.md#cards-without-fp4-tensor-cores) |
 | Every other model | | | not brought up on old GPUs yet |
@@ -229,8 +229,12 @@ the output does not depend on which card has which layer.
 
 GTX 10 and GTX 16 agree with each other: with the Qwen4 pack of the README's steps a GTX 1660 SUPER and a GTX 1080 Ti give the same
 logits after 4,000 prompt tokens (measured on 25 December 2026, not since). To check a GTX 16, compare it with a GTX 10, not with an RTX card. A pack with Q2_K matrices is
-the exception: those round their activations on a GTX 16 and stay in FP32 on a GTX 10, whose blocks have too little shared
-memory for that tile (read from the code, not run).
+the exception: those round their activations on a GTX 16 and stay in FP32 on a GTX 10 or a Tesla P100, whose blocks have too little
+shared memory (48 KiB) for that tile; the start says so in a warning. Measured on 103acc477 with Qwen3.8-27B UD-IQ3_XXS and Muse
+Glimmer 1.5 GSQ-RCO-IQ3_S, which both hold Q2_K matrices: a Tesla V100 (Volta, no tensor cores, larger blocks) and a Tesla P100 give
+the same logits after 64 prompt tokens and other logits after 2,048, and the P100 reads the 2,048 tokens at a quarter of the V100's
+speed ([speed](SPEED.md)). With Qwen4-35B-A3B UD-IQ4_XS, which has none, a Tesla V100, a Tesla P100 and a GTX 1080 give the same
+logits after 64, 4,000 and 8,192 prompt tokens.
 
 ## NVFP4 and FP8
 

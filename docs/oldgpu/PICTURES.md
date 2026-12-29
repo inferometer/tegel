@@ -1,7 +1,9 @@
 # Pictures and video on GTX 10, RTX 20 and RTX 30 cards
 
-Qwen4-35B-A3B and Qwen3.8-Flash-Next read pictures and video on these cards. The other models of an old-GPU build do not
-yet. Video needs
+Qwen4-35B-A3B and Qwen3.8-Flash-Next read pictures and video on these cards, and this page is about those two. Inkling 2 Mini
+reads pictures with a tower of its own, answered right on RTX A4000 cards and not yet run on a GTX 10 or RTX 20
+([its page](INKLING2.md#pictures)). NemoChonk's pictures are written and have not run with the model
+([its page](../models/mistral5.md#on-rtx-20-and-rtx-30-cards)). The other models of an old-GPU build read text only. Video needs
 FFmpeg's libraries on the machine ([video](../running.md#video)). What a picture is and how a client sends one: [vision](../running.md#vision---vision).
 
 ## The vision tower

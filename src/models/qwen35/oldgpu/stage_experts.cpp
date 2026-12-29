@@ -252,6 +252,24 @@ bool Stage::routed(const Layer& l, float* out, int rows, Rows how, std::string& 
     const int logits = g.moe_experts + 1;
     for (int r = 0; r < rows; r += kPiece)
         if (!dense_.run(stream_, l.router, h_ + static_cast<size_t>(r) * E, rlog_ + static_cast<size_t>(r) * static_cast<size_t>(logits), std::min(kPiece, rows - r), cores, err)) return false;
+    // The shared expert goes into `out`. For written rows it may have a queue of its own (beside()): the card then works on it
+    // while the routes cross and beside the routed experts, whose launches are short of blocks as its own are. It starts behind
+    // the router, whose product may use the same scratch of the dense rows.
+    const bool beside = !prompt && (rows == 1 ? beside_one_ : beside_few_);
+    const cudaStream_t shared = beside ? side_[basalt::oldgpu::SideQueues::kQueues - 1] : stream_;
+    const auto shared_expert = [&] {
+        for (int r = 0; r < rows; r += kPiece) {
+            const int n = std::min(kPiece, rows - r);
+            const float* x = h_ + static_cast<size_t>(r) * E;
+            const int64_t values = static_cast<int64_t>(n) * l.mlp.up.n_out;
+            float *up = work_, *gate = work_ + values;
+            if (!dense_.run(shared, l.mlp.up, x, up, n, cores, err) || !dense_.run(shared, l.mlp.gate, x, gate, n, cores, err, true)) return false;
+            basalt::oldgpu::swiglu(gate, up, values, shared);
+            if (!dense_.run(shared, l.mlp.down, up, out + static_cast<size_t>(r) * E, n, cores, err)) return false;
+        }
+        return true;
+    };
+    if (beside && !(good(side_.fork(stream_, basalt::oldgpu::SideQueues::kQueues), "the shared expert's queue", err) && shared_expert())) return false;
     basalt::oldgpu::RouteRule rule;
     rule.gate = basalt::oldgpu::RouteRule::Gate::softmax, rule.n_expert = g.moe_experts, rule.k = g.moe_used, rule.stride = logits;
     basalt::oldgpu::route_rows(rule, rlog_, rows, ids_, weights_, stream_);
@@ -261,16 +279,7 @@ bool Stage::routed(const Layer& l, float* out, int rows, Rows how, std::string& 
         (host_rows && !good(cudaMemcpyAsync(h_h_, h_, R * E * 4, cudaMemcpyDeviceToHost, stream_), "the routes", err)) ||
         !good(cudaEventRecord(routed_ev_, stream_), "the routes", err))
         return false;
-    // the shared expert meanwhile, into `out`
-    for (int r = 0; r < rows; r += kPiece) {
-        const int n = std::min(kPiece, rows - r);
-        const float* x = h_ + static_cast<size_t>(r) * E;
-        const int64_t values = static_cast<int64_t>(n) * l.mlp.up.n_out;
-        float *up = work_, *gate = work_ + values;
-        if (!dense_.run(stream_, l.mlp.up, x, up, n, cores, err) || !dense_.run(stream_, l.mlp.gate, x, gate, n, cores, err, true)) return false;
-        basalt::oldgpu::swiglu(gate, up, values, stream_);
-        if (!dense_.run(stream_, l.mlp.down, up, out + static_cast<size_t>(r) * E, n, cores, err)) return false;
-    }
+    if (!beside && !shared_expert()) return false;   // meanwhile
     cudaError_t e;
     for (core::SpinWait wait; (e = cudaEventQuery(routed_ev_)) == cudaErrorNotReady;) wait();
     if (!good(e, "the routes", err)) return false;
@@ -278,6 +287,7 @@ bool Stage::routed(const Layer& l, float* out, int rows, Rows how, std::string& 
     c.layer = l.tier, c.rows = rows, c.prompt = prompt, c.rounded = cores;
     c.ids = ids_h_, c.x = h_, c.host_x = h_h_, c.out = pairs_, c.host_out = pairs_h_, c.off = off_h_;
     if (!experts_.run(c, err)) return false;
+    if (beside && !good(side_.join(stream_, basalt::oldgpu::SideQueues::kQueues - 1), "the shared expert's queue", err)) return false;
     basalt::oldgpu::combine_pairs_gated(pairs_, pairs_h_, off_h_, weights_, rlog_ + g.moe_experts, logits, out, rows, g.moe_used, g.n_embd, out, stream_);
     return true;
 }
