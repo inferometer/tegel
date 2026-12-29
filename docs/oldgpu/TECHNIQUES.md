@@ -413,6 +413,9 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   for 128 to 1,024 rounds where it was dearer for its tokens than 4. A drafter's drafts cost time as well: it is asked for 3, and for 7 after three
   windows in a row that kept every row. Asking for 7 every round cost the GTX 1080 1.5 ms a round, 4 % on code and prose. As it is now, same card,
   block drafter, 300 tokens, two runs a side in the order A B B A against e3696ee09: code 42.2 to 42.4 tok/s, prose 59.6 to 59.8, a copy 69.9 to 72.7.
+  With the RTX cards at home, the same file and drafter in the server, 384 tokens, order A B B A, texts equal, means in tok/s, wide windows and the read of the
+  hyper-connections in one launch together: RTX 3070 code 127.1 to 136.9, prose 99.4 to 107.2, a copy 147.8 to 165.2; RTX 2070 SUPER 111.6 to 116.2, 87.1 to
+  90.8, 123.3 to 132.4; both cards 151.6 to 160.9, 101.8 to 105.2 (its two new runs, 108.5 and 101.9, are 6 % apart), 185.9 to 216.6.
 - **A hyper-connection read in one launch** (Qwen4 and Flash-Next, `backend_ext_hc_read_rows.cu`). The open, the down product and the up product were three
   launches for more than one token. Now the blocks of one launch wait for each other: a block holds its weights in registers when the step before it
   ends and takes one token after the other. RTX A4000, us for 1, 2, 3, 4 and 8 tokens, Qwen4-35B's shape: 24.2 27.6 33.6 39.0 69.1 by the steps, 17.1 20.4 23.9
