@@ -47,6 +47,7 @@ public:
         int layer = 0;
         const std::vector<Work>* work = nullptr;      ///< at most open()'s `most` pairs
         const float* x = nullptr;                     ///< [rows][n_in]
+        int rows = 0;                                 ///< rounded(): x's rows, where they are in enough of the layer's pairs to be rounded once; 0: a pair at a time
         float* out = nullptr;                         ///< [n_in] a pair, unweighted: pair p in row p,
         bool packed = false;                          ///< or the i-th pair of the work in row i
         bool ram_form = false;                        ///< the experts lie as ExpertModel::ram_form() says (exact and beside)

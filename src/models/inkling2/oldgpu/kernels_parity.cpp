@@ -120,6 +120,18 @@ void test_rows() {
     }
     check("norm", y.host(), ry, 5e-6), same("norm", y.host(), y1.host()), same("norm, the second", y.host(), y2.host()), same("norm, the copy", y.host(), copy.host());
     check("router product", p.host(), rp, 5e-5), same("router product", p.host(), p1.host());
+    {   // a chunk's kernel: rows that repeat the five have their bits, in a last tile that is not full too
+        constexpr int many = 301;
+        Floats lx(many * kEmbd);
+        for (int r = 0; r < many; ++r) std::memcpy(&lx[r * kEmbd], &x[r % rows * kEmbd], kEmbd * sizeof(float));
+        const Dev<float> dl(lx);
+        Dev<float> lp(many * 128);
+        f32_rows(dm.p, dl.p, lp.p, kEmbd, 128, many, nullptr);
+        const Floats got = lp.host(), want = p.host();
+        Floats again(many * 128);
+        for (int r = 0; r < many; ++r) std::memcpy(&again[r * 128], &want[r % rows * 128], 128 * sizeof(float));
+        same("router product, a chunk of 301 rows", again, got, "");
+    }
 
     Floats l = normal(4096, 40.0f);
     Dev<float> dl(l), g(l), a(normal(4096));
@@ -390,10 +402,10 @@ uint64_t fold(uint64_t h, const Floats& v) {
     return h;
 }
 
-/// The controllers' bits, as the first kernels gave them: every card computes the same.
+/// The controllers' bits, as the tiles of the down product and the chains of the up product give them: every card computes the same.
 void test_control_bits() {
     constexpr int count = 4, rows = 6;
-    constexpr uint64_t kBits = 0x2dd8d17fb43dcd0cull;
+    constexpr uint64_t kBits = 0xdd25cde26dac59e3ull;
     uint32_t state = 7;
     const auto values = [&](size_t n, float scale) {
         Floats v(n);
@@ -432,7 +444,7 @@ void test_control_bits() {
     }
     const uint64_t h = fold(kNoBits, y.host());
     failures += h != kBits;
-    std::printf("  %s %-52s %016llx\n", h == kBits ? "ok  " : "FAIL", "controllers, the bits of the first kernels", static_cast<unsigned long long>(h));
+    std::printf("  %s %-52s %016llx\n", h == kBits ? "ok  " : "FAIL", "controllers, the bits of every card", static_cast<unsigned long long>(h));
 }
 
 uint64_t chunk_bits = kNoBits;   ///< of every prompt attention over FP16 cells so far, without tensor cores

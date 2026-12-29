@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <span>
 #include <string>
@@ -106,9 +108,116 @@ inline std::string side_line(std::string_view what, std::span<const std::string_
     return line + took;
 }
 
-/// The start line of a choice that was not timed: `what` is the step, `way` the way taken, `why` what the choice rests on.
-inline std::string side_line_untimed(std::string_view what, std::string_view way, std::string_view why) {
-    return std::string("--side-queues auto: ").append(what).append(": ").append(way).append(", not timed: ").append(why).append("; --side-queues on or off tries the other way");
-}
+/// Which of two ways of running a step is the faster, decided on the steps a model really runs: the written tokens of its replies. Both ways
+/// give the same bits, so any step may run either way, and a trial costs no time at the start and leaves nothing to hide from the counts.
+/// Way 0 is the plain one. The owner names the way it would take without a trial (`prior`: a rule from measurements of the card's
+/// family); the trial keeps that way unless the steps show the other one by a margin.
+///
+/// The owner asks way() before a step, runs the step that way and reports its time with took(). While nothing is decided the ways take turns
+/// in the order one, beside, beside, one, so that the context's growth and a card's warming meet both alike; a step's own length (its
+/// tokens, its experts off the card) falls on either way by chance, and the standard error says how far that goes. Not paired.
+///
+/// Checked when both ways have `first` clean steps, then at twice as many, up to `most`. The steps before a decision run the ways by
+/// turns whatever the prior:
+///   gain = 1 - median(way 1) / median(way 0), and its standard error from the two medians' own, each taken as
+///   1.2533 * 1.4826 * MAD / sqrt(n) (the standard error of a median of normal values, with the spread from the MAD; an approximation).
+///   The margin is `margin` or 2 standard errors, whichever is larger.
+///   Way 1 for the run: gain - margin >= `gain`. Way 0 for the run: gain + margin < `gain`.
+///   Neither after `most` steps a way: the prior, and the line says that the trial stayed inside the margin.
+///   Way 1 is given up for way 0 in every case when its 90th percentile is more than `slow` over way 0's.
+/// The margin has a floor because the standard error understates how far two starts differ: two starts on one card gave +5.4 % +- 0.3
+/// and +3.7 % +- 0.4. A gain near the line therefore ends at the prior, the same from start to start.
+/// The price of a trial: half of its steps run the slower way, 128 of the first 256 written tokens of a start where the gain is clear,
+/// 256 of the first 512 where it is not.
+/// Measured for the defaults (one model of 30 layers on an RTX 2070 with experts in RAM; docs/oldgpu/TECHNIQUES.md, entry 44): the standard error was 0.6 % of a
+/// step at 64 steps a way, 0.4 % at 128 and 0.3 % at 256, and simulated trials decided as those figures say.
+///
+/// The state is the loaded model's: it lasts over replies and conversations. A step that did more than a token's work (experts copied
+/// to a card, a K/V block grown) is reported as not clean and counts for neither way; one such step costs more than a whole gain.
+class SideTrial {
+public:
+    struct Rule {
+        int first = 128;
+        int most = 256;
+        double gain = 0.01;     ///< the least gain worth the second way
+        double margin = 0.01;   ///< the least distance of a measured gain from that line, either side
+        double slow = 0.03;
+        int prior = 0;          ///< the way kept when the trial stays inside the margin
+    };
+    /// What the last check found.
+    struct Found {
+        int steps = 0;                 ///< clean steps of the way with fewer
+        double ms[2] = {0.0, 0.0};     ///< medians
+        double slow_ms[2] = {0.0, 0.0};   ///< 90th percentiles
+        double gain = 0.0, error = 0.0;   ///< shares of way 0's median
+        bool open = false;                ///< inside the margin to the end: the prior was kept
+    };
+    SideTrial() = default;
+    explicit SideTrial(const Rule& r) : rule_(r), next_(r.first) {}
+
+    /// The way of the next step.
+    int way() const { return decided_ ? kept_ : (turn_ % 4 == 1 || turn_ % 4 == 2 ? 1 : 0); }
+    bool decided() const { return decided_; }
+    const Found& found() const { return found_; }
+    /// The step that way() was asked for has run in `way` and took `ms`. Returns true when this step decided.
+    bool took(int way, double ms, bool clean = true) {
+        if (decided_) return false;
+        ++turn_;
+        if (!clean || way < 0 || way > 1) return false;
+        times_[way].push_back(ms);
+        if (static_cast<int>(std::min(times_[0].size(), times_[1].size())) < next_) return false;
+        check();
+        return decided_;
+    }
+    /// The line of a decision: `what` is the step, `names` the two ways.
+    std::string line(std::string_view what, std::span<const std::string_view> names) const {
+        std::string l = "--side-queues auto: ";
+        l.append(what).append(": ");
+        if (!decided_ || names.size() != 2) return l + "not decided";
+        char figures[224];
+        std::snprintf(figures, sizeof figures, " after %d steps a way of the replies: %.*s %.2f ms, %.*s %.2f (medians; 90th percentiles %.2f and %.2f), gain %+.1f %% +- %.1f (standard error)",
+                      found_.steps, static_cast<int>(names[0].size()), names[0].data(), found_.ms[0], static_cast<int>(names[1].size()), names[1].data(), found_.ms[1],
+                      found_.slow_ms[0], found_.slow_ms[1], 100.0 * found_.gain, 100.0 * found_.error);
+        l.append(names[static_cast<size_t>(kept_)]);
+        if (found_.open) l.append(", as measured on cards of its kind, the trial staying inside the margin");
+        return l.append(figures);
+    }
+
+private:
+    void check() {
+        double mad[2];
+        for (int w = 0; w < 2; ++w) {
+            std::vector<double> t = times_[w];
+            std::sort(t.begin(), t.end());
+            const auto median = [](const std::vector<double>& v) { return v.size() % 2 == 1 ? v[v.size() / 2] : (v[v.size() / 2 - 1] + v[v.size() / 2]) / 2.0; };
+            found_.ms[w] = median(t);
+            found_.slow_ms[w] = t[std::min(t.size() - 1, t.size() * 9 / 10)];
+            for (double& x : t) x = x > found_.ms[w] ? x - found_.ms[w] : found_.ms[w] - x;
+            std::sort(t.begin(), t.end());
+            mad[w] = median(t);
+        }
+        found_.steps = static_cast<int>(std::min(times_[0].size(), times_[1].size()));
+        if (found_.ms[0] <= 0.0) return (void) (decided_ = true, kept_ = rule_.prior, found_.open = true);
+        const auto error = [&](int w) { return 1.2533 * 1.4826 * mad[w] / std::sqrt(static_cast<double>(times_[w].size())); };
+        found_.gain = 1.0 - found_.ms[1] / found_.ms[0];
+        found_.error = std::sqrt(error(0) * error(0) + error(1) * error(1)) / found_.ms[0];
+        const bool slow = found_.slow_ms[1] > found_.slow_ms[0] * (1.0 + rule_.slow);
+        const double margin = std::max(rule_.margin, 2.0 * found_.error);
+        if (found_.gain - margin >= rule_.gain) decided_ = true, kept_ = 1;
+        else if (found_.gain + margin < rule_.gain) decided_ = true, kept_ = 0;
+        else if (next_ >= rule_.most) decided_ = true, kept_ = rule_.prior, found_.open = true;
+        else next_ = std::min(next_ * 2, rule_.most);
+        if (decided_ && kept_ == 1 && slow) kept_ = 0, found_.open = false;
+        if (decided_) times_[0] = {}, times_[1] = {};
+    }
+
+    Rule rule_;
+    int next_ = Rule{}.first;
+    int64_t turn_ = 0;
+    std::vector<double> times_[2];
+    bool decided_ = false;
+    int kept_ = 0;
+    Found found_;
+};
 
 }  // namespace basalt::oldgpu
