@@ -184,6 +184,8 @@ private:
     /// Whether an expert reaches side `i` within a layer's other work. Then an expert in RAM gets a place of its card while
     /// decoding as a layer sends it there (stay), otherwise by begin()'s uploads, as every expert in the file does.
     bool quick(size_t i) const { return !share_.empty() && share_[i].link_us().front() <= kLayerUs; }
+    /// How long begin()'s uploads still have a side's link: they went first.
+    double uploads_us(size_t i, int layer) const { return sides_[i]->card.uploads().under_way() * share_[i].link_us()[static_cast<size_t>(layer)]; }
     /// What else a chunk's layer brings over a side's link, in experts: the helper's rows, or its results on the main card.
     /// Those of a short chunk come through host memory, and are few.
     double beside_uploads(size_t side, int layer, int rows) const {

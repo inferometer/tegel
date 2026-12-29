@@ -613,8 +613,9 @@ std::vector<std::vector<RoutedExperts::Group>> RoutedExperts::share(int layer, s
     std::ptrdiff_t at = 0;
     for (size_t i = 0; i < sides_.size() && at < in_ram; ++i) {
         const std::ptrdiff_t left = std::ssize(missed) - at;
-        std::ptrdiff_t n = share_[i].to_card(layer, static_cast<int>(left), 0.0);
-        const bool look = n == left && in_ram == std::ssize(missed) && share_[i].again(layer, static_cast<int>(left), 0.0);
+        const double busy = uploads_us(i, layer);
+        std::ptrdiff_t n = share_[i].to_card(layer, static_cast<int>(left), busy);
+        const bool look = n == left && in_ram == std::ssize(missed) && share_[i].again(layer, static_cast<int>(left), busy);
         if (look) --n;
         if (n == 0 && !look && quick(i) && heat_.place_for(layer, missed[static_cast<size_t>(at)].expert, {layer}, sides_[i]->helper() ? core::ExpertHeat::Card::Second : core::ExpertHeat::Card::First) != core::ExpertHeat::kNone) n = 1;
         for (n = std::min(n, in_ram - at); n > 0; --n) of[i].push_back(std::move(missed[static_cast<size_t>(at++)]));
@@ -719,6 +720,8 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
     }
     const auto arriving = [&](const Group& g) { return arriving_[key(c.layer, g.expert)] != 0; };
     if (std::any_of(all.begin(), all.end(), arriving) && !(settle_arrivals(err) && land(true, err))) return false;
+    // the uploads that have landed since the last layer hold up no link, and their experts are in their places
+    if (!c.prompt && std::any_of(sides_.begin(), sides_.end(), [](const auto& s) { return s->card.uploads().under_way() > 0; }) && !land(false, err)) return false;
     std::vector<std::vector<Group>> here(sides_.size());
     std::vector<std::vector<const uint8_t*>> places(sides_.size());
     std::vector<std::vector<int32_t>> held(sides_.size());   // the same experts' places, counted on their card
