@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import itertools
 import json
+import tempfile
 import unittest
 from contextlib import contextmanager
 from datetime import datetime
@@ -16,6 +17,7 @@ from serve.engine.mock import MockEngine
 from serve.engine.process import request_err
 from serve.handler import serve
 from serve.models.museglimmer import EOT, IMAGE_END, IMAGE_START, OWN_TOKENS, VID_END, VID_SEP, VID_START, MuseGlimmer
+from serve.router import Router
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -142,6 +144,23 @@ class SessionDatePin(unittest.TestCase):
             second = self.svc.engine.requests[-1][0]
         self.assertEqual(first, second)  # identical ids: the whole prefix, date line included, is reused
         self.assertEqual(self.pinned("s1"), "2026-01-02")
+
+    def test_a_restart_on_another_day_keeps_the_identical_prompt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            prompts = []
+            for day in (DAY_ONE, DAY_TWO):
+                svc = glimmer_service()
+                httpd = serve(Router([svc], session_dates_path=Path(folder) / "session-dates.json"), port=0)
+                self.port = httpd.server_address[1]
+                try:
+                    with clock_at(day):
+                        self.assertEqual(self.chat(session="s1")[0], 200)
+                    prompts.append(svc.engine.requests[-1][0])
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+                    svc.stop()
+            self.assertEqual(prompts[0], prompts[1])
 
     def test_the_first_render_keeps_the_date_the_request_read(self):
         # the clock moves between the dialect's read and the render: the prompt keeps the resolved date,
