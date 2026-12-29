@@ -859,6 +859,8 @@ full.flag = {action = "switch"}
 full.help = "measure everything there is to try, however long it takes; without it tune stops after about 5 minutes"
 undo.flag = {action = "switch"}
 undo.help = "put the settings from before the last tune back"
+allow-rounding.flag = {action = "switch"}
+allow-rounding.help = "switch on what rounds more and is faster here, without the question; such a setting changes the model's output a little, and tune says by how much"
 engine-bin.flag = {hidden = true}
 started-in.flag = {hidden = true, default = "."}
 
