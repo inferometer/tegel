@@ -1,9 +1,12 @@
 // src/models/qwen35/oldgpu/model.hpp - the dense model on cards without FP8 tensor cores: the pack mapped in host memory, a
 // stage of layers per card, the pack's drafter (a DFlash 2 block drafter, or else the one layer in the last stage), and the
-// one conversation they hold.
+// one conversation they hold. The routed-expert variant (qwen35moe, Qwen3.6-35B-A3B) is the same model with the experts'
+// tier in its stages: one card, a helper card that holds and computes experts, or the layers divided between two cards
+// (oldgpu/lay.hpp), and a K/V that grows with the conversation.
 #pragma once
 
 #include "basalt/model/adapter.hpp"
+#include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
 #include "models/qwen35/oldgpu/stage.hpp"
 #include "oldgpu/behind.hpp"
@@ -23,6 +26,16 @@ public:
     int64_t context() const override { return context_; }
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
+    /// The experts' places that prompt chunks over Dense::kPiece tokens borrow for their buffers, over the cards; 0 where such
+    /// chunks have memory of their own (every expert fits beside it, or the places are too few).
+    int64_t lent_places() const {
+        int64_t n = 0;
+        for (const auto& s : stages_) n += s->lends() ? s->experts().lendable() : 0;
+        return n;
+    }
+    /// The routed-expert variant's part of a pack whose tensors and geometry `pack` has: where its experts lie, and the pack
+    /// mapped for them (model_experts.cpp).
+    static bool open_experts(const std::string& path, Pack& pack, platform::MappedFile& map, std::string& err);
 
 private:
     int64_t vocab() const override { return pack_.geo.n_vocab; }
@@ -32,7 +45,7 @@ private:
     int feed_rows() const override { return chunk_; }
     int checkpoint_rows() const override { return kLongChunk; }
     static_assert(basalt::oldgpu::attention::kFewRows == model::Conversation::kExactRows, "exact and rounded part where the kernels do");
-    void reading(int64_t, bool rounded) override { how_ = rounded ? Stage::Rows::long_prompt : Stage::Rows::prompt; }
+    void reading(int64_t tokens, bool rounded) override { how_ = rounded ? Stage::Rows::long_prompt : Stage::Rows::prompt, read_to_ = pos_ + tokens; }
     void stop_when(std::function<bool()> stop) override {
         for (const auto& s : stages_) s->stop_when(stop);
     }
@@ -50,19 +63,29 @@ private:
     std::vector<model::ConversationCells> cells(int64_t positions) const override;
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override;
     bool move_cells(std::span<const model::CellPiece> pieces, bool to_host) override { return cell_copies_.run(pieces, to_host); }
-    model::ModelSession::ExpertCounts expert_counts() const override { return {}; }
-    std::vector<model::ModelSession::CardExperts> card_experts() const override { return {}; }
+    bool hold(int64_t positions) override { return hold_kv(positions, false); }
+    bool refused() const override { return refused_; }
+    double off_card_expert_share() const override { return basalt::oldgpu::off_card_expert_share(stages_); }
+    uint64_t weights_in_file() const override { return weight_places().experts_file; }
+    model::ModelSession::ExpertCounts expert_counts() const override { return basalt::oldgpu::expert_counts(stages_); }
+    std::vector<model::ModelSession::CardExperts> card_experts() const override { return basalt::oldgpu::card_experts(stages_); }
     std::vector<model::ModelSession::CardKv> card_kv() const override;
     model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
 
-    /// A prompt's rows at a time; the longer where MLPs stream to the card, once a chunk.
+    /// A prompt's rows at a time; the longer where MLPs stream to the card, once a chunk, and where a layer's experts do.
     static constexpr int kChunk = 512, kLongChunk = 2048;
 
     bool split() const { return stages_.size() > 1; }
     Stage& last() const { return *stages_.back(); }
     /// The cards' layers for this request, first_[i] to first_[i + 1].
     bool place(const model::LoadRequest& req, std::vector<Stage::Setup>& setups);
+    /// The same for the routed-expert variant: one card, a helper card or a split (model_experts.cpp).
+    bool lay_experts(const model::LoadRequest& req, std::vector<Stage::Setup>& setups);
+    /// Room in every stage's caches for the first `positions` positions, before anything of a feed is computed (oldgpu/staged.hpp).
+    bool hold_kv(int64_t positions, bool give_back) {
+        return basalt::oldgpu::hold_kv(stages_, positions, give_back, [this] { return settle(); }, refused_, err_);
+    }
     /// The tokens' embeddings.
     bool embed(const int32_t* tokens, int n, float* out);
     /// The pack's block drafter beside the stage with the head (null: as open() would take it, for its size).
@@ -80,6 +103,7 @@ private:
     bool catch_up(int32_t token);
 
     Pack pack_;
+    platform::MappedFile map_;           ///< the pack, where the experts are read from
     model::ModelDesc desc_;
     int64_t context_ = 0;
     int window_ = 1, chunk_ = kChunk;
@@ -95,6 +119,12 @@ private:
     float* rows_h_ = nullptr;            ///< page-locked: a chunk's embeddings
     std::vector<float> few_h_;           ///< the one-layer drafter's
     int64_t pos_ = 0;
+    int64_t read_to_ = 0;                ///< where the prompt read under way ends: its K/V room is asked for once
+    int64_t written_ = 0;                ///< tokens decoded since the last prompt
+    bool refused_ = false;               ///< the last hold_kv() lacked only room
+    bool int8_kv_ = false;               ///< --kv int8
+    const char* kv_name() const { return int8_kv_ ? "int8" : "fp16"; }
+    bool auto_split_ = false;            ///< --gpu-mode auto divided the layers because the plan gave every expert a place
     Stage::Rows how_ = Stage::Rows::prompt;   ///< the prompt being read, by its length alone
     int64_t fed_pos_ = 0;                ///< of the last feed()
     int fed_rows_ = 0;

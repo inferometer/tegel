@@ -2,7 +2,7 @@
 
 An old-GPU build runs the dense Qwen models (`qwen35`: Qwen3.8-27B, Qwen3.5) on a runtime of its own,
 `src/models/qwen35/oldgpu`, with the shared kernels of `src/oldgpu`. The upstream runtime needs FP8 and FP4 tensor cores.
-`qwen35moe` still uses the older path.
+The routed-expert variant `qwen35moe` runs on the same runtime, not yet with a real model: [Qwen3.6-35B-A3B on old cards](QWEN36_35B.md).
 
 ## Pack
 
@@ -173,4 +173,13 @@ MLPs in host memory (not timed). With 131,072 none starts, and the error says ho
 
 ## Not there yet
 
-One conversation at a time, no images, no `--kv` but fp16, no `--kv-resident`, no rope scaling, and at most two cards.
+One conversation at a time, no images, `--kv fp16` only, no `--kv-resident`, no rope scaling, and at most two cards.
+
+`--kv int8` is refused for this model on these cards. The attention it shares with Qwen3.6-35B-A3B has 8-bit cells (codes with a scale
+for each 32 values, 272 bytes a cell instead of 512), and there they are measured
+([QWEN36_35B.md](QWEN36_35B.md#flags)); with this model, and beside its block drafter, they have not run.
+
+A long prompt read in one piece and the same prompt cut by the conversation cache (the default: the server reads up to a state it keeps, then
+the rest) have different last digits, because a long piece's rounding depends on the rows it holds. That is the server's and this runtime's
+shared code; it was measured with Qwen3.6-35B-A3B ([there](QWEN36_35B.md#on-the-real-model): mean KLD 0.00133 between the two, both level
+against llama.cpp), not with this model.

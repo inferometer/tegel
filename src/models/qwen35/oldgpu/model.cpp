@@ -1,6 +1,7 @@
 // src/models/qwen35/oldgpu/model.cpp - see model.hpp.
 #include "models/qwen35/oldgpu/model.hpp"
 
+#include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/lowbit_decode.hpp"
 #include "backend/common/lowbit_geometry.hpp"
 #include "basalt/core/device.hpp"
@@ -50,6 +51,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         s.context = context_, s.chunk = static_cast<int>(std::min<int64_t>(chunk_, context_)), s.window = window_;
         s.mtp = mtp_, s.taps = block_.target_layers;
         s.threads = req.pool_workers;
+        s.int8_kv = int8_kv_;
         setups.push_back(s);
         const core::OnDevice on(s.device);
         size_t f = 0, all = 0;
@@ -128,7 +130,13 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     for (const TensorInfo& t : pack_.file->tensors()) pack_.tensors[t.name] = &t;
     pack_.geo = geometry(*pack_.file, err_);
     if (!err_.empty()) return fail(err_);
+    if (const std::string why = Stage::refusal(pack_.geo); !why.empty()) return {model::Status::NotImplemented, "qwen35: " + why};
     desc_ = describe_meta(*pack_.file);
+    const bool moe = pack_.moe();
+    if (moe) {
+        desc_.n_expert = pack_.geo.moe_experts, desc_.n_expert_used = pack_.geo.moe_used, desc_.n_ff_exp = pack_.geo.moe_ff, desc_.n_expert_shared = 1;
+        if (!open_experts(req.paths.front(), pack_, map_, err_)) return fail(err_);
+    }
     const int64_t longest = pack_.geo.context_length;
     context_ = req.max_context > 0 ? req.max_context : longest > 0 ? std::min(kContext, longest) : kContext;
     if (longest > 0 && context_ > longest) return fail("--max-context " + std::to_string(context_) + " is over the model's " + std::to_string(longest));
@@ -142,15 +150,22 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
             std::adjacent_find(taps.begin(), taps.end(), std::greater_equal<int>()) != taps.end())
             return fail("the pack's block drafter has a shape this card's runtime does not run");
         window_ = std::min({req.spec, block_.block, Stage::kWindow});
-    } else if (req.draft && req.spec > 1 && pack_.find("mtp.fc.weight") != nullptr) {
-        mtp_ = true, window_ = std::min(req.spec, Stage::kLayerWindow);
+    } else if (req.draft && req.spec > 1 && pack_.find("mtp.fc.weight") != nullptr && (!moe || pack_.drafter_experts())) {
+        // the drafter's layer of the routed-expert variant has experts of its own: without them in the pack it does not draft
+        mtp_ = true, window_ = std::min(req.spec, moe ? Stage::kWindow : Stage::kLayerWindow);
     }
 
+    int8_kv_ = req.kv == "int8";
+
     std::vector<Stage::Setup> setups;
-    if (!place(req, setups)) return fail(err_);
-    if (chunk_ < kLongChunk && std::any_of(setups.begin(), setups.end(), [](const Stage::Setup& s) { return s.hosted > 0; })) {
-        chunk_ = kLongChunk, setups.clear();
+    if (moe) {
+        if (!lay_experts(req, setups)) return fail(err_);
+    } else {
         if (!place(req, setups)) return fail(err_);
+        if (chunk_ < kLongChunk && std::any_of(setups.begin(), setups.end(), [](const Stage::Setup& s) { return s.hosted > 0; })) {
+            chunk_ = kLongChunk, setups.clear();
+            if (!place(req, setups)) return fail(err_);
+        }
     }
     const size_t row = static_cast<size_t>(pack_.geo.n_embd);
     if (const cudaError_t e = cudaHostAlloc(reinterpret_cast<void**>(&rows_h_), static_cast<size_t>(chunk_) * row * 4 * (mtp_ ? 2 : 1), cudaHostAllocPortable); e != cudaSuccess)
@@ -158,8 +173,21 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     for (const Stage::Setup& s : setups) {
         stages_.push_back(std::make_unique<Stage>());
         if (!stages_.back()->open(s, err_)) return fail(err_);
-        basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, fp16 KV %s%s; written rows meet %d matrices in 8 bits, %d in FP32",
-                          s.device, s.first, s.last - 1, s.hosted, static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(),
+        if (moe) {
+            const Stage& t = *stages_.back();
+            basalt::log::info("basalt qwen35", "card %d: layers %d to %d, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, %s KV %s at the full context, %lld of the experts' places lent to prompt chunks over %d tokens, %d CPU workers%s%s",
+                              s.device, s.first, s.last - 1, static_cast<long long>(t.experts().slots()), static_cast<long long>(t.experts().total()),
+                              static_cast<double>(t.experts().bytes()) / kGiB, static_cast<double>(t.experts().held_bytes()) / kGiB, static_cast<long long>(context_),
+                              kv_name(), gib(t.kv_bytes()).c_str(), static_cast<long long>(t.lends() ? t.experts().lendable() : 0), Dense::kPiece, backend::common::cpu_task_threads(0),
+                              s.helper >= 0 ? ", a helper card for experts" : "", s.mtp && s.last == pack_.geo.n_layers ? ", the drafter" : "");
+            // the plan's promise against what the card gave: the free memory it was calculated from may have moved since
+            if (auto_split_ && t.experts().slots() < t.experts().total())
+                basalt::log::warn("basalt qwen35", "gpu-mode auto divided the layers expecting a place for every expert, and card %d has %lld of %lld: --gpu-mode peer may be the faster one",
+                                  s.device, static_cast<long long>(t.experts().slots()), static_cast<long long>(t.experts().total()));
+            continue;
+        }
+        basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, %s KV %s%s; written rows meet %d matrices in 8 bits, %d in FP32",
+                          s.device, s.first, s.last - 1, s.hosted, static_cast<long long>(context_), kv_name(), gib(stages_.back()->kv_bytes()).c_str(),
                           s.mtp && s.last == pack_.geo.n_layers ? ", the drafter" : "", stages_.back()->in_8_bits(), stages_.back()->in_fp32());
     }
     if (split()) {
@@ -180,7 +208,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
 
 model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (stages_.empty()) return {model::Status::Error, "qwen35: the model is not planned"};
-    sessions.push_back(model::make_conversation_session(*this, "fp16"));
+    sessions.push_back(model::make_conversation_session(*this, kv_name()));
     return {};
 }
 
@@ -188,7 +216,7 @@ bool Model::reset() {
     std::string dropped;   // a failed prompt's state goes with it
     if (split()) (void) behind_.settle(dropped);
     err_.clear();
-    pos_ = 0, fed_rows_ = 0;
+    pos_ = 0, fed_rows_ = 0, read_to_ = written_ = 0;
     for (const auto& s : stages_)
         if (!s->reset(err_)) return false;
     return true;
@@ -295,6 +323,8 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     err_.clear();
     if (n < 1 || n > (prompt ? chunk_ : window_) || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     if (!prompt && !settle()) return false;
+    const basalt::oldgpu::FeedRoom room = basalt::oldgpu::feed_room(pos_, n, prompt, context_, read_to_, written_);
+    if (!hold_kv(room.positions, room.give_back)) return false;
     const size_t E = static_cast<size_t>(pack_.geo.n_embd), values = static_cast<size_t>(n) * E;
     const Stage::Rows how = prompt ? how_ : Stage::Rows::window;
     // a prompt's later chunks leave one cell open, which read() fills
@@ -357,6 +387,7 @@ bool Model::draft(int32_t anchor, int n, const std::function<bool(int, int)>& ne
     n = static_cast<int>(std::min<int64_t>(n, context_ - pos_ - 1));
     if (drafter_) return drafter_->draft(anchor, pos_, std::clamp(n, 0, drafter_->drafts()), ids, chance, made, err_);
     if (!mtp_ || pos_ == 0 || n < 1 || s.followed() >= pos_) return true;
+    if (!hold_kv(std::min(pos_ + n, context_), false)) return false;   // the drafter's cells of the tokens it proposes
     if (!catch_up(anchor)) return false;
     for (;;) {
         if (!s.drafted(ids[made], chance[made], err_)) return false;
@@ -367,7 +398,7 @@ bool Model::draft(int32_t anchor, int n, const std::function<bool(int, int)>& ne
 }
 
 void Model::restored(int64_t position) {
-    pos_ = position, fed_rows_ = 0;
+    pos_ = position, fed_rows_ = 0, read_to_ = 0;
     for (const auto& s : stages_) s->restored(position);
 }
 
@@ -385,10 +416,11 @@ void Model::running_state(core::RunningState& s) const {
 
 std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
     std::vector<model::ConversationCells> all;
-    constexpr size_t kRow = basalt::oldgpu::attention::kDim * sizeof(uint16_t);
     for (const auto& s : stages_)
-        for (const basalt::oldgpu::attention::Cache& c : s->caches())
-            all.push_back(basalt::oldgpu::cells_of(s->device(), positions, 1, basalt::oldgpu::attention::kDim, {{c.k, kRow}, {c.v, kRow}}));
+        for (const basalt::oldgpu::attention::Cache& c : s->caches()) {
+            const size_t row = static_cast<size_t>(basalt::oldgpu::attention::cell_words(c.form)) * sizeof(uint16_t);
+            all.push_back(basalt::oldgpu::cells_of(s->device(), positions, 1, basalt::oldgpu::attention::kDim, {{c.k, row}, {c.v, row}}, int8_kv_ ? 1 : 0));
+        }
     return all;
 }
 
@@ -400,7 +432,11 @@ bool Model::copy_cells(int device, void* to, const void* from, size_t bytes, boo
 
 model::WeightPlaces Model::weight_places() const {
     model::WeightPlaces w;
-    for (const auto& s : stages_) w.trunk_host += s->hosted_bytes();
+    for (const auto& s : stages_) {
+        const basalt::oldgpu::ExpertTally t = s->tally();
+        w.experts_vram += t.vram, w.experts_ram += t.ram, w.experts_file += t.file;
+        w.trunk_host += s->hosted_bytes();
+    }
     if (const TensorInfo* t = pack_.find("token_embd.weight")) w.trunk_host += tensor_payload_bytes(*t);
     return w;
 }

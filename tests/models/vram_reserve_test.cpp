@@ -24,7 +24,7 @@ int main(int argc, char** argv) {
     const Want want[] = {{&kQwen4expReserve, 700, 700}, {&kQwen4A3bReserve, 544, 544}, {&kGemma4Reserve, 1024, 1024}, {&kInkling2Reserve, 1024, 1024},
                          {&kHy4flashReserve, 1536, 512}, {&kGlm5nextReserve, 0, 0}, {&kDeepseek41Reserve, 0, 0},
                          {&kErnie55Reserve, 0, 0}, {&kMistral5Reserve, 512, 512}, {&kNemotronhReserve, 512, 512},
-                         {&kQwen35Reserve, 0, 0}};
+                         {&kQwen35Reserve, 0, 0}, {&kQwen35MoeReserve, 512, 512}};
     for (const Want& w : want) {
         const std::string n = w.d->arch;
         check(default_vram_reserve_mib(*w.d, 1) == w.mib, n + ": unset, one card: " + std::to_string(w.mib));
@@ -40,6 +40,8 @@ int main(int argc, char** argv) {
     check(resolve_vram_reserve(true, 0, kGlm5nextReserve.mib, 512 + 900).how == How::Raised, "glm5next: a given 0 is raised to its floor");
     check(old_gpu_reserve_mib(300, false) == 300 && old_gpu_reserve_mib(300, true) == 700 && old_gpu_reserve_mib(1024, true) == 1024,
           "an old GPU's reserve: its model's own, at least 700 where the driver pages");
+    check(old_gpu_reserve_mib(kQwen35MoeReserve.mib, false) == 512 && old_gpu_reserve_mib(kQwen35MoeReserve.mib, true) == 700,
+          "qwen35moe on an old GPU: 512, and 700 where the driver pages");
     check(kQwen4expSmallCardReserveMib == 300 && kQwen4expSmallCardReserveMib < kQwen4expReserve.mib, "qwen4exp: small-card reserve 300");
     check(resolve_vram_reserve(false, 0, kQwen4A3bReserve.mib, kFloor).mib == 544, "qwen4exp-a3b: the default clears the platform floor");
     check(resolve_vram_reserve(false, 0, kQwen4A3bReserve.mib, 256).mib == 544, "qwen4exp-a3b: and the paging drivers' floor");

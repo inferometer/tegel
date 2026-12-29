@@ -37,7 +37,7 @@ void RoutedExperts::close() {
         const core::OnDevice on(device);
         cudaFree(p);
     }
-    apart_.clear(), lent_at_ = nullptr, loan_ = Loan::None, picture_at_ = nullptr, picture_room_ = 0;
+    apart_.clear(), lent_at_ = nullptr, loan_ = Loan::None, lent_now_ = 0, picture_at_ = nullptr, picture_room_ = 0;
     ram_.close();
     slots_ = taken_ = taken_most_ = n_layers_ = 0, held_bytes_ = 0;
     owner_.clear(), landing_.clear(), missed_.clear(), blobs_.clear(), arriving_.clear(), share_.clear();
@@ -240,39 +240,52 @@ int64_t RoutedExperts::lendable() const {
     return n;
 }
 
-bool RoutedExperts::ready(int rows, std::string& err) { return lend(s_.own_rows > 0 && rows > s_.own_rows ? Loan::Chunk : Loan::None, err); }
+bool RoutedExperts::ready(int rows, uint64_t bytes, std::string& err) {
+    const uint64_t need = s_.own_rows > 0 && rows > s_.own_rows ? std::min(bytes, s_.lent_bytes) : 0;
+    return lend(need > 0 ? Loan::Chunk : Loan::None, need, err);
+}
 
 uint8_t* RoutedExperts::lend_pictures(uint64_t bytes, std::string& err) {
     if (picture_at_ == nullptr || bytes > picture_room_) return nullptr;
-    return lend(Loan::Pictures, err) ? picture_at_ : nullptr;
+    return lend(Loan::Pictures, 0, err) ? picture_at_ : nullptr;
 }
 
-bool RoutedExperts::lend(Loan to, std::string& err) {
-    if (to == loan_) return true;
+bool RoutedExperts::lend(Loan to, uint64_t need, std::string& err) {
+    if (to == loan_ && need == lent_now_) return true;
     // nothing may be on its way into a place or out of one, nor into a part of the ring
     if (!settle_arrivals(err) || !land(true, err)) return false;
     // one loan's places are the experts' again before another takes its own
-    if (to != Loan::None && loan_ != Loan::None && !lend(Loan::None, err)) return false;
-    const bool lends = to != Loan::None, pictures = (lends ? to : loan_) == Loan::Pictures;
+    if (to != Loan::None && loan_ != Loan::None && to != loan_ && !lend(Loan::None, 0, err)) return false;
     for (size_t i = 0; i < sides_.size(); ++i) {
         ExpertSide& side = *sides_[i];
         if (!side.use_lent(to == Loan::Chunk, err)) return false;
-        const int64_t from = pictures ? side.picture_from : side.lent_from, end = side.lent_to;
-        if (from >= end) continue;
-        if (lends) {
-            heat_.lend(from, end);
-            std::fill(owner_.begin() + from, owner_.begin() + end, kNobody);
+        const int64_t all = side.lent_from, end = side.lent_to;
+        const core::ExpertCache& places = side.card.cache();
+        const auto at = [&](int64_t p) { return places.bytes_of(static_cast<int32_t>(p - side.first)); };
+        // the first place taken: a picture's are fixed; on the main card a chunk's buffers begin as much later as they are smaller
+        int64_t from = end;
+        if (to == Loan::Pictures) from = std::min<int64_t>(side.picture_from, end);
+        if (to == Loan::Chunk && all < end) {
+            from = all;
+            if (i == 0)
+                while (from + 1 < end && at(from + 1) - at(all) <= static_cast<int64_t>(s_.lent_bytes - need)) ++from;
+        }
+        const int64_t was = loan_ == Loan::None ? end : std::min<int64_t>(side.lent_now, end);
+        if (from == was) continue;
+        const core::OnDevice on(side.device());
+        if (from < was) {
+            heat_.lend(from, was);
+            std::fill(owner_.begin() + from, owner_.begin() + was, kNobody);
         }
         // what lies behind an expert is read, too: the last loads of its products multiply it by zero
-        const core::OnDevice on(side.device());
-        const core::ExpertCache& places = side.card.cache();
-        const int64_t bytes = places.bytes_of(end - side.first) - places.bytes_of(from - side.first);
-        if (!good(cudaMemsetAsync(on_card(static_cast<int32_t>(from)), 0, lends ? kLentGap : static_cast<size_t>(bytes), side.stream()), "clearing the lent places", err) ||
+        if ((from > was && !good(cudaMemsetAsync(on_card(static_cast<int32_t>(was)), 0, static_cast<size_t>(at(from) - at(was)), side.stream()), "clearing the lent places", err)) ||
+            (from < end && !good(cudaMemsetAsync(on_card(static_cast<int32_t>(from)), 0, kLentGap, side.stream()), "clearing the lent places", err)) ||
             !good(cudaStreamSynchronize(side.stream()), "clearing the lent places", err))
             return false;
-        if (!lends) heat_.reclaim(from, end);
+        if (from > was) heat_.reclaim(was, from);
+        side.lent_now = static_cast<int32_t>(from);
     }
-    loan_ = to;
+    loan_ = to, lent_now_ = need;
     return true;
 }
 
