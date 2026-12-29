@@ -236,6 +236,7 @@ public:
                 hits[pass] += tier.hits();
             }
             again += hits[1] - hits[0];
+            first_hits = l == 0 ? hits[0] : first_hits + hits[0];
             good = good && right(visits_[0]) && right(visits_[1]);
         }
         tier.end(rows);
@@ -251,6 +252,7 @@ public:
     std::string err;
     std::mt19937 rng{5};
     int64_t again = 0;   ///< pairs that hit on the second visit and missed on the first
+    int64_t first_hits = 0;   ///< pairs of the last forward that hit on the first visit of their layer: their experts had places before it
     const Traffic* traffic = nullptr;
     bool late = false;   ///< `traffic` was still on at the last second visit
 
@@ -396,6 +398,24 @@ void apart(const Named& model, const std::vector<uint8_t>& section, const std::s
     const auto any = [&](int) { return static_cast<int>(b.rng() % kExperts); };
     const bool ok = b.forward(kRows, true, true, any) && b.forward(1, false, false, any) && b.forward(48, true, true, any) && b.forward(kRows, true, true, any);
     check(ok && b.tier.slots() == b.tier.total() && b.tier.lendable() == 0 && b.tier.hits() == b.tier.lookups(), "nothing is lent where everything fits " + b.err);
+}
+
+/// Decoded rows that are not counted (a timing at the start): the tier's counts stand, and the experts they used off the card are
+/// where they were; the same rows counted bring them onto the card.
+void uncounted(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
+    Bench b(0, -1, model, section, path, 27.0, UINT64_MAX);
+    const auto cold = [](int j) { return kExperts - 1 - j; };   // the last of the ranking
+    const int64_t hits = b.tier.hits(), lookups = b.tier.lookups(), places = b.tier.slots();
+    bool ok = true;
+    b.tier.uncounted(true);
+    for (int i = 0; i < 40; ++i) ok &= b.forward(1, false, false, cold);
+    b.tier.uncounted(false);
+    check(ok && b.tier.hits() == hits && b.tier.lookups() == lookups && b.tier.slots() == places, "rows that are not counted get their products and add no lookup and no hit " + b.err);
+    ok = b.forward(1, false, false, cold);
+    const int64_t looked = b.tier.lookups() - lookups;
+    check(ok && looked > 0 && b.first_hits == 0, "the experts they used 40 times were still off the card: " + std::to_string(looked) + " lookups of the next row, " + std::to_string(b.first_hits) + " hits on first visits " + b.err);
+    ok = b.forward(1, false, false, cold);
+    check(ok && b.first_hits > 0, "one counted row brought them onto it: " + std::to_string(b.first_hits) + " hits on the next row's first visits " + b.err);
 }
 
 /// A card without room for a long chunk's buffers beside its reserve still opens: they are taken, and no expert has a place.
@@ -560,6 +580,7 @@ int main() {
     pictures_then_chunks(large, section, path.string());
     late_lending(large, section, path.string());
     apart(large, section, path.string()), no_room(large, section, path.string());
+    uncounted(model, section, path.string());
     std::printf("a K/V that grows\n");
     growing(-1, large, section, path.string(), 0), growing(-1, large, section, path.string(), kLent);
     if (cards > 1) growing(1, large, section, path.string(), kLent);

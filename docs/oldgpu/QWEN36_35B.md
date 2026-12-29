@@ -325,10 +325,12 @@ gains where the K/V takes experts' places has not been measured, and it stays of
 
 `--side-queues auto` (the default), `on` or `off`: the shared expert of a layer runs in a queue of its own beside the routed experts
 when a token is written, and the text does not change by it (the scored rows are the same bytes with `auto`, `on` and before). `auto`
-writes up to 24 single rows each way at the start, and as many windows of 4 where a drafter is there (12 where the two ways are
-more than 3 % apart, the way back being left out), and takes the queue where it saves 1 % or more; a start line gives both
-medians (`--side-queues auto: a single row: one queue; ms a step, ...`). On the RTX 3060 `auto` took the queue
+times only where every expert is on a card: there it writes 24 different tokens in both ways at the start, and as many windows of 4
+where a drafter is there (half of them where the answer is plain), and takes the queue where it saves 1 % or more step by step; a
+start line gives the times (`--side-queues auto: a single row: one queue; ms a step, ...`). With experts in RAM it takes one queue
+without timing and says so: the start's tokens use far more experts off the card than a text does, so their answer is not a text's
+([GEMMA4.md](GEMMA4.md)); `on` tries the other way there. On the RTX 3060, which holds every expert, `auto` took the queue
 in every start and wrote 3 to 5 % faster without drafts (83.5 / 82.5 / 78.8 to 87.8 / 86.7 / 82.8 tok/s after 2,048 / 8,192 / 16,384 in
-its second load) and 1 to 4 % faster with windows of up to 4; on the GTX 1080 the two ways are within 1 %
-and `auto` mostly keeps one queue ([technique 44](TECHNIQUES.md#44-experts-of-a-few-tokens-in-several-queues)). The rows written for
-the timing count in the experts' use like any others.
+its second load) and 1 to 4 % faster with windows of up to 4 (the timing of `ebe2b05dd`); on the GTX 1080, with experts in RAM, `on`
+and `off` are within 1 % ([technique 44](TECHNIQUES.md#44-experts-of-a-few-tokens-in-several-queues)). The rows written for
+the timing leave nothing in the experts' counts.

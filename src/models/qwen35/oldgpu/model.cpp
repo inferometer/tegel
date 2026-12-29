@@ -31,7 +31,10 @@ constexpr uint64_t kKernels = 192ull << 20;
 /// --side-queues auto: the rows written each way after the warm ones, the widest window timed, the token they write, and the share
 /// a queue of its own must save to be taken (Gemma 4's figures, oldgpu/side_ways.hpp).
 constexpr int kQueueRows = 24, kQueueWarm = 4, kQueueWindow = 4;
-constexpr int64_t kQueueToken = 1000;
+/// The timing's text: 24 ordinary tokens spread evenly over the first 140,000 of the vocabulary (all of the ordinary type in
+/// the 35B-A3B's file). No meaning is needed, only tokens as different as a text's.
+constexpr int32_t kQueueTokens[kQueueRows] = {1000,  7000,  13000, 19000, 25000, 31000, 37000, 43000,  49000,  55000,  61000,  67000,
+                                              73000, 79000, 85000, 91000, 97000, 103000, 109000, 115000, 121000, 127000, 133000, 139000};
 constexpr double kQueueGain = 0.01, kQueueClear = 0.03;
 
 std::string gib(uint64_t b) {
@@ -228,15 +231,31 @@ bool Model::choose_queues(const std::string& setting, std::vector<std::string>& 
         for (const auto& s : stages_) s->beside(a, b);
     };
     const int window = std::min(window_, kQueueWindow);
-    if (setting == "auto" && context_ >= int64_t{2} * (kQueueWarm + kQueueRows) * window) {
+    // Timed only where every expert is on a card: there a step is the same work whatever its tokens. With experts in RAM
+    // the list's tokens use far more of those than a text does (docs/oldgpu/GEMMA4.md), so their answer is not a text's.
+    int64_t off = 0, all = 0;
+    for (const auto& s : stages_) off += s->experts().total() - s->experts().slots(), all += s->experts().total();
+    if (setting == "auto" && off > 0) {
+        told.push_back(basalt::oldgpu::side_line_untimed(std::to_string(off) + " of " + std::to_string(all) + " experts are off the cards, where a start cannot time a text's tokens"));
+    } else if (setting == "auto" && context_ >= int64_t{2} * (kQueueWarm + kQueueRows) * window) {
         static constexpr std::string_view names[] = {"one queue", "the shared expert beside"};
-        // The whole model at once: a token crosses both cards of a split. Every step writes the same token again, so that the
-        // ways route alike (oldgpu/side_ways.hpp); the context behind it grows by a row a step, the same for both ways in the
-        // order there and back.
+        // The whole model at once: a token crosses both cards of a split. Step i writes the list's tokens from i * rows on,
+        // in one way and then again in the other (oldgpu/side_ways.hpp). The recurrence keeps its state, so the second
+        // writes them behind the first, not in its place: a row more of context, the same work with every expert on a
+        // card. The tier counts nothing meanwhile, and reset() empties the conversation.
+        struct Uncounted {
+            const std::vector<std::unique_ptr<Stage>>& stages;
+            explicit Uncounted(const std::vector<std::unique_ptr<Stage>>& s) : stages(s) {
+                for (const auto& t : stages) t->uncounted(true);
+            }
+            ~Uncounted() {
+                for (const auto& t : stages) t->uncounted(false);
+            }
+        } uncounted(stages_);
         const auto time = [&](int rows, const std::string& what, bool& beside) {
-            int32_t ids[kQueueWindow];
-            std::fill(ids, ids + kQueueWindow, static_cast<int32_t>(std::min<int64_t>(kQueueToken, pack_.geo.n_vocab - 1)));
-            const auto step = [&](int way) {
+            const auto step = [&](int way, int i) {
+                int32_t ids[kQueueWindow];
+                for (int j = 0; j < rows; ++j) ids[j] = static_cast<int32_t>(kQueueTokens[(i * rows + j) % kQueueRows] % pack_.geo.n_vocab);
                 use(way == 1, way == 1);
                 if (!feed(ids, rows, false)) return false;
                 for (const auto& s : stages_)

@@ -28,63 +28,84 @@ struct Fake {
 struct Run {
     std::vector<int> us;       // what a step of each way takes
     std::vector<int> order;    // the ways as they ran
+    std::vector<int> steps;    // and their steps
     int slow_way = -1, slow_every = 0;   // every slow_every-th step of slow_way takes ten times as long
-    int fail_at = -1;          // the step, counted over all, that fails
-    double drift = 0.0;        // every step takes this share more than the one before
+    int fail_at = -1;          // the run, counted over all, that fails
+    double drift = 0.0;        // every run takes this share more than the one before
+    double second = 0.0;       // a way that is not the first of its step takes this share less: the caches are warm
+    std::vector<double> length;   // step i takes length[i % size] times as long in every way: its tokens, its depth
     double clear = 0.0;        // time_side_ways()'s early end
     std::vector<int> count;
-    bool time(int warm, int steps, double gain, SideTimes& t) {
-        count.assign(us.size(), 0), order.clear();
+    bool time(int warm, int n, double gain, SideTimes& t) {
+        count.assign(us.size(), 0), order.clear(), steps.clear();
         double scale = 1.0;
-        auto step = [&](int w) {
+        auto step = [&](int w, int i) {
             if (static_cast<int>(order.size()) == fail_at) return false;
-            order.push_back(w);
+            const bool first = steps.empty() || steps.back() != i;
+            order.push_back(w), steps.push_back(i);
             const bool slow = w == slow_way && slow_every > 0 && ++count[static_cast<size_t>(w)] % slow_every == 0;
             scale *= 1.0 + drift;
-            Fake::at += static_cast<Fake::rep>(us[static_cast<size_t>(w)] * (slow ? 10 : 1) * scale);
+            const double len = length.empty() ? 1.0 : length[static_cast<size_t>(i) % length.size()];
+            Fake::at += static_cast<Fake::rep>(us[static_cast<size_t>(w)] * (slow ? 10 : 1) * scale * len * (first ? 1.0 : 1.0 - second));
             return true;
         };
-        return basalt::oldgpu::time_side_ways<decltype(step)&, Fake>(static_cast<int>(us.size()), warm, steps, gain, clear, step, t);
+        return basalt::oldgpu::time_side_ways<decltype(step)&, Fake>(static_cast<int>(us.size()), warm, n, gain, clear, step, t);
     }
 };
+
+static bool near(double a, double b) { return a > b - 1e-9 && a < b + 1e-9; }
 
 int main() {
     SideTimes t;
     Run r;
     r.us = {1000, 950};
-    check(r.time(2, 8, 0.01, t) && t.best == 1, "a way 5 % faster is taken");
-    check(r.order == std::vector<int>({0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0}), "warm steps of every way, then there and back");
-    check(t.ms.size() == 2 && t.ms[0] == 1.0 && t.ms[1] == 0.95 && t.slow_ms[1] == 0.95, "the medians in ms");
+    check(r.time(1, 4, 0.01, t) && t.best == 1, "a way 5 % faster is taken");
+    check(r.order == std::vector<int>({0, 1, 1, 0, 0, 1, 1, 0, 0, 1}) && r.steps == std::vector<int>({0, 0, 1, 1, 2, 2, 3, 3, 4, 4}),
+          "every step in both ways before the next: one, beside, beside, one");
+    check(t.ms.size() == 2 && near(t.ms[0], 1.0) && near(t.ms[1], 0.95) && near(t.slow_ms[1], 0.95) && near(t.gain[1], 0.05) && t.gain[0] == 0.0 && t.steps == 4,
+          "the medians in ms and the gain step by step");
+    check(near(t.took_ms, 9.75), "the whole timing's length, warm steps included");
     r.us = {1000, 995};
     check(r.time(2, 8, 0.01, t) && t.best == 0, "half a percent is not enough");
     r.us = {1000, 1100};
-    check(r.time(0, 8, 0.01, t) && t.best == 0, "a slower way is not taken");
+    check(r.time(0, 8, 0.01, t) && t.best == 0 && near(t.gain[1], -0.1), "a slower way is not taken");
     r.us = {1000, 900, 800};
-    check(r.time(1, 24, 0.01, t) && t.best == 2, "of several the fastest");
+    check(r.time(1, 24, 0.01, t) && t.best == 2, "of several the one that gains most");
+    check(r.order[0] == 0 && r.order[1] == 1 && r.order[2] == 2 && r.order[3] == 2 && r.order[4] == 1 && r.order[5] == 0, "several ways: up, then down");
     r.us = {1000, 800, 900};
     check(r.time(1, 24, 0.01, t) && t.best == 1, "which need not be the last");
     // a step in ten of the faster way is slow: the median does not see it, the 90th percentile says it
     r.us = {1000, 900}, r.slow_way = 1, r.slow_every = 10;
-    check(r.time(0, 40, 0.01, t) && t.best == 1 && t.ms[1] == 0.9 && t.slow_ms[1] == 9.0 && t.slow_ms[0] == 1.0, "a slow step now and then shows in the 90th percentile only");
+    check(r.time(0, 40, 0.01, t) && t.best == 1 && near(t.ms[1], 0.9) && near(t.slow_ms[1], 9.0) && near(t.slow_ms[0], 1.0), "a slow step now and then shows in the 90th percentile only");
     const std::string_view names[] = {"one queue", "beside"};
     check(basalt::oldgpu::side_line("a single row", names, t) ==
-              "--side-queues auto: a single row: beside; ms a step, median and 90th percentile of 40: one queue 1.00 1.00, beside 0.90 9.00",
+              "--side-queues auto: a single row: beside; ms a step, median and 90th percentile of 40: one queue 1.00 1.00, beside 0.90 9.00, step by step +10.0 %; timed in 0.11 s",
           "the start line");
-    // the early end: a plain answer after the way there, a close one runs the way back
+    // steps of very different lengths, as tokens with experts off the card and a growing context make them: the way that is 2 % faster in
+    // every step gains 2 % step by step, whatever the steps' own lengths
+    r = {}, r.us = {10000, 9800}, r.length = {1.0, 3.0, 1.5, 0.7, 2.2, 1.1, 5.0};
+    check(r.time(2, 24, 0.01, t) && t.best == 1 && t.gain[1] > 0.015 && t.gain[1] < 0.045, "the steps' own lengths leave the pairs");
+    // the way that runs second in a step finds the caches warm and takes 6 % less: each way is second as often as first, so equal ways stay equal
+    r = {}, r.us = {10000, 10000}, r.second = 0.06;
+    check(r.time(2, 24, 0.01, t) && t.best == 0 && near(t.gain[1], 0.0), "warm caches for the second way of a step favour neither");
+    r.us = {10000, 9800};
+    check(r.time(2, 24, 0.01, t) && t.best == 1 && t.gain[1] > 0.015 && t.gain[1] < 0.025, "and a real 2 % still shows");
+    // the early end: a plain answer after half the steps, a close one runs them all
     r = {}, r.us = {1000, 900}, r.clear = 0.03;
-    check(r.time(2, 8, 0.01, t) && t.best == 1 && t.steps == 4 && r.order == std::vector<int>({0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1}), "10 % faster: the way there is enough");
+    check(r.time(2, 8, 0.01, t) && t.best == 1 && t.steps == 4 && r.order.size() == 12, "10 % faster: half the steps are enough");
     r.us = {1000, 1100};
     check(r.time(2, 8, 0.01, t) && t.best == 0 && t.steps == 4, "10 % slower: the same, for the plain way");
     r.us = {1000, 980};
-    check(r.time(2, 8, 0.01, t) && t.best == 1 && t.steps == 8 && r.order.size() == 20, "2 % apart is inside the 3 %: there and back");
+    check(r.time(2, 8, 0.01, t) && t.best == 1 && t.steps == 8 && r.order.size() == 20, "2 % apart is inside the 3 %: all the steps");
     r.us = {1000, 900, 995};
     check(r.time(1, 8, 0.01, t) && t.best == 1 && t.steps == 4, "of several, one clearly faster ends it");
     r.us = {1000, 1100, 1005};
-    check(r.time(1, 8, 0.01, t) && t.best == 0 && t.steps == 8, "one other way close to the plain one: there and back");
-    // a clock that falls by 0.1 % a step favours the later way in the way there: under the 3 % it must not end the timing, and there
-    // and back gives the equal ways equal medians within the gain
+    check(r.time(1, 8, 0.01, t) && t.best == 0 && t.steps == 8, "one other way close to the plain one: all the steps");
+    r.us = {1000, 900};
+    check(r.time(0, 10, 0.01, t) && t.steps == 4, "the half is whole pairs of an even and an odd step");
+    // a clock that falls by 0.1 % a run: the ways take turns at being first, so equal ways stay equal
     r = {}, r.us = {100000, 100000}, r.clear = 0.03, r.drift = -0.001;
-    check(r.time(0, 16, 0.01, t) && t.steps == 16 && t.best == 0, "a drift under the clear share does not turn equal ways");
+    check(r.time(0, 16, 0.01, t) && t.steps == 16 && t.best == 0 && t.gain[1] > -0.001 && t.gain[1] < 0.001, "a drift does not turn equal ways");
     check(basalt::oldgpu::side_line("a single row", names, t).find("90th percentile of 16:") != std::string::npos, "the line counts the steps that ran");
     r = {}, r.us = {1000, 900}, r.fail_at = 5;
     check(!r.time(1, 8, 0.01, t), "a failed step ends the timing");
@@ -93,6 +114,8 @@ int main() {
     check(r.time(1, 1, 0.01, t) && t.best == 0 && t.ms.empty() && r.order.empty(), "too few steps: nothing runs");
     const std::string_view one[] = {"one queue"};
     check(basalt::oldgpu::side_line("a single row", one, t) == "--side-queues auto: a single row: not timed", "and the line says so");
+    check(basalt::oldgpu::side_line_untimed("5 of 9 experts are off the cards") == "--side-queues auto: one queue, not timed: 5 of 9 experts are off the cards; --side-queues on tries the other way",
+          "the line of a start that does not time");
     std::printf(failed ? "%d failed\n" : "side ways: all passed\n", failed);
     return failed ? 1 : 0;
 }

@@ -159,6 +159,8 @@ public:
     /// The routed experts' places and counts; empty for the dense model.
     basalt::oldgpu::ExpertTally tally() const;
     const basalt::oldgpu::RoutedExperts& experts() const { return experts_; }
+    /// While on, rows leave nothing in what the experts' tier learns from tokens (RoutedExperts::uncounted).
+    void uncounted(bool on) { experts_.uncounted(on); }
     /// Whether prompt chunks over kPiece rows borrow experts' places for their buffers.
     bool lends() const { return lends_; }
     /// The shared expert of a single written row, and of a window's rows, in a queue of its own beside the router and the routed experts.

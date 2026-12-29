@@ -66,13 +66,20 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
 - **A written token's launches.** A single row's q, k and v are one launch and its gate and up another (the matrices lie one
   behind the other; each output is the sum its own matrix gives). With `--side-queues` the dense MLP of a layer runs in a
   queue of its own beside that layer's router and experts, which need nothing of it; the sums and their order stay, so the
-  text does. `auto` (the default) does not go by the kind of card: when the model has opened it writes the same token 24
-  times each way (after 4 warm steps, in the order one queue, beside, beside, one queue) and takes the side queue where its
-  median step is 1 % or more shorter; with `--spec` above 1 the same for windows of 4 rows, decided on their own. Where the
-  two ways are more than 3 % apart after the first 12 steps of each, the way back is left out and the line says 12. A start
-  line gives each way's median and 90th percentile (`--side-queues auto: a single row: the MLP beside; ms a step, median
-  and 90th percentile of 24: one queue ..., the MLP beside ...`). The timing is `time_side_ways()` in
-  `src/oldgpu/side_ways.hpp`, written for every model. `on` and `off` skip it. Long prompts are not touched.
+  text does; a wrong choice between the two ways costs speed only. `auto` (the default) does not go by the kind of card.
+  Where every expert is on a card, it times both ways when the model has opened: 24 ordinary tokens spread over the
+  vocabulary (after 4 warm ones), each written in both ways at the same position, in the order one queue, beside, beside,
+  one queue, so that neither way always finds warm caches. It takes the side queue where the median of the differences
+  step by step is 1 % or more of the one queue's median; with `--spec` above 1 the same for windows of 4 rows, decided on
+  their own. Where the two ways are more than 3 % apart after 12 steps, the rest is left out and the line says 12. A start
+  line gives each way's median and 90th percentile, the gain step by step and how long the timing took (`--side-queues
+  auto: a single row: the MLP beside; ms a step, median and 90th percentile of 24: one queue ..., the MLP beside ..., step
+  by step +5.0 %; timed in ... s`). The steps leave nothing behind: the experts' tier counts no use, no lookup and no hit
+  of them and moves no expert (`RoutedExperts::uncounted`, with a test), the conversation is emptied after them, and no
+  prompt cache exists yet. Where experts are in RAM, `auto` takes one queue without timing and says so (`--side-queues
+  auto: one queue, not timed: 1810 of 3840 experts are off the cards ...`): a start cannot time a text's tokens there
+  (below). The timing is `time_side_ways()` in `src/oldgpu/side_ways.hpp`, written for every model. `on` and `off` skip
+  it. Long prompts are not touched.
 - **Windows of drafted tokens** are taken (up to 16 rows, verified in one forward) from the chat's own text
   (`--suffix-draft`); the model's own drafter is not written, so `--spec` is 0 unless given.
 - **Without `--max-context`** the context is 32,768 tokens; the reserve a card keeps free is 512 MiB (a figure borrowed
@@ -183,6 +190,26 @@ took 24.98 s with `off`, 24.04 s with `on` and 24.01 s with `auto` (which timed 
 17.16 ms); the windows' widths are timed too, so the three runs did not draft alike (232 of 523, 242 of 576, 243 of 572
 drafts kept). Not measured: RTX 20 and GTX cards, two cards, experts in RAM. llama.cpp still writes 9 to 19 % faster on
 these two cards, more the longer the context.
+
+**With experts in RAM** (8 GB cards, the same file, `--spec 0 --max-context 8704`, FP16 K/V, prompts read cold, 128 tokens
+written, program 9958d9c47948, ms a written token after 2,048 / 8,192; one run an arm, the same texts as above in every
+arm):
+
+| | experts on the card | `off` | `on` | in the other order: `on` | `off` |
+|---|---|---|---|---|---|
+| RTX 2070, 175 W, PCIe 3.0 x16 | 2,032 to 2,043 of 3,840 | 13.18 / 14.03 | 13.63 / 14.56 | 13.48 / 14.45 | 13.85 / 14.76 |
+| RTX 3070, 220 W, PCIe 4.0 x8 | 2,216 | 11.21 / 11.84 | 11.04 / 11.74 | not run yet | |
+
+On the RTX 2070 the arm that ran first was the faster one both times (about 3 %, cause not looked for), so the side queue
+shows no gain there: 13.51 against 13.55 ms and 14.40 against 14.51 as means of the two orders. On the RTX 3070 it was
+1.5 and 0.8 % faster in one run each, which one run does not settle. A timing at the start does not answer for these
+cards. With one fixed token (the first form, which found the experts of that token all on the card) it promised 7 to 10 %
+on both. With the 24 spread tokens it said the side queue was slower: -2.9, -4.0, +0.2 and -3.7 % in four starts on the
+RTX 2070 (bb5648563bc7; windows of 4 rows -1.1 %), -4.3 to -2.5 % in four on the RTX 3070. Counted on the RTX 2070
+(a throwaway counter, 8fbc88b5a99b): of the 13,440 expert uses of such a timing 3,518 were computed by the CPU and 1,456
+sent up the link, 37 % off the card, where the two texts had 7 and 9 % (28,547 and 27,853 hits in 30,720 lookups). Tokens
+without a text route unlike a text, and as the timing must not move experts, none of theirs comes onto the card. So
+`auto` does not time there. Timing the two ways on the first written tokens of real replies is not written.
 
 ## Owed before it is called working
 

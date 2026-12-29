@@ -718,22 +718,23 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
     ram_ids_.assign(static_cast<size_t>(pairs), -1);
     file_ids_.assign(static_cast<size_t>(pairs), -1);
     std::memset(c.off, 0, static_cast<size_t>(pairs));
-    lookups_ += pairs;
-    for (int r = 0; r < c.rows; ++r) {
+    const bool counted = !uncounted_;
+    if (counted) lookups_ += pairs;
+    for (int r = 0; counted && r < c.rows; ++r) {
         const double w = heat_.use_weight(r);
         for (int j = 0; j < k_; ++j) heat_.use(c.layer, c.ids[r * k_ + j], w);
     }
     for (Group& g : all) {
         const int32_t slot = heat_.slot_of(c.layer, g.expert);
         if (slot != core::ExpertHeat::kNone && holds(slot)) {
-            hits_ += static_cast<int64_t>(g.pairs.size());
+            if (counted) hits_ += static_cast<int64_t>(g.pairs.size());
             const size_t on = side_of(slot).helper() ? 1 : 0;
             places[on].push_back(on_card(slot));
             held[on].push_back(slot - side_of(slot).first);
             here[on].push_back(std::move(g));
             continue;
         }
-        if (!c.prompt) missed_.emplace_back(c.layer, g.expert);
+        if (!c.prompt && counted) missed_.emplace_back(c.layer, g.expert);
         if (const size_t k = key(c.layer, g.expert); c.rows < kAheadRows && !in_ram(k)) platform::advise_willneed(blobs_[k], size(c.layer).bytes);
         (c.prompt && (c.rounded || static_cast<int>(g.pairs.size()) >= kStreamPairs) ? coming : missed).push_back(std::move(g));
     }
