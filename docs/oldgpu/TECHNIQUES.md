@@ -64,6 +64,7 @@ The last two are dense: they have no experts.
 | [39 Windows of 16-bit rows on the int8 tensor cores](#39-windows-of-16-bit-rows-on-the-int8-tensor-cores) | - | - | - | - | - | - | replaced by 40 |
 | [40 Written rows in 8 bits, read where the weights lie](#40-written-rows-in-8-bits-read-where-the-weights-lie) | (m) | (m) | (m) | (m) | (m) | yes | yes |
 | [43 A chunk's rows rounded once for its experts](#43-a-chunks-rows-rounded-once-for-its-experts) | yes | yes | **COULD** | **COULD** | **COULD** | - | - |
+| [44 One attention kernel on tensor cores for wide heads, written rows in two terms](#44-one-attention-kernel-on-tensor-cores-for-wide-heads-written-rows-in-two-terms) (RTX) | (n) | (n) | (n) | (n) | (n) | (n) | (r) |
 
 - (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
 - (b) Windows of up to 64 rows. From 8 or 9 rows the CPU was too slow on the two machines measured, and the window crosses the link whole.
@@ -82,6 +83,7 @@ The last two are dense: they have no experts.
 - (o) Not tried. It needs a split and a drafter that makes more drafts at once than a window takes.
 - (p) `--kv zha`, off by default. It is 1.5 to 2.7 times as far from FP16 as INT8 up to 38,000 tokens, and 3 (a coding agent) to 15 times (a dialogue) from 92,000 on, with a loss of likelihood; on an RTX A4000 it wrote 11 to 20 % faster than INT8 after 100,000 tokens and 2 to 13 % slower after 8,000.
 - (q) The same runtime and the same flag. Never run with this model.
+- (r) Written rows only, behind `--written-attention cores`, off until its accuracy gate has run. Gemma 4, which has no column here, takes both forms by default.
 
 ## Experts and the link
 
@@ -337,7 +339,7 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 
 ### 14 Prompt attention on tensor cores
 FP16 attention for long feeds on RTX cards. With a GTX card in the run every card uses FP32, for equal bits. Changes the output, as 13 does.
-Code: `src/oldgpu/attend_cores.*` (27B); the other models have kernels of their own.
+Code: `src/oldgpu/attend_cores.*` (27B), `src/oldgpu/gqa_cores.*` (Gemma 4, see 44); the other models have kernels of their own.
 
 Qwen4's index of block keys is appended for a whole chunk at once: one block of threads pools each block of cells that
 ends in the chunk, with the sums in the order of the appends one by one, so the bits are the same. An 8,192-token read
@@ -366,6 +368,36 @@ every model of this runtime with 256-wide heads, and the runtime says which form
 (`shape::attention_once_offered`: the flag is refused for Flash-Next): the figures here are Qwen4's. Flash-Next kept the two halves throughout: with
 one rounding its KLD held (upper bound +0.0004 over eight reads) but its best token did not at 32,000 tokens (-0.67
 points, lower bound -1.11 over 597 rows, against a limit of -0.3).
+
+### 44 One attention kernel on tensor cores for wide heads, written rows in two terms
+One kernel for grouped query heads of 128, 256 and 512 values on FP16 tensor cores (RTX 20 and later), shared by Gemma 4 and Muse
+Glimmer. The plan of a block is llama.cpp's (`fattn-mma-f16`): a warp holds 8 queries over the whole head width, with its scores, running
+softmax and output sums in registers, and the block stages 16 or 32 keys and values a step in shared memory; the next step's cells are
+asked for into registers while this step's products run. Every sum is FP32. A query's steps lie on a fixed grid of positions, so a row
+has the same bits beside any others, in any block and on any card of a run.
+- **A long prompt's rows** (heads of 256 and 512; Gemma 4): one pass over the keys, queries and softmax weights rounded to FP16 once.
+  A full layer of Gemma 4 keeps values only, and its keys are derived once a block as a step is staged: the rotated eighth in FP32, and
+  the weight of the other values goes into the query, so those values are not rounded a second time. Kernels alone, 512 rows of the
+  26B, us a launch, RTX 3070 (the RTX A4000 is within 2 %): a full layer at 2,048 / 8,192 / 16,384 keys 5,600 / 24,202 / 49,160 to
+  1,291 / 5,294 / 10,630; a window layer 1,132 to 385. llama.cpp b13759 traced on an RTX A4000: 2,910 for a full layer at its mean
+  depth of an 8,192 read (ours there, calculated: 2,760), 329 for a window layer. Against the FP64 reference on the kernel test's random
+  heads it is 0.17 to 0.51 % of the largest value off, as the kernel before it (0.19 to 0.81 %).
+- **Written rows and short prompt parts:** a row's keys are divided into parts on the grid, every part a block of its own, and the
+  parts are joined in one order. These rows wait for memory, not for products, so queries, softmax weights and derived keys are two FP16
+  terms each (the value and what its rounding left) with a product for each: 3e-6 to 4.3e-5 of the largest value off the reference,
+  the FP32 kernel's range (1e-6 to 2.3e-5). Us a launch at 8,192 keys, RTX A4000, FP32 kernel to this one: Gemma 4 full layer 1 / 2 /
+  4 / 8 rows 454 / 1,224 / 2,118 / 5,334 to 172 / 185 / 217 / 344, window layer 78.5 / 122 / 215 / 317 to 36.8 / 38.6 / 38.5 / 40.4;
+  Muse Glimmer global layer 1 / 16 rows 72 / 705 to 60 / 187, window layer 36 / 186 to 25 / 52.
+- **What bounds the prompt kernel:** registers, read from the assembler's report and from block plans tried, not from counters. A
+  thread needs 253 (heads of 512) or 228 (heads of 256), so a multiprocessor holds one block of 8 warps; with 16 warps a thread has
+  128, the kernel keeps 200 to 344 bytes on the stack and takes about twice the time. The RTX 3070, whose FP32 sums run at half rate
+  (22.9 against 43.3 T products/s on the RTX A4000, `core_sum_rates`), has the same times, so the kind of sum is not the limit.
+- **Not for Muse Glimmer's prompt rows:** its own kernel takes four rows a block at the memory's rate (1.07 GB for 512 rows at 8,192
+  keys in 2.0 to 2.3 ms); the plans tried here took 2.30 ms against 2.00 to 2.06 on an RTX A4000.
+- **Where:** `src/oldgpu/gqa_cores.*`; `tests/oldgpu/attention_bench.cpp` times it beside the FP32 kernels.
+- **Output:** changes it. Gemma 4 takes both forms where every card of a run has the cores (GTX cards, and a run with one, keep FP32);
+  no release had Gemma 4 before. Muse Glimmer's written rows take it with `--written-attention cores`, off by default. Both wait for
+  their accuracy gates.
 
 ### 36 FP32 prompt attention in tiles
 - **What:** a row and a key head a block read four bytes of shared memory for every multiply-add, and waited for that. In a tile a read of four of a

@@ -178,8 +178,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         stages_.push_back(std::make_unique<Stage>());
         if (!stages_.back()->open(s, err_)) return fail(err_);
         const std::string hosted = s.hosted > 0 ? ", " + std::to_string(s.hosted) + " of their MLPs in host memory" : "";
-        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s", s.device, s.first, s.last - 1, hosted.c_str(),
-                          s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str());
+        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s, written attention %s", s.device, s.first, s.last - 1, hosted.c_str(),
+                          s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.few_cores ? "cores" : "fp32");
     }
     if (stages_.size() > 1) two_cards_ = "split:" + std::to_string(cut.first) + "/" + std::to_string(g.n_layers);
     if (stages_.size() > 1)
