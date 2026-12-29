@@ -16,9 +16,9 @@ browser, as long as there is no `basalt_config.json` in Tegel's folder; with one
    model comes in one or more sizes, called quants, with the Hugging Face account that made the file. Each size shows its download, what it
    takes of this PC's VRAM and RAM for a chat of up to 128K tokens, and whether it fits. [Which one is recommended](#which-size-is-recommended).
    A model that Tegel cannot run on your cards is not in the list.
-3. **What it is for,** only for a model with a drafter or one that can read pictures: coding, chat, writing stories or a mix. For a
-   model with a drafter the answer sets whether the [drafter](#the-drafter) is recommended; the next question lets you change that. For
-   Qwen4-35B-A3B and Qwen3.8-Flash-Next setup then asks whether the model is to read [pictures](#pictures).
+3. **What it is for,** only for a model with a drafter: coding, chat, writing stories or a mix. The answer sets whether the
+   [drafter](#the-drafter) is recommended; the next question lets you change that. For Qwen4-35B-A3B and Qwen3.8-Flash-Next this step
+   also asks whether the model is to read [pictures](#pictures).
 4. **Download and conversion.** The files come from Hugging Face, at a fixed version, and are checked by their SHA-256. Tegel then makes its own
    `.basalt` file from them and compares the two. After that it offers to delete the downloads; without a yes they stay. Until the comparison
    has passed, the file is called `NAME.basalt.unchecked`. If you stop setup before that, the next start compares it when you choose the model.
