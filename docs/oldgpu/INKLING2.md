@@ -154,8 +154,8 @@ The model has run on these cards:
 
 ### A longer chat than the card holds
 
-`--kv zha` (experimental, off by default) is a trade for chats of 100,000 tokens and more on a small card, for one who accepts the loss it
-brings, most of all in dialogue. **int8 stays the recommendation** wherever it fits; the start says so.
+`--kv zha` (experimental, off by default) is for a chat too long for the card with int8, for one who accepts the loss it brings, most of all in
+dialogue. **int8 stays the recommendation** wherever it fits; the start says so. There zha gains little speed, on an 8 GB card least.
 
 - **What it does:** the full layers' keys and values lie in RAM in 4 bits, and the card holds the last 1,024 to 1,087 of them in 8 bits and four
   summaries of every 64. A token reads the recent ones, the first 64 and up to 256 of the other chunks of 64, those that their summaries rank
@@ -183,7 +183,9 @@ brings, most of all in dialogue. **int8 stays the recommendation** wherever it f
   of the writing speed (24,000 and 60,000 tokens, 128 written, RTX A4000, both programs twice).
 - **Speed (measured on an RTX A4000, 16 GB, where int8 fits too):** `--max-context 131072`, 128 tokens written, 3dfa94465, int8 / zha / zha /
   int8. After 100,000 tokens read cold zha wrote 40.0 and 40.1 tok/s and int8 33.4 and 36.1, and it read 1,434 and 1,437 against 1,306 and 1,313.
-  After 8,000 it was slower: 47.0 and 42.8 against 49.3 and 47.8, read 1,726 and 1,722 against 1,853 and 1,875. An 8 GB card: not measured yet.
+  After 8,000 it was slower: 47.0 and 42.8 against 49.3 and 47.8, read 1,726 and 1,722 against 1,853 and 1,875.
+- **On an RTX 2070 SUPER (8 GB), the same way:** after 100,000 tokens zha wrote 26.1 and 26.6 tok/s against int8's 25.2 and 25.1, and read 985
+  and 978 against 970 and 974. After 8,000 it wrote 29.7 and 30.2 against 30.1 and 30.6, and read 1,111 and 1,091 against 1,217 and 1,216.
 - **Not yet:** more than one chat at a time and layers divided between two cards (both stop the start). A second card can compute experts.
 
 The method is CrownedSilverFox's (PolyStrata [#336](https://github.com/simplexai-labs/PolyStrata/pull/336), MIT, after
