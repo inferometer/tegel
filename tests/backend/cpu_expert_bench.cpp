@@ -5,9 +5,11 @@
 // same bytes are also only read, with the same threads, which is the bound memory sets.
 //
 // Usage: cpu_expert_bench --model PACK.basalt --embd N --ff N --top-k N [--tokens N] [--threads N] [--gap-us N]
-//        cpu_expert_bench --formats all|NAME[,NAME...] [--embd N] [--ff N] [--top-k N] [--threads N] [--ms N]
+//        cpu_expert_bench --formats all|NAME[,NAME...] [--embd N] [--ff N] [--top-k N] [--threads N] [--ms N] [--rows N] [--row-inputs fp32|int16]
 //   --gap-us: idle time before each call, standing in for the card's share of a layer
 //   --formats: a line for every format, over random experts from 1 GiB of random blocks, for --ms (1000) each
+//   --rows: activation rows a call (1: a written token; more: a prompt's), each with its own --top-k experts
+//   --row-inputs int16: the rows in 16 bits (cpu_int16_rows.hpp), for the types that have them
 #include "backend/common/cpu_expert_quant.hpp"
 #include "backend/common/cpu_expert_run.hpp"
 #include "basalt/backend/stages/cpu.hpp"
@@ -101,13 +103,14 @@ constexpr QuantFormat kFormats[] = {
     QuantFormat::NVFP4,  QuantFormat::MXFP4,   QuantFormat::MXFP8};
 
 /// One token's experts at a time, each format alone for `ms` milliseconds.
-int run_formats(const std::string& names, int embd, int ff, int top_k, int threads, double ms) {
+int run_formats(const std::string& names, int embd, int ff, int top_k, int threads, double ms, int rows, bool int16) {
     std::vector<uint64_t> raw((size_t{1} << 30) / 8);
     const auto raw_bytes = static_cast<int64_t>(raw.size() * 8);
     std::mt19937_64 rng(1);
     for (uint64_t& v : raw) v = rng();
     auto* const bytes = reinterpret_cast<uint8_t*>(raw.data());
-    std::vector<float> x(static_cast<size_t>(embd)), slots(static_cast<size_t>(top_k) * static_cast<size_t>(embd));
+    const size_t picks = static_cast<size_t>(rows) * static_cast<size_t>(top_k);
+    std::vector<float> x(static_cast<size_t>(rows) * static_cast<size_t>(embd)), slots(picks * static_cast<size_t>(embd));
     std::normal_distribution<float> normal(0.0f, 0.5f);
     for (float& v : x) v = normal(rng);
     std::vector<std::pair<const uint8_t*, int64_t>> all;
@@ -133,14 +136,15 @@ int run_formats(const std::string& names, int embd, int ff, int top_k, int threa
         p.gate_up_weights = bytes;
         p.down_weights = bytes + gu;
         p.gate_up_expert_stride = p.down_expert_stride = blob;
+        p.int16_inputs = int16;
         for (int64_t b = 0; b < p.n_expert * blob / block; ++b)
             expert_blocks::set_scales(f, bytes + b * block, static_cast<size_t>(b % 2 * 4));
-        std::vector<int32_t> ids(static_cast<size_t>(top_k));
+        std::vector<int32_t> ids(picks);
         CpuExpertArgs a;
         a.plan = &p;
         a.x = x.data();
         a.slot_out = slots.data();
-        a.rows = 1;
+        a.rows = rows;
         a.ids = ids.data();
         a.top_k = top_k;
         a.n_threads = threads;
@@ -149,14 +153,16 @@ int run_formats(const std::string& names, int embd, int ff, int top_k, int threa
             for (int32_t& id : ids) id = static_cast<int32_t>(rng() % static_cast<uint64_t>(p.n_expert));
             const double t0 = now_ms();
             const Result r = common::run_cpu_expert(a, "bench");
-            if (!r.ok()) {
-                std::printf("cpu_expert_bench: %s\n", r.message.c_str());
-                return 1;
+            if (!r.ok()) {   // a type without such rows: its line says so, the others go on
+                std::printf("  %-8s %s\n", name.c_str(), r.message.c_str());
+                busy = 0.0;
+                break;
             }
             if (call < 4) continue;   // the pool wakes up
             busy += now_ms() - t0;
-            moved += static_cast<double>(blob) * top_k;
+            moved += static_cast<double>(blob) * static_cast<double>(picks);
         }
+        if (busy == 0.0) continue;
         std::printf("  %-8s %5.2f bits  %5.1f GB/s  %6.1f Gweight/s  %7.1f us/expert\n", name.c_str(),
                     8.0 * block / elems, moved / busy * 1e-6, moved / block * elems / busy * 1e-6,
                     busy * 1e3 * static_cast<double>(blob) / moved);
@@ -169,6 +175,8 @@ int run_formats(const std::string& names, int embd, int ff, int top_k, int threa
 int main(int argc, char** argv) {
     std::string model, formats;
     int embd = 0, ff = 0, top_k = 0, tokens = 24, threads = 0, gap_us = 0, ms_each = 1000;
+    int rows = 1;
+    bool int16 = false;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string a = argv[i];
         if (a == "--model") model = argv[i + 1];
@@ -180,9 +188,11 @@ int main(int argc, char** argv) {
         else if (a == "--gap-us") gap_us = std::atoi(argv[i + 1]);
         else if (a == "--formats") formats = argv[i + 1];
         else if (a == "--ms") ms_each = std::atoi(argv[i + 1]);
+        else if (a == "--rows") rows = std::max(1, std::atoi(argv[i + 1]));
+        else if (a == "--row-inputs") int16 = std::string(argv[i + 1]) == "int16";
     }
     if (!formats.empty())
-        return run_formats(formats, embd > 0 ? embd : 2560, ff > 0 ? ff : 768, top_k > 0 ? top_k : 8, threads, ms_each);
+        return run_formats(formats, embd > 0 ? embd : 2560, ff > 0 ? ff : 768, top_k > 0 ? top_k : 8, threads, ms_each, rows, int16);
     std::string err;
     const auto file = platform::MappedFile::open_ro(model, &err);
     const std::vector<Layer> layers = file ? read_layers(*file) : std::vector<Layer>{};
