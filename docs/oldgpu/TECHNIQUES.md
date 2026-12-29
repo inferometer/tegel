@@ -80,7 +80,7 @@ The last two are dense: they have no experts.
 - (m) Not tried. It pays only for weights of the types IQ1 to IQ3, and needs a KL comparison for each model.
 - (n) Kernels of their own, not compared with this one.
 - (o) Not tried. It needs a split and a drafter that makes more drafts at once than a window takes.
-- (p) `--kv zha`, off by default. It is 1.5 to 2.7 times as far from FP16 as INT8 up to 38,000 tokens, and 3 (a coding agent) to 15 times (a dialogue) from 92,000 on, with a loss of likelihood; on an RTX A4000 it wrote 11 to 20 % faster than INT8 after 100,000 tokens and 2 to 13 % slower after 8,000.
+- (p) `--kv zha`, off by default. It is 1.5 to 2.7 times as far from FP16 as INT8 up to 38,000 tokens, and 3 (a coding agent) to 15 times (a dialogue) from 92,000 on, with a loss of likelihood; on an RTX A4000 it wrote 11 to 20 % faster than INT8 after 100,000 tokens and 2 to 13 % slower after 8,000, on an RTX 2070 SUPER 4 to 6 % faster and level.
 - (q) The same runtime and the same flag. Never run with this model.
 
 ## Experts and the link
