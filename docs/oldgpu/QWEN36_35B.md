@@ -109,7 +109,34 @@ then `--spec 4`:
 - The policy asked for about two drafts a step whatever `--spec` allowed, and 75 to 85 % of them were kept. Whether a third and fourth
   draft would pay has not been measured.
 - With the drafter the card holds 10,156 of 10,496 experts (the drafter's 256 included) at this context; without it, all 10,240.
-- One text a length: these figures say nothing about kinds of text. llama.cpp with the same layer has not been measured beside it.
+- One text a length: these figures say nothing about kinds of text; the next table does.
+
+**Against llama.cpp with the same layer, over kinds of text.** llama.cpp b13759 drafts with bartowski's file (`--spec-type draft-mtp -md
+FILE --spec-draft-ngl 99`). With the drafter it does not fit the 12 GB card at `-ngl 99`; its fastest placement that loads is `-ngl 99
+--fit off --n-cpu-moe 2`, and at most 2 or at most 4 drafts a step are its best settings (the default and 8 are slower). Tegel pays for
+the room too: 10,156 of 10,496 experts on the card. Twelve texts (chats, code, prose), 2,048 tokens read cold and 256 written; for each
+text llama.cpp first wrote a reply without drafts, and all three loads then continue that reply's first 32 tokens. RTX 3060 12 GB at
+100 W, UD-IQ2_M, FP16 K/V, `903d91354`, one run a text. Ten texts are in the table; in the other two Tegel's reply ended before 256.
+
+| text | llama.cpp, no drafts | at most 2 drafts | at most 4 | Tegel `--spec 8` | Tegel against llama.cpp's better |
+|---|---|---|---|---|---|
+| chat_a | 82.9 tok/s | 129.0 | 144.4 | 173.2 | +20 % |
+| code_python | 82.2 | 110.4 | 97.9 | 124.4 | +13 % |
+| prose_novel_en | 80.2 | 89.7 | 66.0 | 107.3 | +20 % |
+| prose_docs | 83.0 | 109.7 | 110.9 | 118.6 | +7 % |
+| code_cpp_model | 82.3 | 102.6 | 77.4 | 117.1 | +14 % |
+| prose_legal | 81.6 | 104.9 | 81.7 | 88.0 | -16 % |
+| prose_bash_manual | 81.0 | 113.8 | 99.4 | 122.7 | +8 % |
+| chat_c | 82.7 | 111.1 | 106.2 | 135.3 | +22 % |
+| code_go_http | 81.7 | 98.0 | 99.9 | 121.4 | +22 % |
+| prose_python_reference | 82.6 | 109.2 | 108.8 | 120.3 | +10 % |
+| all ten, by the time for a token | 82.0 | 106.9 | 95.1 | 119.7 | +12 % over at most 2 |
+
+- The replies differ: after the same 32 tokens only chat_a's is the same text in all three loads, so the others compare kinds of text,
+  not one text. llama.cpp's two drafted loads differ from each other as well (its windows are computed as batches, and this quant's
+  first choices are close); Tegel's text does not depend on its drafts.
+- Tegel is behind on the legal text (86 of 185 drafts kept there). Why its steps cost more there has not been looked at.
+- Reading the 2,048 tokens: 2,531 tok/s against 1,515 (llama.cpp with two layers' experts on the CPU).
 
 ## On the real model
 
