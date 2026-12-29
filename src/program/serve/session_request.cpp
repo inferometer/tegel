@@ -12,6 +12,7 @@ void SessionRequest::decode_state_begin() {
     n_draft_ = 0;
     hybrid_drafts_ = false;
     drafter_before_ = drafter_after_ = false;
+    drafter_ms_ = 0.0;
     // the first window takes a draft for each row after its first (fill_drafts), also for the prompt rows of a tail it reads
     drafts_.assign((size_t) std::max<int64_t>(max_window(), n - fold_p0), 0);
     conf_.assign((size_t) max_window(), 0.0f);
@@ -220,6 +221,7 @@ void SessionRequest::window_timing(int T, int a, bool from_sfx, Clock::time_poin
         timing_commit_draft_emit_ += msd(tw1, Clock::now());
     }
     if (draft_log_ == nullptr) return;
+    if (const char why = rt_.policy->probed(); why != 0 && ppl == nullptr) std::fprintf(draft_log_, "P %c\n", why);
     std::fprintf(draft_log_, "W %d %d %d %.3f %.3f %.3f", T, a, from_sfx ? 1 : 0, msd(round0, tw0), msd(tw0, tw1), msd(tw1, Clock::now()));
     for (float c : window_conf_) std::fprintf(draft_log_, " %.4f", (double) c);
     std::fputc('\n', draft_log_);
@@ -235,7 +237,7 @@ void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neur
         rt_.held.observe(from_sfx && !from_grammar, max_window(), T, a, ms);
         if (T > max_window()) return;   // its time is a prompt's, not a window's
     }
-    if (!from_grammar) rt_.policy->observe_round(drafter_before_ && !from_sfx, drafter_after_, T, a + 1, ms);
+    if (!from_grammar) rt_.policy->observe_round(drafter_before_ && !from_sfx, drafter_after_, T, a + 1, ms, drafter_ms_);
     if (!from_grammar) {
         if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms, sampled_copies());
         else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
