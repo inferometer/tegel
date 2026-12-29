@@ -87,6 +87,6 @@ How it works:
   slightly (mean KL 0.0032 over 40 rows, the top token the same in all).
 - The model has no draft layer. Where a reply repeats text of its conversation, a file written out again for example, the server verifies
   several tokens a pass (prompt lookup): `--spec N` rows at first (2 to 8, default 4), up to 16 while the copies hold. `--spec 0`,
-  `--suffix-draft 0` or `--reproducible` turn it off. The tokens are those of plain decoding. How that was checked, what it
-  gains and what the room for 16 rows takes: [Nemotron Cascade 3 on old GPUs](../oldgpu/NEMOTRON_CASCADE3.md#windows-for-repeated-text).
+  `--suffix-draft 0` or `--reproducible` turn it off. The tokens are those of plain decoding. How that was checked and
+  what it gains: [Nemotron Cascade 3 on old GPUs](../oldgpu/NEMOTRON_CASCADE3.md#windows-for-repeated-text).
 - Not there: several slots, a drafter, quantized KV, `--route-tail-skip` and `--route-prior`.

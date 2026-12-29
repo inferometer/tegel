@@ -44,10 +44,10 @@ a GTX 10 card.
 - **No drafter:** the pack holds none. The server verifies several tokens a pass where a
   reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain
   decoding. A request's copies start at up to `--spec N` rows (2 to 8, default 4), or at 8 behind a match of 8 or more tokens, and
-  widen up to 16 while they hold; a periodic series may start at 16. `--spec 0` or `--suffix-draft 0` turns the windows off. The room
-  for 16 rows is taken at the start for every `--spec` above 1, used or not: about 62 MiB of VRAM more than 4 rows take, or
-  about 19 experts of UD-Q4_K_XL where not all of them fit (calculated; memory is taken in blocks of 32 MiB and more, so it can be
-  a few more). Windows of 16 rows have not been compared with plain decoding on a card yet.
+  widen up to 16 while they hold; a periodic series may start at 16. `--spec 0` or `--suffix-draft 0` turns the windows off. Beside
+  their logits, 0.5 MiB a row, these rows take no VRAM of their own. The logits
+  of 96 tokens behind 4,000 are the same in windows of 1, 4, 16 and 32 rows (RTX 3070 and RTX 2070 SUPER with the blocks divided, a trial
+  build of 801f4d4af that takes 32).
 - **Several chats at once:** one request runs at a time unless `--max-running N` (2 to 4, with `--serve`) asks for more; a
   larger N runs 4, with a warning. Each
   chat then has its own recurrent state on the cards (30 MiB), and as much is kept free for its checkpoint; the start line says
