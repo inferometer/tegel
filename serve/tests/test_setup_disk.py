@@ -87,6 +87,7 @@ def test_a_model_without_the_entry_is_not_offered_it(pc):  # noqa: F811
 def test_only_an_offered_drive_and_size_is_taken(offered, tmp_path):
     chats = offered.view()["chats"]
     assert [(d["id"], d["title"], [s["id"] for s in d["sizes"]]) for d in chats["drives"]] == [("0", "Hard disk, 64 GB free", ["16", "32"])]
+    assert "less than about 8,000 tokens: those are not saved" in chats["text"][0]
     assert "not encrypted" in chats["text"][3] and "one user's log" in chats["text"][1]
     for wrong in ({}, {"drive": "0"}, {"drive": "0", "gib": "64"}, {"drive": "1", "gib": "16"}, {"drive": "/etc", "gib": "16"}):
         with pytest.raises(SetupError, match="no such drive"):

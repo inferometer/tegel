@@ -257,6 +257,7 @@ It is off unless you turn it on, and setup says first what it costs:
 - for every drive with enough free room: its kind (NVMe SSD, SATA SSD, hard disk, USB drive), how long a chat of 100,000 tokens takes to
   come back at the usual speed of such a drive, and how many years of such writing an SSD of this size is rated for. Makers of common
   ones rate them for 600 TB for each TB; your drive's own figure is on its data sheet
+- a chat of less than 8,192 tokens is not saved: after a restart it is read again
 - the files hold the chats, not encrypted. On Linux only your account can read them, on Windows only below your user folder. For another
   folder there, and for a drive with a Windows file system on Linux, setup says that other accounts of the PC may be able to
 
