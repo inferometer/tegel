@@ -139,6 +139,11 @@ On a page of their own: [INKLING2_KV.md](INKLING2_KV.md).
 - The two together on the GTX 1080 above, `--max-context 16384`, a cold prompt of 8,190 tokens: 24.5, 24.6 and 24.6 s before (383574e71,
   333 tok/s), 15.4 s after (531 tok/s), the same logits and tokens. With 32,000 tokens (`--max-context 36864`) 131.1 s at 6ef65dda2 and
   83.2 s at d9da715c9, the same logits.
+- A written token's convolution after the attention is a launch of its own again, with the same bits. It ran inside the layer's mix,
+  which saved a launch a visit, but there one block went over all channels where the launch has nine. GTX 1080, a cold prompt of 2,047
+  tokens and 256 written (`--max-context 16384`), ms for the 256, runs in turn: 10,639 and 10,652 before against 10,561, 10,566 and
+  10,566 after (0.8 %); an earlier series 10,409, 10,431 and 10,437 against 10,342 and one run of 10,952 that is not explained. Not timed
+  on RTX cards. The convolution after the experts inside the next visit's mix was tried the other way round and cost 0.5 % there.
 - Where a prompt is cut into chunks, how many experts lie in VRAM, and a second card do not change the output. The first five rows of the
   table above gave the same tokens and the same probabilities for the same requests.
 
