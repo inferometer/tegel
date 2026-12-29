@@ -141,6 +141,9 @@ struct Options : CommonOptions {
     /// --prompt-attention fast on an old-GPU build: a long prompt part's attention rounds queries and softmax weights to
     /// FP16 once on RTX cards, where it keeps two halves (docs/precision/qwen4-35b-a3b.md has the price)
     bool attention_once = false;
+    /// --row-inputs on an old-GPU build: int16, the large products of written tokens, the experts' too, read their inputs in 16 bits;
+    /// auto, on the cards that gain by it (src/oldgpu/q16_rows.hpp, row_experts_int16.hpp)
+    std::string row_inputs = "fp32";
     /// --serve on an old-GPU build: a copy from the conversation that has held takes windows of up to N tokens, which are
     /// read as a prompt is (0 = off)
     int copy_window = model::flag_default::copy_window;
