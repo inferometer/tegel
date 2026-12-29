@@ -339,7 +339,8 @@ bool Stage::buffers(std::string& err) {
             return false;
         top_scratch_ = a, attend_scratch_ = b;
     }
-    if (head_.w && (!take(logits_, static_cast<size_t>(head_.n_out), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) || !take_host(normed_h_, E, err) ||
+    const size_t H = static_cast<size_t>(logit_rows(s_));
+    if (head_.w && (!take(logits_, H * static_cast<size_t>(head_.n_out), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) || !take_host(normed_h_, H * E, err) ||
                     !take(list_.scratch, basalt::oldgpu::kTopScratch, what, err) || !take(list_.card, kListed, what, err) || !take_host(list_.host, kListed, err)))
         return false;
     if (s_.first == 0 && !take_host(emb_h_, R * matrix_bytes(kBf16, 1, g_.n_embd), err)) return false;
@@ -694,7 +695,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
     if (!lay_downs(cores, err)) return false;
     decoded_ = prompt || !chats.empty() ? 0 : rows;
     if (decoded_ > 1 && !copy_state(false, err)) return false;
-    logits_row_ = -1;
+    written_ = prompt ? 0 : rows, logit_rows_ = 0;
     for (int r = 0; r < rows; ++r) pos_h_[r] = static_cast<int32_t>(pos0 + r);
     for (int r = 0; const ChatRows& c : chats)
         for (int i = 0; i < c.rows; ++i) pos_h_[r++] = static_cast<int32_t>(c.pos + i);
@@ -776,7 +777,7 @@ void Stage::aside_state(int copy, std::vector<core::DeviceRegion>& r) const {
 bool Stage::keep(int kept, std::string& err) try {
     if (kept < 1 || kept > decoded_) return err = "rows to keep that the last forward did not decode", false;
     if (kept == decoded_) return true;
-    decoded_ = kept;
+    decoded_ = written_ = kept;
     const core::OnDevice on(s_.device);
     const GdpShape& d = g_.gdp;
     if (!copy_state(true, err)) return false;
@@ -791,25 +792,29 @@ bool Stage::keep(int kept, std::string& err) try {
     return false;
 }
 
-/// Starts the output head over a row of the last forward, unless its logits are on the cards.
+/// Starts the output head over a row of the last forward, or over the written rows around it, which share one read of the
+/// matrix, unless their logits are on the cards.
 bool Stage::head(int row, HeadPart* rest, std::string& err) {
-    if (logits_row_ == row) return true;
-    const size_t at = static_cast<size_t>(row) * g_.n_embd;
+    if (row >= logit_first_ && row < logit_first_ + logit_rows_) return true;
+    const int most = logit_rows(s_), first = row < written_ ? row / most * most : row, rows = row < written_ ? std::min(most, written_ - first) : 1;
+    const size_t at = static_cast<size_t>(first) * g_.n_embd;
     StreamRead r;
     r.logit = readout_, r.norm = output_norm_, r.out = xa_;
-    stream_step(streams_ + at * kStreams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &r, 1, g_.rms_eps, 1, g_.n_embd, stream_);
-    if (rest != nullptr && (!good(cudaMemcpyAsync(normed_h_, xa_, static_cast<size_t>(g_.n_embd) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
-                            !good(cudaEventRecord(normed_ev_, stream_), "the logits", err) || !rest->start(normed_h_, 1, normed_ev_, err)))
+    stream_step(streams_ + at * kStreams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &r, 1, g_.rms_eps, rows, g_.n_embd, stream_);
+    if (rest != nullptr && (!good(cudaMemcpyAsync(normed_h_, xa_, static_cast<size_t>(rows) * g_.n_embd * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
+                            !good(cudaEventRecord(normed_ev_, stream_), "the logits", err) || !rest->start(normed_h_, rows, normed_ev_, err)))
         return false;
-    if (!dense_.run(stream_, head_, xa_, logits_, 1, false, err)) return false;
-    logits_row_ = row;
+    if (!dense_.run(stream_, head_, xa_, logits_, rows, false, err)) return false;
+    logit_first_ = first, logit_rows_ = rows;
     return true;
 }
 
 bool Stage::logits(int row, HeadPart* rest, float* host, std::string& err) try {
     const core::OnDevice on(s_.device);
-    if (!head(row, rest, err) || (rest != nullptr && !rest->give(0, logits_h_, err)) ||
-        !good(cudaMemcpyAsync(logits_h_, logits_, static_cast<size_t>(head_.n_out) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
+    if (!head(row, rest, err)) return false;
+    const size_t V = static_cast<size_t>(head_.n_out), at = static_cast<size_t>(row - logit_first_);
+    if ((rest != nullptr && !rest->give(row - logit_first_, logits_h_, err)) ||
+        !good(cudaMemcpyAsync(logits_h_, logits_ + at * V, V * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
         !good(cudaStreamSynchronize(stream_), "the logits", err) || (rest != nullptr && !rest->wait(err)))
         return false;
     std::memcpy(host, logits_h_, static_cast<size_t>(g_.n_vocab) * 4);
@@ -823,8 +828,10 @@ bool Stage::shortlist(int row, HeadPart* rest, int n, float temperature, model::
     out = {};
     if (n > basalt::oldgpu::most_top(head_.n_out) || (rest != nullptr && n > basalt::oldgpu::most_top(rest->rows()))) return true;
     const core::OnDevice on(s_.device);
-    if (!head(row, rest, err) || (rest != nullptr && !rest->list(0, n, temperature, err)) ||
-        !good(list_.queue(logits_, head_.n_out, n, temperature, stream_), "the highest logits", err) ||
+    if (!head(row, rest, err)) return false;
+    const float* mine = logits_ + static_cast<size_t>(row - logit_first_) * static_cast<size_t>(head_.n_out);
+    if ((rest != nullptr && !rest->list(row - logit_first_, n, temperature, err)) ||
+        !good(list_.queue(mine, head_.n_out, n, temperature, stream_), "the highest logits", err) ||
         !good(cudaStreamSynchronize(stream_), "the highest logits", err) || (rest != nullptr && !rest->wait(err)))
         return false;
     if (!basalt::oldgpu::add_listed(list_.host, n, 0, out) || (rest != nullptr && !rest->add_listed(n, out))) out = {};
