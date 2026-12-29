@@ -190,12 +190,15 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
   changes nothing. The two can differ from each other in a late word: a longer context that moves an MLP to host memory may do that.
   A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
   which stays FP32 when one of the cards has no tensor cores.
-- **Pictures and video** (`--vision`; built for GTX 10, RTX 20 and RTX 30 cards, run on RTX 20 and RTX 30; video has not
-  run). On an RTX A4000 with the whole model on the card the three drawn test pictures (counted shapes, a number and a word
+- **Pictures: tested; video: not tested** (`--vision`; built for GTX 10, RTX 20 and RTX 30 cards, a model has read pictures on
+  an RTX A4000 only). On an RTX A4000 with the whole model on the card the three drawn test pictures (counted shapes, a number and a word
   to read, the tallest of four bars) were answered right in three placements each, and the text's logits kept their bits
-  with and without `--vision` at 4,000 and at 64 tokens. A picture of 308 to 391 cells took 1.3 to 2.0 s there with 224 MiB
-  borrowed, which is slow: about 1.2 ms a patch. With the projector file itself the card's rows agree with the CPU steps to
-  a cosine of 0.99994 a row and better (256, 1,024 and 1,536 patches; RTX A4000 and RTX 2070 SUPER). The CPU steps agree
+  with and without `--vision` at 4,000 and at 64 tokens. A picture of 308 to 391 cells took 259 to 335 ms there with 262 MiB
+  borrowed (commit d6f1786d7; 1.3 to 2.0 s before the attention ran on FP16 tensor cores and a layer's weights crossed the bus
+  ahead). The tower alone took 173 ms for 256 patches, 211 ms for 1,024 and 308 ms for 1,536 there, and 357 ms for 1,024 on an
+  RTX 2070 SUPER; a GTX 10 keeps FP32 attention and has not been timed. With the projector file itself the card's rows agree
+  with the CPU steps to a cosine of 0.9985 a row and better (256, 1,024 and 1,536 patches; RTX A4000), 0.99994 before the
+  attention was rounded to FP16. A picture that the CPU reads sends the server a line a layer, so a long one is waited for. The CPU steps agree
   with llama.cpp's encoder on the release's projector with its matrices widened to FP32: a 448 x 448 picture's rows to a
   median cosine of 1.0000 (lowest 0.992), a 672 x 448 picture's to 0.9996 (lowest 0.88), and to 1.0000 (lowest 0.97) when
   the table's edge is read as llama.cpp reads it. The release weighs a tap outside the position table with 0, which the

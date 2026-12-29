@@ -218,6 +218,8 @@ against llama.cpp), not with this model.
 
 ## Pictures and video
 
+**Pictures: tested; video: not tested.**
+
 `--vision` with a pack that holds the model's projector (`mmproj-BF16.gguf` of the GGUF's repository,
 0.93 GB; `tools/convert/convert.py --mmproj FILE --into PACK --undo-dir DIR`). The tower's weights wait in RAM. A request's pictures are
 encoded on the first card, on every card family and without cuBLAS: in its free memory when 256 MiB more than the encoder needs are
