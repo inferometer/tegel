@@ -752,8 +752,8 @@ has the same bits beside any others, in any block and on any card of a run.
   beforehand, and the rows became `--row-inputs int8`, off by default. One row of 995 carried all of one text's KLD (the text
   goes on where the model would end its turn, and the exact run is near a tie there); a second reading with a row's KLD capped
   at 1 nat changes nothing in the verdict, which rests on the first choice. A drafted text is the plain one
-  (`oldgpu_q8_rows_test`: rows and tile against the definition, 15 types, 1 to 64 rows, and every decoded weight against the CPU's
-  decoder; RTX A4000, RTX 3070, RTX 2070 SUPER).
+  (`oldgpu_q8_rows_test`: rows and tile against the definition, 16 types, 1 to 64 rows, and every decoded weight against the CPU's
+  decoder; RTX A4000, RTX 3070, RTX 2070 SUPER; NVFP4 on RTX 3070, RTX 2070 SUPER and GTX 1080).
 - **The 27B** (UD-IQ3_XXS, two thirds of its bytes in these types), one RTX A4000 at 140 W, as above: plain 55.67 and 56.00 to
   43.79 and 43.83 ms a token after 2,048 tokens, 56.80 and 56.99 to 44.75 and 44.78 after 8,192. Its gate: bound +0.00018 and
   -0.09 points on 72 conversations, +0.00049 and 0.00 on the 5 of 16,000 tokens and more. Its depth gate failed on nine texts:
@@ -765,6 +765,19 @@ has the same bits beside any others, in any block and on any card of a run.
   whole 27B (UD-IQ3_XXS, mostly IQ3_XXS and Q2_K matrices) on an RTX 2080 Ti at its 250 W limit, 2,048 tokens read cold and 128
   written, int8 fp32 fp32 int8, two starts an arm (2e444dc3c7d3, driver 570): plain 25.9 tok/s with `int8` against 22.5 with FP32
   rows (+15 %), with the drafter 40.2 against 38.1 (+5.5 %). One prompt and one file; other quants were not measured there.
+- **NVFP4** (`q8_fp4.cuh`). A group of 32 values is half a block: 16 bytes of E2M1 codes, which become twice their values through a
+  table of 16 entries in two words, and two scales, a mantissa of four bits times a power of two. The unit is the smaller power
+  and the factors are whole, so the sums are 40's integers; where the two powers lie further apart than 2^12 the smaller scale
+  loses its bits below the unit (under 2^-15 of the group). The published file of Qwen3.8-27B has no such pair: of 760,217,600
+  groups the widest lies 2^8 apart (4 groups), 97 % within a factor of 2. Kernel alone, one RTX A4000 at 138 W (1,355 MHz on average), us a
+  product, the median of 41 passes over copies that miss the caches, FP32 rows of 15, chains, and 41's kernel: 17,408 x 5,120: 1
+  row 179, 143 and 213; 2 rows 193, 145 and 221; 4 rows 240, 183 and 243; 5 rows 317, 244 and 221; 8 rows 351, 334 and 218; 16
+  rows 690, 655 and 287. 5,120 x 17,408: 201, 150 and 205; 207, 168 and 212; 258, 173 and 224; 387, 205 and 220; 377, 303 and
+  224; 681, 612 and 282. 10,240 x 5,120: 127, 85 and 129; 142, 87 and 135; 157, 111 and 140; 196, 135 and 135; 197, 193 and 135;
+  421, 385 and 180. 1,024 x 5,120: 23.7, 10.9 and 22.6; 31.8, 11.1 and 22.9; 39.7, 14.5 and 24.0; 40.2, 16.4 and 23.3; 40.7,
+  20.9 and 24.5; 47.6, 44.8 and 28.8. A row of chains reads 351 GB/s of packed weights at the first shape; the card's plain reads
+  are 369. Against the FP32 product the 8-bit one differs by 0.0054 of its size (random weights and rows). Qwen3.8-27B's NVFP4
+  pack takes it with `--row-inputs int8` ([its figures](QWEN38_27B.md)).
 - **Gap:** GTX 10 could take the rows (byte dot products) and has no gate run. The 13 k/v matrices of a
   layer in Q8_0 keep their own FP32 kernel (1.2 ms a token).
 
@@ -779,7 +792,8 @@ has the same bits beside any others, in any block and on any card of a run.
   order and the rows 40's bits: no gate.
 - **When:** RTX 30 and newer (the copy needs sm_80), from a window that depends on the type and the matrix's shape
   (`few_from` in `q8_rows.cu`): 3 rows for Q2_K, Q3_K, Q5_K and Q6_K and for every type where the matrix has at least twice as
-  many rows as columns; otherwise 4 for Q4_K and 5 for the grid types and Q8_0; IQ1_S and IQ1_M from 11 (calculated from the
+  many rows as columns; otherwise 4 for Q4_K and 5 for the grid types; Q8_0 and NVFP4 from 5 on every shape (their chains
+  decode little and hold out to 4 rows, see 40's table for NVFP4); IQ1_S and IQ1_M from 11 (calculated from the
   times at 8 and 16 rows: no window of 9 to 12 rows is measured). Below that 40's chains, also where 40's tile would begin: on
   these cards the chains beat it up to 8 rows. RTX 20 keeps 40's tile.
 - **Where:** `src/oldgpu/q8_block.cuh` (`row::q8_few_kernel`), `q8_rows.cu` (`few_from`).

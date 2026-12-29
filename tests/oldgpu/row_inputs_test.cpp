@@ -5,6 +5,7 @@
 #include <cstdio>
 
 using basalt::oldgpu::row_inputs;
+using basalt::oldgpu::asked_row_inputs;
 using basalt::oldgpu::row_inputs_of;
 using basalt::oldgpu::choose_row_inputs;
 using basalt::oldgpu::own_row_inputs;
@@ -61,6 +62,25 @@ int main() {
         check(c.why[0] != 0, "every choice says why");
     check(std::string_view(choose_row_inputs("auto", rtx30, 1, muse).why).find("host memory") != std::string_view::npos, "a hosted MLP is named as the reason");
     check(std::string_view(choose_row_inputs("auto", rtx20, 0, muse).why).find("RTX 30") != std::string_view::npos, "an older card is named as the reason");
+    check(basalt::oldgpu::row_inputs_text(RowInputs::Int16, 12, 412, "IQ1 to IQ3", "asked for") == "int16 for 12 of 412 matrices, the rest FP32: its rows read IQ1 to IQ3 (asked for)", "a start line counts what the form reaches");
+    check(basalt::oldgpu::row_inputs_text(RowInputs::Int8, 412, 412, "IQ1 to IQ3", "asked for") == "int8 for all 412 matrices (asked for)" &&
+              basalt::oldgpu::row_inputs_text(RowInputs::Fp32, 0, 412, "", "asked for") == "fp32 (asked for)", "and names no rest where there is none");
+    // the four runs of the 27B: its two GGUF files, the NVFP4 pack (no matrix with 16-bit rows) and an RTX 20 card
+    constexpr RowFile nvfp4{};
+    const auto is = [](const RowChoice& c, RowInputs form, std::string_view part) { return c.form == form && std::string_view(c.why).find(part) != std::string_view::npos; };
+    check(is(choose_row_inputs("auto", rtx30, 0, q27_iq3_xxs), RowInputs::Int16, "led by IQ1 to IQ3"), "UD-IQ3_XXS on RTX 30: auto is int16");
+    check(is(choose_row_inputs("auto", rtx20, 0, q27_iq3_xxs), RowInputs::Fp32, "RTX 30"), "UD-IQ3_XXS with an RTX 20 card: auto is FP32, for the card");
+    check(is(choose_row_inputs("auto", rtx30, 0, q27_q3_k_xl), RowInputs::Fp32, "--row-inputs int16 turns them on"), "UD-Q3_K_XL on RTX 30: auto is FP32 and names the flag");
+    check(is(choose_row_inputs("auto", rtx20, 0, q27_q3_k_xl), RowInputs::Fp32, "RTX 30"), "UD-Q3_K_XL with an RTX 20 card: FP32, for the card");
+    check(is(choose_row_inputs("auto", rtx30, 0, nvfp4), RowInputs::Fp32, "no matrix of this file"), "NVFP4 on RTX 30: auto is FP32 and does not point to int16");
+    check(std::string_view(choose_row_inputs("auto", rtx30, 0, nvfp4).why).find("turns them on") == std::string_view::npos, "NVFP4: the reason promises nothing of int16");
+    check(is(choose_row_inputs("int16", rtx30, 0, nvfp4), RowInputs::Fp32, "no matrix of this file") && is(choose_row_inputs("int16", rtx20, 0, nvfp4), RowInputs::Fp32, "no matrix of this file"),
+          "NVFP4 with int16 asked for: FP32, the form reaches nothing");
+    check(asked_row_inputs("int16", rtx30, nvfp4) == RowInputs::Fp32 && asked_row_inputs("int16", rtx30, q27_q3_k_xl) == RowInputs::Int16, "what a stage is set up with follows the same rule");
+    check(is(choose_row_inputs("int8", rtx30, 0, nvfp4), RowInputs::Int8, "asked for") && is(choose_row_inputs("int8", rtx20, 0, nvfp4), RowInputs::Int8, "asked for"),
+          "NVFP4 with int8 asked for: taken, on RTX 20 too");
+    check(is(choose_row_inputs("auto", rtx20, 0, nvfp4), RowInputs::Fp32, "RTX 30"), "NVFP4 with an RTX 20 card: auto is FP32, for the card");
+    check(is(choose_row_inputs("int8", rtx30, 1, nvfp4), RowInputs::Fp32, "host memory"), "NVFP4 with an MLP in host memory: FP32 whatever is asked");
     std::printf(failed == 0 ? "ok\n" : "%d checks failed\n", failed);
     return failed == 0 ? 0 : 1;
 }

@@ -155,6 +155,8 @@
 "                       The dense models (docs/configuration): auto is int16 where every card of the run is an RTX 30,\n"
 "                       the whole model lies on the cards and the file is led by the types IQ1 to IQ3, the kind\n"
 "                       its accuracy was measured with; else fp32, and int16 is there by the flag\n"
+"                       A dense model's NVFP4 file: int16 has no rows for NVFP4 matrices, so auto is fp32; int8 rounds\n"
+"                       them, missed the limit on long chats and has no depth test (docs/configuration)\n"
 "                       (docs/oldgpu/TECHNIQUES.md, 40 and 46)\n"
 "  --prompt-attention accurate|fast  Qwen4-35B-A3B on RTX 20 and RTX 30 cards: how the attention of a prompt part of more than\n"
 "                       64 tokens rounds its queries and softmax weights. accurate (default): two FP16 halves,\n"

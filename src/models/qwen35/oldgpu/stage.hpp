@@ -168,6 +168,10 @@ public:
     float* spare_rows() const { return update_; }
     int layers() const { return s_.last - s_.first; }
     const Matrix& head_matrix() const { return head_; }
+    /// The types --row-inputs int8 rounds for: the K types, IQ4 and NVFP4 too, which this model's files were measured with
+    /// (docs/oldgpu/QWEN38_27B.md).
+    static constexpr uint64_t kInt8Types = basalt::oldgpu::kFewLow | basalt::oldgpu::kFewMore | basalt::oldgpu::few_types({backend::QuantFormat::NVFP4});
+    const basalt::oldgpu::Dense::Room& dense_room() const { return dense_room_; }
     uint64_t kv_bytes() const { return kv_bytes_; }
     /// Of the MLPs in host memory.
     uint64_t hosted_bytes() const { return host_.held(); }

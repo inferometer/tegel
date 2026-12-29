@@ -96,7 +96,33 @@ bool find_top(const uint8_t* host, Matrix& m) {
     return true;
 }
 
+bool few_takes(uint64_t types, int type, int64_t n_in) {
+    return type >= 0 && type < 64 && ((types >> type) & 1) != 0 && q8_rows_take(static_cast<backend::QuantFormat>(type), n_in);
+}
+
+std::string few_names(uint64_t types) {
+    using F = backend::QuantFormat;
+    const std::pair<uint64_t, const char*> groups[] = {{kFewLow, "IQ1 to IQ3"}, {few_types({F::IQ4_XS, F::IQ4_NL}), "IQ4"},
+                                                       {few_types({F::Q2_K, F::Q3_K, F::Q4_K, F::Q5_K, F::Q6_K}), "Q2_K to Q6_K"}};
+    std::vector<std::string> names;
+    for (const auto& [bits, words] : groups)
+        if ((types & bits) == bits) names.emplace_back(words), types &= ~bits;
+    for (int type = 0; type < 64; ++type)
+        if (((types >> type) & 1) != 0) names.emplace_back(backend::quant_format_name(static_cast<F>(type)));
+    std::string out;
+    for (size_t i = 0; i < names.size(); ++i) out += (i == 0 ? "" : i + 1 == names.size() ? " and " : ", ") + names[i];
+    return out;
+}
+
+int Dense::Room::rounded() const {
+    int n = 0;
+    for (int type = 0; few > 0 && type < 64; ++type) n += ((few_types >> type) & 1) != 0 ? takes[type] : 0;
+    return n;
+}
+
 void Dense::Room::need(int type, int width) {
+    ++matrices;
+    if (few_takes(~uint64_t{0}, type, width)) ++takes[type];
     n_in = std::max(n_in, width);
     half = half || on_half(type);
     codes = codes || !on_half(type);
@@ -171,8 +197,7 @@ bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out
         if (e != cudaSuccess) err = std::string("a product by columns: ") + cudaGetErrorString(e);
         return e == cudaSuccess;
     }
-    if (!cores && few_rows_ > 0 && m.type >= 0 && m.type < 64 && ((few_types_ >> m.type) & 1) != 0 && q8_rows_take(static_cast<backend::QuantFormat>(m.type), m.n_in))
-        return few_codes(s, m, x, out, rows, err, same_x, ld_out);
+    if (!cores && few_rows_ > 0 && few_takes(few_types_, m.type, m.n_in)) return few_codes(s, m, x, out, rows, err, same_x, ld_out);
     if ((m.on_cpu && !cores) || (!on_half(m.type) && !(cores && m.int8))) {
         if (m.type == kQ8 && !m.on_cpu && rows > 1) {   // one read of the weights for the rows
             const cudaError_t e = q8_window(s, m.w, m.n_out, m.n_in, x, out, ld, rows);

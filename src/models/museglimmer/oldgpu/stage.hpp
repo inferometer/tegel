@@ -100,6 +100,7 @@ public:
     /// Of the MLPs in host memory.
     uint64_t hosted_bytes() const { return host_.held(); }
     const Matrix& head_matrix() const { return head_; }
+    const basalt::oldgpu::Dense::Room& dense_room() const { return mem_.room; }
 
 private:
     struct Layer {

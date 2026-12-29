@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace basalt::oldgpu {
@@ -29,12 +30,21 @@ struct RowFile {
     /// A file led by IQ1 to IQ3, the kind the accuracy of 16-bit inputs was measured with: 67 and 70 % of these bytes in the two
     /// files of the runs (docs/oldgpu/TECHNIQUES.md, 46). A default reaches as far as its run.
     constexpr bool measured() const { return low > more; }
+    /// Whether 16-bit rows read any matrix of the file: an NVFP4 file has none.
+    constexpr bool any() const { return low + more > 0; }
 };
 
 /// The own form (`auto`) of a model whose 16-bit rows passed its accuracy run: int16 where every card has the wide window,
 /// the cards it was measured faster on, and the file is of the measured kind; FP32 on older cards, where 16 bits are not
 /// timed for these models, and for other files, which have no run.
 constexpr RowInputs own_row_inputs(RowCards cards, RowFile file) { return cards.wide() && file.measured() ? RowInputs::Int16 : RowInputs::Fp32; }
+
+/// The form a flag asks of a file: `auto` as own_row_inputs(), and FP32 for int16 with a file that has no matrix for it, where
+/// the form would be a name only.
+constexpr RowInputs asked_row_inputs(std::string_view flag, RowCards cards, RowFile file) {
+    const RowInputs asked = row_inputs_of(flag, own_row_inputs(cards, file));
+    return asked == RowInputs::Int16 && !file.any() ? RowInputs::Fp32 : asked;
+}
 
 /// The form the run uses: the one asked for on cards with FP16 tensor cores (`cores`), and FP32 for every matrix as soon as
 /// one MLP lies in host memory. The CPU's rows are FP32 (it has neither 8-bit nor 16-bit ones), and an MLP's arithmetic must
@@ -48,7 +58,8 @@ struct RowChoice {
 };
 constexpr RowChoice choose_row_inputs(std::string_view flag, RowCards cards, int hosted, RowFile file) {
     const bool own = flag.empty() || flag == "auto";
-    const RowInputs asked = row_inputs_of(flag, own_row_inputs(cards, file));
+    const RowInputs asked = asked_row_inputs(flag, cards, file);
+    if (!file.any() && (own ? cards.wide() : row_inputs_of(flag, RowInputs::Fp32) == RowInputs::Int16)) return {asked, "no matrix of this file has rows in 16 bits"};
     if (asked == RowInputs::Fp32 && own && cards.wide()) return {asked, "auto: 16-bit inputs were measured on files led by IQ1 to IQ3 only; --row-inputs int16 turns them on"};
     if (asked == RowInputs::Fp32) return {asked, own ? "auto: 16-bit inputs are the default only where every card is an RTX 30" : "asked for"};
     if (row_inputs(asked, cards.cores, 0) == RowInputs::Fp32) return {RowInputs::Fp32, "a card of the run has no tensor cores"};
@@ -56,5 +67,13 @@ constexpr RowChoice choose_row_inputs(std::string_view flag, RowCards cards, int
     return {asked, own ? "auto: every card is an RTX 30, every MLP lies on the cards and the file is led by IQ1 to IQ3" : "asked for"};
 }
 constexpr const char* name(RowInputs r) { return r == RowInputs::Int16 ? "int16" : r == RowInputs::Int8 ? "int8" : "fp32"; }
+/// A card's start line: the form, how many of the card's `all` matrices it reaches (Dense::Room::rounded), the types its rows read
+/// (few_names) where it does not reach them all, and why.
+inline std::string row_inputs_text(RowInputs form, int reached, int all, const std::string& types, const char* why) {
+    if (form == RowInputs::Fp32) return std::string("fp32 (") + why + ")";
+    const std::string n = std::to_string(all);
+    if (reached == all) return std::string(name(form)) + " for all " + n + " matrices (" + why + ")";
+    return std::string(name(form)) + " for " + std::to_string(reached) + " of " + n + " matrices, the rest FP32: its rows read " + types + " (" + why + ")";
+}
 
 }  // namespace basalt::oldgpu
