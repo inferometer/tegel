@@ -1053,6 +1053,18 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   one row and 16: RTX 3070 0.087 to 0.055 ms and 0.65 to 0.47, RTX 2070 SUPER 0.164 to 0.111 and 1.26 to 0.96. Same bits. An
   earlier form (5b691cdbf) read 7,999 tokens 2.9 % faster on a GTX 1080, where these rows are the prompt's too, and wrote as fast. The drafter's
   layers, with four query heads a key head, read one at a time: 16 rows took 8 % longer with reads ahead on the RTX 3070, not on the RTX 2070 SUPER.
+- **Muse, fewer reads a sum** (`attend_kernel` in `src/oldgpu/gqa.cu`, the FP32 written rows, which are its default): a block of 256 keys took
+  about 40 us on its multiprocessor whatever the rest of the card did, and what it waited for was its reads, of shared memory and of the cache,
+  not its sums: more threads a block (512, 1,024) and smaller blocks (a slice of the query heads) did not help or lost. Now the queries stay in
+  registers (16 reads of shared memory a key less), and a thread of the value sums takes four values of a key in one read for a quarter of the
+  query heads, so one read of the cache and one of the weights serve 16 sums where they served 4. Every sum keeps its terms and their order:
+  the output's bits are equal in all 40 cases on each card (304, 2,048, 8,192 and 32,768 keys; 1, 2, 4, 8 and 16 rows; all keys and a window of
+  2,048), and no case is slower. The kernel alone with its merge, microseconds a launch before and after, one row / 8 rows: RTX A4000 (140 W)
+  36.2 to 27.7 / 96.4 to 68.0 at 2,048 keys, 73.1 to 53.1 / 370 to 263 at 8,192, 233 to 171 / 1,420 to 1,014 at 32,768; RTX 2070 44 to 34 / 178 to
+  92, 105 to 57 / 656 to 336, 388 to 202 / 2,500 to 1,260; GTX 1080 47 to 35 / 201 to 137, 115 to 83 / 680 to 485, 390 to 282 / 2,670 to 1,890.
+  For a written token of Muse (39 window layers, 13 global), calculated from those: 0.45 ms less at 2,048 keys, 0.6 ms at 8,192 and 1.1 ms at
+  32,768 on the RTX A4000; 0.5, 1.0 and 2.8 ms on the RTX 2070. With 8 query heads a key head it gains less (GTX 1080: one row at 2,048 keys 35 to
+  30, one case 4 % slower). With four, the drafter's shape, it loses (RTX 2070: one row 23 to 38 us), so four keep the form before.
 - **Tried, NemoChonk:** its `idx_scores_kernel` and `attend_kernel` read a cell and use it in the same step. With 4 or 8 cells ahead, on a GTX 1080
   with 5,000 keys and the top 2,048: the index scores stay at 0.060 ms for 11 rows, the attention gets slower, 0.366 to 0.47 ms for 11 rows and
   0.085 to 0.128 ms for one. Same bits. Its chosen keys lie apart and a block's 256 keys are few, so no warp was waiting.
