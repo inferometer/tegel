@@ -170,7 +170,6 @@ void museglimmer(const char* name, int window, std::initializer_list<int> writte
     c.q = a.q, c.gate = a.gate, c.sh = sh, c.kv = a.kv, c.out = a.out;
     const char* why = nullptr;
     if (!gqa::cores_can(c, why)) return (void) std::printf("%s: %s\n", name, why);
-    for (const int64_t end : kDepths) c.pos0 = end - kPrompt, line(name, kPrompt, end, "cores", us_of([&] { gqa::attend_on_cores(c, kPrompt, nullptr); }), work(kPrompt, end));
     float* parts = dev<float>(gqa::cores_scratch_floats(c, 16));
     for (const int rows : written)
         c.pos0 = kDepths[1] - rows, line(name, rows, kDepths[1], "cores, keys in parts", us_of([&] { gqa::attend_few_on_cores(c, rows, parts, nullptr); }), work(rows, kDepths[1]));
