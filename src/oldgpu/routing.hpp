@@ -15,7 +15,7 @@ void route(const float* logits, const float* bias, int rows, int n_expert, int k
 /// A router by its rule, for the models whose gate is not sigmoid + bias alone, and for a host that guesses routes ahead of
 /// the card (experts to read from the file): route_rows on the card and route_rows_host give the same bits, built from
 /// backend/common/expert_math.hpp. route() above keeps its own arithmetic for the runtimes that have it.
-///   score:  sigmoid(l), sqrt(softplus(l)) (DeepSeek V4.1), or for softmax the logit itself
+///   score:  sigmoid(l), sqrt(softplus(l)), or for softmax the logit itself
 ///   choice: the k largest score + bias + prior (each only where given), the lower index among equals, largest first
 ///   weight: sigmoid, sqrt_softplus: the score; softmax: exp(l - the row's largest logit). With `norm` over the sum of the
 ///           chosen ones in their order (+ 1e-20); without it softmax divides by the sum over all experts in index order and

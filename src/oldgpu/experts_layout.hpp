@@ -1,7 +1,7 @@
 // src/oldgpu/experts_layout.hpp - a pack's `experts.layout` section read into the tier's ExpertShape, once for every model
 // whose routed experts lie as tools/convert/model_sections.py writes them: per layer, n_expert blobs of [gate | up | down]
-// rows (v5; v7 adds the up rows' type as a sixth column). Nemotron, Inkling and NemoChonk each parse it in their pack.cpp;
-// a new model calls this.
+// rows (v5; v7 adds the up rows' type as a sixth column). The first runtimes each parse it in their pack.cpp; a new model
+// calls this.
 #pragma once
 
 #include "oldgpu/expert_product.hpp"

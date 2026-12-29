@@ -2,8 +2,8 @@
 // every runtime that is built from a `Stage`: the feeds of a prompt and of decoded windows, the second card behind the
 // first, room for the K/V before a feed, kept rows of a window, logits, the running state and the counts a server asks for.
 // A model fills in a Stage (its layers on one card) and a Model that opens its pack and lays the stages (lay.hpp); it
-// writes none of this again. A Model with a conversation of its own takes the same lines as the free functions below. The pattern is that of the Nemotron, Inkling and NemoChonk runtimes, whose Model classes each
-// carry these lines; they stay as they are.
+// writes none of this again. A Model with a conversation of its own takes the same lines as the free functions below.
+// The pattern is that of the first runtimes with stages, whose Model classes each carry these lines; they stay as they are.
 //
 // No CUDA here: the cards are behind `Stage` and `Second`, so tests/oldgpu/staged_test.cpp runs the whole of it on the host.
 // staged_model.hpp names the cards' Second and the copies.

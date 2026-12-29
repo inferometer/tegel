@@ -1,6 +1,6 @@
 // src/oldgpu/file_misses.hpp - routed experts that only the file has, read for the token that needs them: around the page
 // cache, all of a layer's in one batch, into page-locked places that keep the last ones read. For models larger than RAM
-// (GLM 5.3 Flash, DeepSeek V4.1 Flash, Hy4, ERNIE 5.5 at their small sizes still lack 9 to 60 GB on our machines).
+// (docs/oldgpu/TECHNIQUES.md names them and what they lack).
 //
 // Why not the mapped file, which RoutedExperts reads such experts through today: with a file several times the RAM the
 // page cache competes with the page-locked tier, and a miss faults in a page at a time. Qwen4 with 8 GiB free fell from

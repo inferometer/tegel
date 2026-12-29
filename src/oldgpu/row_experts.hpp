@@ -13,7 +13,7 @@ namespace basalt::oldgpu {
 /// Between the products. A gated expert: silu(gate) * up, or with both caps c tanh(gate / c) sigmoid(gate) * c' tanh(up / c').
 /// An ungated one: max(up, 0)^2, or with up_softcap max(c' tanh(up / c'), 0)^2. A cap of 0 is none.
 /// A gated expert of the newer models, each form alone: with hard limits silu(min(gate, gate_max)) * clamp(up, -up_limit,
-/// up_limit) (Hy4, DeepSeek V4.1, GLM 5.3; both limits or none), or gelu_tanh(gate) * up (Gemma 4). Card, CPU and a long
+/// up_limit) (both limits or none), or gelu_tanh(gate) * up. Card, CPU and a long
 /// chunk's products take them from backend/common/expert_math.hpp; experts with a tail of scales (NVFP4) have neither.
 struct ExpertActivation {
     float gate_softcap = 0.0f, up_softcap = 0.0f;
