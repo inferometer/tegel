@@ -121,8 +121,9 @@ public:
     bool drain(std::string& err);
     /// How a prompt's rows are computed: as a window's, or, in a long prompt, rounded to 8 and 16 bits for the integer and tensor cores.
     enum class Rows { window, prompt, long_prompt };
-    /// The layers over `rows` rows from position pos0, moving the state past them. `tap` (may be empty): see Tap.
-    bool forward(int rows, int64_t pos0, Rows how, const Tap& tap, std::string& err);
+    /// The layers over `rows` rows from position pos0, moving the state past them. `tap` (may be empty): see Tap. `unread`:
+    /// logits() is asked of none of the rows; where no drafter reads them either, the model's last layer leaves its cells alone.
+    bool forward(int rows, int64_t pos0, Rows how, const Tap& tap, bool unread, std::string& err);
     /// Leaves the state as after the first `rows` rows of the last window.
     bool keep(int rows, std::string& err);
     /// The state was written over with that of another position.

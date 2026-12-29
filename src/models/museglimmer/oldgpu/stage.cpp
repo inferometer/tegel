@@ -240,14 +240,16 @@ bool Stage::give(float* to, int rows, cudaEvent_t done, std::string& err) {
 bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_), "the stage's work", err); }
 
 bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err) {
-    if (!dense_.run(stream_, l.q, x, q_, rows, cores, err) || !dense_.run(stream_, l.gate, x, gate_, rows, cores, err, true) ||
-        !dense_.run(stream_, l.k, x, k_, rows, cores, err, true) || !dense_.run(stream_, l.v, x, v_, rows, cores, err, true))
+    const bool read = out != nullptr;   // else the keys and values alone, by the same products and the same kernel
+    if ((read && (!dense_.run(stream_, l.q, x, q_, rows, cores, err) || !dense_.run(stream_, l.gate, x, gate_, rows, cores, err, true))) ||
+        !dense_.run(stream_, l.k, x, k_, rows, cores, err, read) || !dense_.run(stream_, l.v, x, v_, rows, cores, err, true))
         return false;
     Prepare p;
-    p.q = q_, p.k = k_, p.v = v_, p.q_out = q_;
+    p.q = read ? q_ : nullptr, p.k = k_, p.v = v_, p.q_out = q_;
     p.q_scale = g_.q_scale / std::sqrt(static_cast<float>(g_.hd)), p.eps = g_.rms_eps;
     p.pos0 = pos0, p.rope = rope_, p.adjacent = !as_released(*s_.pack), p.sh = l.sh, p.kv = l.kv;
     prepare(p, rows, stream_);
+    if (!read) return true;
     Attend a;
     a.q = q_, a.pos0 = pos0, a.gate = gate_, a.sh = l.sh, a.kv = l.kv, a.out = gate_;
     if (cores && s_.half_cores) {
@@ -296,7 +298,7 @@ bool Stage::mlp(const Layer& l, const float* x, float* out, int rows, bool cores
     return dense_.run(stream_, m.down, up_, out, rows, cores, err) && (l.hosted < 0 || host_.used(l.hosted, stream_, err));
 }
 
-bool Stage::forward(int rows, int64_t pos0, bool cores, const Tap& tap, std::string& err) try {
+bool Stage::forward(int rows, int64_t pos0, bool cores, const Tap& tap, bool unread, std::string& err) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > s_.chunk || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
     const size_t E = static_cast<size_t>(g_.n_embd);
@@ -315,7 +317,9 @@ bool Stage::forward(int rows, int64_t pos0, bool cores, const Tap& tap, std::str
     for (size_t i = 0; i < layers_.size(); ++i) {
         const Layer& l = layers_[i];
         if (rows > s_.window && !stop_.go_on(stream_, err)) return false;
-        if (!pieces([&](size_t at, int n, int64_t p) { return attention(l, xn_ + at, y_ + at, n, p, cores, err); })) return false;
+        const bool cells = unread && s_.last == g_.n_layers && i + 1 == layers_.size();
+        if (!pieces([&](size_t at, int n, int64_t p) { return attention(l, xn_ + at, cells ? nullptr : y_ + at, n, p, cores, err); })) return false;
+        if (cells) break;
         end(l.post_attn, l.ffn_norm);
         if (!pieces([&](size_t at, int n, int64_t) { return mlp(l, xn_ + at, y_ + at, n, cores, err); })) return false;
         end(l.post_ffw, i + 1 < layers_.size() ? layers_[i + 1].attn_norm : next_norm_);
