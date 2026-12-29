@@ -124,6 +124,9 @@ inline std::string side_line(std::string_view what, std::span<const std::string_
 ///   The margin is `margin` or 2 standard errors, whichever is larger.
 ///   Way 1 for the run: gain - margin >= `gain`. Way 0 for the run: gain + margin < `gain`.
 ///   Neither after `most` steps a way: the prior, and the line says that the trial stayed inside the margin.
+///   Every step counts towards an end, clean or not: after 2 * `most` steps the trial closes on the clean ones it has, and with
+///   fewer than `first` of them a way it keeps the prior and says that too few were clean. So a trial never runs more than `most`
+///   steps the slower way, whatever a model's steps are like.
 ///   Way 1 is given up for way 0 in every case when its 90th percentile is more than `slow` over way 0's.
 /// The margin has a floor because the standard error understates how far two starts differ: two starts on one card gave +5.4 % +- 0.3
 /// and +3.7 % +- 0.4. A gain near the line therefore ends at the prior, the same from start to start.
@@ -151,6 +154,8 @@ public:
         double slow_ms[2] = {0.0, 0.0};   ///< 90th percentiles
         double gain = 0.0, error = 0.0;   ///< shares of way 0's median
         bool open = false;                ///< inside the margin to the end: the prior was kept
+        bool few = false;                 ///< the end came with too few clean steps to check: the prior was kept
+        int64_t all = 0;                  ///< steps run, clean or not
     };
     SideTrial() = default;
     explicit SideTrial(const Rule& r) : rule_(r), next_(r.first) {}
@@ -158,15 +163,20 @@ public:
     /// The way of the next step.
     int way() const { return decided_ ? kept_ : (turn_ % 4 == 1 || turn_ % 4 == 2 ? 1 : 0); }
     bool decided() const { return decided_; }
+    /// The way kept when nothing is shown (Rule::prior).
+    int prior() const { return rule_.prior; }
     const Found& found() const { return found_; }
     /// The step that way() was asked for has run in `way` and took `ms`. Returns true when this step decided.
     bool took(int way, double ms, bool clean = true) {
         if (decided_) return false;
         ++turn_;
-        if (!clean || way < 0 || way > 1) return false;
-        times_[way].push_back(ms);
-        if (static_cast<int>(std::min(times_[0].size(), times_[1].size())) < next_) return false;
-        check();
+        if (clean && way >= 0 && way <= 1) times_[way].push_back(ms);
+        const int have = static_cast<int>(std::min(times_[0].size(), times_[1].size()));
+        const bool end = turn_ >= int64_t{2} * rule_.most;
+        if (have < next_ && !end) return false;
+        found_.all = turn_;
+        if (have >= rule_.first) check(end);
+        else decided_ = true, kept_ = rule_.prior, found_.open = found_.few = true, found_.steps = have, times_[0] = {}, times_[1] = {};
         return decided_;
     }
     /// The line of a decision: `what` is the step, `names` the two ways.
@@ -174,6 +184,12 @@ public:
         std::string l = "--side-queues auto: ";
         l.append(what).append(": ");
         if (!decided_ || names.size() != 2) return l + "not decided";
+        if (found_.few) {
+            char why[160];
+            std::snprintf(why, sizeof why, ", as measured on cards of its kind: of %lld written steps only %d a way were without a copied expert or a grown K/V block, too few to tell",
+                          static_cast<long long>(found_.all), found_.steps);
+            return l.append(names[static_cast<size_t>(kept_)]).append(why);
+        }
         char figures[224];
         std::snprintf(figures, sizeof figures, " after %d steps a way of the replies: %.*s %.2f ms, %.*s %.2f (medians; 90th percentiles %.2f and %.2f), gain %+.1f %% +- %.1f (standard error)",
                       found_.steps, static_cast<int>(names[0].size()), names[0].data(), found_.ms[0], static_cast<int>(names[1].size()), names[1].data(), found_.ms[1],
@@ -184,7 +200,8 @@ public:
     }
 
 private:
-    void check() {
+    /// `end`: the last check, which leaves nothing open.
+    void check(bool end) {
         double mad[2];
         for (int w = 0; w < 2; ++w) {
             std::vector<double> t = times_[w];
@@ -205,7 +222,7 @@ private:
         const double margin = std::max(rule_.margin, 2.0 * found_.error);
         if (found_.gain - margin >= rule_.gain) decided_ = true, kept_ = 1;
         else if (found_.gain + margin < rule_.gain) decided_ = true, kept_ = 0;
-        else if (next_ >= rule_.most) decided_ = true, kept_ = rule_.prior, found_.open = true;
+        else if (next_ >= rule_.most || end) decided_ = true, kept_ = rule_.prior, found_.open = true;
         else next_ = std::min(next_ * 2, rule_.most);
         if (decided_ && kept_ == 1 && slow) kept_ = 0, found_.open = false;
         if (decided_) times_[0] = {}, times_[1] = {};
@@ -218,6 +235,54 @@ private:
     bool decided_ = false;
     int kept_ = 0;
     Found found_;
+};
+
+/// The two trials of a model whose written steps run in two ways, one for single rows and one for windows of the full width,
+/// and the step under way. The owner asks begin() before a written feed and runs the feed the way it names; end() when the
+/// step's tokens are out (the first logits or shortlist asked of it, or the feed's own end where that computes them); drop()
+/// when the feed failed or the conversation moved.
+class SideSteps {
+public:
+    /// `single`, `windows`: which are tried. The priors are SideTrial::Rule::prior.
+    void set(bool single, bool windows, int prior_single, int prior_windows) {
+        tries_[0] = single, tries_[1] = windows;
+        trial_[0] = SideTrial(SideTrial::Rule{.prior = prior_single}), trial_[1] = SideTrial(SideTrial::Rule{.prior = prior_windows});
+        step_ = -1;
+    }
+    bool on() const { return tries_[0] || tries_[1]; }
+    /// The way of a written feed of `n` rows: 0 the plain one, -1 when rows of that count are not tried and keep the way they
+    /// have. A window counts at the full width `full`; a narrower one runs the windows' prior way until they are decided
+    /// and their way after.
+    int begin(int n, int full) {
+        const int kind = n == 1 ? 0 : 1;
+        if (!tries_[kind]) return -1;
+        const SideTrial& t = trial_[kind];
+        const bool timed = !t.decided() && (kind == 0 || n == full);
+        const int way = timed || t.decided() ? t.way() : t.prior();
+        if (timed) step_ = kind, step_way_ = way, step_from_ = std::chrono::steady_clock::now();
+        return way;
+    }
+    /// A step that begin() timed is under way.
+    bool timed() const { return step_ >= 0; }
+    /// The step is over. `clean`: it did a token's work and no more (SideTrial), which is the owner's to say: what is unusual
+    /// in a step differs from model to model. The trial that it decided, whose way begin() names from now on, or null;
+    /// `window` says which.
+    const SideTrial* end(bool clean, bool& window) {
+        if (step_ < 0) return nullptr;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_from_).count();
+        const int kind = step_;
+        step_ = -1;
+        window = kind == 1;
+        return trial_[kind].took(step_way_, ms, clean) ? &trial_[kind] : nullptr;
+    }
+    void drop() { step_ = -1; }
+
+private:
+    bool tries_[2] = {false, false};
+    SideTrial trial_[2];                 ///< single rows, windows
+    int step_ = -1;                      ///< the trial whose step is under way: 0, 1, or none
+    int step_way_ = 0;
+    std::chrono::steady_clock::time_point step_from_{};
 };
 
 }  // namespace basalt::oldgpu

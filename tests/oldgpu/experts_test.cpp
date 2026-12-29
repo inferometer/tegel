@@ -177,7 +177,7 @@ public:
         const int layers = static_cast<int>(model.shape().layers.size());
         RoutedExperts::Setup s;
         s.model = &model, s.blobs = section.data(), s.file = basalt::core::FileRange(path, 0, model.section()), s.most_ram = most_ram;
-        s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.full_chunks = lent == 0, s.device = main_card, s.helper = helper, s.stream = stream, s.later_bytes = later_bytes, s.picture_bytes = pictures;
+        s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.reply_places = lent > 0, s.full_chunks = lent == 0, s.device = main_card, s.helper = helper, s.stream = stream, s.later_bytes = later_bytes, s.picture_bytes = pictures;
         for (int e = 0; e < kExperts; ++e)
             for (int l = 0; l < layers; ++l) s.ranked.emplace_back(l, e);
         if (kv_positions > 0) {
@@ -213,11 +213,12 @@ public:
         cudaFree(ballast_);
     }
 
+    int ring = -1;   ///< the upload ring's parts a long chunk asks for beside the side's own (-1: all)
     /// A forward visits every layer twice, as a looped model does; `pick`: slot j's expert.
     template <class Pick>
     bool forward(int rows, bool prompt, bool rounded, const Pick& pick) {
         need_ = lent_ > 0 && rows > kOwn ? lent_ / kRows * static_cast<uint64_t>(rows) : 0;   // as a stage whose buffers grow with the rows
-        bool good = tier.ready(rows, need_, err);
+        bool good = tier.ready(rows, need_, err, ring);
         if (need_ > 0) good = good && cudaMemsetAsync(tier.lent(), 0xff, need_, stream) == cudaSuccess;
         good = good && tier.begin(prompt, rounded, err);
         for (int l = 0; good && l < static_cast<int>(model_.shape().layers.size()); ++l) {
@@ -347,6 +348,16 @@ void lending_by_rows(const Named& model, const std::vector<uint8_t>& section, co
     ok &= b.forward(1, false, false, all) && b.forward(kRows / 2, true, true, all) && lent() == half && b.forward(1, false, false, all);
     check(ok && third > 0 && third < half && half < whole,
           "a shorter chunk borrows fewer places: " + std::to_string(third) + ", " + std::to_string(half) + " and " + std::to_string(whole) + " " + b.err);
+    // with fewer parts of the ring a loan begins later, and the owner's rows lie up against the parts it has
+    b.ring = 1;
+    ok = b.forward(kRows, true, true, all);
+    const int32_t one = lent();
+    b.ring = 0;
+    ok &= b.forward(kRows / 3, true, true, all);
+    const int32_t none = lent();
+    b.ring = -1;
+    ok &= b.forward(1, false, false, all) && b.forward(kRows, true, true, all) && lent() == whole;
+    check(ok && none < third && one < whole, "a shorter ring borrows fewer places: " + std::to_string(none) + " for " + std::to_string(third) + ", " + std::to_string(one) + " for " + std::to_string(whole) + " " + b.err);
 }
 
 /// A picture's encoder borrows the last places, then a chunk of the same prompt borrows its own, shorter and longer ones.

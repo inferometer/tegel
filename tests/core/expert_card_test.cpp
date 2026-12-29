@@ -101,7 +101,7 @@ int main() {
         ok = cudaMalloc((void**) &lent, kMore * kPart) == cudaSuccess && more.open({device, s, kBlob, kParts, kPart}, err) && more.more_parts(lent, kMore, err);
         for (const bool with : {false, true, false, true}) {
             const int parts = with ? kParts + kMore : kParts;
-            ok = ok && more.use_more(with, err) && cudaMemsetAsync(lent, 9, kMore * kPart, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess;
+            ok = ok && more.use_more(with ? kMore : 0, err) && cudaMemsetAsync(lent, 9, kMore * kPart, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess;
             for (int r = 0; r < 2; ++r) {
                 for (int p = 0; ok && p < parts; ++p) ok = more.send({{p * 5 + r, pinned + (size_t) (p * 5 + r) * kBlob, true}, {60, loose.data() + 60 * kBlob, false}}, {kBlob, 0}, err);
                 ok = ok && !more.send({}, {}, err);

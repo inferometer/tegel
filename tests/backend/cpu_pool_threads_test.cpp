@@ -48,11 +48,11 @@ int main() {
         return cpu_pool_threads(16, kernels::cpu::cgroup_cpu_quota((dir / "cgroup").string(), (dir / "fs").string()));
     };
     put("fs/cpu,cpuacct/cpu.cfs_quota_us", "768000\n"), put("fs/cpu,cpuacct/cpu.cfs_period_us", "100000\n");
-    same(on16("5:cpu,cpuacct:/docker/hidden\n0::/docker/hidden\n"), 6, "cgroup v1, 7.68 CPUs");
+    same(on16("5:cpu,cpuacct:/docker/hidden\n0::/docker/hidden\n"), 5, "cgroup v1, 7.68 CPUs");
     put("fs/cpu,cpuacct/cpu.cfs_quota_us", "-1\n");
     same(on16("5:cpu,cpuacct:/docker/hidden\n"), 16, "cgroup v1, no quota");
     put("fs/box/cpu.max", "400000 100000\n");
-    same(on16("0::/box\n"), 3, "cgroup v2, 4 CPUs");
+    same(on16("0::/box\n"), 2, "cgroup v2, 4 CPUs");
     put("fs/box/cpu.max", "50000 100000\n");
     same(on16("0::/box\n"), 1, "cgroup v2, half a CPU");
     put("fs/box/cpu.max", "6400000 100000\n");

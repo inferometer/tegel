@@ -26,7 +26,11 @@ The 8 visits of the full-attention layers keep every position: 32 KiB a token wi
   9,547 ms on the pair (about 0.1 s, as much as with 128 tokens), and the first 64 of a chat's first reply on the RTX 2070 SUPER
   2,656 and 2,638 ms against 2,832 and 2,783 ms, against 1.3 s saved in the read before them. The cause is taken to be the experts of
   the borrowed places coming back to the card while the first tokens are written (not measured apart). In a chat's later turns (2,400,
-  800, 2,298 and 762 new tokens after 7,262) no read and no reply was slower.
+  800, 2,298 and 762 new tokens after 7,262) no read was slower on the RTX 2070 SUPER, on the pair or on the RTX 3070 alone (two runs
+  each, A B B A). One turn stands out and is not explained: the read of the 762 new tokens is 15 to 20 % faster on all three (RTX 3070:
+  1,211 and 1,198 ms against 983 and 981 ms), where the 800 new tokens two turns earlier gain 2 to 4 %, and on the RTX 3070 the 64
+  tokens written after it come 7 % later (1,938 and 1,911 ms against 2,043 and 2,100 ms), so that turn as a whole is 1 to 4 % faster.
+  The other replies on the RTX 3070 are within 2 % (later), on the pair and the RTX 2070 SUPER level.
 - **`--kv int8`** stores codes of 8 bits with an FP16 scale for every 64 values of a head, in the windows too, as the upstream runtime
   does. **It costs accuracy, so fp16 is the default.** Against exact arithmetic (the mean KL divergence of the last 512 rows of a text, RTX 2070
   SUPER, b7956fb2a and later with the same kernels): 0.0078 for int8 and 0.0049 for fp16 at 8,192 tokens (three texts), 0.0080 and 0.0054

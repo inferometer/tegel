@@ -214,7 +214,25 @@ bool Stage::load(std::string& err) {
 }
 
 /// `rows` rows of a chunk from `at` on.
-Stage::ChunkRows Stage::chunk_rows(uint8_t* at, int rows) const {
+std::pair<size_t, size_t> Stage::second_piece() const {
+    const GdpShape& d = g_.gdp;
+    const size_t P = static_cast<size_t>(kPiece), cc = P * static_cast<size_t>(d.conv_cols()), out = P * static_cast<size_t>(d.out_cols()), ab = P * d.heads * (1 + d.n);
+    return {cc + out, cc + ab + 2 * out};
+}
+
+Stage::ChunkRows Stage::lent_rows(uint8_t* at, int held) const {
+    const auto [a, b] = second_piece();
+    const auto holds = [&, most = std::max(a, b)](int rows) { return most <= static_cast<size_t>(rows) * static_cast<size_t>(g_.n_embd); };
+    return chunk_rows(at, held, holds(s_.chunk) && !holds(held));
+}
+
+int Stage::held_rows(int rows) const {
+    if (rows <= kPiece) return kPiece;
+    const int held = std::min(s_.chunk, (rows + kPiece - 1) / kPiece * kPiece);
+    return lent_rows(nullptr, held).bytes <= chunk_rows(nullptr, s_.chunk).bytes ? held : s_.chunk;
+}
+
+Stage::ChunkRows Stage::chunk_rows(uint8_t* at, int rows, bool second) const {
     const size_t R = static_cast<size_t>(rows), E = static_cast<size_t>(g_.n_embd), k = static_cast<size_t>(g_.n_used), L = static_cast<size_t>(g_.n_latent);
     ChunkRows c;
     c.rows = rows;
@@ -222,6 +240,7 @@ Stage::ChunkRows Stage::chunk_rows(uint8_t* at, int rows) const {
     part(c.streams, R * kStreams * E), part(c.upd, R * E), part(c.routed, R * E), part(c.xr, R * E), part(c.xa, R * E);
     part(c.lat, R * L), part(c.weights, R * k), part(c.pairs, R * k * L), part(c.rlog, R * static_cast<size_t>(g_.n_expert));
     part(c.pos, R), part(c.ids, R * k);
+    if (second) part(c.second, second_piece().first + second_piece().second);
     c.bytes = part.bytes();
     return c;
 }
@@ -230,23 +249,26 @@ void Stage::use_rows(const ChunkRows& c) {
     streams_ = c.streams, upd_ = c.upd, routed_ = c.routed, xr_ = c.xr, xa_ = c.xa;
     lat_ = c.lat, weights_ = c.weights, pairs_ = c.pairs, rlog_ = c.rlog, pos_ = c.pos, ids_ = c.ids;
     rows_ = c.rows;
-    // the second piece lies in two buffers no block uses while its mixer runs: the experts' input and output
+    // the second piece lies in two buffers no block uses while its mixer runs: the experts' input and output. A borrowed
+    // chunk too short for that has it apart (lent_rows).
     const GdpShape& d = g_.gdp;
     const size_t P = static_cast<size_t>(kPiece), cc = static_cast<size_t>(d.conv_cols()), out = P * static_cast<size_t>(d.out_cols()), ab = P * d.heads * (1 + d.n);
     const size_t each = static_cast<size_t>(c.rows) * static_cast<size_t>(g_.n_embd);
     Piece& p = piece_[1];
     p.proj = nullptr;
-    if (P * cc + out > each || P * cc + ab + 2 * out > each) return;
-    p.proj = xr_, p.conv = routed_, p.ab = routed_ + P * cc;
+    const auto [first, rest] = second_piece();
+    if (c.second == nullptr && std::max(first, rest) > each) return;
+    p.proj = c.second != nullptr ? c.second : xr_, p.conv = c.second != nullptr ? c.second + first : routed_, p.ab = p.conv + P * cc;
     p.mix = p.ab + ab, p.codes = p.mix + out;
 }
 
 bool Stage::ready(int rows, std::string& err) {
-    if (!s_.lends || (rows > kPiece) == (rows_ > kPiece)) return true;
+    const int held = held_rows(rows);
+    if (!s_.lends || held == rows_) return true;
     for (cudaStream_t s : {stream_, beside_, expert_stream_})
         if (!good(cudaStreamSynchronize(s), "the stage's work", err)) return false;
-    if (!experts_.ready(rows, chunk_rows(nullptr, s_.chunk).bytes, err)) return false;
-    use_rows(rows > kPiece ? chunk_rows(experts_.lent(), s_.chunk) : chunk_rows(own_rows_, kPiece));
+    if (!experts_.ready(held, lent_rows(nullptr, held).bytes, err)) return false;
+    use_rows(held > kPiece ? lent_rows(experts_.lent(), held) : chunk_rows(own_rows_, kPiece));
     return true;
 }
 
@@ -471,7 +493,7 @@ bool Stage::end_pictures(std::string& err) {
     const core::OnDevice on(s_.device);
     for (cudaStream_t s : {stream_, beside_, expert_stream_})
         if (!good(cudaStreamSynchronize(s), "the stage's work", err)) return false;
-    return experts_.ready(rows_, chunk_rows(nullptr, s_.chunk).bytes, err);
+    return experts_.ready(rows_, lent_rows(nullptr, rows_).bytes, err);
 }
 
 bool Stage::token_row(int32_t id, float* out, std::string& err) const {

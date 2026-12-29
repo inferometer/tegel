@@ -195,10 +195,18 @@ private:
         float *streams = nullptr, *upd = nullptr, *routed = nullptr, *xr = nullptr, *xa = nullptr;
         float *lat = nullptr, *weights = nullptr, *pairs = nullptr, *rlog = nullptr;
         int32_t *pos = nullptr, *ids = nullptr;
+        float* second = nullptr;           ///< the second piece's, where the buffers above are too short to hold it
         int rows = 0;
         uint64_t bytes = 0;
     };
-    ChunkRows chunk_rows(uint8_t* at, int rows) const;
+    ChunkRows chunk_rows(uint8_t* at, int rows, bool second = false) const;
+    /// What a chunk of `held` rows borrows, with a second piece where the longest chunk has one.
+    ChunkRows lent_rows(uint8_t* at, int held) const;
+    /// The rows that the buffers of a chunk of `rows` rows hold: its own, in whole pieces, so that a turn of a chat takes few
+    /// experts off the card.
+    int held_rows(int rows) const;
+    /// Floats of the second piece in the one of its two buffers, and in the other.
+    std::pair<size_t, size_t> second_piece() const;
     void use_rows(const ChunkRows& c);
     /// A chunk of `rows` rows comes: its buffers are the stage's own, or lent ones.
     bool ready(int rows, std::string& err);

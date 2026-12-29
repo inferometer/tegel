@@ -30,8 +30,9 @@ Qwen4-35B-A3B and Qwen3.8-Flash-Next also read [pictures and video](docs/oldgpu/
 
 Two more models run and are not in setup: [Gemma 4 26B A4B](docs/oldgpu/GEMMA4.md) answers as llama.cpp does on two RTX A4000 with one file (UD-IQ2_XXS) and is slower than llama.cpp except on short prompts; [Qwen3.6-35B-A3B](docs/oldgpu/QWEN36_35B.md) was run with one file (UD-IQ2_M) on an RTX 3060 12 GB and a GTX 1080 and answers as llama.cpp does. **Not yet**: the other models. GTX 16 cards have run Qwen4 and small Qwen3.5 models only.
 
-Which quantization types to use for each: [tensor types on old GPUs](docs/oldgpu/TENSOR_TYPES.md). Volta (sm_70, sm_72) compiles but
-has never run on a card.
+Which quantization types to use for each: [tensor types on old GPUs](docs/oldgpu/TENSOR_TYPES.md). A Tesla V100 (Volta, sm_70)
+runs Qwen4-35B-A3B, Qwen3.8-27B and Muse Glimmer 1.5 from a source build of the GTX 10 kind with `70-real` in its list; the release
+archives hold no code for it. It computes as a GTX 10 does: [its figures](docs/oldgpu/SPEED.md).
 
 ## Quickstart
 
@@ -135,7 +136,13 @@ cmake --preset release -DBASALT_MODELS="qwen4exp;mistral5" -DCMAKE_CUDA_COMPILER
 ```
 
 `61-real` builds for GTX 10 alone. With an RTX card beside it, add that card's: `"61-real;75-real"` for RTX 20, `"61-real;86-real"` for RTX
-30. A Tesla P100 takes `60-real` in place of `61-real`.
+30. A Tesla P100 takes `60-real` in place of `61-real`, a Tesla V100 `70-real`.
+
+An RTX 20 card with a driver older than 580 can use this older toolkit too: build with `75-real`. Measured on an RTX 2080 Ti with
+driver 570, where the CUDA 13 build finds no card and `tegel doctor` names the driver: the 12.9 build's kernel tests pass,
+Qwen4-35B-A3B gives the logits measured on other RTX cards, and Qwen3.8-27B reads 16,384 tokens at 760 tok/s
+([its page](docs/oldgpu/QWEN38_27B.md#one-card-that-holds-it)). The release archives
+do not hold that combination.
 
 The configure chooses the cards by the toolkit and says so (`tegel: profile modern`, or `legacy` for GTX 10). `bin/tegel doctor` then
 checks the driver, the card, cuBLAS and the Python packages.

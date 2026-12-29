@@ -16,6 +16,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
+#include "oldgpu/side_queues.hpp"
 #include "oldgpu/attend.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/experts.hpp"
@@ -79,6 +80,7 @@ public:
         bool half_cores = false;             ///< every card of the run has FP16 tensor cores, for a long prompt
         bool int8_kv = false;                ///< --kv int8: the attention's cells as codes of 8 bits (attention::Cells::int8), off unless asked for
         bool few_codes = false;              ///< the other rows meet weights of the types IQ1 to IQ3 in 8 bits (Dense::Room::few), on every card
+        bool few_fine = false;               ///< with few_codes: every type q16_rows.hpp has, in 16 bits instead (Dense::Room::few_fine)
         // the routed experts' (RoutedExperts::Setup)
         int helper = -1;                     ///< a card that holds and computes experts beside this one
         uint64_t keep_free = 0;              ///< device bytes the resident experts leave free
@@ -147,6 +149,8 @@ public:
     std::vector<basalt::oldgpu::attention::Cache> caches() const;
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
+    /// Whether the run is on one RTX 20 card: sm_75 with tensor cores (a GTX 16 card is sm_75 without them), no second card.
+    bool one_rtx20() const { return s_.least_cc == 75 && s_.half_cores && s_.helper < 0; }
     int first() const { return s_.first; }
     /// Room for a chunk's rows that nothing uses between take() and the forward.
     float* spare_rows() const { return update_; }
@@ -158,8 +162,12 @@ public:
     /// The routed experts' places and counts; empty for the dense model.
     basalt::oldgpu::ExpertTally tally() const;
     const basalt::oldgpu::RoutedExperts& experts() const { return experts_; }
+    /// While on, rows leave nothing in what the experts' tier learns from tokens (RoutedExperts::uncounted).
+    void uncounted(bool on) { experts_.uncounted(on); }
     /// Whether prompt chunks over kPiece rows borrow experts' places for their buffers.
     bool lends() const { return lends_; }
+    /// The shared expert of a single written row, and of a window's rows, in a queue of its own beside the router and the routed experts.
+    void beside(bool one, bool few) { beside_one_ = one && side_.is_open(), beside_few_ = few && side_.is_open(); }
     /// Room in the K/V for the first `positions` positions (RoutedExperts::hold_kv), with nothing of the stage under way;
     /// moves_kv(): whether anything has to move for it. The dense model's K/V is whole from the start.
     bool moves_kv(int64_t positions, bool give_back) const { return grows_ && experts_.moves_kv(positions, give_back); }
@@ -285,6 +293,8 @@ private:
     std::unique_ptr<basalt::oldgpu::RowExperts> model_;
     basalt::oldgpu::RoutedExperts experts_;
     cudaEvent_t routed_ev_ = nullptr;
+    basalt::oldgpu::SideQueues side_;   // the last one for the shared expert
+    bool beside_one_ = false, beside_few_ = false;
     bool lends_ = false;                     ///< chunks over kPiece rows borrow experts' places for the buffers below
     bool lent_now_ = false;                  ///< they point into the lent places
     uint8_t* own_routed_ = nullptr;          ///< the stage's own: a chunk's, or kPiece rows' where the longer ones are lent

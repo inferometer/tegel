@@ -143,6 +143,7 @@ struct CommonOptions {
     bool spec_given = false;           ///< --spec on the command line
     bool prompt_attention_fast = false;    ///< --prompt-attention fast, where the model's adapter keeps it here
     bool written_attention_cores = false;  ///< --written-attention cores
+    std::string row_inputs;                ///< --row-inputs: a word of the model's own list (model::own_choice), empty: not given
     std::string side_queues = "auto";      ///< --side-queues, where the model's adapter keeps it here (Qwen4 has its own)
     bool suffix_draft_given = false;   ///< --suffix-draft on the command line
     /// The suffix drafter (prompt lookup): when the text being written repeats an earlier stretch of the context (code
