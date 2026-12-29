@@ -1120,20 +1120,21 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 - **The 27B's block drafter against llama.cpp, by text.** One RTX A4000 at its 140 W limit, Qwen3.8-27B UD-IQ3_XXS with the DFlash 2
   drafter, Tegel d15290d81dca with `--spec 8 --kv fp16` (the model's prices, above) against llama.cpp b13708 with its best count of
   drafts (5 a step). Twelve texts, 2,048 tokens read cold, then the same first 32 tokens of the reply given to both and 256 written; one
-  run a text (job dense-d12c). Tokens a second, drafts kept of offered, steps, tokens a step and ms a step:
+  run a text (job dense-d12c). Tokens a second, drafts kept of offered, steps, tokens a step and ms a step; for Tegel also how many
+  of its steps were windows from the prompt lookup (22), counted in the step logs of the same program on the same texts (job dense-d5):
 
-  | text | llama.cpp | | | | | Tegel | | | | | reply |
-  |---|---|---|---|---|---|---|---|---|---|---|---|
-  | | tok/s | kept | steps | tok/step | ms/step | tok/s | kept | steps | tok/step | ms/step | |
-  | chat_a | 76.1 | 208 of 232 | 48 | 5.33 | 70.1 | 80.7 | 213 of 300 | 44 | 5.82 | 72.1 | differs |
-  | code_cpp_model | 48.2 | 180 of 363 | 76 | 3.37 | 69.8 | 48.0 | 181 of 401 | 82 | 3.12 | 65.0 | same |
-  | code_go_http | 71.2 | 205 of 248 | 51 | 5.02 | 70.5 | 97.0 | 220 of 261 | 40 | 6.40 | 66.0 | differs |
-  | code_cuda | 73.4 | 206 of 240 | 50 | 5.12 | 69.7 | 93.0 | 219 of 273 | 41 | 6.24 | 67.1 | same |
-  | prose_novel_en | 50.5 | 184 of 353 | 72 | 3.56 | 70.5 | 40.6 | 165 of 448 | 92 | 2.78 | 68.5 | differs |
-  | prose_docs | 60.0 | 195 of 296 | 61 | 4.20 | 69.9 | 66.6 | 207 of 355 | 54 | 4.74 | 71.2 | differs |
-  | prose_legal | 41.7 | 169 of 430 | 87 | 2.94 | 70.6 | 39.3 | 163 of 479 | 94 | 2.72 | 69.2 | differs |
-  | prose_bash_manual | 66.1 | 201 of 267 | 55 | 4.65 | 70.5 | 87.5 | 214 of 280 | 43 | 5.95 | 68.0 | same |
-  | prose_python_reference | 53.8 | 188 of 330 | 68 | 3.76 | 70.0 | 63.9 | 201 of 366 | 58 | 4.41 | 69.0 | same |
+  | text | llama.cpp | | | | | Tegel | | | | | | reply |
+  |---|---|---|---|---|---|---|---|---|---|---|---|---|
+  | | tok/s | kept | steps | tok/step | ms/step | tok/s | kept | steps | of them lookup | tok/step | ms/step | |
+  | chat_a | 76.1 | 208 of 232 | 48 | 5.33 | 70.1 | 80.7 | 213 of 300 | 44 | 2 | 5.82 | 72.1 | differs |
+  | code_cpp_model | 48.2 | 180 of 363 | 76 | 3.37 | 69.8 | 48.0 | 181 of 401 | 82 | 4 | 3.12 | 65.0 | same |
+  | code_go_http | 71.2 | 205 of 248 | 51 | 5.02 | 70.5 | 97.0 | 220 of 261 | 40 | 23 | 6.40 | 66.0 | differs |
+  | code_cuda | 73.4 | 206 of 240 | 50 | 5.12 | 69.7 | 93.0 | 219 of 273 | 41 | 20 | 6.24 | 67.1 | same |
+  | prose_novel_en | 50.5 | 184 of 353 | 72 | 3.56 | 70.5 | 40.6 | 165 of 448 | 92 | 2 | 2.78 | 68.5 | differs |
+  | prose_docs | 60.0 | 195 of 296 | 61 | 4.20 | 69.9 | 66.6 | 207 of 355 | 54 | 2 | 4.74 | 71.2 | differs |
+  | prose_legal | 41.7 | 169 of 430 | 87 | 2.94 | 70.6 | 39.3 | 163 of 479 | 94 | 1 | 2.72 | 69.2 | differs |
+  | prose_bash_manual | 66.1 | 201 of 267 | 55 | 4.65 | 70.5 | 87.5 | 214 of 280 | 43 | 21 | 5.95 | 68.0 | same |
+  | prose_python_reference | 53.8 | 188 of 330 | 68 | 3.76 | 70.0 | 63.9 | 201 of 366 | 58 | 15 | 4.41 | 69.0 | same |
 
   Over the nine: 17.31 ms a token for llama.cpp and 16.27 for Tegel (57.8 and 61.5 tok/s by the mean of the times; 60.1 and 68.5 by the
   mean of the rates); Tegel is ahead on six, level on one and behind on two (the novel and the legal text, whose replies differ from
@@ -1141,7 +1142,11 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   17.1 against 14.7 ms a token (58.5 and 67.9 tok/s). Three texts are left out because Tegel's reply ended at the end-of-turn token
   before 256 (chat_b after 63 tokens, chat_c after 95, code_python after 50) while this harness makes llama.cpp write on past it
   (`ignore_eos`). Every Tegel reply is the plain one's, token for token (24.7 tok/s plain). A step costs the same in both engines, 65 to
-  72 ms; the whole difference is in the tokens a step, which is the drafter's acceptance on that text and how wide a window is offered.
+  72 ms; the whole difference is in the tokens a step. Part of that is not the block drafter: Tegel also drafts from the prompt
+  lookup, which this llama.cpp arm does not, and on the four texts where Tegel leads most (go, cuda, bash, the Python reference) 15 to
+  23 of its 40 to 58 steps are lookup windows. On the five texts with at most 4 lookup windows the engines are level on three (chat_a
+  80.7 against 76.1, docs 66.6 against 60.0, code_cpp 48.0 against 48.2) and Tegel is behind on the two whose replies differ. An arm
+  of each engine with and without lookup is not measured yet.
   A traced step after 8,192 tokens by its parts (job dense-d3-trace; a traced run's times are parts, not speeds), Tegel with windows of
   7 and 8 rows against llama.cpp with 6: the model's products 56.3 ms against about 54, the drafter's layers 4.4 against about 3,
   attention 4.8 against 2.4, the recurrence 2.6 against 2.0, the rest 4.3 against about 7 (72.4 and 68.4 ms in kernels).
