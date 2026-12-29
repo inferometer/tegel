@@ -109,6 +109,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -123,6 +124,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -245,6 +247,8 @@ public:
 
     // ConversationSlots: the conversations take turns
     bool select(int slot) override;
+    int slots_rows() const override { return chats_.empty() ? 0 : kRowTokens; }
+    bool feed_slots(std::span<const model::SlotRows> rows) override;
 
     // Conversation
     int64_t vocab() const override { return n_vocab_; }
@@ -1068,11 +1072,31 @@ private:
     };
     std::vector<Chat> chats_;   // by slot, with two or more conversations; the current one's entry holds nothing
     int chat_ = 0;              // the current one
-    int fed_chat_ = 0;          // whose rows the last feed left on the card
+    int fed_chat_ = 0;          // whose rows the last feed left on the card; -1: a row each of fed_slots_
+    std::vector<int> fed_slots_;
     void swap_chat(Chat& c);
-    /// The rows of the last feed are the current conversation's: another one's feed since has taken their place.
-    bool rows_here() {
-        if (fed_chat_ == chat_) return true;
+    /// A row of a pass that holds several conversations, on every card of a split; none while a feed is one conversation's.
+    struct ChatRow {
+        int slot = 0;
+        int64_t pos = 0;
+    };
+    std::vector<ChatRow> together_;
+    /// Row r's recurrent state, n-gram history, open index block and K/V: the current conversation's, or its own in a pass of several.
+    Chat* chat_of(int r) { return together_.empty() || together_[static_cast<size_t>(r)].slot == chat_ ? nullptr : &chats_[static_cast<size_t>(together_[static_cast<size_t>(r)].slot)]; }
+    float* gdn_of(int r) { return chat_of(r) != nullptr ? chat_of(r)->gdn : d_gdn_state_all_; }
+    float* ple_of(int r) { return chat_of(r) != nullptr ? chat_of(r)->ple : ple_hist_dev_; }
+    QsaIndexerBuffers& index_of(int r, LayerRuntime& L) { return chat_of(r) != nullptr ? chat_of(r)->layers[static_cast<size_t>(L.qsa_slot)].index : L.qsa_ib; }
+    const QsaKvPools& kv_of(int r, LayerRuntime& L) { return chat_of(r) != nullptr ? chat_of(r)->layers[static_cast<size_t>(L.qsa_slot)].kv : L.qsa_on_card; }
+    /// How many of `rows` rows a launch takes that works on one conversation's memory.
+    int of_one_chat(int rows) const { return together_.empty() ? rows : 1; }
+    /// The rows of the last feed are the current conversation's: another one's feed since has taken their place. `row`: its row
+    /// among those on the card.
+    bool rows_here(int& row) {
+        if (lo_ > 0 || fed_chat_ == chat_) return true;   // a later card of a split is asked by the first
+        if (const auto at = std::find(fed_slots_.begin(), fed_slots_.end(), chat_); fed_chat_ < 0 && row == 0 && at != fed_slots_.end()) {
+            row = static_cast<int>(at - fed_slots_.begin());
+            return true;
+        }
         err_ = "internal: the rows of this conversation's last feed are gone, another conversation was fed since";
         return false;
     }
@@ -1080,9 +1104,10 @@ private:
     bool build_rope_tables();
 
     bool run_chunk(const std::vector<int32_t>& seq, int rows, int64_t pos0, bool prompt);
+    bool embed_row(int32_t token, float* to, std::string& err) const;
     bool run_layer(int li, int rows, bool prompt);
     bool run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, int64_t chunk, bool prompt);
-    bool append_index(LayerRuntime& L, const float* raw, int64_t r0, int rows, bool chunk);
+    bool append_index(LayerRuntime& L, const QsaIndexerBuffers& to, const float* raw, int64_t r0, int rows, bool chunk);
     /// A routed chunk's rows left to the host that come with their logits: a row in 2,000 of real text is left, room for one in 64.
     static int64_t spill_rows(int64_t rows) { return std::max<int64_t>(16, rows / 64); }
     /// What the host takes of a chunk the card routed, in floats: ids, weights, the spill's count, its rows, their logits.
@@ -3176,11 +3201,11 @@ bool OldGpuQwen4Runtime::decode_ple_rows(const uint8_t* rows, int from, int to, 
 
 bool OldGpuQwen4Runtime::fill_chunk_meta(int rows, int64_t pos0) {
     if (n_qsa_ <= 0) return true;
-    if (!place_rows(pos0 + rows)) return false;
+    if (together_.empty() && !place_rows(pos0 + rows)) return false;   // several conversations have no pictures
     const int64_t idx_block = gm_.idx_block;
     const int64_t topk_w = gm_.idx_top_k + gm_.idx_block - 1;
     for (int i = 0; i < rows; ++i) {
-        const int64_t pos = pos0 + i;
+        const int64_t pos = together_.empty() ? pos0 + i : together_[static_cast<size_t>(i)].pos;
         if (pos < 0 || pos >= o_.max_context) {
             err_ = "QSA position " + std::to_string(pos) + " is outside max_context " + std::to_string(o_.max_context);
             return false;
@@ -3222,6 +3247,17 @@ bool OldGpuQwen4Runtime::upload_chunk_meta(int rows) {
     return true;
 }
 
+bool OldGpuQwen4Runtime::embed_row(int32_t token, float* to, std::string& err) const {
+    if (token < 0 || token >= n_vocab_) {
+        err = "token " + std::to_string(token) + " is outside the vocabulary";
+        return false;
+    }
+    std::string why;
+    if (dequantize_row_host(embed_fmt_, embed_base_ + static_cast<uint64_t>(token) * static_cast<uint64_t>(embed_row_bytes_), embed_cols_, embed_row_bytes_, to, why)) return true;
+    err = "token embedding row decode: " + why;
+    return false;
+}
+
 bool OldGpuQwen4Runtime::run_chunk(const std::vector<int32_t>& seq, int rows, int64_t pos0, bool prompt) {
     if (rows <= 0 || rows > static_cast<int>(chunk_rows_)) {
         err_ = "internal: chunk rows out of range";
@@ -3242,19 +3278,9 @@ bool OldGpuQwen4Runtime::run_chunk(const std::vector<int32_t>& seq, int rows, in
     // token embedding rows, broadcast over the HC streams on the card
     const auto embed = [&](int from, int to, std::string& e) {
         for (int i = from; i < to; ++i) {
-            const int32_t tok = seq[static_cast<size_t>(pos0 + i)];
-            if (tok < 0 || tok >= n_vocab_) {
-                e = "token " + std::to_string(tok) + " is outside the vocabulary";
-                return false;
-            }
-            std::string derr;
-            if (const float* seen = picture_row(pos0 + i)) {
-                std::memcpy(h_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N), seen, static_cast<size_t>(N) * sizeof(float));
-            } else if (!dequantize_row_host(embed_fmt_, embed_base_ + static_cast<uint64_t>(tok) * static_cast<uint64_t>(embed_row_bytes_),
-                                     embed_cols_, embed_row_bytes_, h_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N), derr)) {
-                e = "token embedding row decode: " + derr;
-                return false;
-            }
+            float* const to_row = h_emb_ + static_cast<size_t>(i) * static_cast<size_t>(N);
+            if (const float* seen = picture_row(pos0 + i)) std::memcpy(to_row, seen, static_cast<size_t>(N) * sizeof(float));
+            else if (!embed_row(seq[static_cast<size_t>(pos0 + i)], to_row, e)) return false;
         }
         return true;
     };
@@ -3309,7 +3335,7 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
     }
     if (!mark(kStageHost)) return false;
     backend_ext::cuda::prompt_arithmetic(long_);
-    window_open_ = windows_ && !prompt && few && rows > 1 && !cutting_;   // a cut keeps the state before its copy window
+    window_open_ = windows_ && !prompt && few && rows > 1 && !cutting_ && together_.empty();   // a cut keeps the state before its copy window
     window_ = window_open_ ? rows : 0;
     std::fill(std::begin(row_write_), std::end(row_write_), backend_ext::RowHcOpenArgs{});
     logits_rows_ = logits_under_way_ = 0;
@@ -3417,7 +3443,7 @@ bool OldGpuQwen4Runtime::hand_on(int rows, int64_t pos0, bool prompt, bool aside
     };
     const core::OnDevice there(n.dev_index_);
     n.stage_t0_ = std::chrono::steady_clock::now();
-    if (!n.ready_buffers(rows, pos0)) {
+    if (together_.empty() && !n.ready_buffers(rows, pos0)) {   // feed_slots() has done it
         err_ = n.err_;
         return false;
     }
@@ -3473,7 +3499,7 @@ bool OldGpuQwen4Runtime::settle() {
 }
 
 bool OldGpuQwen4Runtime::logits(int row, std::vector<float>& out) {
-    if (!rows_here()) return false;
+    if (!rows_here(row)) return false;
     if (next_ != nullptr) {
         if (!settle()) return false;
         next_->stage_t0_ = std::chrono::steady_clock::now();
@@ -3503,7 +3529,7 @@ bool OldGpuQwen4Runtime::logits(int row, std::vector<float>& out) {
 }
 
 bool OldGpuQwen4Runtime::likeliest(int row, int32_t& token) {
-    if (!rows_here()) return false;
+    if (!rows_here(row)) return false;
     if (next_ != nullptr) {
         if (!settle()) return false;
         next_->stage_t0_ = std::chrono::steady_clock::now();
@@ -3519,7 +3545,7 @@ bool OldGpuQwen4Runtime::likeliest(int row, int32_t& token) {
 }
 
 bool OldGpuQwen4Runtime::shortlist(int row, int n, float temperature, model::ShortList& out) {
-    if (!rows_here()) return false;
+    if (!rows_here(row)) return false;
     if (next_ != nullptr) {
         if (!settle()) return false;
         next_->stage_t0_ = std::chrono::steady_clock::now();
@@ -3673,14 +3699,14 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
 }
 
 /// The indexer keys of `rows` rows from r0 on; `chunk`: they are a prompt chunk's, whose cells the host table holds.
-bool OldGpuQwen4Runtime::append_index(LayerRuntime& L, const float* raw, int64_t r0, int rows, bool chunk) {
+bool OldGpuQwen4Runtime::append_index(LayerRuntime& L, const QsaIndexerBuffers& to, const float* raw, int64_t r0, int rows, bool chunk) {
     backend_ext::QsaIndexArgs ia;
     ia.raw_k = raw;
     ia.pos_dev = d_pos_input_ + r0;
     ia.pos_base = 0;
     ia.cos_tab = d_cos_;
     ia.sin_tab = d_sin_;
-    ia.buffers = L.qsa_ib;
+    ia.buffers = to;
     ia.rows = rows;
     bool in_order = chunk;
     for (int i = 1; in_order && i < rows; ++i) in_order = h_pos_input_[r0 + i] == h_pos_input_[r0] + i;
@@ -3735,27 +3761,30 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, in
         return false;
 
     // indexer key append/pooling
-    if (!append_index(L, idx_raw, r0, rows, prompt)) return false;
+    for (int r = 0; r < rows; r += of_one_chat(rows))
+        if (!append_index(L, index_of(r, L), idx_raw + r * idim, r0 + r, of_one_chat(rows), prompt)) return false;
     // block selection
-    for (int64_t from = 0; from < rows; from += select_rows_) {
+    const int64_t most = std::min<int64_t>(select_rows_, of_one_chat(rows));
+    for (int64_t from = 0; from < rows; from += most) {
+        const QsaIndexerBuffers& index = index_of(static_cast<int>(from), L);
         backend_ext::QsaSelectArgs sa;
         sa.q_idx = d_q_idx_ + from * idx_heads * idim;
-        sa.pooled = L.qsa_ib.pooled;
-        sa.pooled_stride = L.qsa_ib.pooled_stride;
-        sa.dead = L.qsa_ib.dead;
+        sa.pooled = index.pooled;
+        sa.pooled_stride = index.pooled_stride;
+        sa.dead = index.dead;
         sa.steps = d_steps_ + (r0 + from) * backend_ext::kQsaStepCount;
         sa.scores = nullptr;
         sa.ids = d_ids_ + from * cap_;
         sa.cap = cap_;
         sa.max_blocks = max_blocks_;
-        sa.rows = static_cast<int>(std::min(select_rows_, rows - from));
+        sa.rows = static_cast<int>(std::min(most, rows - from));
         sa.cells = h_steps_[(r0 + from + sa.rows - 1) * backend_ext::kQsaStepCount + backend_ext::kQsaStepNKv];   // positions rise
         sa.scratch = scratch;
         sa.stream = stream;
         if (!check_result(ext_.qsa_select(device_, L.qsa_sel_plan, sa), "qsa select")) return false;
     }
     // attention (append new K/V + selected-cell GQA + output gate), for the rows whose cells the card can hold together
-    for (int from = 0, to = rows; from < rows; from = to, to = rows) {
+    for (int from = 0, to = of_one_chat(rows); from < rows; from = to, to = together_.empty() ? rows : from + 1) {
         const int32_t* steps = d_steps_ + r0 * backend_ext::kQsaStepCount;
         backend_ext::QsaAttnArgs aa;
         if (history_.on()) {
@@ -3767,7 +3796,7 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, in
         aa.q_full = d_q_full_ + from * n_head * 2 * hd;
         aa.new_k = d_kcur_ + from * n_kv * hd;
         aa.new_v = d_vcur_ + from * n_kv * hd;
-        aa.pools = history_.on() ? history_.card(L.qsa_slot) : L.qsa_on_card;
+        aa.pools = history_.on() ? history_.card(L.qsa_slot) : kv_of(from, L);
         aa.ids = d_ids_ + from * cap_;
         aa.steps = steps + from * backend_ext::kQsaStepCount;
         aa.cap = cap_;
@@ -3883,13 +3912,16 @@ bool OldGpuQwen4Runtime::run_row_layer(int li, int rows, bool prompt) {
             !row_products({row_copy(h_ple_emb_, d_ple_emb_, rows * static_cast<int>(gm_.n_embd), 0, 1)}, "PLE emb"))   // by a launch, as the CPU's outputs
             return false;
         backend_ext::PleArgs pa;
-        pa.emb = d_ple_emb_;
-        pa.R = d_R_;
-        pa.hist_rows = ple_hist_dev_;
-        pa.rows = rows;
+        pa.rows = of_one_chat(rows);
         pa.scratch = backend::Scratch{d_scratch_, scratch_bytes_};
         pa.stream = stream;
-        if (!check_result(ext_.ple_block(device_, ple_plan_, pa), "ple_block") || !mark(kStagePle)) return false;
+        for (int r = 0; r < rows; r += pa.rows) {
+            pa.emb = d_ple_emb_ + r * gm_.n_embd;
+            pa.R = d_R_ + r * gm_.hc * gm_.n_embd;
+            pa.hist_rows = ple_of(r);
+            if (!check_result(ext_.ple_block(device_, ple_plan_, pa), "ple_block")) return false;
+        }
+        if (!mark(kStagePle)) return false;
     }
     if (!row_hc_read(d_R_, L.hc_attn, d_mixed_, d_hc_inject_, rows) || !tap(li, d_mixed_, 0, rows, rows)) return false;
     if (L.is_qsa) {
@@ -3917,19 +3949,32 @@ bool OldGpuQwen4Runtime::run_row_layer(int li, int rows, bool prompt) {
         in.state_out = state_out != nullptr ? state_out + S * HV * S : nullptr;
         in.raw = raw;
         const bool in_too = fine(in);
-        if (in_too) {   // its sums first, then the convolution alone
+        if (in_too || !together_.empty()) {   // its sums first, then the convolution alone
             backend_ext::RowProduct sums = in;
             sums.out = raw != nullptr ? raw : h;
-            if (!fine_product(sums, "gdn inputs")) return false;
+            if (!in_too) sums = product(g.qkv, d_mixed_, h, rows);
+            if (!(in_too ? fine_product(sums, "gdn inputs") : row_products({sums}, "gdn inputs"))) return false;
             in.data = nullptr, in.x = sums.out, in.x_stride = in.out_stride;
         }
         const backend_ext::RowProduct last = product(g.out, y, d_block_out_, rows), gate = product(g.gate, d_mixed_, z, rows);
         const bool gate_too = fine(gate);
         if (gate_too && !fine_product(gate, "gdn gate", in_too)) return false;
-        backend_ext::RowProduct p[] = {in, product(g.alpha, d_mixed_, alpha, rows), product(g.beta, d_mixed_, beta, rows), gate};
-        if (!row_products(p, gate_too ? 3 : 4, "gdn inputs") ||
-            !check_result(ext_.row_gdn(device_, g, {h, z, alpha, beta, state, y, stream, rows, state_out}), "row_gdn") ||
-            !(fine(last) ? fine_product(last, "gdn output") : row_products({last}, "gdn output")) || !mark(kStageGdn))
+        backend_ext::RowProduct p[kRowTokens + 3];
+        int n = 0;
+        const int each = of_one_chat(rows);
+        in.tokens = each;
+        for (int r = 0; r < rows; r += each) {   // a conversation's convolution goes on from its own history
+            p[n] = in;
+            if (!together_.empty()) p[n].x = in.x + r * in.x_stride, p[n].out = in.out + r * in.out_stride, p[n].state = gdn_state(L, gdn_of(r)) + S * HV * S;
+            ++n;
+        }
+        p[n++] = product(g.alpha, d_mixed_, alpha, rows), p[n++] = product(g.beta, d_mixed_, beta, rows);
+        if (!gate_too) p[n++] = gate;
+        if (!row_products(p, n, "gdn inputs")) return false;
+        for (int r = 0; r < rows; r += each)
+            if (!check_result(ext_.row_gdn(device_, g, {h + r * C, z + r * V, alpha + r * HV, beta + r * HV, together_.empty() ? state : gdn_state(L, gdn_of(r)), y + r * V, stream, each, state_out}), "row_gdn"))
+                return false;
+        if (!(fine(last) ? fine_product(last, "gdn output") : row_products({last}, "gdn output")) || !mark(kStageGdn))
             return false;
     }
     for (int r = 0; r < rows; ++r) {
@@ -5283,7 +5328,8 @@ bool OldGpuQwen4Runtime::compute_logits(int row) {
     }
     if (row < logits_from_ || row >= logits_from_ + logits_under_way_) {
         const bool few = last_rows_ <= logit_room() && !copied_;
-        if (!launch_logits(few ? 0 : row, few ? last_rows_ : copied_ && !head_alone_ ? std::min(logit_room(), last_rows_ - row) : 1)) return false;
+        const bool many = (copied_ && !head_alone_) || !fed_slots_.empty();   // the rows after it are asked for next
+        if (!launch_logits(few ? 0 : row, few ? last_rows_ : many ? std::min(logit_room(), last_rows_ - row) : 1)) return false;
     }
     const int rows = std::exchange(logits_under_way_, 0);
     if (!best_found(rows)) return false;
@@ -6108,7 +6154,7 @@ bool OldGpuQwen4Runtime::keep_rows(int kept) {
         const int64_t keys = L.qsa_slot * gm_.idx_key_dim;
         if (!copy_dev_to_dev_async(L.qsa_ib.tail, d_index_before_ + keys * gm_.idx_block,
                                    static_cast<size_t>(gm_.idx_block * gm_.idx_key_dim) * sizeof(float), "indexer state") ||
-            !append_index(L, d_index_raw_ + keys * kRowTokens, 0, kept, false))
+            !append_index(L, L.qsa_ib, d_index_raw_ + keys * kRowTokens, 0, kept, false))
             return false;
     }
     if (has_ple_) {
@@ -6381,7 +6427,7 @@ bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
             return false;
         }
     }
-    for (OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) r->fed_chat_ = chat_;
+    for (OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) r->fed_chat_ = chat_, r->fed_slots_.clear();
     if (static_cast<int64_t>(history_tokens_.size()) < position_) {
         err_ = "internal: the conversation's tokens end before its position";
         return false;
@@ -6415,6 +6461,80 @@ bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     }
     if (!timing_ && prompt) report_host("prompt chunk");   // a reply's copy windows are told with the next prompt
     return !(copy && !again_ && o_.diag_copy_check) || read_whole_again(n);
+}
+
+/// A written token of each of several conversations in one pass: the products, the experts and the head take their rows together,
+/// what works on a conversation's own memory takes them one after the other. A row's bits are those of its conversation's own feed.
+bool OldGpuQwen4Runtime::feed_slots(std::span<const model::SlotRows> rows) {
+    const core::OnDevice on(dev_index_);
+    const int n = static_cast<int>(rows.size());
+    bool fits = n >= 1 && n <= slots_rows() && !windows_;
+    for (int i = 0; fits && i < n; ++i) {
+        fits = rows[i].n == 1 && rows[i].slot >= 0 && rows[i].slot < static_cast<int>(chats_.size());
+        for (int k = 0; fits && k < i; ++k) fits = rows[k].slot != rows[i].slot;
+    }
+    if (!fits) {
+        err_ = "internal: a pass takes one token of each of up to " + std::to_string(slots_rows()) + " conversations";
+        return false;
+    }
+    std::vector<ChatRow> pass;
+    std::vector<std::array<int32_t, 3>> grams;
+    std::vector<bool> asides;
+    std::vector<int32_t> tokens;
+    // each conversation as feed() leaves it before its chunk; its K/V first, for that may move the experts
+    for (const model::SlotRows& row : rows) {
+        if (!select(row.slot) || !settle()) return false;
+        const size_t p = static_cast<size_t>(position_);
+        if (history_tokens_.size() < p) {
+            err_ = "internal: the conversation's tokens end before its position";
+            return false;
+        }
+        cut_rows_ = window_ = 0;
+        long_ = copied_ = false;
+        if (read_from_ < 0) read_from_ = position_;
+        read_to_ = 0;
+        ++written_;
+        history_tokens_.resize(p);
+        history_tokens_.push_back(row.tokens[0]);
+        for (OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) {
+            const core::OnDevice there(r->dev_index_);
+            r->read_to_ = read_to_, r->written_ = written_, r->long_ = r->copied_ = false;
+            if (r->ready_buffers(1, position_)) continue;
+            if (r != this) err_ = r->err_;
+            return false;
+        }
+        pass.push_back({row.slot, position_});
+        grams.push_back({p >= 2 ? history_tokens_[p - 2] : -1, p >= 1 ? history_tokens_[p - 1] : -1, row.tokens[0]});
+        asides.push_back(std::exchange(aside_next_, false));
+        tokens.push_back(row.tokens[0]);
+    }
+    for (OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) {
+        r->together_ = pass, r->fed_chat_ = -1, r->fed_slots_.clear();
+        for (const ChatRow& row : pass) r->fed_slots_.push_back(row.slot);
+        r->last_rows_ = n, r->rows_at_ = 0, r->helped_ = false;
+    }
+    const auto run = [&] {
+        for (int i = 0; i < n; ++i)
+            if (!embed_row(tokens[static_cast<size_t>(i)], h_emb_ + i * gm_.n_embd, err_)) return false;
+        chunk_tokens_ = tokens;
+        beside_ = nullptr;
+        if (has_ple_) beside_ = [this, &grams] { return prompt_rows_.name(grams), true; };
+        return run_stage(n, pass.back().pos, false);
+    };
+    const bool ok = run() && settle();
+    beside_ = nullptr;
+    for (OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) r->together_.clear();
+    for (int i = 0; ok && i < n; ++i) {
+        if (!select(rows[i].slot)) return false;
+        ++position_;
+        for (OldGpuQwen4Runtime* r = this; asides[static_cast<size_t>(i)] && r != nullptr; r = r->next_.get()) {
+            const core::OnDevice there(r->dev_index_);
+            if (r->set_aside()) continue;
+            if (r != this) err_ = r->err_;
+            return false;
+        }
+    }
+    return ok;
 }
 
 /// --diag-copy-check: the whole window is put back and read again, which must give the same bits.
