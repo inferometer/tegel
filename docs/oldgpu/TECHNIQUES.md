@@ -1729,6 +1729,8 @@ it. The CPU's experts in 3 use AVX2 at most.
   stage reads it at the next chunk and before any result leaves the card.
 - **Draws:** the host's sampler, the short list (17) and the picks on the card refuse such a row. In a drafter it costs only the draft; one with
   routed experts of its own (Qwen3.6) ends the run at its router.
+- **N-gram table:** a start reads little of it, so each row is checked when it is read, by its scales alone (`oldgpu_table_check.hpp`). The error names
+  the file, the row and the byte.
 - **Output:** same bits for finite values.
 
 ## For a new model

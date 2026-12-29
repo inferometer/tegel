@@ -295,6 +295,10 @@ if(BUILD_TESTING)
   target_link_libraries(qwen4exp_oldgpu_prompt_rows_test PRIVATE model_qwen4exp_kernels kernels kernels_cpu core ${_gpu_runtime_target})
   basalt_embed_manifest(qwen4exp_oldgpu_prompt_rows_test)
   basalt_cpu_test(NAME qwen4exp_oldgpu_prompt_rows_test COMMAND qwen4exp_oldgpu_prompt_rows_test)
+  # rows of the n-gram table with other data in their place (host only)
+  add_executable(qwen4exp_oldgpu_table_check_test tests/models/qwen4exp/oldgpu_table_check_test.cpp)
+  target_include_directories(qwen4exp_oldgpu_table_check_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  basalt_cpu_test(NAME qwen4exp_oldgpu_table_check_test COMMAND qwen4exp_oldgpu_table_check_test)
   # host scalar reference for every implemented Qwen4 extension op (CPU-only; links the arch registries only in
   # old-GPU profiles, where backend_ext.cpp registers the Phase 1 CUDA table)
   add_executable(qwen4exp_backend_ext_host_test tests/models/qwen4exp/backend_ext_host_test.cpp
