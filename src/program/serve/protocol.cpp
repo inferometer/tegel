@@ -1,5 +1,6 @@
 // src/program/serve/protocol.cpp - protocol operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/ram_left.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/protocol.hpp"
 #include "stall_watch.hpp"
@@ -575,6 +576,16 @@ void Runtime::note_free_vram() {
         basalt::log::warn("basalt", "requests may stall with %lld MiB of VRAM free after loading (below the %d MiB floor). %s",
                           (long long) free_mib, floor, low_vram_advice(o.batch).c_str());
     }
+}
+
+// The RAM the load has left to the rest of the system, and a warning with the flag when it is little
+void Runtime::note_ram_left() {
+    basalt::core::RamLeft r;
+    r.before = o.ram_at_start, r.left = basalt::platform::available_memory(), r.total = basalt::platform::total_physical_memory();
+    r.reserve = basalt::platform::ram_reserve();
+    if (r.before == 0 || r.left == 0) return;   // the system gives no reading
+    basalt::log::info("basalt serve", "%s", basalt::core::ram_left_line(r).c_str());
+    if (const std::string w = basalt::core::ram_left_warning(r); !w.empty()) basalt::log::warn("basalt", "%s", w.c_str());
 }
 
 int Runtime::announce() {

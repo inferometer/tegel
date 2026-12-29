@@ -114,6 +114,16 @@ def usable_cards(report: dict) -> list[dict]:
     return sorted(cards, key=lambda c: (-round((c.get("vram_mib") or 0) / 1024), -float(c["arch"]), c["index"]))
 
 
+def ram_reserve(report: dict, f: dict) -> int:
+    """--ram-reserve-mib as setup writes it for the settings with the fit `f`, in MiB: the free RAM that the model and the program do not
+    need, a tenth of the machine's RAM at most and the program's own 2 GiB at least. So a desktop keeps a tenth where everything fits with
+    room, and where it just fits no expert goes to the SSD for the sake of a reserve."""
+    if "ram" not in f:
+        return 2048
+    left = (f["ram_free"] - f["ram"]) // MIB + 2048         # PROGRAM has counted 2 GiB of it as left free
+    return int(max(2048, min(((report.get("ram") or {}).get("total_mib") or 0) // 10, left)))
+
+
 def free_vram(card: dict) -> int:
     return max(0, (card.get("vram_mib") or 0) * MIB - DRIVER)
 

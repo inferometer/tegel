@@ -425,6 +425,10 @@ wait uses the timeout, the server returns `504` without sending the retry.
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:
 
 - `--vram-reserve-mib` below 256 is raised to 256 on Windows and WSL2 (128 on Linux), and the start log says so: less free VRAM makes the driver page GPU memory.
+- Every start says what it left: `RAM: 42.1 GiB were available, the load took 37.0, 5.1 GiB stay for everything else
+  (--ram-reserve-mib 2048)`, and warns when less than 4 GiB, or a tenth of the machine's RAM, stays, with the reserve that
+  keeps that much. The guided setup writes `ram-reserve-mib` as the free RAM that the model does not need, a tenth of the
+  machine's RAM at most and 2048 at least, and says so where less than 4 GB stay for other programs.
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. On Linux the full reserve applies
   to host RAM and shared ancestor cgroups. Only the process's own visible cgroup caps its reserve at 2048 MiB.
   The engine allocates its host buffers

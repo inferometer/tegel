@@ -570,6 +570,7 @@ def test_from_the_check_to_the_settings(pc, tmp_path):
     assert sorted(p.name for p in (tmp_path / "models").iterdir()) == [".setup.lock", "p.basalt"]
     pc.save("longer", {"max-context": 65536, "port": 9000})
     written = json.loads((tmp_path / "basalt_config.json").read_text())
+    assert 2048 < written["models"][0].pop("ram-reserve-mib") <= 64 * 1024 // 10            # 25 of 64 GB free: what the model leaves, a tenth at most
     assert written == {"version": 2, "models": [{"model": "models/p.basalt", "alias": "qwen4-35b-a3b", "gpu": "0", "max-context": 65536}],
                        "server": {"port": 9000}}
     assert pc.view()["state"] == "ready" and pc.launch_command()[1:5] == ["serve", "--config", str(tmp_path / "basalt_config.json"), "--python"]
@@ -838,3 +839,20 @@ def test_a_server_that_ends_says_why_and_the_settings_come_back(pc, tmp_path, mo
     assert "no such card" in arrive(pc, "failed")["error"]
     pc.back()
     assert pc.view()["state"] == "settings"
+
+
+def test_the_reserve_of_ram_is_what_the_model_leaves_up_to_a_tenth():
+    def of(rep, name="qwen4/UD-IQ4_XS"):
+        f = table.fit(by_id(name), rep)
+        return f, table.ram_reserve(rep, f), words.rest({"fit": f, "ram-left": table.ram_reserve(rep, f)})
+    f, leave, text = of(report(R3070))                                    # 64 GB, 50 free, 19 needed: a tenth of the machine
+    assert (f["verdict"], leave) == ("fits", 64 * 1024 // 10) and "stay for other programs" not in text
+    f, leave, text = of(report(R3070, free=25))                           # 64 GB, 25 free: still a tenth beyond the need
+    assert (f["verdict"], leave) == ("fits", 64 * 1024 // 10) and "stay for other programs" not in text
+    f, leave, text = of(report(R3070, free=22))                           # 22 free: what the model and the program's 2 GiB leave
+    assert f["verdict"] == "fits" and 4096 < leave < 64 * 1024 // 10 and leave == (f["ram_free"] - f["ram"]) // table.MIB + 2048
+    f, leave, text = of(report(R3070, ram=32, free=19))                   # 32 GB where it just fits: no expert goes to the SSD for a reserve
+    assert (f["verdict"], leave) == ("fits", 2048) and text.endswith("About 2 GB of RAM stay for other programs")
+    f, leave, text = of(report(R3070, ram=15.5, free=13))                 # too little RAM: the program's own 2 GiB
+    assert (f["verdict"], leave) == ("ssd", 2048)
+    assert table.ram_reserve({}, {"ram_free": 0}) == 2048                 # a fit without a sum of RAM
