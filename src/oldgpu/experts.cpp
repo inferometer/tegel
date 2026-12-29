@@ -465,6 +465,7 @@ bool RoutedExperts::begin(bool prompt, bool rounded, std::string& err) {
         ExpertSide& side = side_of(slot);
         const core::OnDevice on(side.device());
         side.card.upload(slot - side.first, blob(layer, e), size(layer), in_ram(in), {keep, leaving});
+        ++arrivals_;
     }
     missed_.clear();
     return true;
@@ -698,6 +699,7 @@ std::vector<ExpertCard::Stay> RoutedExperts::stay(const ExpertSide& side, int la
         v.push_back(e);
     }
     moved_ |= !v.empty();
+    arrivals_ += static_cast<int64_t>(v.size());
     return v;
 }
 

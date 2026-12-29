@@ -1,5 +1,6 @@
 // src/program/serve/session_swap.cpp - the session server's batch rounds: a slot swapped out and in, preemption, the next
 // batch window, and the image encoder's commands.
+#include "basalt/core/long_work.hpp"
 #include "err_line.hpp"
 #include "preempt_policy.hpp"
 #include "session_runtime.hpp"
@@ -281,6 +282,19 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         holds[0].positions = std::max<int64_t>(holds[0].positions, (int64_t) ids.size());
         holds[0].active = holds[0].active || solo_busy;
     }
+    // A long encode says that it goes on, at most every ten seconds: the server waits anew on each line (process_control.py).
+    struct Busy {
+        Clock::time_point last = Clock::now();
+        Busy() {
+            basalt::core::long_work_listener() = [this] {
+                if (Clock::now() - last < std::chrono::seconds(10)) return;
+                last = Clock::now();
+                std::printf("ENC BUSY\n");
+                std::fflush(stdout);
+            };
+        }
+        ~Busy() { basalt::core::long_work_listener() = nullptr; }
+    } busy;
     session().images_begin(holds);
     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, basalt::model::ImageGrid grid) {
