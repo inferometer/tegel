@@ -4,6 +4,7 @@
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/spin_wait.hpp"
+#include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/gemma4/oldgpu/row_math.hpp"
 #include "oldgpu/chunk_buffers.hpp"
@@ -301,7 +302,10 @@ bool Stage::open(const Setup& s, std::string& err) {
         const char* why = nullptr;
         c.sh.n_head = l.sh.n_head, c.sh.n_kv = l.sh.n_kv, c.sh.hd = l.sh.hd, c.sh.rot = l.sh.rot, c.sh.window = l.sh.window, c.kv = l.kv;
         c.k_weight = l.k_norm, c.rope = l.rope;
-        cores_ = cores_ && basalt::oldgpu::gqa::cores_can(c, why);
+        if (cores_ && !basalt::oldgpu::gqa::cores_can(c, why)) {   // never silently: FP32 attention reads a long prompt several times slower
+            basalt::log::warn("basalt gemma4", "card %d: the attention stays FP32 though the card has tensor cores: %s", s.device, why);
+            cores_ = false;
+        }
     }
     if (!dense_.open(mem_.room, err)) return false;
     for (Layer& l : layers_)
