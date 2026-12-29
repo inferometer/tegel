@@ -23,6 +23,7 @@ struct HcChunkArgs {
     float* mixed;            ///< [rows][n_embd]: sum over the streams of xn sigmoid(up lo), over hc
     float* work;             ///< rows * hc * n_embd floats
     int rows, hc, n_embd, lr;
+    bool tall;               ///< tiles of 256 rows for a piece of more than 128, where hc_tall_tiles() says so; same bits
 };
 
 inline constexpr int kHcSegment = 1024;   ///< inputs of `down` and `inject` a block sums
@@ -33,9 +34,12 @@ constexpr bool hc_chunk_covers(int64_t hc, int64_t n_embd, int64_t lr) {
     return hc == 4 && n_embd > 0 && n_embd % 256 == 0 && lr > 0 && lr % 256 == 0 &&
            hc * n_embd / kHcSegment * ((lr + hc + 63) / 64 * 64) + lr / 2 <= hc * n_embd;
 }
-/// Enqueues both products on `stream`.  Only on a card with FP16 tensor cores.
+/// Enqueues both products on `stream`.  Only on a card with FP16 tensor cores, and after load_hc_chunk() there.
 void hc_chunk_products(cudaStream_t stream, const HcChunkArgs& args);
-/// Loads the kernels now.
-void load_hc_chunk();
+/// Whether a card of this compute capability is faster with tiles of 256 rows.  2,048 rows alone: RTX 2070 SUPER 1,670 to 1,711 us
+/// against 1,816 to 1,825 with 128; RTX 3070 1,324 to 1,423 against 1,240 to 1,270.
+constexpr bool hc_tall_tiles(int cc_major) { return cc_major < 8; }
+/// Gives the kernels their shared memory on the current card and loads them.
+cudaError_t load_hc_chunk(bool tall);
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda

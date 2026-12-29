@@ -39,6 +39,16 @@ ROW_FN float odd_multiple(float d, uint32_t f19) { return d * fmaf(32.0f, __uint
 /// kStep is 4, 8 or 16.  kAhead is the number of spans a row is read ahead: types that are decoded fast wait for the memory.
 template <QuantFormat F>
 struct Packed;
+/// Of its table: 16 bits, or its Entry.
+template <typename P>
+struct EntryOf {
+    using Is = uint16_t;
+};
+template <typename P>
+    requires requires { typename P::Entry; }
+struct EntryOf<P> {
+    using Is = typename P::Entry;
+};
 
 /// How a warp copies a span of each of its 8 M rows to shared memory, kWide 16-byte words a row: here as they lie, with
 /// wide consecutive loads.  A type whose blocks lie on odd addresses brings its own.
@@ -95,7 +105,7 @@ struct Copy {
 /// The shared memory of a block of T threads that sum M rows each; fill() before a __syncthreads().
 template <QuantFormat F, int M, int T>
 struct BlockRoom {
-    uint16_t table[Packed<F>::kEntries];
+    typename EntryOf<Packed<F>>::Is table[Packed<F>::kEntries];
     alignas(16) typename Copy<F, M>::Room rows[T / 32];
     ROW_FN void fill() {
         for (int i = threadIdx.x; i < Packed<F>::kEntries; i += T) table[i] = Packed<F>::entry(i);
