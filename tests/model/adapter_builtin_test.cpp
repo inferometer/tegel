@@ -195,6 +195,15 @@ int main(int argc, char** argv) {
               "Hy4-flash with non-128 rank stays on hy4flash-42x512");
         check(model::resolve_profile_key(hy41_meta, *hy4) == "hy41flash-42x512",
               "Hy4.1-flash metadata resolves to hy41flash-42x512");
+        // as a pack made from a GGUF names it
+        const core::Json hy41_from_gguf = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy_v4_flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512},"hf_config":{"dfly_logit_correction_rank":128}})");
+        const core::Json hy4_from_gguf = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy_v4_flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512}})");
+        check(model::resolve_profile_key(hy41_from_gguf, *hy4) == "hy41flash-42x512",
+              "Hy4.1-flash from a GGUF resolves to hy41flash-42x512");
+        check(model::resolve_profile_key(hy4_from_gguf, *hy4) == "hy4flash-42x512",
+              "Hy4-flash from a GGUF resolves to hy4flash-42x512");
         check(model::resolve_profile_key(hy41_other_shape, *hy4) == "hy4flash-42x256",
               "non-42x512 geometry is not overridden to hy41flash-42x512");
         if (argc >= 2) {

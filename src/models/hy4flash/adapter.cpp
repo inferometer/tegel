@@ -108,7 +108,9 @@ public:
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Hy4Model>(); }
 #endif
 
-    std::string profile_key_override(const core::Json& meta, const std::string& base_key) const override {
+    std::string profile_key_override(const core::Json& meta, const std::string& given_key) const override {
+        // a pack made from a GGUF carries the architecture under the GGUF's name of it
+        const std::string base_key = given_key == "hy_v4_flash-42x512" ? "hy4flash-42x512" : given_key;
         if (base_key != "hy4flash-42x512") return base_key;
         const core::Json* hc = meta.get("hf_config");
         const core::Json* rank = hc ? hc->get("dfly_logit_correction_rank") : nullptr;
