@@ -66,11 +66,12 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
 - **A written token's launches.** A single row's q, k and v are one launch and its gate and up another (the matrices lie one
   behind the other; each output is the sum its own matrix gives). With `--side-queues` the dense MLP of a layer runs in a
   queue of its own beside that layer's router and experts, which need nothing of it; the sums and their order stay, so the
-  text does. `auto` (the default) does not go by the kind of card: when the model has opened it writes 24 single rows each
-  way (after 4 warm ones, in the order one queue, beside, beside, one queue) and takes the side queue where it saves 1 % or
-  more; with `--spec` above 1 the same for windows of 4 rows, decided on their own. Both times are in a start line
-  (`--side-queues auto: a single row on, 9.50 ms with the MLP in a queue beside the experts against 9.99 in one queue`).
-  `on` and `off` skip the timing. Long prompts are not touched.
+  text does. `auto` (the default) does not go by the kind of card: when the model has opened it writes the same token 24
+  times each way (after 4 warm steps, in the order one queue, beside, beside, one queue) and takes the side queue where its
+  median step is 1 % or more shorter; with `--spec` above 1 the same for windows of 4 rows, decided on their own. A start
+  line gives each way's median and 90th percentile (`--side-queues auto: a single row: the MLP beside; ms a step, median
+  and 90th percentile of 24: one queue ..., the MLP beside ...`). The timing is `time_side_ways()` in
+  `src/oldgpu/side_ways.hpp`, written for every model. `on` and `off` skip it. Long prompts are not touched.
 - **Windows of drafted tokens** are taken (up to 16 rows, verified in one forward) from the chat's own text
   (`--suffix-draft`); the model's own drafter is not written, so `--spec` is 0 unless given.
 - **Without `--max-context`** the context is 32,768 tokens; the reserve a card keeps free is 512 MiB (a figure borrowed
@@ -173,7 +174,7 @@ text at each length. `base` is the program before both changes (63669eb6ed65), t
 | | 16,384 | 58.4 | 60.2 59.9 | 62.3 62.2 | 62.1 62.1 | 72.4 72.2 |
 
 `auto` took the side queue in every start: 9.50 against 9.99 and 9.49 against 9.97 ms on the A4000, 10.73 against 11.35
-and 10.75 against 11.38 on the RTX 3060. The base ran once on the RTX 3060 in this job (its other start found the card
+and 10.75 against 11.38 on the RTX 3060 (these with the timing as it first was: means over 24 different tokens). The base ran once on the RTX 3060 in this job (its other start found the card
 still held by a run before it); an earlier job there gave 65.7 / 62.1 / 58.6. llama.cpp's column is from other jobs on the
 same cards (the A4000's as means of two). Both reference texts (64 and 2,119 tokens after one prompt) came out the same
 with `off`, `on` and `auto`, with `--spec 0` and with `--spec 4`. In windows, one run each on the A4000: the 2,119 tokens

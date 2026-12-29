@@ -13,7 +13,6 @@
 #include "oldgpu/lay.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 
@@ -24,9 +23,10 @@ namespace {
 constexpr int64_t kContext = 32768;   // without --max-context
 constexpr int kReserveMib = 512;      // a card leaves free without --vram-reserve-mib (Inkling's figure for these cards, not measured for Gemma 4)
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-// --side-queues auto: rows written each way in turn (kept short: the start waits for it), in the order one queue, beside,
-// beside, one queue; and the share of the time the side queue has to save to be taken
+// --side-queues auto (oldgpu/side_ways.hpp): steps timed each way, kept short because the start waits for them, the warm ones
+// before, the rows of a window, the token every step writes, and the share of the time the side queue has to save
 constexpr int kQueueRows = 24, kQueueWarm = 4, kQueueWindow = 4;
+constexpr int64_t kQueueToken = 1000;
 constexpr double kQueueGain = 0.01;
 constexpr uint64_t kDriverRounding = 16 * backend::WeightMemory::kPage;   // what the driver rounds each of the tier's allocations up to, which the count leaves out
 
@@ -55,38 +55,28 @@ bool Model::choose_queues(std::vector<std::string>& told) {
         for (Stage* s : stages_) s->beside(a, b);
     };
     const int window = std::min(window_, kQueueWindow);
-    const int64_t positions = 2 * kQueueWarm + 2 * kQueueRows;   // of the longer of the two timings, the windows'
-    if (setting == "auto" && pack_.geo.moe() && context_ >= positions * std::max(1, window)) {
-        int64_t fed = 0;
-        // `n` rows, `rows` at a time, of ordinary tokens; the seconds until the cards have computed them
-        const auto write = [&](int n, int rows, bool beside, double& seconds) {
-            use(beside, beside);
-            const auto from = std::chrono::steady_clock::now();
-            for (int i = 0; i < n; i += rows) {
-                int32_t ids[kQueueWindow];
-                for (int r = 0; r < rows; ++r) ids[r] = static_cast<int32_t>(1000 + (fed++ * 7919) % std::max<int64_t>(1, pack_.geo.n_vocab - 2000));
+    if (setting == "auto" && pack_.geo.moe() && context_ >= int64_t{2} * (kQueueWarm + kQueueRows) * window) {
+        static constexpr std::string_view names[] = {"one queue", "the MLP beside"};
+        // The whole model at once: a token crosses both cards of a split. Every step writes the same token again, so that the
+        // ways route alike (oldgpu/side_ways.hpp); the context behind it grows by a row a step, the same for both ways in the
+        // order there and back.
+        const auto time = [&](int rows, const std::string& what, bool& beside) {
+            int32_t ids[kQueueWindow];
+            std::fill(ids, ids + kQueueWindow, static_cast<int32_t>(std::min<int64_t>(kQueueToken, pack_.geo.n_vocab - 1)));
+            const auto step = [&](int way) {
+                use(way == 1, way == 1);
                 if (!feed(ids, rows, false)) return false;
                 for (Stage* s : stages_)
                     if (!s->drain(err_)) return false;
-            }
-            seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+                return true;
+            };
+            basalt::oldgpu::SideTimes t;
+            if (!reset() || !basalt::oldgpu::time_side_ways(2, kQueueWarm, kQueueRows, kQueueGain, step, t)) return false;
+            beside = t.best == 1;
+            told.push_back(basalt::oldgpu::side_line(what, names, t, kQueueRows));
             return true;
         };
-        const auto time = [&](int rows, const char* what, bool& beside) {
-            double warm = 0.0, plain = 0.0, aside = 0.0;
-            const int half = kQueueRows / 2 * rows;
-            if (!reset() || !write(kQueueWarm * rows, rows, false, warm) || !write(kQueueWarm * rows, rows, true, warm) || !write(half, rows, false, plain) ||
-                !write(half, rows, true, aside) || !write(half, rows, true, aside) || !write(half, rows, false, plain))
-                return false;
-            beside = aside < plain * (1.0 - kQueueGain);
-            char line[200];
-            std::snprintf(line, sizeof line, "--side-queues auto: %s %s, %.2f ms with the MLP in a queue beside the experts against %.2f in one queue (%d each)",
-                          what, beside ? "on" : "off", aside * 1000.0 / kQueueRows, plain * 1000.0 / kQueueRows, kQueueRows);
-            told.push_back(line);
-            return true;
-        };
-        const std::string windows = "a window of " + std::to_string(window) + " rows";
-        if (!time(1, "a single row", one) || (window > 1 && !time(window, windows.c_str(), few)) || !reset()) return false;
+        if (!time(1, "a single row", one) || (window > 1 && !time(window, "a window of " + std::to_string(window) + " rows", few)) || !reset()) return false;
     }
     use(one, few);
     return true;

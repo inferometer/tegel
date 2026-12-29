@@ -46,7 +46,7 @@ private:
     /// The context without --max-context.
     static int64_t default_context(const Geometry& g);
     /// Sets every stage's beside() by side_queues(). auto: a few rows are written both ways on the open model, a single row
-    /// at a time and, where windows are decoded, a window at a time; what is faster by kQueueGain stays. The conversation
+    /// at a time and, where windows are decoded, a window at a time, and oldgpu::time_side_ways() chooses. The conversation
     /// is empty again afterwards. The lines it tells are logged by plan().
     bool choose_queues(std::vector<std::string>& told);
 
