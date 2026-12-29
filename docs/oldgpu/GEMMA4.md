@@ -85,8 +85,11 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
   further apart than their standard errors say. If 256 steps a way show neither, the way that texts measured stays:
   the side queue for single rows on RTX 20 and RTX 30 cards, one queue on GTX cards (none was measured) and for windows
   (not measured). So a gain near the line gives the same way at every start. A trial costs half of its steps in the
-  slower way, once a start: 128 of the first 256 written tokens where the gain is clear, 256 of 512 where it is not. Single rows and windows of the full `--spec` width are
-  decided apart; narrower windows run in one queue until the windows are decided. A step in which an expert took a place
+  slower way, once a start: 128 of the first 256 written tokens where the gain is clear, 256 of 512 where it is not. Only single
+  rows are tried. Windows of drafted rows keep one queue, untimed, and the start line says so: the draft policy times
+  the windows' widths itself and hardly ever fed the full width, so a trial of the windows had not ended after 45 replies
+  (28,080 tokens) on an RTX 2070 and would only have disturbed that timing; the shared driver can still try windows for
+  a model whose windows are measured. A step in which an expert took a place
   on a card or a K/V block was backed counts for neither way, but every step counts towards the end: after 512 written steps
   the trial closes on the clean ones it has, and with fewer than 128 a way it keeps the way measured on cards of that kind and
   says that too few were clean. The counts last over replies and chats. One line names
@@ -239,9 +242,15 @@ without a text route unlike a text, and as the timing must not move experts, non
 Measured with the trial on the RTX 2070 (8 GB, about 1,810 to 1,860 of 3,840 experts in RAM, `--prompt-attention fast`,
 cold, 624 tokens written after 2,048 and 500 after 8,192): ten starts, each decided for the side queue at the first
 check, 128 steps a way, with gains of +3.7 to +5.4 % (standard errors 0.3 to 0.5) and medians such as 12.74 ms in one
-queue against 12.17 beside it. `auto`, `on` and `off` wrote the same text in each job. Three of the starts had `--spec 4`:
-their 33 to 53 windows of mixed widths were too few for the windows' own trial, which was therefore not seen to decide
-on a card. Whole replies cannot be compared from these jobs: one arm ran 6 % slower than its neighbour in both ways.
+queue against 12.17 beside it. `auto`, `on` and `off` wrote the same text in each job. Three of the starts had `--spec 4`;
+the windows' own trial, which that program still had, did not decide in them, nor in 45 replies of one load (41 to 45
+drafted tokens a reply), and was taken out. Whole replies cannot be compared from these jobs: one arm ran 6 % slower
+than its neighbour in both ways.
+
+The gain depends on how many experts are in RAM. One start on the same card with `--vram-reserve-mib 2048`, which left
+about 1,220 experts on the card instead of about 2,000, overturned the family's rule: one queue, after 256 steps a way,
+14.10 ms against 14.25 beside (90th percentiles 15.44 and 15.88), gain -1.0 % +- 0.7. That is the case the trial is
+for; it is one start, and no second share of experts between the two was measured.
 
 The trial's figures come from the step times above (simulated before it was written: ways in the order one, beside, beside, one, medians, the standard error of a median from the MAD): 64 steps
 a way give a standard error of 0.5 to 0.6 % of a step, 128 give 0.4 %, 256 give 0.3 %, and the spread of the simulated
