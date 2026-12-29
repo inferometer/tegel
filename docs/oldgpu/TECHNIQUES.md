@@ -620,6 +620,15 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   measured. Same bits.
 - **Gap:** trace first. Nemotron's scan is a small part of a written token; its part of a chunk is unknown, as it is for Q4, FN and 27B.
 
+### 45 The experts' sum of a few rows over several blocks
+- **What:** the kernel that adds a row's experts by their weights had one block a row, whose 256 threads went round the row's 2,048 or
+  2,304 values, eight sources each. Up to 4 rows, a row now has a block for every 256 values (`combine_grid` in `src/oldgpu/routing.cu`).
+- **Measured,** RTX 3060, a queue of launches, old and new in mixed turns, d1eb7f9b0: 1 / 2 / 4 rows 5.50 / 5.50 / 5.62 us to
+  2.68 / 2.87 / 3.70 with the gated sum (Qwen3.6-35B-A3B, width 2,048), 4.56 / 4.54 / 4.62 to 2.46 / 2.71 / 3.62 ungated at width 2,304
+  (Inkling 2 Mini). With 8 rows the spread grid was slower (5.63 to 6.99 us) and with 16 three times slower, so more rows keep one block
+  a row. What it brings in a written token of a model has not been timed yet.
+- **Output:** same bits; every value's sum keeps its order.
+
 ### 30 Recurrence in chunks on tensor cores
 - **What:** a delta-rule recurrence takes a row after the other, each a walk over the state. 16 rows can be solved at once: their
   influence on each other is a 16 x 16 triangular system, and the state enters and leaves through products of 16 rows by the keys.
@@ -869,6 +878,11 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   but 45.4 to 44.3 at 4,000. Same bits.
 - **K/V in INT8:** half the room. It changes the output and needs a KL comparison. Inkling: `src/models/inkling2/oldgpu/cells.cuh`, the kernels
   take the format as a template argument. It costs that model accuracy measurably, so FP16 stays its default ([INKLING2.md](INKLING2.md#kv)).
+  Qwen3.6-35B-A3B and Qwen3.8-27B: `--kv int8`, codes of 8 bits with a scale for each 32 values (`src/oldgpu/attend.cu`, `attend_cores.cu`),
+  272 bytes a cell in place of 512. Qwen3.6 UD-IQ2_M on an RTX 3060, cc16aab6b, 1,280 scored rows: against FP16 the first choice is equal
+  in 98.98 % of the written rows (KLD 0.00114) and 99.06 % of the read ones (0.00229), no more than two FP16 programs differ; reading
+  is 1 / 3 / 4 % slower at 2,048 / 8,192 / 16,384 and writing level to 2 % slower, on a card that holds every expert either way. Its gain,
+  experts that keep their places at a long context on a smaller card, is not measured, so it is off unless asked for. The 27B has not run it.
 - **Full attention with its K/V in RAM, `--kv zha`:** the card holds summaries of every 64 keys, and a row reads only the chunks they rank best.
   For chats too long for the card; it changes the output more than INT8. The method and most kernels are CrownedSilverFox's (PolyStrata #336, commit
   8d510bf9e, MIT, after arXiv 2610.42112). Code: `src/oldgpu/zha*`, which takes any model with 128 values a head and three query heads for a
@@ -1160,6 +1174,7 @@ it. The CPU's experts in 3 use AVX2 at most.
 
 | What | Result | Why |
 |---|---|---|
+| The router's top k by rank: every thread counts the keys that beat its own, in place of k rounds of a block-wide maximum | RTX 3060, same bits: 256 experts, one row 6.95 to 9.52 us, 512 rows 34 to 129; 128 experts level at one row, twice as slow from 64 rows | 256 comparisons for each of 256 threads are more work than 8 rounds; a partial selection in each warp is the next attempt |
 | Qwen4's router and the shared expert's inputs in one launch | RTX 3060, us: 1 token 32.7 to 34.9 in two launches, 32.2 to 33.8 in one; 2 tokens 41 to 43 against 53; 4 tokens 61 against 85 | not traced; likely the BF16 and Q8_0 rows in one kernel hold more registers, so fewer blocks find room |
 | Written experts, four weight rows a thread in place of two; the scales and high bits of a span read as words | 8 / 25 experts of IQ3_S, gate and up, RTX 3070: 27 to 29 / 71 to 73 us, 36 / 87 with four rows; words alone no gain | arithmetic is the limit there: about nine instructions a weight |
 | Muse: every type's written rows in 8 bits (40), the head too | plain 45.9 to 43.6 ms a token (RTX A4000); 72 conversations within the limits (+0.00140, -0.16), the 5 of 16,000 tokens and more not: KL bound +0.00247 (limit +0.002), first choice -0.38 points (limit -0.3) | the head's 202,048 rows in IQ4_XS meet rounded activations last; not shipped |

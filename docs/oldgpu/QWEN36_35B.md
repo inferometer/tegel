@@ -231,6 +231,10 @@ text with `--spec 0` and `--spec 8`; the rows above again since the gated delta 
 
 All exist for other models: `--max-context`, `--spec` (0 to 8), `--expert-profile`, `--prefill-cpu-share`, `--vram-reserve-mib` (512 MiB
 unless given, the other expert runtimes' figure; 700 on Windows and WSL2, whose drivers page device memory), `--gpu`, `--gpu-mode`, `--gpu-share` (a split's cut). `--kv` takes `fp16`, the default and the model's own precision, or `int8`: the attention's cells as codes of 8
-bits with a scale for each 32 values, 272 bytes a cell instead of 512, which leaves more of a card to the experts at long contexts. `int8`
-rounds what the model computed; its price in accuracy and its gain have not been measured and it has not run on a card, so it is off unless
-asked for.
+bits with a scale for each 32 values, 272 bytes a cell instead of 512 (1.33 GiB in place of 2.50 at 131,072 tokens). `int8` rounds what
+the model computed. Measured on the RTX 3060 with UD-IQ2_M (`cc16aab6b`, 1,280 scored rows, two loads each in the order FP16, int8, int8,
+FP16): against FP16 the first choice is the same in 98.98 % of the written rows (KLD 0.00114) and 99.06 % of the read ones (0.00229),
+which is what two FP16 programs differ by (0.00241); against llama.cpp on the CPU it stands where FP16 stands (97.42 % and 97.73 %
+against 97.73 % and 97.34 %). Reading is slower, 2,572 / 2,349 / 2,100 tok/s against 2,605 / 2,415 / 2,196 at 2,048 / 8,192 / 16,384,
+and writing 82.1 / 81.0 / 76.6 against 82.6 / 81.4 / 78.4. That card holds every expert with either, so there it only costs; what it
+gains where the K/V takes experts' places has not been measured, and it stays off unless asked for.
