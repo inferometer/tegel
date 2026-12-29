@@ -1075,7 +1075,11 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   offered draft was kept, so the offer was the limit. Replayed on the host through the new policy: no plain round, and of the windows offered
   68 to 72 of 73 to 78 keep their width. What the full offer gives in steps is not measured yet. A model that hands in nothing keeps its
   windows; only its start changes: a plain round's price is the median of single rounds (a reply's first round counts, less its drafter's
-  time), two drafted rounds apart until three are known, so a start has no block of plain rounds. Not yet measured on a card.
+  time), two drafted rounds apart until three are known, so a start has no block of plain rounds. It
+  does no harm where a plain round is cheap and is meant for models whose plain round is dear (40 ms on the 27B): Qwen4 UD-IQ4_XS with its
+  drafter on an RTX 3060, the first two replies after each of two starts, 256 tokens each, order A B B A (3ac61d4b3 against 005bce578): 87.0
+  (the cold first arm), 90.1, 90.7 and 90.2 tokens a second, the same texts; the rounds of one row fell from 95 to 102 to 65 to 90 after one
+  start and from 20 to 27 to 11 to 16 after the other. No gain is claimed for Qwen4.
 - **A chat keeps its drafter's context.** A block drafter reads the last 2,048 positions from keys and values of its own. They were not a part of
   the state a chat is parked, stored or taken back with, so a chat that came back was drafted from its newest rows alone. Counted on a GTX 1080
   with fixed window prices and without lookup, the second turn of seven written chats, 200 tokens each: 492 windows when the chat stayed on the
