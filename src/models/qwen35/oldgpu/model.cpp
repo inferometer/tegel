@@ -83,7 +83,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         few_rows_ = few_rows_ && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, s.device) == cudaSuccess && major >= 8;
     }
     // a window of copies needs no drafter and may be wider than a drafted one where the few-row kernel takes 16 rows in a pass
-    lookup_ = few_rows_ && window_ > 1 && !mtp_ ? std::max(window_, static_cast<int>(std::min<int64_t>(kLookup, setups.front().chunk))) : window_;
+    lookup_ = windows(window_, few_rows_ && !mtp_, setups.front().chunk).copies;
     for (Stage::Setup& s : setups) s.window = lookup_;
     for (Stage::Setup& s : setups) s.half_cores = half_cores_, s.few_codes = rounded, s.few_fine = asked == RowInputs::Int16;   // few_codes: unless an MLP goes to host memory, below
     if (block_.present) {   // beside the last stage

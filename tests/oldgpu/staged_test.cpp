@@ -317,7 +317,8 @@ void trial() {
     const auto turns = [](const std::vector<int>& w, size_t from) { return w.size() >= from + 8 && w[from] == 0 && w[from + 1] == 1 && w[from + 2] == 1 && w[from + 3] == 0 && w[from + 4] == 0 && w[from + 5] == 1; };
     Trying a;
     const std::vector<int32_t> prompt = tokens(40);
-    expect(a.open(4, 8192) && a.feed(prompt.data(), 40, true) && a.settle() && a.ways[0].empty() && a.ways[1].empty(), "the trial: a prompt asks for no way");
+    expect(a.open(4, 8192) && a.window_rows() == 4 && a.lookup_rows() == 4 && !a.lookup_held(), "copies are as wide as drafted windows");
+    expect(a.feed(prompt.data(), 40, true) && a.settle() && a.ways[0].empty() && a.ways[1].empty(), "the trial: a prompt asks for no way");
     bool ok = true;
     for (int i = 0; i < 6 && ok; ++i) ok = a.write(1, false);
     expect(ok && a.ways[0] == std::vector<int>(6, 0), "the trial: a step whose logits nobody asked for is not counted, and the turn stays");

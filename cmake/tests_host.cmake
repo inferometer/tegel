@@ -111,9 +111,6 @@ basalt_embed_manifest(engine_session_test)
 basalt_cpu_test(NAME engine_session_test COMMAND engine_session_test)
 set_tests_properties(engine_session_test PROPERTIES TIMEOUT 60)
 if(Python3_Interpreter_FOUND)
-  # which old-GPU models' copies may be wider than their drafted windows, from the sources
-  basalt_cpu_test(NAME copy_widths_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/spec/copy_widths_test.py)
-  set_tests_properties(copy_widths_test PROPERTIES TIMEOUT 30)
   basalt_cpu_test(NAME bench_windows_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_windows_test.py
                           $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)
@@ -762,6 +759,12 @@ endif()
 # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
 # which is correct: an engine that targets one GPU should not report a pass for having no GPU.
 basalt_gpu_test(NAME cuda_device_selftest COMMAND basalt-device --selftest)
+
+add_executable(oldgpu_copy_windows_test tests/oldgpu/copy_windows_test.cpp)
+target_include_directories(oldgpu_copy_windows_test PRIVATE src)
+target_link_libraries(oldgpu_copy_windows_test PRIVATE warnings)
+basalt_embed_manifest(oldgpu_copy_windows_test)
+basalt_cpu_test(NAME oldgpu_copy_windows_test COMMAND oldgpu_copy_windows_test)
 
 add_executable(oldgpu_staged_test tests/oldgpu/staged_test.cpp)
 target_include_directories(oldgpu_staged_test PRIVATE src include ${_gpu_include_directories})

@@ -13,6 +13,7 @@
 #include "model/conversation_slots.hpp"
 #include "models/mistral5/oldgpu/pictures.hpp"
 #include "models/mistral5/oldgpu/stage.hpp"
+#include "models/mistral5/oldgpu/windows.hpp"
 #include "oldgpu/cell_copies.hpp"
 
 #include <algorithm>
@@ -96,8 +97,8 @@ private:
     /// Row `row` of this conversation's last feed among the rows the stages hold, or -1 with the error.
     int fed_row(int row);
     bool shortlist(int row, int n, float temperature, model::ShortList& out) override;
-    int window_rows() const override { return window_; }
-    int lookup_rows() const override { return lookup_; }
+    int window_rows() const override { return windows_.drafted; }
+    int lookup_rows() const override { return windows_.copies; }
     bool keep(int64_t position) override;
     double off_card_expert_share() const override;
     void running_state(core::RunningState& s) const override;
@@ -131,8 +132,6 @@ private:
 
     static constexpr int kChunk = 4096, kLongChunk = 8192;   ///< a prompt's rows at a time; the longer where the context holds more
     static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gives back what a long one took
-    static constexpr int kWindow = 8;    ///< rows a drafted window has at most
-    static constexpr int kLookup = 16;   ///< a window of copies: the server's draft policy goes that wide only where copies have held
 
 public:
     static constexpr int kMostChats = 4;   ///< conversations side by side (--max-running)
@@ -144,7 +143,7 @@ private:
     platform::MappedFile map_;
     int64_t context_ = 0;
     int chunk_ = kChunk;
-    int window_ = 1, lookup_ = 1;      ///< rows a drafted window may hold (--spec), and one of copies
+    basalt::oldgpu::DecodeWindows windows_;   ///< rows a drafted window may hold (--spec), and one of copies
     int64_t reading_ = 0;              ///< tokens the feeds read together
     bool rounded_ = false;             ///< in a long prompt's arithmetic
     std::unique_ptr<Stage> first_;

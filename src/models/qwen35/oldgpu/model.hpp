@@ -9,6 +9,7 @@
 #include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
 #include "models/qwen35/oldgpu/stage.hpp"
+#include "models/qwen35/oldgpu/windows.hpp"
 #include "oldgpu/side_ways.hpp"
 #include "oldgpu/behind.hpp"
 #include "oldgpu/cell_copies.hpp"
@@ -93,10 +94,9 @@ private:
 
     /// A prompt's rows at a time; the longer where MLPs stream to the card, once a chunk, and where a layer's experts do.
     static constexpr int kChunk = 512, kLongChunk = 2048;
-    static constexpr int kLookup = 16;   ///< a window of copies where the few-row kernel runs: the rows it takes in one pass, exact rows as every window
     // --row-inputs auto is oldgpu::own_row_inputs(): int16 passed this model's accuracy run (docs/oldgpu/TECHNIQUES.md, 46); int8 passed
     // on chats and failed at depth (first choice -0.34 points after 16,000 tokens).
-    static_assert(kLookup >= Stage::kWindow);
+    static_assert(kCopies >= Stage::kWindow);
 
     bool split() const { return stages_.size() > 1; }
     Stage& last() const { return *stages_.back(); }
@@ -195,7 +195,7 @@ private:
     bool unread_[2] = {};                ///< by slot(): logits() is asked of none of the rows that crossed there
     int fed_rows_ = 0;
     bool fed_prompt_ = false;
-    int32_t window_tokens_[kLookup] = {}, best_[kLookup] = {};
+    int32_t window_tokens_[kCopies] = {}, best_[kCopies] = {};
     basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
     std::string err_;
 };
