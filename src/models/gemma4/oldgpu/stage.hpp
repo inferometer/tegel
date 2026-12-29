@@ -70,6 +70,7 @@ public:
         double cpu_share = -1.0;           ///< RoutedExperts::Setup::cpu_share
         bool half_cores = false;           ///< every card of the run has FP16 tensor cores
         bool side_queues = true;           ///< a queue beside the main one may be used (--side-queues other than off): beside()
+        bool prompt_once = false;          ///< a long prompt's attention rounds to FP16 once (--prompt-attention fast); else two terms
         int least_cc = 0;                  ///< the lowest compute capability of the run's cards: it decides a long prompt's products
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (layer, expert), most used first
     };

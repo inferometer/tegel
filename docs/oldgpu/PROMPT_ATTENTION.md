@@ -1,0 +1,46 @@
+# `--prompt-attention`: how a long prompt's attention rounds
+
+For old-GPU builds on RTX 20 and RTX 30 cards. When the engine reads a long part of a prompt (more than 64 tokens at once), the
+attention's products run on the cards' FP16 tensor cores. FP16 holds 11 bits of a value, so queries and softmax weights must be
+rounded, and there are two ways to do it:
+
+- **`accurate`** (default): each value as two FP16 terms, the value and what its rounding left, and a product for each. The sums
+  are FP32. The result is within FP32's own error of the unrounded sums.
+- **`fast`**: each value rounded to FP16 once. Fewer products, so a long prompt is read sooner, and the output changes a little.
+
+Rows the model writes, and prompt parts of up to 64 tokens, do not depend on the flag. On GTX cards, and on RTX cards that run
+beside one, the attention is FP32 and the flag changes nothing. The engine's start line says which form runs. Conversations
+stored on disk with one setting are not read with the other.
+
+A figure below is measured on the card named. Where a figure is missing, it has not been measured yet.
+
+## Qwen4-35B-A3B
+
+| | `accurate` | `fast` |
+| --- | --- | --- |
+| Off the FP32 sums (kernel test) | within 2e-5 | one FP16 rounding |
+| Reading 8,192 tokens, RTX 3060 12 GB at 100 W, UD-IQ4_XS | 2,360 tok/s | 2,415 tok/s (+2.3 %) |
+| Reading 16,384 tokens, same card | 2,248 tok/s | 2,317 tok/s (+3.1 %) |
+| Accuracy against the exact arithmetic | the reference | inside the limits on 136 conversations and at 16,000 and 32,000 tokens; outside at 60,000 (KLD +0.0016, at most +0.0030 for a limit of +0.0020) |
+
+Details and the table of every depth: [precision](../precision/qwen4-35b-a3b.md). Qwen3.8-Flash-Next refuses `fast`.
+
+## Gemma 4 26B A4B
+
+The accuracy runs that decide the default for Gemma 4 are not finished. Until they are, `accurate` is the default.
+
+| | `accurate` | `fast` |
+| --- | --- | --- |
+| Off the exact sums (kernel test, RTX 2070 SUPER and RTX A4000, largest error over 15 layer shapes) | 0.004 % of the largest value | 0.51 % |
+| A full layer's attention, 512 rows over 8,192 keys, RTX 3070 | 13.2 ms | 5.3 ms |
+| the same, RTX A4000 | 12.2 ms | 5.3 ms |
+| A window layer's attention, 512 rows, RTX 3070 | 0.59 ms | 0.39 ms |
+| Reading 2,048 / 8,192 / 16,384 tokens, RTX A4000, UD-IQ2_XXS | not measured yet | 3,102 / 2,976 / 2,734 tok/s |
+| Accuracy against the FP32 attention | not measured yet | not decided: on 8 conversations of 8,000 tokens KLD +0.0013 with an error of 0.0013, too few to say |
+
+For comparison, llama.cpp b13759 read the same prompts on the same card at 2,382 / 2,548 / 2,444 tok/s.
+
+## Other models
+
+Muse Glimmer 1.5 does not take this flag: its prompt rows keep their own kernel. Its written rows have a flag of their own,
+`--written-attention` ([configuration](../configuration/index.md)). No other model has the two forms.

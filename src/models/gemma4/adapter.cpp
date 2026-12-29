@@ -16,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <string_view>
 #include <cstdlib>
 
 namespace basalt::models::gemma4 {
@@ -39,13 +40,14 @@ public:
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { oldgpu::Model::plan_memory(ask, out); }
     bool before_sm80() const override { return true; }
     bool shares_prompt_experts() const override { return true; }
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id == model::Flag::prompt_attention) o.prompt_attention_fast = value.text != nullptr && std::string_view(value.text) == "fast";
+        else if (row.id == model::Flag::side_queues) o.side_queues = value.text != nullptr ? value.text : "auto";
+        else return false;
+        return true;
+    }
     std::vector<model::Flag> unread_flags() const override {   // one conversation at a time
         return {model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::draft_vocab};
-    }
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
-        if (row.id != model::Flag::side_queues) return false;
-        oldgpu::Model::side_queues() = value.text;
-        return true;
     }
 #else
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Gemma4Model>(); }

@@ -43,13 +43,7 @@ int capability(int device) {
 
 }  // namespace
 
-std::string& Model::side_queues() {
-    static std::string setting = "auto";
-    return setting;
-}
-
-bool Model::choose_queues(std::vector<std::string>& told) {
-    const std::string& setting = side_queues();
+bool Model::choose_queues(const std::string& setting, std::vector<std::string>& told) {
     bool one = setting == "on", few = setting == "on";
     const auto use = [&](bool a, bool b) {
         for (Stage* s : stages_) s->beside(a, b);
@@ -104,7 +98,8 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
     first.least_cc = capability(devices.front());
     for (const int d : devices) first.least_cc = std::min(first.least_cc, capability(d));
     first.half_cores = core::devices_tensor_cores({devices.front(), devices.back()});
-    first.side_queues = side_queues() != "off";
+    first.side_queues = req.side_queues != "off";
+    first.prompt_once = req.prompt_attention_fast;
     if (g.moe() && !basalt::oldgpu::rank_experts(req.expert_profile, g.n_layers, g.n_expert, first.ranked, err)) return false;
 
     basalt::oldgpu::LayAsk ask;
@@ -250,13 +245,13 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (const TensorRef* t = pack_.find("token_embd.weight")) trunk_host_ = t->bytes;
     if (!open_stages(first, split ? &later : nullptr, static_cast<size_t>(chunk_) * static_cast<size_t>(g.n_embd), err_)) return fail(err_);
     std::vector<std::string> queues;
-    if (!choose_queues(queues)) return fail(err_);
+    if (!choose_queues(req.side_queues, queues)) return fail(err_);
     for (const std::string& line : queues) basalt::log::info("basalt gemma4", "%s", line.c_str());
     for (const Stage* t : stages_)
         basalt::log::info("basalt gemma4", "card %d: %d layers, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, fp16 KV %.2f GiB now, %d tokens of a prompt at a time, attention %s",
                           t->device(), t->layers(), static_cast<long long>(t->experts().slots()), static_cast<long long>(t->experts().total()),
                           static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_),
-                          static_cast<double>(t->kv_bytes()) / kGiB, t->chunk(), t->on_cores() ? "on tensor cores" : "fp32");
+                          static_cast<double>(t->kv_bytes()) / kGiB, t->chunk(), !t->on_cores() ? "fp32" : req.prompt_attention_fast ? "on tensor cores, a prompt rounded once" : "on tensor cores");
     return {};
 }
 

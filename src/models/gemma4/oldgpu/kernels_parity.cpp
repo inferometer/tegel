@@ -256,31 +256,34 @@ void attention(const Layer& l, std::mt19937& rng) {
         c.sh.n_head = sh.n_head, c.sh.n_kv = sh.n_kv, c.sh.hd = sh.hd, c.sh.rot = sh.rot, c.sh.window = sh.window;
         const char* why = nullptr;
         if (gqa::cores_can(c, why)) {
-            Dev<float> chunk(q_last.size());
-            c.out = chunk.p;
-            gqa::attend_on_cores(c, l.rows, nullptr);
-            const Floats on_cores = chunk.host();
-            const double e1 = off(on_cores, want);
-            expect(e1 < 2e-2, "attend_on_cores against the reference" + tag + ": off by " + std::to_string(e1) + " of the largest");
-            bool alone = true;
-            for (const int r : {0, l.rows / 2, l.rows - 1}) {
-                Dev<float> one(static_cast<size_t>(qd));
-                gqa::Cores b = c;
-                b.q = dq.p + static_cast<size_t>(r) * qd, b.pos0 = l.pos0 + r, b.out = one.p;
-                gqa::attend_on_cores(b, 1, nullptr);
-                alone = alone && same(one.host(), Floats(on_cores.begin() + static_cast<size_t>(r) * qd, on_cores.begin() + static_cast<size_t>(r + 1) * qd));
+            for (const bool two : {false, true}) {   // rounded once, and in two terms as the few rows are
+                const std::string name = two ? "attend_on_cores in two terms" : "attend_on_cores";
+                Dev<float> chunk(q_last.size());
+                c.out = chunk.p;
+                gqa::attend_on_cores(c, l.rows, two, nullptr);
+                const Floats on_cores = chunk.host();
+                const double e1 = off(on_cores, want);
+                expect(e1 < (two ? 2e-4 : 2e-2), name + " against the reference" + tag + ": off by " + std::to_string(e1) + " of the largest");
+                bool alone = true;
+                for (const int r : {0, l.rows / 2, l.rows - 1}) {
+                    Dev<float> one(static_cast<size_t>(qd));
+                    gqa::Cores b = c;
+                    b.q = dq.p + static_cast<size_t>(r) * qd, b.pos0 = l.pos0 + r, b.out = one.p;
+                    gqa::attend_on_cores(b, 1, two, nullptr);
+                    alone = alone && same(one.host(), Floats(on_cores.begin() + static_cast<size_t>(r) * qd, on_cores.begin() + static_cast<size_t>(r + 1) * qd));
+                }
+                expect(alone, name + ": a row alone has the bits it has in a chunk" + tag);
+                if (const int m = l.rows / 2 | 1; m < l.rows) {   // two calls divided at an odd row
+                    Dev<float> parts2(q_last.size());
+                    gqa::Cores b = c;
+                    b.out = parts2.p;
+                    gqa::attend_on_cores(b, m, two, nullptr);
+                    b.q += static_cast<size_t>(m) * qd, b.pos0 += m, b.out += static_cast<size_t>(m) * qd;
+                    gqa::attend_on_cores(b, l.rows - m, two, nullptr);
+                    expect(same(parts2.host(), on_cores), name + ": the same bits in two calls" + tag);
+                }
+                as_first_card(name + tag, on_cores);
             }
-            expect(alone, "attend_on_cores: a row alone has the bits it has in a chunk" + tag);
-            if (const int m = l.rows / 2 | 1; m < l.rows) {   // two calls divided at an odd row
-                Dev<float> parts2(q_last.size());
-                gqa::Cores b = c;
-                b.out = parts2.p;
-                gqa::attend_on_cores(b, m, nullptr);
-                b.q += static_cast<size_t>(m) * qd, b.pos0 += m, b.out += static_cast<size_t>(m) * qd;
-                gqa::attend_on_cores(b, l.rows - m, nullptr);
-                expect(same(parts2.host(), on_cores), "attend_on_cores: the same bits in two calls" + tag);
-            }
-            as_first_card("attend_on_cores" + tag, on_cores);
             // a few rows: the keys in parts, a row's parts its own; two FP16 terms, so close to the FP32 kernel
             const int few = std::min(l.rows, 8);
             Dev<float> room(gqa::cores_scratch_floats(c, few)), window(static_cast<size_t>(few) * qd);

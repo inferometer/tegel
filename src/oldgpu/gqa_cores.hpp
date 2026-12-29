@@ -29,8 +29,10 @@ struct Cores {
 /// Whether the current card has the cores and the shared memory for this shape, and the shape a kernel; else `why` says what is missing.
 bool cores_can(const Cores& a, const char*& why);
 /// A prompt's rows, heads of 256 or 512 values (a head of 128 has no plan here: a kernel that takes four
-/// rows a block runs at the memory's rate there, and the plans tried here took 13 to 15 % longer). Throws where cores_can() is false.
-void attend_on_cores(const Cores& a, int rows, void* stream);
+/// rows a block runs at the memory's rate there, and the plans tried here took 13 to 15 % longer). `two`: queries, softmax
+/// weights and derived keys as two FP16 terms each, as attend_few_on_cores has them; else every value is rounded to FP16 once.
+/// Throws where cores_can() is false.
+void attend_on_cores(const Cores& a, int rows, bool two, void* stream);
 /// A few rows (written ones, a window of drafts): the keys in parts on the grid of positions, every part a block of its
 /// own, and the parts joined in rising order. Queries, softmax weights and derived keys are two FP16 terms each here (the
 /// value and what its rounding left), so the result is within FP32's own error of unrounded sums; a few rows wait for

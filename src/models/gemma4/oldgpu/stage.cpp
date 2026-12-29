@@ -441,7 +441,7 @@ bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::s
             prepare(p, group, stream_);
             a.out = q + static_cast<size_t>(at) * qd;   // over the projection's rows, which prepare() has read
             c.out = a.out;
-            if (one_pass) basalt::oldgpu::gqa::attend_on_cores(c, group, stream_);
+            if (one_pass) basalt::oldgpu::gqa::attend_on_cores(c, group, !s_.prompt_once, stream_);
             else if (cores_) basalt::oldgpu::gqa::attend_few_on_cores(c, group, scratch_, stream_);
             else attend(a, group, scratch_, stream_);
             at += group;
