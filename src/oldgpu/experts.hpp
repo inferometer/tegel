@@ -73,10 +73,12 @@ public:
     bool hold(std::string& err);
 
     /// Before anything of a chunk of `rows` rows, with no work on the stage's streams. A chunk over own_rows rows has its
-    /// buffers in the last places of every card: their experts leave the card, and lent() is the owner's memory. A shorter one,
-    /// or a decoded row, gives the places back, empty, and the experts used next take them.
-    bool ready(int rows, std::string& err);
-    uint8_t* lent() const { return lent_at_; }
+    /// buffers, `bytes` of the owner's (Setup::lent_bytes at most), in the last places of every card: their experts leave the
+    /// card, and lent() is the owner's memory. The buffers end where the longest chunk's do, so a chunk that needs less
+    /// leaves the places before them their experts. A shorter one, or a decoded row, gives the places back, empty, and the
+    /// experts used next take them.
+    bool ready(int rows, uint64_t bytes, std::string& err);
+    uint8_t* lent() const { return lent_at_ + (s_.lent_bytes - lent_now_); }
     /// The main card's last places for a picture encoder, at least `bytes`, with no work on the stage's streams: their experts
     /// leave the card as a long chunk's do, and the next ready() gives the places back, empty. Null without `err`: they are too
     /// few, and nothing has moved.
@@ -226,12 +228,13 @@ private:
     int64_t slots_ = 0;                          ///< every card's places, the main card's first, those the K/V has taken included
     int64_t taken_ = 0, taken_most_ = 0;         ///< the places the K/V has now, and at the full context
     enum class Loan { None, Chunk, Pictures };
-    /// Gives the last places to a long chunk's buffers or to the picture encoder, or back to the experts.
-    bool lend(Loan to, std::string& err);
+    /// Gives the last places to a long chunk's buffers of `need` bytes or to the picture encoder, or back to the experts.
+    bool lend(Loan to, uint64_t need, std::string& err);
     Loan loan_ = Loan::None;                     ///< since the last ready() or lend_pictures()
+    uint64_t lent_now_ = 0;                      ///< bytes of the owner's buffers while a chunk has the loan
     uint8_t* picture_at_ = nullptr;              ///< the encoder's memory while it has the loan, and its bytes; null: too few places
     uint64_t picture_room_ = 0;
-    uint8_t* lent_at_ = nullptr;                 ///< the owner's
+    uint8_t* lent_at_ = nullptr;                 ///< the owner's, of the longest chunk
     static constexpr uint64_t kLentGap = core::ExpertCache::kReadPast;   ///< before the buffers, zeros: the last loads of the place before read them
     std::vector<std::pair<int, void*>> apart_;   ///< long chunks' memory on a card with room for it beside every expert, or for too few experts to lend
     size_t landed_ = 0;                          ///< pairs a helper computed of the last long chunk's layer

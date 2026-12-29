@@ -66,6 +66,8 @@ __device__ __forceinline__ float activated(float v, const ExpertActivation& a) {
     return r * r;
 }
 __device__ __forceinline__ float activated(float g, float u, const ExpertActivation& a) {
+    if (a.gelu) return em::gelu_tanh(g) * u;
+    if (a.gate_max > 0.0f) return em::swiglu_clamped(g, u, a.gate_max, a.up_limit);
     return a.gate_softcap > 0.0f ? em::swiglu_softcapped(g, u, a.gate_softcap, a.up_softcap) : em::silu(g) * u;
 }
 

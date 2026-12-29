@@ -125,7 +125,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.last = g.n_layers;
     s.context = context_;
     s.kv = kv_ = req.kv == "int8" ? Kv::Int8 : Kv::Fp16, s.zha = zha_;
-    s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(kChunk, context_));
+    // a chunk's uploads do not grow with its rows, so a long prompt goes in longer ones where the context holds more
+    s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(kLongChunk, context_));
     s.chats = std::max(1, req.sessions);
     s.cpu_share = req.prefill_cpu_share;
     backend::common::set_cpu_threads(req.pool_workers);
@@ -197,7 +198,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         Stage::Setup first = s;
         first.link[0] = links[0];
         if (way == Way::Split) first.last = cut, first.other = cards[1].device;
-        if (way == Way::Helper) first.helper = cards[1].device, first.link[1] = links[1];
+        // a helper's rows and results cross in page-locked RAM of the chunk's size, and its read gains nothing from more rows
+        if (way == Way::Helper) first.helper = cards[1].device, first.link[1] = links[1], first.chunk = std::min(first.chunk, kChunk);
         first_ = std::make_unique<Stage>();
         if (!first_->open(first, err_)) return false;
         note_picture_limit();
@@ -238,8 +240,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         if (t->most_kv_bytes() > t->kv_bytes())
             basalt::log::info("basalt inkling2", "card %d: the K/V grows with the chat, %.2f GiB at %lld tokens, where %lld experts stay", t->device(),
                               static_cast<double>(t->most_kv_bytes()) / kGiB, static_cast<long long>(context_), static_cast<long long>(experts.steady()));
-        if (t->chunk() < s.chunk)
-            basalt::log::info("basalt inkling2", "card %d: a prompt is read %d tokens at a time, not %d, beside the K/V of %lld tokens", t->device(), t->chunk(), s.chunk,
+        if (const int asked = way == Way::Helper ? std::min(s.chunk, kChunk) : s.chunk; t->chunk() < asked)
+            basalt::log::info("basalt inkling2", "card %d: a prompt is read %d tokens at a time, not %d, beside the K/V of %lld tokens", t->device(), t->chunk(), asked,
                               static_cast<long long>(context_));
         if (const int ring = experts.sides().front()->ring(), usual = way == Way::Helper ? RoutedExperts::kLongRing : RoutedExperts::kRing; ring < usual && context_ > t->chunk())
             basalt::log::info("basalt inkling2", "card %d: its upload ring has %d parts, not %d, beside the K/V of %lld tokens: %lld experts have a place", t->device(), ring, usual,

@@ -30,6 +30,8 @@ The GGUF's last `nextn_predict_layers` blocks are the MTP drafter. Their tensors
 per-layer kind list. The separate `mtp-Qwen3.8-27B-Q4_0.gguf` can be given as `--mtp-source FILE` (its duplicated
 token_embd/output/output_norm are ignored, and it replaces an embedded MTP block when both are present).
 `--mmproj` adds llama.cpp's `qwen3vl_merger` projector as `vision/mmproj` plus `vision/text_vocab`.
+`--drafter FILE` adds a DFlash 2 block drafter's GGUF as `dflash.*` tensors, every byte as stored, and its settings as
+`qwen35.dflash.*` (tools/convert/dflash_gguf.py).
 """
 from __future__ import annotations
 
@@ -58,7 +60,7 @@ P = "qwen35."
 FINAL_ID = {"F32": 0, "F16": 1, "Q4_0": 2, "Q4_1": 3, "Q5_0": 6, "Q5_1": 7, "Q8_0": 8,
             "Q2_K": 10, "Q3_K": 11, "Q4_K": 12, "Q5_K": 13, "Q6_K": 14,
             "IQ2_XXS": 16, "IQ2_XS": 17, "IQ3_XXS": 18, "IQ1_S": 19, "IQ4_NL": 20, "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23,
-            "IQ1_M": 29, "BF16": 30, "Q2_0": 42}
+            "IQ1_M": 29, "BF16": 30, "MXFP4": 39, "NVFP4": 40, "Q2_0": 42, "MXFP8": 46}
 # source types whose values can be decoded with tools/ggufq.py (or read directly)
 PLAIN_TYPES = {"F32", "F16", "BF16"}
 QUANT_TYPES = {"Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
@@ -512,7 +514,7 @@ def _check_mtp_block(model, block, geo, label):
                            f"{', '.join(pfx + s for s in extra)}")
 
 
-def make_plan(main_paths, mtp_path=None, compat=False, no_mtp=False, preserve=False):
+def make_plan(main_paths, mtp_path=None, compat=False, no_mtp=False, preserve=False, drafter=None):
     import model_sections as S
     main = S.SourceModel(main_paths)
     kv = _collect_kv(main)
@@ -680,11 +682,29 @@ def make_plan(main_paths, mtp_path=None, compat=False, no_mtp=False, preserve=Fa
         raise _error("qwen35: the engine reads only the converted forms; --compat-bf16 is needed:\n"
                      + "\n".join(problems[:8]) + more)
 
+    # the block drafter's tensors, as its GGUF stores them
+    drafter_path, drafter_kv = None, {}
+    if drafter is not None:
+        import dflash_gguf
+        drafter_path = pathlib.Path(drafter)
+        g, settings, held = dflash_gguf.read_drafter(drafter_path, H, kv["tokenizer.ggml.tokens"])
+        if max(settings["target_layers"]) >= main_n:
+            raise _error(f"--drafter {drafter_path.name}: a target layer past the model's {main_n} layers")
+        for target, t in held.items():
+            size = t.expected_bytes()
+            rec = {"name": target, "shard": drafter_path.name, "src_type": t.type_name, "dst_type": t.type_name,
+                   "method": _method_desc("copy", t.type_name, t.type_name), "exact": True, "source_name": t.name}
+            plans.append(FinalTensor(target, t.name, [int(d) for d in t.shape], t.type_name, drafter_path,
+                                     g.data_start + t.offset, size, t.type_name, "copy", size, rec))
+            records.append(rec)
+        drafter_kv = {P + "dflash." + key: v for key, v in settings.items()}
+
     # order the tensors for sequential source reads
+    order_paths = list(main.paths)
     if external:
-        order_paths = list(main.paths) + [pathlib.Path(mtp_path)]
-    else:
-        order_paths = list(main.paths)
+        order_paths.append(pathlib.Path(mtp_path))
+    if drafter_path is not None:
+        order_paths.append(drafter_path)
     order = {}
     for i, p in enumerate(order_paths):
         order.setdefault(p, i)
@@ -695,6 +715,7 @@ def make_plan(main_paths, mtp_path=None, compat=False, no_mtp=False, preserve=Fa
     pkv[P + "block_count"] = main_n
     pkv[P + "nextn_predict_layers"] = 1 if (mtp_mapping or external) else 0
     pkv[P + "attention.recurrent_layers"] = recurrent
+    pkv.update(drafter_kv)
     for k, v in ARCH.sampling_kv.items():
         pkv.setdefault(k, v)
 
@@ -713,6 +734,7 @@ def make_plan(main_paths, mtp_path=None, compat=False, no_mtp=False, preserve=Fa
     plan.embedded_block = embedded_block
     plan.ignored_main_mtp = ignored_main_mtp
     plan.mtp_path = pathlib.Path(mtp_path) if external else None
+    plan.drafter_path = drafter_path
     plan.main_paths = list(main.paths)
     plan.recurrent = recurrent
     return plan
@@ -833,7 +855,7 @@ def build(a, paths, out, dry):
     mtp_path = getattr(a, "mtp_source", None)
     try:
         print("reading the source GGUFs ...", flush=True)
-        plan = make_plan(paths, mtp_path, compat, preserve=preserve)
+        plan = make_plan(paths, mtp_path, compat, preserve=preserve, drafter=getattr(a, "drafter", None))
     except S.ConvertError as e:
         die(str(e))
     arch = ARCH
@@ -908,6 +930,8 @@ def build(a, paths, out, dry):
             sources = [source_record(p) for p in plan.main_paths]
             if plan.mtp_external:
                 sources.append(source_record(plan.mtp_path))
+            if plan.drafter_path is not None:
+                sources.append(source_record(plan.drafter_path))
             if vision_sections and mmproj:
                 sources.append(source_record(Path(mmproj)))
             meta = {
@@ -967,8 +991,9 @@ def _bytes_equal(a: bytes, b) -> bool:
     return bool(np.array_equal(np.frombuffer(a, dtype=np.uint8), np.asarray(b, dtype=np.uint8)))
 
 
-def verify(pack: str, first_gguf, workers: int = 16) -> bool:
-    """Every section's SHA-256, then every tensor's bytes against a repeat of the deterministic conversion."""
+def verify(pack: str, first_gguf, workers: int = 16, drafter=None) -> bool:
+    """Every section's SHA-256, then every tensor's bytes against a repeat of the deterministic conversion.
+    `drafter`: the drafter's GGUF the pack was made with (--drafter)."""
     import time
     import numpy as np
     import model_sections as S
@@ -1005,8 +1030,14 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     mtp_meta = meta.get("mtp")
     external = bool(mtp_meta and mtp_meta.get("external"))
     missing_mtp = external and mtp_path is None
+    held = any(n.startswith("dflash.") for n in meta.get("tensors") or {})
+    if held != bool(drafter):
+        bad("the pack carries a drafter: give --drafter FILE" if held else "the pack carries no drafter")
+        print(f"verify: {len(problems)} problems in {time.time() - t0:.0f} s")
+        return False
     try:
-        plan = make_plan(paths, mtp_path if external else None, compat, no_mtp=missing_mtp, preserve=preserve)
+        plan = make_plan(paths, mtp_path if external else None, compat, no_mtp=missing_mtp, preserve=preserve,
+                         drafter=drafter)
     except S.ConvertError as e:
         bad(f"source does not plan: {e}")
         print(f"verify: {len(problems)} problems in {time.time() - t0:.0f} s")

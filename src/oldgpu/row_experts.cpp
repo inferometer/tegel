@@ -44,7 +44,8 @@ bool layer_rounds(const ExpertShape& s, const ExpertLayer& l, const ExpertActiva
     const int64_t up_rows = static_cast<int64_t>(s.n_ff) * (s.gated && !l.mixed() ? 2 : 1);
     // gate rows of another type are a product of their own, in integers beside integers
     if (l.mixed() && (l.gate() == kMxfp8 || l.up_type == kMxfp8 || !mmq::fits(l.gate(), up_rows) || mmq::read_past_bytes(l.gate(), s.n_in) != 0)) return false;
-    const float cap = a.up_softcap * (s.gated ? a.gate_softcap : a.up_softcap);   // of a value between the products, 0: none
+    // of a value between the products, 0: none. Hard limits bound it by their product; GELU has no bound.
+    const float cap = a.gate_max > 0.0f ? a.gate_max * a.up_limit : a.gelu ? 0.0f : a.up_softcap * (s.gated ? a.gate_softcap : a.up_softcap);
     // the last up row reads on into the down rows, which only their own type can take
     return takes(l.up_type, up_rows) && takes(l.down_type, s.n_in) &&
            (mmq::read_past_bytes(l.up_type, s.n_in) == 0 || l.up_type == l.down_type) && mmq::read_past_bytes(l.down_type, s.n_ff) <= l.tail &&
@@ -211,7 +212,10 @@ public:
             mmq::SwigluForm f;
             f.gate_softcap = act_.gate_softcap, f.up_softcap = act_.up_softcap;
             f.row_expert = scales, f.tail_stride = 16;
-            mmq::swiglu(product, hidden_, m.total_rows, s_.n_ff, false, s, tail != 0 ? reinterpret_cast<const float*>(lowest + scales_at) : nullptr, nullptr, 0, f);
+            if (!act_.first_forms()) {
+                if (!gated_values(s, product, hidden_, m.total_rows, s_.n_ff, act_, err)) return false;
+            } else
+                mmq::swiglu(product, hidden_, m.total_rows, s_.n_ff, false, s, tail != 0 ? reinterpret_cast<const float*>(lowest + scales_at) : nullptr, nullptr, 0, f);
         } else if (!relu2_values(s, hidden_, m.total_rows * s_.n_ff, act_.up_softcap, err)) {
             return false;
         }
@@ -282,7 +286,10 @@ public:
         if (s_.gated) {
             mmq::SwigluForm f;
             f.gate_softcap = act_.gate_softcap, f.up_softcap = act_.up_softcap;
-            mmq::swiglu(b_prod_, b_hidden_, n, s_.n_ff, false, own_, nullptr, nullptr, 0, f);
+            if (!act_.first_forms()) {
+                if (!gated_values(own_, b_prod_, b_hidden_, n, s_.n_ff, act_, err)) return false;
+            } else
+                mmq::swiglu(b_prod_, b_hidden_, n, s_.n_ff, false, own_, nullptr, nullptr, 0, f);
             hidden = b_hidden_;
         } else if (!relu2_values(own_, b_prod_, n * s_.n_ff, act_.up_softcap, err)) {
             return false;
@@ -432,6 +439,13 @@ uint64_t RowExperts::bytes(int most, int total, bool rounded) const {
 std::unique_ptr<ExpertProduct> RowExperts::make(int most, int total, bool rounded, uint8_t* at, std::string& err) const {
     const float g = act_.gate_softcap, u = act_.up_softcap;
     if (shape_.gated ? (g > 0.0f) != (u > 0.0f) : g != 0.0f) return err = std::string(who_) + ": a gated expert has both soft caps or none, another none on a gate", nullptr;
+    if (!act_.first_forms()) {
+        const bool limits = act_.gate_max > 0.0f || act_.up_limit > 0.0f;
+        if (!shape_.gated || g > 0.0f || u > 0.0f || (limits && act_.gelu) || (limits && !(act_.gate_max > 0.0f && act_.up_limit > 0.0f)))
+            return err = std::string(who_) + ": hard limits or GELU are a gated expert's, one of them alone, both limits, without soft caps", nullptr;
+        for (const ExpertLayer& l : shape_.layers)
+            if (scale_tail(l.up_type, l.down_type) != 0) return err = std::string(who_) + ": experts with a tail of scales have no hard limits and no GELU here", nullptr;
+    }
     const auto reads = [](int type, int cols) {
         const int elems = backend::lowbit::block_elems(backend::quant_format_from_type(static_cast<uint16_t>(type)));
         return elems > 0 && cols % std::max(elems, 32) == 0;
@@ -467,6 +481,7 @@ bool RowExperts::on_cpu(const Host& h, std::string& err) const {
     p.gated = shape_.gated;
     if (shape_.gated) {
         p.gate_softcap = act_.gate_softcap, p.up_softcap = act_.up_softcap;
+        p.gate_max = act_.gate_max, p.up_limit = act_.up_limit, p.gelu_tanh = act_.gelu;
     } else {
         p.relu2_cap = act_.up_softcap;
     }
