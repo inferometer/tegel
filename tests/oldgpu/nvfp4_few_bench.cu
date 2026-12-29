@@ -3,7 +3,8 @@
 // chains and by q8_few_kernel (RTX 30 on).  On the shapes of Qwen3.8-27B.  The two 8-bit ways must give the same bits, and
 // they must lie near the FP32 product.  Not a test.
 //
-//     oldgpu_nvfp4_few_bench [quick]     `quick` times nothing twice (a check of the values)
+//     oldgpu_nvfp4_few_bench [quick] [SHAPE [FROM TO]]     `quick` times nothing twice (a check of the values); SHAPE 0 to 6: that
+//                                                          shape alone, with windows of FROM to TO rows (a card's short ticket)
 #include "oldgpu/q8_fp4.cuh"
 #include "oldgpu/row_product.hpp"
 
@@ -89,6 +90,8 @@ double us_of(int copies, const std::function<void(int)>& f) {
 int main(int argc, char** argv) {
     const bool quick = argc > 1 && std::strcmp(argv[1], "quick") == 0;
     if (quick) reps = 1;
+    const int only = argc > 1 + quick ? std::atoi(argv[1 + quick]) : -1;
+    const int from = argc > 3 + quick ? std::atoi(argv[2 + quick]) : 1, to = argc > 3 + quick ? std::atoi(argv[3 + quick]) : 16;
     cudaDeviceProp card;
     if (cudaGetDeviceProperties(&card, 0) != cudaSuccess) return std::printf("no CUDA device: skipped\n"), 77;
     const bool few = rtx30 = card.major >= 8;
@@ -116,6 +119,7 @@ int main(int argc, char** argv) {
                             {"GDN gate", 6144, 5120},      {"attention o, GDN out", 5120, 6144}, {"attention k, v", 1024, 5120}};
     bool good = true;
     for (const Shape& s : shapes) {
+        if (only >= 0 && &s != &shapes[only % 7]) continue;
         const int64_t rb = row_bytes(kType, s.n_in);
         const size_t bytes = static_cast<size_t>(s.n_out * rb), step = (bytes + 255) / 256 * 256;
         const int copies = static_cast<int>(std::min<size_t>(kRoom / step, 64));
@@ -140,7 +144,8 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(got.data(), y, got.size() * 4, cudaMemcpyDeviceToHost));
             return got;
         };
-        for (const int rows : {1, 2, 3, 4, 5, 6, 8, 12, 16}) {
+        for (const int rows : {1, 2, 3, 4, 5, 6, 7, 8, 12, 16}) {
+            if (rows < from || rows > to) continue;
             const std::vector<float> f = values(rows, by_floats), c = values(rows, by_chains);
             double diff = 0.0, size = 0.0;
             for (size_t i = 0; i < f.size(); ++i) diff += (static_cast<double>(f[i]) - c[i]) * (static_cast<double>(f[i]) - c[i]), size += static_cast<double>(f[i]) * f[i];
