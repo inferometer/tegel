@@ -12,6 +12,9 @@ namespace basalt::oldgpu {
 namespace {
 
 constexpr int kThreads = 256, kWarps = kThreads / 32, kMost = 16;
+/// Up to here a combining kernel spreads a row over blocks (combine_grid). Measured on an RTX 3060 at widths 2,048 and 2,304:
+/// faster to 4 rows, slower from 8 on.
+constexpr int kFewRows = 4;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -135,7 +138,11 @@ __global__ void route_rows_kernel(const float* __restrict__ logits, const float*
     }
 }
 
-// the host's rows are read straight over the link
+/// The grid of a combining kernel. Up to kFewRows rows have a block for every kThreads values of a row, so that a written
+/// token's sum does not wait for one block's threads to go round the row; more rows fill the card with a block each.
+dim3 combine_grid(int rows, int n) { return dim3(static_cast<unsigned>(rows), rows <= kFewRows ? static_cast<unsigned>((n + kThreads - 1) / kThreads) : 1u); }
+
+// the host's rows are read straight over the link; a block has every gridDim.y-th run of kThreads values of its row
 __global__ void combine_kernel(const float* __restrict__ e, const float* __restrict__ host, const uint8_t* __restrict__ off,
                                const float* __restrict__ w, int k, int n, float* __restrict__ out) {
     const size_t r = blockIdx.x;
@@ -146,7 +153,7 @@ __global__ void combine_kernel(const float* __restrict__ e, const float* __restr
         from[j] = (off[p] ? host : e) + p * n;
         wj[j] = w[p];
     }
-    for (int i = threadIdx.x; i < n; i += kThreads) {
+    for (int i = blockIdx.y * kThreads + threadIdx.x; i < n; i += gridDim.y * kThreads) {
         float s = 0.0f;
         for (int j = 0; j < k; ++j) s = fmaf(wj[j], from[j][i], s);
         out[r * n + i] = s;
@@ -166,7 +173,7 @@ __global__ void combine_gated_kernel(const float* __restrict__ e, const float* _
         wj[j] = w[p];
     }
     const float share = 1.0f / backend::expert_math::one_plus_exp_neg(gate[r * static_cast<size_t>(gate_stride)]);
-    for (int i = threadIdx.x; i < n; i += kThreads) {
+    for (int i = blockIdx.y * kThreads + threadIdx.x; i < n; i += gridDim.y * kThreads) {
         float s = 0.0f;
         for (int j = 0; j < k; ++j) s = fmaf(wj[j], from[j][i], s);
         out[r * n + i] = fmaf(share, extra[r * n + i], s);
@@ -195,7 +202,7 @@ void combine_pairs(const float* e, const float* host, const uint8_t* off, const 
                    void* stream) {
     if (rows <= 0) return;
     if (k > kMost) throw std::runtime_error("combine_pairs: too many experts a row");
-    combine_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(e, host, off, w, k, n, out);
+    combine_kernel<<<combine_grid(rows, n), kThreads, 0, (cudaStream_t) stream>>>(e, host, off, w, k, n, out);
     check("combine_pairs");
 }
 
@@ -203,7 +210,7 @@ void combine_pairs_gated(const float* e, const float* host, const uint8_t* off, 
                          int rows, int k, int n, float* out, void* stream) {
     if (rows <= 0) return;
     if (k > kMost || gate_stride < 1) throw std::runtime_error("combine_pairs_gated: too many experts a row, or no gate");
-    combine_gated_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(e, host, off, w, gate, gate_stride, extra, k, n, out);
+    combine_gated_kernel<<<combine_grid(rows, n), kThreads, 0, (cudaStream_t) stream>>>(e, host, off, w, gate, gate_stride, extra, k, n, out);
     check("combine_pairs_gated");
 }
 
