@@ -24,6 +24,7 @@
 #include "oldgpu/gdn.hpp"
 #include "oldgpu/gdn_chunk.hpp"
 #include "oldgpu/host_mlp.hpp"
+#include "oldgpu/lent_cells.hpp"
 #include "oldgpu/read_stop.hpp"
 #include "oldgpu/row_experts.hpp"
 #include "oldgpu/staged.hpp"
@@ -144,6 +145,15 @@ public:
     bool drafted(int32_t& id, float& chance, std::string& err);
     /// Goes on from drafted() with its token's embedding, in cell `cell`.
     bool chain(const float* next, int64_t cell, std::string& err);
+
+    // pictures
+    /// Memory of the card for a picture's encoder until give_back(): free memory that leaves `spare` free, else the end of
+    /// the KV cache, whose cells below `positions` wait in host memory meanwhile. Null: neither has `bytes`.
+    uint8_t* lend(uint64_t bytes, uint64_t spare, int64_t positions);
+    bool lent() const { return lent_.lent(); }
+    bool give_back(std::string& err);
+    /// The angles of positions [from, end): `rows` [end - from][rot / 2][2], as buffers() makes them for a text.
+    bool turns(int64_t from, int64_t end, const float* rows, std::string& err);
 
     /// Layer after layer, so that a saved state has the same bytes wherever the cards divide the layers.
     void running_state(std::vector<core::DeviceRegion>& r) const;
@@ -286,6 +296,7 @@ private:
     basalt::oldgpu::attention::Cells cells_form() const { return s_.int8_kv ? basalt::oldgpu::attention::Cells::int8 : basalt::oldgpu::attention::Cells::fp16; }
     uint16_t *kv_k_ = nullptr, *kv_v_ = nullptr;
     uint64_t kv_bytes_ = 0;
+    basalt::oldgpu::LentCells lent_;         ///< the cache's end with a picture's encoder
     // the routed-expert variant's K/V: a range a head, backed as the conversation grows
     bool grows_ = false;
     std::vector<uint16_t*> head_k_, head_v_;   ///< [attention layer][key/value head]

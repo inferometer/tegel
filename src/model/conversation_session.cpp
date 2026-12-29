@@ -124,6 +124,12 @@ public:
         if (!reads_patches()) return {Status::NotImplemented, "this model reads no video"};
         return c_.encode_patches(patches, w, h, rows) ? Result{} : Result{Status::Error, c_.error()};
     }
+    bool reads_video() const override { return c_.takes_pictures() && c_.reads_video(); }
+    Result encode_video(const std::string& path, double fps, int max_frames, const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+                        ImageGrid& grid, std::vector<double>& times) override {
+        if (!reads_video()) return {Status::NotImplemented, "this model reads no video"};
+        return c_.encode_video(path, fps, max_frames, group, groups, grid, times) ? Result{} : Result{Status::Error, c_.error()};
+    }
     void images_done() override { c_.pictures_done(); }
     /// A picture's rows alone: a read of its positions, which hold the picture's token.
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid, const PrefillCallbacks& calls) override {

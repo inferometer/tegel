@@ -187,6 +187,13 @@ public:
         (void) patches; (void) w; (void) h; (void) rows;
         return false;
     }
+    /// ModelSession::reads_video() and encode_video(), for a model that reads a video file through its own processor.
+    virtual bool reads_video() const { return false; }
+    virtual bool encode_video(const std::string& path, double fps, int max_frames, const std::function<bool(const std::vector<float>& rows, int n)>& group,
+                              int& groups, ImageGrid& grid, std::vector<double>& times) {
+        (void) path; (void) fps; (void) max_frames; (void) group; (void) groups; (void) grid; (void) times;
+        return false;
+    }
     /// A request's pictures are encoded: the encoder gives back what it borrowed.
     virtual void pictures_done() {}
     /// Until the next call, which names none: the prompt feed()s find these pictures' rows at their positions, ascending, and
