@@ -11,6 +11,7 @@
 #include "models/qwen35/meta.hpp"
 #include "models/qwen35/sizing.hpp"
 #include "oldgpu/cells.hpp"
+#include "oldgpu/token_rows.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -245,16 +246,10 @@ bool Model::embed(const int32_t* tokens, int n, float* out) {
     int elems = 0, bytes = 0;
     if (t == nullptr || !lowbit::geometry(type, elems, bytes) || E % elems != 0 || t->elements() != static_cast<uint64_t>(E) * static_cast<uint64_t>(pack_.geo.n_vocab))
         return err_ = "token_embd.weight is missing or of a type this runtime does not read", false;
-    const uint8_t* base = pack_.file->tensor_data(*t);
-    const size_t row = static_cast<size_t>(E / elems) * static_cast<size_t>(bytes);
+    const basalt::oldgpu::TokenRows table{static_cast<int>(t->type), pack_.file->tensor_data(*t), pack_.geo.n_vocab, E};
     for (int r = 0; r < n; ++r) {
         if (tokens[r] < 0 || tokens[r] >= pack_.geo.n_vocab) return err_ = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
-        const uint8_t* from = base + static_cast<size_t>(tokens[r]) * row;
-        float* to = out + static_cast<size_t>(r) * static_cast<size_t>(E);
-        if (type == backend::QuantFormat::BF16)
-            for (int i = 0; i < E; ++i) to[i] = lowbit::bf16_to_f32(lowbit::ld16(from + 2 * i));
-        else
-            for (int i = 0; i < E; ++i) to[i] = lowbit::decode_elem(type, from + i / elems * bytes, i % elems);
+        table.row(tokens[r], 1.0f, out + static_cast<size_t>(r) * static_cast<size_t>(E));
     }
     return true;
 }

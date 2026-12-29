@@ -57,6 +57,36 @@ int main() {
     plain.gated = false, plain.layers = 1;
     const bool ungated = read_experts_layout(text(line(0, q4k, q8, 0, up + down_q8)), plain, s, err);
     check(ungated && s.layers[0].up_at == 0 && s.layers[0].down_at == up, "an ungated layer: up rows first " + err);
+    // a model whose pack reader has parsed the section adds its layers one by one: the same places, the same refusals
+    ExpertShape own;
+    own.n_in = 2048, own.n_ff = 512, own.n_expert = 4, own.n_used = 2, own.gated = true;
+    const bool added = add_expert_layer(own, 7, q4k, q8, 0, a, err) && add_expert_layer(own, 8, q4k, q4k, 4 * a, b, err);
+    check(added && own.layers.size() == 2, "two layers added " + err);
+    check(added && read_experts_layout(text(line(0, q4k, q8, 0, a) + line(1, q4k, q4k, 4 * a, b)), ask, s, err) && s.layers.size() == 2, "the same layers read from a layout");
+    for (size_t i = 0; added && i < 2; ++i) {
+        const ExpertLayer &x = own.layers[i], &y = s.layers[i];
+        check(x.up_type == y.up_type && x.down_type == y.down_type && x.file_at == y.file_at && x.bytes == y.bytes && x.up_at == y.up_at && x.down_at == y.down_at && x.tail == y.tail,
+              "an added layer is the read one, " + std::to_string(i));
+    }
+    // rows of 704 values (Gemma 4's experts) are whole blocks of a 32-value type and take its tail for the tile loads
+    ExpertShape g4;
+    g4.n_in = 2816, g4.n_ff = 704, g4.gated = true;
+    const int iq2 = static_cast<int>(QuantFormat::IQ2_XXS), nl = static_cast<int>(QuantFormat::IQ4_NL);
+    const uint64_t g4_up = 704ull * (2816 / 256) * 66, g4_down = 2816ull * (704 / 32) * 18;
+    check(add_expert_layer(g4, 0, iq2, nl, 0, 2 * g4_up + g4_down, err) && g4.layers[0].bytes == 2137344 && g4.layers[0].down_at == 2 * g4_up && g4.layers[0].tail == 2 * 18,
+          "a Gemma 4 UD-IQ2_XXS expert: 2,137,344 bytes, down rows after gate and up, a tail of two blocks " + err);
+    const auto not_added = [&](const std::string& what, int gu, int dt, uint64_t by, const std::string& word, ExpertShape shape) {
+        std::string e;
+        const size_t before = shape.layers.size();
+        const bool ok = !add_expert_layer(shape, 3, gu, dt, 0, by, e) && e.find(word) != std::string::npos && e.find("layer 3's") == 0 && shape.layers.size() == before;
+        check(ok, what + " is not added: " + e);
+    };
+    not_added("a blob of other bytes", q4k, q8, a + 1, "their matrices take", own);
+    not_added("a type without a product", 1000, q8, a, "not supported", own);
+    ExpertShape narrow = own;
+    narrow.n_ff = 500, narrow.layers.clear();
+    not_added("rows that are not whole blocks", q4k, q4k, b, "not whole blocks", narrow);
+    not_added("an expert without widths", q4k, q8, a, "widths", ExpertShape{});
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

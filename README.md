@@ -172,7 +172,7 @@ Either run belongs there. [What is measured, what is sent, and the options](docs
 
 ## Documentation
 
-- **On old cards:** [long chats](docs/oldgpu/LONG_CONTEXT.md), [memory](docs/oldgpu/MEMORY.md), [tensor types](docs/oldgpu/TENSOR_TYPES.md),
+- **On old cards:** [long chats](docs/oldgpu/LONG_CONTEXT.md), [a long prompt's rounding](docs/oldgpu/PROMPT_ATTENTION.md), [memory](docs/oldgpu/MEMORY.md), [tensor types](docs/oldgpu/TENSOR_TYPES.md),
   [SSD wear](docs/oldgpu/SSD_WEAR.md), [speed](docs/oldgpu/SPEED.md).
 - **Settings:** [the setup](docs/setup.md), [configuration](docs/configuration/index.md), [several cards](docs/configuration/gpus.md), [API](docs/api.md).
 - **Develop:** [the old-GPU build](docs/oldgpu/BUILD.md), [speed techniques by model](docs/oldgpu/TECHNIQUES.md),
