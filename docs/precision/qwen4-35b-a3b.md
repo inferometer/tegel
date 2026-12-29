@@ -163,7 +163,7 @@ against 16 bits everywhere, ± one standard error:
 No difference is more than 2.2 of its errors, so no row is shown to be better than 16 bits.
 
 For one release (28 December 2026) the attention of such a feed rounded queries and softmax weights to FP16 once instead of twice. It and `--kv int8` were measured against the exact FP32 arithmetic of short feeds (`UD-IQ4_XS`; RTX 2070 and rented sm_86 cards, equal bits), each minus the program before with `--kv fp16`: the last 128 rows of 136 conversations (17,408 rows), and 995 rows spread over each of nine texts cut at 16,000 and 32,000 tokens and of eight cut at 60,000. The project's limit, with 95 % confidence on one side: KLD at most +0.002, top-1 at least -0.3 points.
-One rounding passes up to 32,000 tokens and FAILS at 60,000, so the attention has two halves again. int8 K/V fails at 16,000 tokens and passes at 32,000, so it is not shown to be free in long chats: on old cards fp16 is the setting for them, int8 the one that saves VRAM.
+One rounding passes up to 32,000 tokens and FAILS at 60,000, so the attention has two halves again and one rounding is a choice, off by default: `--prompt-attention fast` (Qwen4-35B-A3B on RTX cards only; it read 8,192 and 16,384 tokens 2.3 and 3.1 % sooner on an RTX 3060 held at 100 W; the 60,000 row below is its price). int8 K/V fails at 16,000 tokens and passes at 32,000, so it is not shown to be free in long chats: on old cards fp16 is the setting for them, int8 the one that saves VRAM.
 
 | Text | One rounding: KLD | at most | top-1, points | at least | `--kv int8`: KLD | at most | top-1, points | at least |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
