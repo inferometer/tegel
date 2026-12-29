@@ -35,11 +35,6 @@
 #include <utility>
 #include <vector>
 
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-#include <immintrin.h>
-#include <intrin.h>
-#endif
-
 namespace basalt::backend::common {
 namespace {
 
@@ -48,35 +43,8 @@ constexpr uint32_t kActShift = 0;
 constexpr uint32_t kActMask = 0x7u;
 
 bool cpu_expert_avx2_available() {
-#if defined(__x86_64__) || defined(_M_X64)
-#if defined(__GNUC__) || defined(__clang__)
-    static const bool ok = [] {
-        __builtin_cpu_init();
-        return __builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("fma") != 0 &&
-               __builtin_cpu_supports("f16c") != 0;
-    }();
+    static const bool ok = platform::cpu_has_avx2();
     return ok;
-#elif defined(_MSC_VER)
-    static const bool ok = [] {
-        int info[4] = {0, 0, 0, 0};
-        __cpuid(info, 1);
-        if (!((info[2] >> 27) & 1)) return false;  // OSXSAVE
-        const bool avx = ((info[2] >> 28) & 1) != 0;
-        const bool fma = ((info[2] >> 12) & 1) != 0;
-        const bool f16c = ((info[2] >> 29) & 1) != 0;
-        if (!avx || !fma || !f16c) return false;
-        const unsigned long long xcr0 = _xgetbv(0);
-        if ((xcr0 & 0x6) != 0x6) return false;
-        __cpuidex(info, 7, 0);
-        return ((info[1] >> 5) & 1) != 0;
-    }();
-    return ok;
-#else
-    return false;
-#endif
-#else
-    return false;
-#endif
 }
 
 /// One processor of each physical core: two threads of a core share the units a row kernel keeps busy.
