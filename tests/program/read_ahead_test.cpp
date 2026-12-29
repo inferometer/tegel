@@ -119,6 +119,24 @@ void two_in_the_middle(bool this_chat_first) {
     check(cut.s.rt->in_lines.empty(), what + "none is left");
 }
 
+/// The save of a long pause between the read and the next turn: it finds the chat as it was, and the read is made again.
+void saved_in_a_pause() {
+    const Tokens begin = with(with(chat(1, 1003, 1003, 300), dropped(110)), {kTurn}), next = with(with(chat(1, 1003, 1003, 300), dropped(110)), message(30));
+    Case saved, ahead, plain;
+    saved.foresee(begin), ahead.foresee(begin);
+    (void) saved.s.rt->spill_to_disk(false, 1, true);
+    check(!saved.held() && same(saved, plain), "a save in a pause finds the chat as it was");
+    saved.s.rt->read_ahead();
+    check(saved.held() && saved.live() == ahead.live(), "and what was read ahead is read again");
+    const uint64_t answer = plain.s.ask(next);
+    check(saved.s.ask(next) == answer && ahead.s.ask(next) == answer && saved.s.read == ahead.s.read && saved.s.read < plain.s.read && same(saved, plain),
+          "the next turn reads as little as without the save");
+    Case ended;
+    ended.foresee(begin);
+    (void) ended.s.rt->spill_to_disk(true, SIZE_MAX);
+    check(!ended.held() && ended.s.rt->ahead.next.empty(), "the save at the end asks for nothing");
+}
+
 }  // namespace
 
 int main() {
@@ -126,6 +144,7 @@ int main() {
         for (const int64_t user : {1, 15, 40, 200}) turns(reply, user);
     in_the_middle(64);
     two_in_the_middle(true), two_in_the_middle(false);
+    saved_in_a_pause();
     {
         Case off;
         off.s.opts.read_ahead = basalt::program::CommonOptions::ReadAhead::auto_mode;

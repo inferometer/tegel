@@ -252,6 +252,11 @@ Flow Runtime::dispatch() {
                 else if (s.written == 0) quiet_save.saved();
                 got = try_next_line(line);
             }
+            if (!got && !ahead.next.empty() && save_due() != 0.0) {   // the save put the conversation back: what was read ahead is read again
+                const BusyScope busy_scope("read ahead");
+                read_ahead();
+                got = try_next_line(line);
+            }
             if (got) break;
             if (expire_idle_conversations()) stats_tick(true);
             if (parking || park_wait_ms > 0) {
