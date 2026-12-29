@@ -50,6 +50,8 @@ __device__ __forceinline__ void fold(float (&v)[N], int lane) {
     }
 }
 __device__ __forceinline__ float dot4(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+// The same with its order of rounding written out, so that every card rounds alike.
+__device__ __forceinline__ float fdot4(float4 a, float4 b) { return fmaf(a.w, b.w, fmaf(a.z, b.z, fmaf(a.y, b.y, a.x * b.x))); }
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -345,66 +347,72 @@ constexpr int CTRL_ROWS = 4, CTRL_THREADS = 256, CTRL_OUT = 32, CTRL_RANK = 64;
 // slower than a warp an output, for 8 rows equal, for 16 faster, for 64 about twice as fast, and past 128 rows little is left.
 constexpr int UP_OUT = 64, UP_ROWS = 128, UP_GROUP = 32, UP_MIN = 16;
 constexpr int WARP_STEPS = 5;   // of warp_sum(); the last four join sums of 2, 4, 8 and 16 lanes
-constexpr int CTRL_DOWN = 8;   // outputs a block of a chunk's down product
+constexpr int DOWN_WIDE = 32;   // rows from which a warp of the down product takes eight of them
 struct CtrlArgs {
     Control c[4];
     int n, rank, rows;
     float eps;
     float* work;
 };
-// G outputs (x) of controller y's down product for four rows (z), with the norms of both inputs: the halves of the row are
-// summed apart and scaled after. An output's bits are the same for every G: more of them share the rows a chunk has many of.
-template <int G>
+// The down product in tiles: a warp has R rows (z) and O outputs of controller y, all of a row's values. A lane takes every
+// 32nd four of a row in the row's order, the warp adds its lanes as warp_sum does, and that twice: for the first half of a
+// lane's fours and for the second, whose sums are added last. A row's bits do not depend on R, on O, on H (the fours a
+// lane loads at once), on the rows beside it or on the card.
+template <int R, int O, int H>
 __global__ void __launch_bounds__(CTRL_THREADS) ctrl_down_kernel(CtrlArgs a) {
-    constexpr int kSums = 2 * G + 2;   // of a row: each output's halves, then the norms
-    __shared__ float part[CTRL_THREADS / WARP][CTRL_ROWS][kSums];
+    constexpr int kPairs = R * O, kDots = 2 * kPairs, kNorms = 2 * R;
+    static_assert(kPairs == 1 || kPairs == 16 || kPairs == 32, "a lane ends with one row and output, or a pair of lanes does");
     const Control& c = a.c[blockIdx.y];
-    const int o0 = blockIdx.x * G, r0 = blockIdx.z * CTRL_ROWS, n = a.n, rows = min(CTRL_ROWS, a.rows - r0);
-    const int outs = min(G, a.rank - o0);
-    float acc[CTRL_ROWS][kSums];
+    const int lane = threadIdx.x % WARP, n = a.n, steps = (n / 4 + WARP - 1) / WARP;
+    const int o0 = (blockIdx.x * (CTRL_THREADS / WARP) + threadIdx.x / WARP) * O, r0 = blockIdx.z * R;
+    if (o0 >= a.rank) return;
+    float dot[2] = {0.0f, 0.0f}, sq[2] = {0.0f, 0.0f};
 #pragma unroll
-    for (int t = 0; t < CTRL_ROWS; ++t)
+    for (int part = 0; part < 2; ++part) {
+        const int end = part == 0 ? (steps + 1) / 2 : steps;
+        float v[kDots], q[kNorms];   // [row, output, half] and [row, half]
 #pragma unroll
-        for (int j = 0; j < kSums; ++j) acc[t][j] = 0.0f;
-    for (int i = 4 * threadIdx.x; i < n; i += 4 * CTRL_THREADS) {
-        float4 x[CTRL_ROWS], y[CTRL_ROWS];
+        for (int i = 0; i < kDots; ++i) v[i] = 0.0f;
 #pragma unroll
-        for (int t = 0; t < CTRL_ROWS; ++t) {
-            if (t >= rows) break;
-            x[t] = ld4(c.cur, (size_t) (r0 + t) * n + i), y[t] = ld4(c.msg, (size_t) (r0 + t) * n + i);
-            acc[t][2 * G] += dot4(x[t], x[t]), acc[t][2 * G + 1] += dot4(y[t], y[t]);
-        }
+        for (int i = 0; i < kNorms; ++i) q[i] = 0.0f;
+        for (int k = part == 0 ? 0 : (steps + 1) / 2; k < end; k += H) {
+            float4 x[H][R], y[H][R], wl[H][O], wm[H][O];
 #pragma unroll
-        for (int g = 0; g < G; ++g) {
-            if (g >= outs) break;
-            const float* wr = c.down + (size_t) (o0 + g) * 2 * n;
-            const float4 wl = ld4(wr, i), wm = ld4(wr, (size_t) n + i);
+            for (int p = 0; p < H; ++p) {
+                const int i = 4 * (lane + WARP * (k + p));
+                if (k + p >= end || i >= n) break;
 #pragma unroll
-            for (int t = 0; t < CTRL_ROWS; ++t) {
-                if (t >= rows) break;
-                acc[t][2 * g] += dot4(wl, x[t]), acc[t][2 * g + 1] += dot4(wm, y[t]);
+                for (int t = 0; t < R; ++t) {
+                    const bool live = r0 + t < a.rows;
+                    x[p][t] = live ? ld4(c.cur, (size_t) (r0 + t) * n + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+                    y[p][t] = live ? ld4(c.msg, (size_t) (r0 + t) * n + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+                }
+#pragma unroll
+                for (int g = 0; g < O; ++g) {
+                    const float* wr = c.down + (size_t) min(o0 + g, a.rank - 1) * 2 * n;
+                    wl[p][g] = ld4(wr, i), wm[p][g] = ld4(wr, (size_t) n + i);
+                }
+            }
+#pragma unroll
+            for (int p = 0; p < H; ++p) {
+                if (k + p >= end || 4 * (lane + WARP * (k + p)) >= n) break;
+#pragma unroll
+                for (int t = 0; t < R; ++t) {
+                    q[2 * t] += fdot4(x[p][t], x[p][t]), q[2 * t + 1] += fdot4(y[p][t], y[p][t]);
+#pragma unroll
+                    for (int g = 0; g < O; ++g) v[2 * (t * O + g)] += fdot4(wl[p][g], x[p][t]), v[2 * (t * O + g) + 1] += fdot4(wm[p][g], y[p][t]);
+                }
             }
         }
+        fold<kDots, WARP / 2, 2>(v, lane);
+        fold<kNorms, WARP / 2, 2>(q, lane);
+        dot[0] += v[0], dot[1] += v[1], sq[0] += q[0], sq[1] += q[1];
     }
-#pragma unroll
-    for (int t = 0; t < CTRL_ROWS; ++t) {
-        if (t >= rows) break;
-#pragma unroll
-        for (int j = 0; j < kSums; ++j) {
-            const float v = warp_sum(acc[t][j]);
-            if (threadIdx.x % WARP == 0) part[threadIdx.x / WARP][t][j] = v;
-        }
-    }
-    __syncthreads();
-    const int t = threadIdx.x / G, g = threadIdx.x % G;
-    if (t >= rows || g >= outs) return;
-    float v[4] = {0.f, 0.f, 0.f, 0.f};
-    for (int w = 0; w < CTRL_THREADS / WARP; ++w) {
-        v[0] += part[w][t][2 * g], v[1] += part[w][t][2 * g + 1];
-        v[2] += part[w][t][2 * G], v[3] += part[w][t][2 * G + 1];
-    }
+    // the lane's row and output are its bits from the highest down, as the steps halved
+    const int at = kPairs == 32 ? lane : kPairs == 16 ? lane >> 1 : 0, t = at / O, g = at % O;
+    if ((kPairs == 16 && (lane & 1)) || (kPairs == 1 && lane) || r0 + t >= a.rows || o0 + g >= a.rank) return;
     a.work[((size_t) blockIdx.y * a.rows + r0 + t) * a.rank + o0 + g] =
-        v[0] * (1.0f / sqrtf(v[2] / (float) n + a.eps)) + v[1] * (1.0f / sqrtf(v[3] / (float) n + a.eps));
+        dot[0] * (1.0f / sqrtf(sq[0] / (float) n + a.eps)) + dot[1] * (1.0f / sqrtf(sq[1] / (float) n + a.eps));
 }
 // CTRL_OUT outputs of controller y for four rows (z): a warp four of them, a lane two of the rank's values.
 __global__ void __launch_bounds__(CTRL_THREADS) ctrl_up_few_kernel(CtrlArgs a) {
@@ -596,8 +604,11 @@ void control_rows(const Control* c, int count, int rows, int n, int rank, float 
     CtrlArgs a{};
     for (int k = 0; k < count; ++k) a.c[k] = c[k];
     a.n = n, a.rank = rank, a.rows = rows, a.eps = eps, a.work = work;
-    if (rows <= CTRL_ROWS) ctrl_down_kernel<1><<<dim3(rank, count, 1), CTRL_THREADS, 0, st>>>(a);
-    else ctrl_down_kernel<CTRL_DOWN><<<dim3(blocks(rank, CTRL_DOWN), count, blocks(rows, CTRL_ROWS)), CTRL_THREADS, 0, st>>>(a);
+    // a warp's tile by the rows there are: one output of one row for a written token, whose fours load three at once
+    const int warps = CTRL_THREADS / WARP;
+    if (rows <= CTRL_ROWS) ctrl_down_kernel<1, 1, 3><<<dim3(blocks(rank, warps), count, rows), CTRL_THREADS, 0, st>>>(a);
+    else if (rows < DOWN_WIDE) ctrl_down_kernel<4, 4, 1><<<dim3(blocks(rank, 4 * warps), count, blocks(rows, 4)), CTRL_THREADS, 0, st>>>(a);
+    else ctrl_down_kernel<8, 4, 1><<<dim3(blocks(rank, 4 * warps), count, blocks(rows, 8)), CTRL_THREADS, 0, st>>>(a);
     if (rows < UP_MIN) ctrl_up_few_kernel<<<dim3(blocks(n, CTRL_OUT), count, blocks(rows, CTRL_ROWS)), CTRL_THREADS, 0, st>>>(a);
     else ctrl_up_kernel<<<dim3(blocks(n, UP_OUT), count, blocks(rows, UP_ROWS)), CTRL_THREADS, 0, st>>>(a);
     check("control");

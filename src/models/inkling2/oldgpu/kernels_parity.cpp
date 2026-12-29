@@ -402,10 +402,10 @@ uint64_t fold(uint64_t h, const Floats& v) {
     return h;
 }
 
-/// The controllers' bits, as the first kernels gave them: every card computes the same.
+/// The controllers' bits, as the down product in tiles gives them: every card computes the same.
 void test_control_bits() {
     constexpr int count = 4, rows = 6;
-    constexpr uint64_t kBits = 0x2dd8d17fb43dcd0cull;
+    constexpr uint64_t kBits = 0xcc8427a1391dd320ull;
     uint32_t state = 7;
     const auto values = [&](size_t n, float scale) {
         Floats v(n);
@@ -444,7 +444,7 @@ void test_control_bits() {
     }
     const uint64_t h = fold(kNoBits, y.host());
     failures += h != kBits;
-    std::printf("  %s %-52s %016llx\n", h == kBits ? "ok  " : "FAIL", "controllers, the bits of the first kernels", static_cast<unsigned long long>(h));
+    std::printf("  %s %-52s %016llx\n", h == kBits ? "ok  " : "FAIL", "controllers, the bits of every card", static_cast<unsigned long long>(h));
 }
 
 uint64_t chunk_bits = kNoBits;   ///< of every prompt attention over FP16 cells so far, without tensor cores
