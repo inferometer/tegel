@@ -80,6 +80,8 @@ private:
     /// A prompt's rows at a time; the longer where MLPs stream to the card, once a chunk, and where a layer's experts do.
     static constexpr int kChunk = 512, kLongChunk = 2048;
     static constexpr int kLookup = 16;   ///< a window of copies where the few-row kernel runs: the rows it takes in one pass, exact rows as every window
+    /// --row-inputs auto. int8 passed on chats and is undecided at depth (six of nine texts, docs/oldgpu/QWEN38_27B.md); int16 has no gate yet.
+    static constexpr std::string_view kRowInputs = "fp32";
     static_assert(kLookup >= Stage::kWindow);
 
     bool split() const { return stages_.size() > 1; }

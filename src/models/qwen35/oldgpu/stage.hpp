@@ -80,6 +80,7 @@ public:
         bool half_cores = false;             ///< every card of the run has FP16 tensor cores, for a long prompt
         bool int8_kv = false;                ///< --kv int8: the attention's cells as codes of 8 bits (attention::Cells::int8), off unless asked for
         bool few_codes = false;              ///< the other rows meet weights of the types IQ1 to IQ3 in 8 bits (Dense::Room::few), on every card
+        bool few_fine = false;               ///< with few_codes: every type q16_rows.hpp has, in 16 bits instead (Dense::Room::few_fine)
         // the routed experts' (RoutedExperts::Setup)
         int helper = -1;                     ///< a card that holds and computes experts beside this one
         uint64_t keep_free = 0;              ///< device bytes the resident experts leave free
