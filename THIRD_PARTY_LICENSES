@@ -95,7 +95,9 @@ the Qwen3.5 pre-tokenizer and the Unicode category table, reworked from src/unic
   (unicode_regex_split_custom_qwen35, by Kabir Potdar) and src/unicode-data.cpp (unicode_ranges_flags) at commit
   f5027fb21 into src/program/tokenizer/;
 the form of a few rows' products with 8-bit activations and the grid types' readers, reworked from
-  ggml/src/ggml-cuda/mmvq.cu and vecdotq.cuh at commit 237d04487 into src/oldgpu/q8_block.cuh and q8_rows.cu
+  ggml/src/ggml-cuda/mmvq.cu and vecdotq.cuh at commit 237d04487 into src/oldgpu/q8_block.cuh and q8_rows.cu;
+the weights as the rows of a tensor-core product for a few rows of activations, each warp copying the next span
+  into its own shared memory, reworked from ggml/src/ggml-cuda/mmq-few.cu at b13708 into src/oldgpu/q8_block.cuh
 Both projects publish the same licence text, reproduced once below.
 ================================================================================
 
