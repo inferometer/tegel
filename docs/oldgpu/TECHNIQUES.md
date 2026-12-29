@@ -355,6 +355,22 @@ ends in the chunk, with the sums in the order of the appends one by one, so the 
 on an RTX 3070 spends 0.055 ms a token in attention where it spent 0.065. The idea is Basalt's (its prompt path appends a
 chunk in three launches, `native_qsa_indexer_append_batch`); the kernels are written new. Code: `backend_ext_qsa_select.cu`.
 
+The blocks a chunk's rows attend to are chosen in two passes. Every row scores every finished block, and the exact
+scores (FP32 products of 128 values and four heads) were the larger part of the choice. Now the scores come from the
+FP16 tensor cores first, with query and pooled key each rounded once; the blocks are chosen from them; then a row
+scores exactly only the blocks whose cheap score lies within twice the rounding's bound of the lowest one taken, and
+the choice runs again. The ids are those of the exact scores: a block further than the bound below the cut cannot be
+among them and one further above must be. The bound follows from the query's lengths and from the longest pooled key
+there can be, which the runtime takes at load from the indexer's key norm weights (`QsaSelectPlan::key_norm`); a query
+with a value that is no number or beyond FP16's range has all its blocks scored exactly. On the pooled keys of a
+60,000-token chat a row scores 1.4 to 2.1 % of its blocks again, and the largest error was 0.05 of the bound. The
+kernels alone, 2,048 rows a call from 59,392 cells: 13.3 to 6.6 ms on an RTX 3070, 15.4 to 7.4 ms on an RTX 2070
+SUPER; from 256 cells on the two passes were never later than the exact scores by more than 12 us a call, so every
+chunk takes them. Whole reads on an RTX 2070 (UD-IQ4_XS, 16-bit K/V, no drafts, base, new, new, base, the same logits
+in both): 8,192 tokens 2,286 to 2,329 tok/s (+1.9 %), 16,384 tokens 2,320 to 2,377 (+2.4 %), 32,000 tokens 2,057 to
+2,132 (+3.7 %). The idea of a cheap first pass with an exact one at the cut is Basalt's (`qsa_two_pass.hpp`,
+`qsa_select_two_pass.cuh`); the bound and the kernels are written new. GTX cards keep the exact scores.
+
 The long-chunk attention keeps queries and softmax weights as the sum of two FP16 halves, which matches the FP32
 attention to 2e-5 at four products a key. Basalt's rounds them once, and the kernel has that form too
 (`QsaAttnPlan::one_rounding`); no model takes it unasked, and `--prompt-attention fast` asks for it on Qwen4-35B-A3B.
@@ -1531,3 +1547,4 @@ it. The CPU's experts in 3 use AVX2 at most.
 | Other shapes of the FP32 kernel for a window's dense products (15): fewer activations held, a read ahead of its use, three blocks an SM in place of two, three or four weight rows a read | RTX 3060 at 100 W, Q5_K, 12,288 x 2,048, us: 4 rows 93 to 99, the best of ten others 106; 8 rows 149 to 176, the best of six others 174 (kernel bench, not merged) | not looked at |
 | A window's dense products with activations in 8 bits (40) on today's 8-bit row kernels | RTX 3060 at 100 W, Q5_K, 12,288 x 2,048, us for 1, 4 and 8 rows: 96, 151 to 156, 176 to 184 against 61 to 80, 93 to 99, 149 to 176 in FP32; in Qwen4 a window of 4 rows 28.0 to 28.1 ms against 27.8 to 28.0, one of 8 45.0 against 46.2 (trial build, not merged; the text changes) | those kernels read one weight row a block and are made for the wide rows of a 27B |
 | Qwen4's block drafter asked for its whole block every step, not for one draft more than the last window used; and the same with the model's own prices of a step by its rows, every width up to 8 weighed | RTX 3060 at 100 W, UD-IQ4_XS, twelve texts of 2,048 tokens, 256 written, up and down, all tokens over all time: as it is 92.0 and 92.7 tok/s, whole block 90.8 and 91.9 (-1.0 %), with prices 91.9 and 92.3; all texts equal | the drafter's pass takes 0.3 to 0.5 ms longer for 7 drafts than for 2 or 3, on every drafted step, and the wider windows bring no more than that; the prices alone had shown +0.6 % in an earlier run, so 0.6 % is the run's noise. Timed plain rounds and widths tried for their price are 0.2 % of Qwen4's time, so prices save nothing there either |
+| Qwen4's long-chunk attention with two FP16 halves: the second halves' products summed in FP16 runs of 64 values (after Basalt's dense prompt attention, `src/models/deepseek41/kernels/prefill_attn.cu`, Basalt-Ampere 4aaccf2ab), a third value of `--prompt-attention` | kernel alone 7 to 27 % sooner on an RTX 3070 and about 10 % on an RTX 2070 SUPER, 1 to 7 % later on an RTX 3060 and an RTX A4000; a whole read on an RTX 2070 (UD-IQ4_XS, 16-bit K/V, cold, three forms in the order A B C C B A): 8,192 tokens 2,319 / 2,326 to 2,334 / 2,341 tok/s (+0.7 %), 16,384 tokens 2,229 / 2,251 to 2,228 / 2,272 (+0.4 %) | only cards whose tensor cores sum in FP32 at half the rate gain, and this kernel is a small part of their read; other last bits for under 1 % do not earn a value of the flag |
