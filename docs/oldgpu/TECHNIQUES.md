@@ -744,7 +744,9 @@ has the same bits beside any others, in any block and on any card of a run.
   rows, GTX 1080 at 180 W: 1.3 to 3.5 and 3.7 x 10^12 products a second (Q3_K beside it 5.3). RTX 2070, before, after, before,
   after, as a share of Q3_K's rate in the same run (the card's rate moved between runs): 0.53, 0.59, 0.52, 0.53. Q2_K is 6.7 %
   of the weights of Muse Glimmer's GSQ-RCO-IQ3_S pack and 2.1 % of the 27B's UD-IQ3_XXS: by these rates 26 % and 10 % of the
-  matrices' time of a prompt on a GTX 10 before, 20 % and 8 % less after (calculated, no read of either model on such a card).
+  matrices' time of a prompt on a GTX 10 before, 20 % and 8 % less after (calculated for a card that holds the model). A read
+  of Muse Glimmer on the GTX 1080 (PCIe 3.0 x8, 24 of its 52 MLPs in host memory, 2,048 tokens, cold, context 4,096, no
+  drafting; before, after, after, before): 11.55 and 11.51 s to 9.83 and 9.90 s, 178 to 207 tok/s.
   Output: on GTX 10 and P100 these matrices now round their activations to 8 bits as on every other card, and the kernel
   test's chunks have the RTX cards' bits (GTX 1080, RTX 2070, RTX 3070).
 
