@@ -94,8 +94,9 @@ public:
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
 #endif
-    // --draft-vocab: the MTP head's tokens
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
+    // --draft-vocab: the MTP head's tokens; --prefill: the longest prompt chunk
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
+        if (row.id == model::Flag::prefill) return model::read_prompt_chunk(row, args, o.prompt_chunk, code);
         if (row.id != model::Flag::draft_vocab) return false;
         draft_vocab_file() = value.text;
         return true;

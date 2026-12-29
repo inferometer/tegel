@@ -979,6 +979,24 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 - **A long chunk's lent places (5)** lie before those the K/V can take. Where the full K/V leaves too few, Inkling reads shorter chunks.
 - **NemoChonk:** its attention rows and the indexer's, 9,248 bytes a token in fp16, 5,280 in fp8. Same bits. With a helper at
   a context of 262,144 in fp8 a start holds 0.03 of 1.31 GiB of K/V (6d9ecf0d0). What the growth itself brings in speed is not measured.
+- **NemoChonk, experts in VRAM at the start** (fp16; ec3e3d813 with the whole K/V, 42a40f19c with the growing one):
+
+  | Cards | Context | Whole K/V | Growing K/V |
+  |---|---:|---:|---:|
+  | RTX 3070 with RTX 2070 SUPER, split | 262,144 | 977 and 914 | 1,335 and 1,273 |
+  | the same, helper | 131,072 | 425 and 1,949 | 779 and 1,949 |
+  | RTX 3070 alone | 49,152 | 509 | 636 |
+  | RTX 2070 SUPER alone | 49,152 | 460 | 209, or 597 with a few dozen MiB more free |
+
+  A step of 2,048 tokens costs 0.5 to 0.7 ms a card when the chat reaches it, the first 24,000 tokens at once 5 and 19 ms (split at 262,144,
+  one run on 61b786fa4).
+- **The 209 above:** where the full K/V leaves too little room for a chunk of 8,192 rows to borrow (5), the chunk keeps buffers of its own and the
+  start has some 380 experts fewer: a card alone with a context from about 50,000 on. The start prints the MiB needed and free.
+  Tried against it: the longest chunk that does borrow. It reads long prompts slower and is not in. RTX 2070 SUPER alone, fp16, PCIe 3.0 x8,
+  two runs each, same tokens, faf522d23 against the trial. At 61,440, 8,192 rows of its own against 7,168 that borrow (209 and 587 experts): 12,000
+  tokens cold 15.0 and 15.4 s, 16,384 in two and three chunks 18.6 and 22.6 s, turns of 616 and 4,000 tokens the same, 128 tokens written after
+  the first turn at 33.1 and 34.9 tok/s. At 122,880, 4,096 of its own against 3,072 that borrow (380 and 592): 12,000 cold 18.2 and 22.5 s, a turn
+  of 4,000 5.0 and 7.2 s, written 36.0 and 37.4 tok/s. Each chunk uploads the experts off the card again, and that outweighs what they bring.
 
 ### 20 K/V in RAM and in INT8
 - **K/V in RAM:** pays only where attention reads a few chosen blocks of the past: Qwen4, Flash-Next, NemoChonk. Full attention reads every cell for
