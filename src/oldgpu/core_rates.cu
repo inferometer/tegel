@@ -12,7 +12,7 @@ constexpr int kThreads = 512, kSums = 4;
 // Below sm_75 the products are empty, and the kernel over them is never launched.
 template <bool Wide>
 __global__ void __launch_bounds__(kThreads) sums_kernel(float* __restrict__ out, int steps) {
-    const uint32_t a[2] = {0x3c003c00u, 0x3c003c00u}, b = 0x38003800u;   // ones times halves
+    [[maybe_unused]] const uint32_t a[2] = {0x3c003c00u, 0x3c003c00u}, b = 0x38003800u;   // ones times halves
     float w[kSums][4];
     uint32_t h[kSums][2];
 #pragma unroll
