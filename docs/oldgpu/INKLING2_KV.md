@@ -128,7 +128,11 @@ the order threads finish in, so that a chat gives the same logits after a restor
 - **Memory:** every further chat takes room from the experts at the start, for its rings, its convolution inputs and the
   first 2,048 positions of its caches. On that GTX 1080 at 32,768 tokens of context, fp16: 1,154 of the 3,072 experts in
   VRAM with one chat, 1,030 with two slots, 912 with three: about 120 experts (0.55 GiB) a further chat. With int8:
-  1,195 with one, 1,055 with three (70 experts, 0.33 GiB, a further chat).
+  1,195 with one, 1,055 with three (70 experts, 0.33 GiB, a further chat). Those starts still loaded every kernel when
+  they had several chats, which took about 110 MiB once; since that is gone, on an RTX 2070 SUPER (fp16, 32,768 tokens)
+  1,055 experts with one chat and 938 with two (117 experts, 0.54 GiB), and on an RTX 3070 with an RTX 2070 SUPER and
+  divided layers 1,369 and 986 with one chat, 1,287 and 954 with two. The server holds 15 checkpoints of 244 MiB in RAM
+  with two chats, 6 with one.
 - **Speed:** every chat has less than alone, all of them together more, and a chat stands still while another chat's
   prompt is read. Tokens a second of all chats together, each count twice, fp16, `--max-context 32768`, prompts read
   beforehand:

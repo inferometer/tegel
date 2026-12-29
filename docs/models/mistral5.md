@@ -60,8 +60,10 @@ a GTX 10 card.
     that does not hold is computed again, and the last one of a position counts).
   - **Without the flag:** one chat of 2,048 tokens read and 32 written has the logits and the experts on the cards that it
     had before several chats were built, with fp16 and with fp8.
-  - **Memory:** on that pair a second chat took 105 of the 2,608 experts off the cards at the start (51 and 54, 0.33 GiB),
-    with fp16 and with fp8. One card, more than two chats and longer contexts were not measured.
+  - **Memory:** on that pair a second chat takes 39 of the 2,608 experts off the cards at the start (20 and 19, 0.13 GiB,
+    with fp8): its state, the room kept for its checkpoint and the first 2,048 positions of its caches. One card, more
+    than two chats and longer contexts were not measured. The server holds 18 checkpoints of 30 MiB in RAM with two chats,
+    6 with one.
 - **First read after a start:** a little slower than later ones, once: the CPU's part of the experts goes by measured times, and the first
   prompt has none yet. 601 tokens took 1,203 ms, against 1,172 ms with the fixed rule before (RTX 3070 with an RTX 2070 SUPER, 8b0b0b82f).
 
