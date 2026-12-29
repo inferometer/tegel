@@ -25,6 +25,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace basalt::models::qwen4exp::oldgpu {
@@ -147,6 +148,13 @@ inline constexpr bool hc_on_cores(int64_t gdn_value_heads) { return gdn_value_he
 /// Whether a long prompt's products with BF16 matrices (router, GDN gates, indexer, n-gram embedding) run on those cores
 /// too: the 35B-A3B. Flash-Next keeps FP32 until measured.
 inline constexpr bool bf16_on_cores(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
+/// Whether a run reads the inputs of its written tokens' large products in 16 bits, for all of its cards and the CPU alike: the bits are
+/// then the same wherever a product is computed. `setting` (--row-inputs): int16, fp32 or auto. auto is by what was measured
+/// (docs/oldgpu/TECHNIQUES.md, 46): the 35B-A3B with every card an RTX 30. Flash-Next keeps FP32 until its own outputs are measured.
+/// least_cc_major: the oldest card's compute capability.
+inline constexpr bool rows_in_int16(std::string_view setting, int64_t gdn_value_heads, int least_cc_major) {
+    return setting == "int16" || (setting == "auto" && gdn_value_heads == 32 && least_cc_major >= 8);
+}
 inline constexpr int kStreamBlobs = 16;       ///< experts in a part of an upload or read buffer
 inline constexpr int kOwnParts = 3;           ///< parts of the upload buffer beside the experts' places
 inline constexpr int64_t kHistoryCells = 20480;   ///< of a layer's K/V on the card at least when the history lies in RAM

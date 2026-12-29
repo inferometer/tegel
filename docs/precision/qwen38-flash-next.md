@@ -81,6 +81,12 @@ Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8
 | Fused int8 kernels for every format of a native pack, against the earlier kernels (GSQ-RCO IQ3_XXS, RTX 5080, 360 W; wikitext-2 KLD against llama.cpp on the same GGUF, 4 chunks of 16,384, 8,192 prefilled, paired) | KLD +0.00003 [-0.00032, +0.00035]; top-1 -0.09 points [-0.27, +0.12]; within noise |
 | K-quant MMQ against the FP16 path | rel RMS 1.08e-2 against 5e-4 (MMQ carries int8 activation rounding); 100-chunk gate within run noise |
 
+### Old-GPU written tokens
+
+On RTX 20, RTX 30 and GTX cards written tokens and feeds of up to 64 tokens read the inputs of their large products in FP32
+(`--row-inputs auto`). `--row-inputs int16` rounds them to 16 bits, which is Qwen4-35B-A3B's default on RTX 30 cards. **It is not measured
+for this model:** neither what it costs in accuracy nor what it gains.
+
 ### Old-GPU prompts
 
 On RTX 20, RTX 30 and GTX cards (the old-GPU runtime) a feed of more than 64 tokens rounds its rows for integer products: to 8 bits

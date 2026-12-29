@@ -65,7 +65,7 @@ The last two are dense: they have no experts.
 | [40 Written rows in 8 bits, read where the weights lie](#40-written-rows-in-8-bits-read-where-the-weights-lie) | (m) | (m) | (m) | (m) | (m) | yes | yes |
 | [43 A chunk's rows rounded once for its experts](#43-a-chunks-rows-rounded-once-for-its-experts) | yes | yes | **COULD** | **COULD** | **COULD** | - | - |
 | [44 Experts of a few tokens in several queues](#44-experts-of-a-few-tokens-in-several-queues) | yes | yes (f) | **COULD** | **COULD** | **COULD** | - | - |
-| [46 Written tokens with inputs in 16 bits](#46-written-tokens-with-inputs-in-16-bits) (option) | yes | **COULD** | **COULD** | **COULD** | **COULD** | - | - |
+| [46 Written tokens with inputs in 16 bits](#46-written-tokens-with-inputs-in-16-bits) (option) | yes | yes (t) | **COULD** | **COULD** | **COULD** | - | - |
 | [47 A prompt's last layer stops at the keys and values](#47-a-prompts-last-layer-stops-at-the-keys-and-values) | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** | yes | yes |
 | [48 An invalid number ends the run](#48-an-invalid-number-ends-the-run) | yes | yes | yes | yes | yes | yes | yes |
 | [44 One attention kernel on tensor cores for wide heads, written rows in two terms](#44-one-attention-kernel-on-tensor-cores-for-wide-heads-written-rows-in-two-terms) (RTX) | (n) | (n) | (n) | (n) | (n) | (n) | (r) |
@@ -88,6 +88,7 @@ The last two are dense: they have no experts.
 - (p) `--kv zha`, off by default. It is 1.5 to 2.7 times as far from FP16 as INT8 up to 38,000 tokens, and 3 (a coding agent) to 15 times (a dialogue) from 92,000 on, with a loss of likelihood; on an RTX A4000 it wrote 11 to 20 % faster than INT8 after 100,000 tokens and 2 to 13 % slower after 8,000, on an RTX 2070 SUPER 4 to 6 % faster and level.
 - (q) The same runtime and the same flag. Never run with this model.
 - (r) Written rows only, behind `--written-attention cores`, off until its accuracy gate has run. Gemma 4, which has no column here, takes both forms by default.
+- (t) With `--row-inputs int16` only: neither its accuracy nor its speed is measured with this model.
 
 ## Experts and the link
 
@@ -958,11 +959,11 @@ has the same bits beside any others, in any block and on any card of a run.
   lies, by the card, or by the rows of a window. The kernel tests compare every type on the card with the CPU's rows. In the model, 63 tokens read and
   200 written gave the same logits on a GTX 1080, an RTX 2070 and an RTX 3070, plain and in windows, with 70 to 92 % of the experts found on the card. A CPU
   without AVX2 keeps the experts in FP32, on the cards too; the start says so.
-- **When:** Qwen4's `auto`, the default, takes it where every card of the run is an RTX 30, else FP32 (`rows_in_int16()`), so a pair with
-  an older card stays in FP32. The flag works on every card, but older ones lose by it. The server's status
+- **When:** the 35B-A3B's `auto`, the default, takes it where every card of the run is an RTX 30, else FP32 (`shape::rows_in_int16()`), so a
+  pair with an older card stays in FP32. Flash-Next's `auto` is FP32 on every card, for its accuracy with 16 bits is not measured. The flag works on every card, but older ones lose by it. The server's status
   and a community run's record name it (`rounding`: `row-inputs`).
 - **Where:** `src/oldgpu/q16_rows.*` with the kernels of 40 (`q8_block.cuh`), `row_experts_int16.*`, `src/backend/common/cpu_expert_rows_int16.cpp`;
-  `fine()` and `experts_int16()` in Qwen4's runtime. Qwen4-35B-A3B has it; Muse and the 27B take it on request (`Room::few_fine`), on the card only.
+  `fine()` and `experts_int16()` in Qwen4's runtime. Qwen4-35B-A3B has it, Flash-Next on request; Muse and the 27B take it on request (`Room::few_fine`), on the card only.
 - **What it costs in accuracy:** nothing was found, Qwen4-35B-A3B-UD-IQ4_XS on an RTX A4000, every scored row by the written tokens' path, 16 bits minus FP32.
   The conversations are scored against the BF16 model, the long texts against exact FP32 arithmetic. The bounds hold at 95 % on one side; the limits, set
   before the runs, were +0.002 and -0.3 points:

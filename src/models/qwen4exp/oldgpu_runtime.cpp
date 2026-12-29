@@ -6533,7 +6533,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
         basalt::log::info("basalt generate", "--prompt-attention fast changes nothing in this run: a GTX card computes the prompt's attention in FP32, and so does an RTX card beside one");
     if (o_.attention_once && half_cores_) rounding_ = "prompt-attention";
     // one arithmetic for the run: every card and the CPU have the same bits
-    rows_int16_ = basalt::oldgpu::rows_in_int16(o_.row_inputs, next != nullptr ? std::min(device_.caps().cc_major, next->device_.caps().cc_major) : device_.caps().cc_major);
+    rows_int16_ = shape::rows_in_int16(o_.row_inputs, gm_.ssm_v_heads, next != nullptr ? std::min(device_.caps().cc_major, next->device_.caps().cc_major) : device_.caps().cc_major);
     if (next != nullptr) next->rows_int16_ = rows_int16_;
     if (rows_int16_) {
         rounding_ += rounding_.empty() ? "row-inputs" : ",row-inputs";
@@ -6543,7 +6543,8 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
                           o_.row_inputs.c_str(), static_cast<long long>(n), static_cast<long long>(gm_.n_layers),
                           n == gm_.n_layers ? "" : !basalt::platform::cpu_has_avx2() ? " (this CPU lacks AVX2, so they stay in FP32)" : " (the others are of a type without such a product)");
     } else if (o_.row_inputs == "auto") {
-        basalt::log::info("basalt generate", "--row-inputs auto: this run keeps FP32 inputs, for 16 bits were measured faster only with RTX 30 cards alone");
+        basalt::log::info("basalt generate", "--row-inputs auto: this run keeps FP32 inputs, for %s", shape::rows_in_int16("auto", gm_.ssm_v_heads, 8)
+                              ? "16 bits were measured faster only with RTX 30 cards alone" : "the accuracy of 16 bits is not measured for this model");
     }
     if (!place_history(next.get(), vram_context)) return fail(2, err_);
     // a K/V in RAM is locked by now, so what is free from here on is the experts' and the conversations'
