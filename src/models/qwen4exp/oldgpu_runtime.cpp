@@ -6450,6 +6450,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     }
     if (o_.attention_once && !half_cores_)
         basalt::log::info("basalt generate", "--prompt-attention fast changes nothing in this run: a GTX card computes the prompt's attention in FP32, and so does an RTX card beside one");
+    if (o_.attention_once && half_cores_) rounding_ = "prompt-attention";
     if (!place_history(next.get(), vram_context)) return fail(2, err_);
     // a K/V in RAM is locked by now, so what is free from here on is the experts' and the conversations'
     const uint64_t all = experts_bytes() + (next != nullptr ? next->experts_bytes() : 0);
@@ -6468,6 +6469,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
         if (!next->load_plans()) return fail(1, next->err_);
     }
     if (!load_plans()) return fail(1, err_);
+    if (head_short_.is_open() || (next != nullptr && next->head_short_.is_open())) rounding_ += rounding_.empty() ? "head-shortlist" : ",head-shortlist";
     usual_rows_ = std::min(kChunkRows, chunk_rows_);
     if (windows_ && o_.serve) copy_rows_ = static_cast<int>(std::min<int64_t>(o_.copy_window, usual_rows_));
     if (next != nullptr) {
