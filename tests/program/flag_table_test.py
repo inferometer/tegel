@@ -31,6 +31,9 @@ CASES = [
     ("-", ["--expert-cache", "12x"], 2, "--expert-cache needs an integer within range"),
     ("qwen4exp", ["--prefill", "auto:16384x"], 2, "--prefill needs an integer within range"),
     ("qwen4exp", ["--prefill", "4096"], None, "qwen4exp.prefill_chunk=4096"),
+    ("mistral5", ["--prefill", "511"], 2, "--prefill: "),                             # a build's cards decide which refusal
+    ("nemotronh", ["--prefill", "0"], 2, "--prefill: "),
+    ("gemma4", ["--prefill", "4096"], 2, "unknown argument: --prefill"),
     ("qwen4exp", ["--control-vector-layer-range", "4", "x"], 2, "--control-vector-layer-range needs an integer within range"),
     ("qwen4exp", ["--cvec-dir", "single:x"], 2, "--cvec-dir needs an integer within range"),
     ("-", ["--prompt-cache", "-4"], None, "prompt_cache=0"),                          # raised to the flag's minimum

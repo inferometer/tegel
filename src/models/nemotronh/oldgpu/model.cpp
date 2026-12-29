@@ -55,7 +55,7 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
     s.file = file;
     s.last = g.n_layers;
     s.context = context;
-    s.chunk = static_cast<int>(std::min<int64_t>(kChunk, context));
+    s.chunk = static_cast<int>(std::min<int64_t>(req.prompt_chunk > 0 ? req.prompt_chunk : kChunk, context));
     s.window = std::clamp(req.spec, 1, kWindow);
     s.cpu_share = req.prefill_cpu_share;
     const uint64_t reserve = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kNemotronhReserve.mib)) << 20;
@@ -175,9 +175,17 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         return fail(laid.why + (longest > 0 ? "; --max-context " + std::to_string(longest) + " is the most that fits" : "; no context fits"));
     }
     const Stage::Setup& s = laid.stages.front();
-    if (s.chunk < std::min<int64_t>(kChunk, context_))
+    const int64_t asked = std::min<int64_t>(req.prompt_chunk, context_);
+    if (s.chunk < asked) basalt::log::warn("basalt nemotronh", "--prefill %lld does not fit: prompt chunks of %d tokens", static_cast<long long>(asked), s.chunk);
+    if (req.prompt_chunk == 0 && s.chunk < std::min<int64_t>(kChunk, context_))
         basalt::log::warn("basalt nemotronh", "a context of %lld tokens leaves VRAM for %d tokens of a prompt at a time, not %d: a longer prompt takes longer; a smaller --max-context keeps the speed",
                           static_cast<long long>(context_), s.chunk, kChunk);
+    for (size_t i = 0; i < laid.stages.size(); ++i) {   // near a card's limit a few dozen MiB decide it
+        const Stage::Setup& t = laid.stages[i];
+        const uint64_t need = laid.needs[i].all() + (i == 0 ? laid.head : 0) + 8 * backend::WeightMemory::kPage + t.keep_free;
+        basalt::log::info("basalt nemotronh", "card %d: prompt chunks of %d tokens, %s, %lld MiB needed, %lld MiB free, with the whole K/V and the reserve", t.device, t.chunk,
+                          t.lends ? "borrowed from the experts" : "memory of its own", static_cast<long long>((need + (1 << 20) - 1) >> 20), static_cast<long long>(free[i] >> 20));
+    }
     chunk_ = s.chunk, window_ = s.window;
     if (laid.stages.size() > 1) {
         int moe = 0;
