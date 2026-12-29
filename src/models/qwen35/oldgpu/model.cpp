@@ -217,6 +217,13 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         basalt::log::info("basalt qwen35", "drafter: DFlash 2 on card %d, %d layers, blocks of %d, %s", last().device(), static_cast<int>(block_.layers.size()), block_.block,
                           gib(drafter_->bytes()).c_str());
     }
+    // A step's price by the rows it checks, where every card has q8_few_kernel: timed on these cards with this file. From 9 rows
+    // on that kernel holds two rows a thread, so the price steps there. The layer drafter's steps are not among them.
+    if (few_rows_ && !mtp_ && lookup_ > 1 && !req.reproducible) {
+        if (!model::time_windows(*this, lookup_, prices_)) return fail(err_);
+        basalt::log::info("basalt qwen35", "window prices: a step with 1 to %d rows%s timed in %.2f s, two times of a width at most %.1f %% apart", lookup_,
+                          drafter_ ? " and the drafter's pass" : "", prices_.seconds, prices_.apart * 100.0);
+    }
     return {};
 } catch (const std::exception& e) {
     return {model::Status::Error, std::string("qwen35: ") + e.what()};
@@ -278,19 +285,6 @@ basalt::oldgpu::Dflash2::Setup Model::drafter(const Stage* last) {
     d.device = last->device(), d.stream = last->stream(), d.head = &last->head_matrix();
     for (const int layer : block_.target_layers) d.crossing += layer < last->first();
     return d;
-}
-
-// A step's price by the rows it checks, with every MLP on cards that have q8_few_kernel: one row and two take the chains, and
-// from the few-row kernel on a further row costs about a fortieth of the first. Measured on an RTX A4000 with the UD-IQ3_XXS file at a
-// depth of 8,192 (docs/oldgpu/QWEN38_27B.md); the server's own times replace them as rounds are timed. From 9 rows on the kernel
-// holds two rows a thread, so the price steps there and is nearly level to 16: measured the same way after 2,048 tokens (82 windows of
-// 16 rows, 20 of 9 to 15) and raised by the ratio of the two depths' prices of 8 rows.
-int Model::window_shape(double* check, double* rest, int n) const {
-    if (!few_rows_ || mtp_) return 0;   // the layer drafter's steps are not in the table
-    static constexpr double kCheck[] = {40.0, 47.0, 56.0, 59.0, 62.0, 63.0, 64.0, 65.0, 82.0, 83.0, 84.0, 86.0, 87.0, 88.0, 88.0, 88.0};
-    const int rows = std::min({n, lookup_, static_cast<int>(std::size(kCheck))});
-    for (int t = 0; t < rows; ++t) check[t] = kCheck[t], rest[t] = !drafter_ ? 0.0 : t == 0 ? 8.0 : 10.5;   // the drafter's pass, head and taps
-    return rows;
 }
 
 Stage::Tap Model::taps(const Stage& s, Stage::Rows how, int slot) {

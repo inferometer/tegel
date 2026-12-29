@@ -5,6 +5,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
+#include "model/window_prices.hpp"
 #include "models/museglimmer/oldgpu/stage.hpp"
 #include "oldgpu/card_clock.hpp"
 #include "oldgpu/cell_copies.hpp"
@@ -46,7 +47,7 @@ private:
     bool likeliest(int row, int32_t& token) override;
     int window_rows() const override { return window_; }
     int lookup_rows() const override { return lookup_; }
-    int window_shape(double* check, double* rest, int n) const override;
+    int window_shape(double* check, double* rest, int n) const override { return prices_.shape(check, rest, n); }
     bool keep(int64_t position) override;
     bool drafts() const override { return drafter_ != nullptr; }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
@@ -73,8 +74,6 @@ private:
     bool choose(const model::LoadRequest& req, Cut& cut);
     /// The pack's drafter beside the stage with the head (null: as open() would take it, for its size).
     basalt::oldgpu::Dflash2::Setup drafter(int chunk, const Stage* last) const;
-    /// Times a step by the rows of its window, and the drafter's pass, on the cards as they are loaded: window_shape().
-    bool price_windows();
     /// The head's rows cover row `row` of the last feed().
     bool have_head(int row);
 
@@ -131,8 +130,7 @@ private:
     } ahead_;
     bool works_ahead_ = false;
     basalt::oldgpu::CardClock clocks_[2];         ///< of the last window on each card
-    std::vector<double> check_ms_;                ///< a window's check by its rows, from one row on; empty: not timed
-    double draft_ms_ = 0.0;                       ///< the drafter's pass for a block
+    model::WindowPrices prices_;                  ///< timed at the load: window_shape()
     std::string err_;
 };
 
