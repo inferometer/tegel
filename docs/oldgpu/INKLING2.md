@@ -136,9 +136,10 @@ On a page of their own: [INKLING2_KV.md](INKLING2_KV.md).
   to 3.23 ms, GTX 1080 12.77 to 7.13 ms; one row, three controllers, both products: level (down 0.008 to 0.008 ms on the RTX 3070, 0.012
   to 0.008 on the RTX 2070 SUPER, 0.020 to 0.018 on the GTX 1080; up 0.007 to 0.007 and 0.019 to 0.020). The router's product (128
   experts, 8,192 rows, the same bits): RTX 3070 2.11 to 1.09 ms, GTX 1080 6.07 to 3.33 ms. In the engine, an RTX 3070 alone read a
-  cold prompt of 8,191 tokens in 3,530 and 3,517 ms against 3,696 and 3,704 ms before (2,325 against 2,214 tok/s, 4.8 %; `--max-context
-  36864`, 1,089 of 3,072 experts in VRAM, c294610a7 against 8eb54821f, A B B A). The 128 tokens written after it are no comparison: with
-  other bits the two wrote different texts, which fetch other experts from RAM.
+  cold prompt of 8,191 tokens in 3,530 and 3,517 ms against 3,696 and 3,704 ms before (2,325 against 2,214 tok/s, about 5 %; `--max-context
+  36864`, 1,089 of 3,072 experts in VRAM, c294610a7 against 8eb54821f, A B B A), and an RTX 2070 SUPER alone in 4,933 and 4,930 ms
+  against 5,198 ms (about 5 %, one run before: the ticket's first run, 5,387 ms, is left out). The 128 tokens written after it are no
+  comparison: with other bits the two wrote different texts, which fetch other experts from RAM.
 - That FP32 attention computes a cache cell's address by sums and stages the relative table's rows, since commit 855325e68, with the same
   bits over FP16 and over int8 cells. A 64-bit product for an address costs a GTX 10 ten instructions, and the bias read the table from the
   card's memory for every row and key. The kernel alone, 512 rows, before and after: a window layer 8.6-10.0 to 4.6 ms on a GTX 1080 and
