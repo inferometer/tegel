@@ -229,8 +229,12 @@ the output does not depend on which card has which layer.
 
 GTX 10 and GTX 16 agree with each other: with the Qwen4 pack of the README's steps a GTX 1660 SUPER and a GTX 1080 Ti give the same
 logits after 4,000 prompt tokens (measured on 25 December 2026, not since). To check a GTX 16, compare it with a GTX 10, not with an RTX card. A pack with Q2_K matrices is
-the exception: those round their activations on a GTX 16 and stay in FP32 on a GTX 10, whose blocks have too little shared
-memory for that tile (read from the code, not run).
+the exception: those round their activations on a GTX 16 and stay in FP32 on a GTX 10 or a Tesla P100, whose blocks have too little
+shared memory (48 KiB) for that tile; the start says so in a warning. Measured on 103acc477 with Qwen3.8-27B UD-IQ3_XXS and Muse
+Glimmer 1.5 GSQ-RCO-IQ3_S, which both hold Q2_K matrices: a Tesla V100 (Volta, no tensor cores, larger blocks) and a Tesla P100 give
+the same logits after 64 prompt tokens and other logits after 2,048, and the P100 reads the 2,048 tokens at a quarter of the V100's
+speed ([speed](SPEED.md)). With Qwen4-35B-A3B UD-IQ4_XS, which has none, a Tesla V100, a Tesla P100 and a GTX 1080 give the same
+logits after 64, 4,000 and 8,192 prompt tokens.
 
 ## NVFP4 and FP8
 
