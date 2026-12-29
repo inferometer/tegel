@@ -97,6 +97,8 @@ public:
     virtual int window_rows() const { return 1; }
     /// ModelSession::every_window_to().
     virtual int every_window_to() const { return 0; }
+    /// ModelSession::window_shape().
+    virtual int window_shape(double*, double*, int) const { return 0; }
     /// The same for a feed() whose tokens are copies of the conversation, which need no drafter: at least window_rows(). A runtime
     /// whose further rows cost little takes more of them, and the server weighs each window's length by the times it measures.
     virtual int lookup_rows() const { return window_rows(); }
