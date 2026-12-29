@@ -611,19 +611,20 @@ has the same bits beside any others, in any block and on any card of a run.
   0.232 under load: no faster than this.
 - **Reads by words,** us a product of one row under steady load, 2-byte reads and words, matrices as rows x columns, one weight row a
   block and two at 2,048 columns, the same bits each time. In the lines marked * RTX 30 cards run the first figure; there the
-  second is from a trial with words everywhere. The RTX 3070 was timed with an earlier form of the kernels and not yet with this one:
+  second is from a trial with words everywhere. None of the 66 pairs
+  of type, shape and rows takes over 1 % longer by the rule on any of the four cards:
 
   | matrix | type | RTX 2070 SUPER | RTX 3060 (100 W) | RTX 3070 | RTX A4000 |
   | --- | --- | --- | --- | --- | --- |
   | 12,288 x 2,048 | Q3_K | 67.6, 47.2 | 86.6, 67.6 | 42.2, 33.4 | 55.1, 43.4 |
-  | | Q4_K | 67.9, 36.3 | 69.2, 45.9 | 37.6, 36.7 | 43.4, 41.6 |
-  | | Q5_K | 89.7, 43.7 | 96.7, 54.8 | 47.7, 44.3 | 60.5, 50.0 |
-  | | Q6_K | 95.5, 58.6 | 100.9, 72.5 | 59.2, 52.9 | 68.5, 62.7 |
-  | | IQ4_XS | 46.6, 35.4 | 63.2, 56.1 | 35.8, 35.0 | 42.0, 39.8 |
+  | | Q4_K | 67.9, 36.3 | 69.2, 45.9 | 37.5, 36.7 | 43.4, 41.6 |
+  | | Q5_K | 89.7, 43.7 | 96.7, 54.8 | 47.8, 44.2 | 60.5, 50.0 |
+  | | Q6_K | 95.5, 58.6 | 100.9, 72.5 | 59.1, 52.8 | 68.5, 62.7 |
+  | | IQ4_XS | 46.6, 35.4 | 63.2, 56.1 | 35.7, 35.0 | 42.0, 39.8 |
   | | Q8_0 * | 72.3, 65.7 | 81.7, 81.8 | 66.3, 66.2 | 73.7, 76.5 |
-  | 17,408 x 5,120 | Q3_K | 216.6, 178.6 | 258.3, 224.1 | 120.3, 107.2 | 178.9, 155.7 |
-  | | Q4_K | 210.2, 122.1 | 227.7, 156.1 | 123.9, 123.7 | 143.1, 141.0 |
-  | | Q5_K | 285.0, 148.2 | 305.2, 188.1 | 156.3, 150.1 | 201.8, 171.2 |
+  | 17,408 x 5,120 | Q3_K | 216.6, 178.6 | 258.3, 224.1 | 119.0, 105.7 | 178.9, 155.7 |
+  | | Q4_K | 210.2, 122.1 | 227.7, 156.1 | 123.2, 122.4 | 143.1, 141.0 |
+  | | Q5_K | 285.0, 148.2 | 305.2, 188.1 | 156.3, 149.0 | 201.8, 171.2 |
   | | Q6_K * | 307.9, 203.7 | 326.5, 265.9 | 178.3, 182.7 | 216.6, 228.6 |
   | | IQ4_XS * | 137.1, 122.3 | 186.0, 201.6 | 116.7, 116.2 | 134.4, 134.6 |
   | | IQ3_XXS * | 173.1, 168.5 | 189.8, 217.3 | 94.5, 103.4 | 116.3, 129.3 |
@@ -634,6 +635,7 @@ has the same bits beside any others, in any block and on any card of a run.
 
   What the rule gives up on an RTX 3060 at 100 W, which the arithmetic holds back and not the memory: 20 % on Q4_K with 17,408 columns
   at two rows, 19 % on Q6_K with 5,120 at one. The bits are equal, so a timing at the start could choose there.
+  A GTX 1080 has the same bits in all 45 cases of the kernel test, but no model takes these rows on a GTX card.
 
 - **In the engine,** Muse GSQ-RCO-IQ3_S wholly on one RTX A4000 (140 W), context 16,896, FP16 keys and values, greedy, prompt read cold,
   128 tokens written, old new new old (e015549c706b, this commit's code before its comments were final, against efee8055de3d of 39's
