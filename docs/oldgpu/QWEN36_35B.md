@@ -151,7 +151,13 @@ text llama.cpp first wrote a reply without drafts, and all three loads then cont
 - The replies differ: after the same 32 tokens only chat_a's is the same text in all three loads, so the others compare kinds of text,
   not one text. llama.cpp's two drafted loads differ from each other as well (its windows are computed as batches, and this quant's
   first choices are close); Tegel's text does not depend on its drafts.
-- Tegel is behind on the legal text (86 of 185 drafts kept there). Why its steps cost more there has not been looked at.
+- Tegel is behind on the legal text (86 of 185 drafts kept there): fewer than half of its drafts are kept, and at most 2 drafts a
+  step waste less on such a text than windows of up to 8.
+- The same twelve texts and starts again, Tegel alone, with the window a load takes without `--spec` (4) beside `--spec 8` (29 Dec,
+  `e5597727d`, one run a text, the same replies under both limits): the ten full texts by the time for a token 122.8 tok/s with a
+  limit of 4 and 122.6 with 8; all twelve (2,821 tokens) 124.5 and 123.8. By text 4 against 8: within 3 % on nine, chat_a 168.7
+  against 178.4, prose_docs 124.0 against 130.1, chat_b (121 tokens) 149.8 against 135.9. The legal text writes 90.0 and 89.1, the
+  novel 110.3 and 108.0; without drafts Tegel was not run on these texts (83.5 after 2,048 on the speed text above).
 - Reading the 2,048 tokens: 2,531 tok/s against 1,515 (llama.cpp with two layers' experts on the CPU).
 
 ## On the real model
@@ -327,10 +333,14 @@ gains where the K/V takes experts' places has not been measured, and it stays of
 when a token is written, and the text does not change by it (the scored rows are the same bytes with `auto`, `on` and before). `auto`
 times only where every expert is on a card: there it writes 24 different tokens in both ways at the start, and as many windows of 4
 where a drafter is there (half of them where the answer is plain), and takes the queue where it saves 1 % or more step by step; a
-start line gives the times (`--side-queues auto: a single row: one queue; ms a step, ...`). With experts in RAM it takes one queue
-without timing and says so: the start's tokens use far more experts off the card than a text does, so their answer is not a text's
-([GEMMA4.md](GEMMA4.md)); `on` tries the other way there. On the RTX 3060, which holds every expert, `auto` took the queue
-in every start and wrote 3 to 5 % faster without drafts (83.5 / 82.5 / 78.8 to 87.8 / 86.7 / 82.8 tok/s after 2,048 / 8,192 / 16,384 in
-its second load) and 1 to 4 % faster with windows of up to 4 (the timing of `ebe2b05dd`); on the GTX 1080, with experts in RAM, `on`
-and `off` are within 1 % ([technique 44](TECHNIQUES.md#44-experts-of-a-few-tokens-in-several-queues)). The rows written for
-the timing leave nothing in the experts' counts.
+start line gives the times (`--side-queues auto: a single row: one queue; ms a step, ...`). With experts in RAM it does not time,
+because the start's tokens use far more experts off the card than a text does ([GEMMA4.md](GEMMA4.md)): there it goes by the kind
+of card, from measured texts, and a start line says so; `on` or `off` tries the other way. On the RTX 3060, which holds every
+expert, `auto` took the queue in every start and wrote 3 to 5 % faster without drafts (83.5 / 82.5 / 78.8 to 87.8 / 86.7 / 82.8 tok/s
+after 2,048 / 8,192 / 16,384 in its second load) and 1 to 4 % faster with windows of up to 4 (the timing of `ebe2b05dd`). With experts
+in RAM: an RTX 2070 (8 GB, 175 W, 47 % of the experts in RAM, `2e4268d8c`, 600 tokens written behind 2,048, loads off, on, on, off
+after two that do not count, the same tokens in all) wrote a token in 10.97 and 10.97 ms with `off` and 10.35 and 10.36 with `on`
+(5.6 %), and with windows of up to 4 in 7.19 and 7.61 against 7.01 and 7.30 (3.3 %), so RTX cards take the queue; on the GTX 1080
+`on` and `off` are within 1 %, so GTX cards keep one queue
+([technique 44](TECHNIQUES.md#44-experts-of-a-few-tokens-in-several-queues)). An RTX 30 card with experts in RAM has not been
+measured. The rows written for the timing leave nothing in the experts' counts.

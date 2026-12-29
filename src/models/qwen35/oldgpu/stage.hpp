@@ -148,6 +148,8 @@ public:
     std::vector<basalt::oldgpu::attention::Cache> caches() const;
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
+    /// The lowest compute capability of the run's cards (75 for sm_75).
+    int least_cc() const { return s_.least_cc; }
     int first() const { return s_.first; }
     /// Room for a chunk's rows that nothing uses between take() and the forward.
     float* spare_rows() const { return update_; }

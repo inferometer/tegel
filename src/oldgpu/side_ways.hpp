@@ -106,7 +106,9 @@ inline std::string side_line(std::string_view what, std::span<const std::string_
     return line + took;
 }
 
-/// The start line of a model that did not time: it runs way 0, and `why` says what kept it from timing.
-inline std::string side_line_untimed(std::string_view why) { return std::string("--side-queues auto: one queue, not timed: ").append(why).append("; --side-queues on tries the other way"); }
+/// The start line of a choice that was not timed: `what` is the step, `way` the way taken, `why` what the choice rests on.
+inline std::string side_line_untimed(std::string_view what, std::string_view way, std::string_view why) {
+    return std::string("--side-queues auto: ").append(what).append(": ").append(way).append(", not timed: ").append(why).append("; --side-queues on or off tries the other way");
+}
 
 }  // namespace basalt::oldgpu
