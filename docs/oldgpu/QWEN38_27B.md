@@ -87,6 +87,11 @@ conversation; the server also stops at its checkpoints, so the last few tokens o
   conversations: KL divergence 0.05646 against 0.05624, bound of the difference +0.00037; first choice right 90.99 and 91.06 %,
   bound -0.18 points; the 5 conversations of 16,000 tokens and more: bound -0.00047 and -0.07 points. The gate ran on UD-IQ3_XXS:
   a type that only another file of this model holds passed the kernel test and no gate of its own.
+- The NVFP4 pack is a quantization-aware file: QUASAR trained it with weights and the inputs of every projection in 4 bits (W4A4;
+  its `config.json` names `input_activations` of 4 bits, groups of 16 values, a float8 scale each, like the weights). Basalt on the
+  newer cards reads prompts that way and writes with 16-bit activations. These cards have no product for 4-bit activations: a prompt
+  of more than 64 tokens meets the NVFP4 matrices with activations of 8 bits, a scale every 32 values (the integer products below),
+  and up to 64 tokens and every written token meet them in FP32. Both are finer than what the file was trained with.
 - More than 64 tokens round the activations to 8 bits for the integer products, and use FP16 tensor cores for attention and for BF16 and
   MXFP8 matrices. This holds for all of them, whatever the chunk size and wherever an MLP sits. When a GTX 10 or GTX 16 card takes part, no
   card uses the FP16 cores.
