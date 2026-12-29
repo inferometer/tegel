@@ -85,7 +85,8 @@ How it works:
 - With `--conversation-cache-disk-mib` a chat also comes back after a new start, even if that one divides the layers between two cards
   elsewhere. One run on the same two cards: 4,999 of the 5,000 tokens were kept. The one read again counts as part of the new prompt and is rounded, so the logits differ
   slightly (mean KL 0.0032 over 40 rows, the top token the same in all).
-- The model has no draft layer. Where a reply repeats text of its conversation, a file written out again for example, the server verifies up to 4
-  tokens a pass (prompt lookup); the tokens are those of plain decoding. `--spec N` sets the window (2 to 8), `--spec 0`, `--suffix-draft 0` or
-  `--reproducible` turn it off. What it gains: [Nemotron Cascade 3 on old GPUs](../oldgpu/NEMOTRON_CASCADE3.md#windows-for-repeated-text).
+- The model has no draft layer. Where a reply repeats text of its conversation, a file written out again for example, the server verifies
+  several tokens a pass (prompt lookup): `--spec N` rows at first (2 to 8, default 4), up to 16 while the copies hold. `--spec 0`,
+  `--suffix-draft 0` or `--reproducible` turn it off. The tokens are those of plain decoding. How that was checked, what it
+  gains and what the room for 16 rows takes: [Nemotron Cascade 3 on old GPUs](../oldgpu/NEMOTRON_CASCADE3.md#windows-for-repeated-text).
 - Not there: several slots, a drafter, quantized KV, `--route-tail-skip` and `--route-prior`.
