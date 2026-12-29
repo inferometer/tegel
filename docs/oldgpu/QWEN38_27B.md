@@ -69,21 +69,25 @@ conversation; the server also stops at its checkpoints, so the last few tokens o
   on RTX 20 or RTX 30 cards: the matrices of the types IQ1 to IQ4 and Q2_K to Q6_K, the head among them, meet activations of
   8 bits, a scale every 32 values, and add up in integers
   ([40](TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)). It **changes the output** and is not the default:
-  it passed on chats (below) and is undecided on long texts. `--row-inputs int16` rounds to 16 bits instead and has no
+  it passed on chats (below) and failed on long texts. `--row-inputs int16` rounds to 16 bits instead and has no
   accuracy test for this model yet. With MLPs in host memory or a GeForce 10 or 16 card in the run every product is FP32
   whatever the flag says. Windows of 16 copied tokens need the rounded rows on RTX 30 cards; with FP32 rows a copy window has
   the drafter's 8.
 
   The depth test of `int8` (29 Dec; against a run that writes every row exactly from the 64th token on, `int8` minus FP32 rows,
-  995 rows a text, six of nine texts, RTX A4000; the texts are not this model's own writing): **undecided on six texts**.
+  nine texts of 995 rows, RTX A4000; the texts are not this model's own writing): **failed at both depths, under both readings**.
 
   | tokens before | KLD | at most (95 %) | first choice, points | at least (95 %) | limits |
   | --- | --- | --- | --- | --- | --- |
-  | 16,000 | +0.00094 | +0.00186 | -0.23 | -0.34 | +0.002 and -0.3 |
-  | 32,000 | +0.00212 | +0.00483 | -0.12 | -0.21 | +0.002 and -0.3 |
+  | 16,000 | +0.00078 | +0.00139 | -0.34 | -0.46 | +0.002 and -0.3 |
+  | 32,000 | +0.00153 | +0.00340 | -0.23 | -0.37 | +0.002 and -0.3 |
 
-  On these six the first choice at 16,000 and the KLD at 32,000 are outside the limits; at 32,000 one row of one text carries
-  +0.0019 of the +0.0021. The rule fixed beforehand gives a verdict on nine texts only, and the last three have not run.
+  The first choice is outside the limit at both depths, in eight of nine texts below zero at 16,000. The worst are the manual
+  text (prose_bash_manual, -0.80 points at both depths) and the C++ source (code_cpp_model, -0.60 and -0.30). The KLD at
+  32,000 is outside by one row of one text (+11.4 nats, where the exact run is near a tie). The second reading, fixed before
+  the data (a row's KLD capped at 1 nat, that text left out), fails too: KLD +0.00077 (+0.00133) and +0.00032 (+0.00038),
+  first choice -0.34 (-0.49) and -0.24 (-0.39). Against the exact run the FP32 rows choose the same first token in 99.54 and
+  99.68 % of the rows, `int8` in 99.21 and 99.44 %. `tegel tune` offers `int8` with that price and keeps it only after a yes.
 
   The figures below are those of `--row-inputs int8`.
   UD-IQ3_XXS wholly on one RTX A4000 (140 W), context 16,896, FP16 keys and values, greedy, prompt read cold and ended where a reply

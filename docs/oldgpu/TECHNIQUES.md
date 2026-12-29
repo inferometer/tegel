@@ -621,7 +621,7 @@ has the same bits beside any others, in any block and on any card of a run.
 - **When:** every MLP on RTX 20 or RTX 30 cards, the types IQ1_S to IQ3_S, and `--row-inputs int8`: Muse has the rows behind
   that value, off by default, since they missed the limits at 16,000 tokens (the output below). The kernels have K types, IQ4 and
   Q8_0 too (tested), and `Dense` leaves those FP32 unless a model names them (`Room::few_types`): the 27B does, also behind
-  `--row-inputs int8` and off by default, since its depth gate is undecided (below). `--row-inputs int16` sends the same rows of
+  `--row-inputs int8` and off by default, since it failed its depth gate too (below). `--row-inputs int16` sends the same rows of
   both models through 46's kernels instead (`Room::few_fine`, every type they have); no gate has judged that for either model yet.
 - **Where:** `src/oldgpu/q8_rows.*`, `q8_block.cuh` (`row::q8_chain_kernel`, `row::q8_tile_kernel`), through `Dense` (`Room::few`). Muse and the 27B have it.
 - **Kernel alone,** ms a product under steady load (32 products back to back, median of 9 batches), IQ3_S 19,968 x 6,656, FP32 rows,
@@ -682,9 +682,9 @@ has the same bits beside any others, in any block and on any card of a run.
   decoder; RTX A4000, RTX 3070, RTX 2070 SUPER).
 - **The 27B** (UD-IQ3_XXS, two thirds of its bytes in these types), one RTX A4000 at 140 W, as above: plain 55.67 and 56.00 to
   43.79 and 43.83 ms a token after 2,048 tokens, 56.80 and 56.99 to 44.75 and 44.78 after 8,192. Its gate: bound +0.00018 and
-  -0.09 points on 72 conversations, +0.00049 and 0.00 on the 5 of 16,000 tokens and more. Its depth gate is undecided on six
-  of nine texts: after 16,000 tokens KLD +0.00094, bound +0.00186, first choice -0.23 points, bound -0.34; after 32,000
-  +0.00212, bound +0.00483, first choice -0.12, bound -0.21 ([figures](QWEN38_27B.md)).
+  -0.09 points on 72 conversations, +0.00049 and 0.00 on the 5 of 16,000 tokens and more. Its depth gate failed on nine texts:
+  after 16,000 tokens KLD +0.00078, bound +0.00139, first choice -0.34 points, bound -0.46; after 32,000 +0.00153, bound
+  +0.00340, first choice -0.23, bound -0.37 ([figures](QWEN38_27B.md)).
 - **RTX 20,** kernel alone on an RTX 2070 (17,408 x 5,120, 5,120 x 17,408, 5,120 x 5,120, 19,968 x 6,656, 6,656 x 19,968; two
   rounds after two uncounted ones): against FP32 rows the 8-bit rows gain 24 to 79 % at one row of Q4_K and Q5_K, lose 7 to 30 %
   at one row of Q3_K and Q6_K on four of the five shapes each, and lose 10 to 42 % at 8 rows for every type and shape. The
