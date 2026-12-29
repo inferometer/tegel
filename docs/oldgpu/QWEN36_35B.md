@@ -232,6 +232,9 @@ drafter, cold, two loads; 6,273 of 10,240 experts on the card, 9.10 GiB in RAM, 
 - 93 to 95 % of a written token's experts were on the card. llama.cpp has not run this file on that PC.
 - Its written rows of three conversations are the RTX 3060's, byte for byte. Its read rows are computed without tensor cores and differ
   as two programs do: first choice equal in 98.96 % of 384 rows, KLD 0.00137.
+- CPU workers there (`--pool-workers`, 39 % of the experts in RAM, six cores; loads in the order all, 2, 4, 4, 2, all; `e5597727d`):
+  four workers read and write within 1 % of all six (written 51.5 / 50.8 / 48.7 tok/s against 51.8 / 51.1 / 49.0) with 2.7 threads
+  busy over a load in place of 3.7; two workers write 2 to 4 % slower (50.0 / 48.9 / 47.7) and read 1 to 3 % slower, with 2.0 busy.
 - No 6 GB card and no RTX card of 8 GB has run this model.
 
 ## Checked
