@@ -674,6 +674,14 @@ int run_wide_copy_test() {
         check(between == 0, "no window of 3 to 7 rows where 8 cost the same");
         check(probes == 0, "no width is tried only for its price");
         check(std::abs(shaped.cost_ms(5) - shaped.cost_ms(8)) < 0.02 * shaped.cost_ms(8), "a width never timed costs what its timed neighbour does by the shape");
+        DraftPolicy priced(8, 0.03, true, 0.0), timed(8, 0.03, true, 0.0);
+        priced.shape(check_ms, rest_ms);
+        for (DraftPolicy* p : {&priced, &timed}) {
+            p->observe_window(nullptr, 1, 0, 49.0);
+            for (int i = 0; i < 80; ++i) p->observe_window(all, 8, 7, 73.0);
+        }
+        check(priced.choose(1, 7, 40).lookup && !timed.choose(1, 7, 40).lookup,
+              "after many windows a copy is taken at once with the model's prices; without them a round of one row is timed first");
         reply(line, plain, between, probes);
         check(plain > 0, "without a shape the plain rounds are timed apart, as before");
         DraftPolicy poor(8, 0.03, true, 0.0);   // drafts that never hold: plain rounds, found without timing them first
