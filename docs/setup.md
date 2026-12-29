@@ -23,9 +23,10 @@ browser, as long as there is no `basalt_config.json` in Tegel's folder; with one
    has passed, the file is called `NAME.basalt.unchecked`. If you stop setup before that, the next start compares it when you choose the model.
 5. **Settings.** Three choices, and a fourth to set the values yourself. *Recommended* gives a chat up to 128K tokens (131,072), *Longer
    context* up to 256K (262,144) where the model and the memory allow it. *Leave room for other programs* keeps the 128K, but leaves 1 GB of
-   each card free where it can, and unloads the model after 10 minutes without a question. By hand you can change the context, the
-   cards, the memory left free, the port and, for Inkling 2 Mini, [how many chats write at the same time](oldgpu/INKLING2.md) (more than one
-   was run with chats up to 32K only). The settings are written to `basalt_config.json`. A file that is there already is never replaced without asking, and the old one is kept beside it.
+   each card free where it can, and unloads the model after 10 minutes without a question. By hand you can change the context, the cards,
+   the memory left free, the port and, for Inkling 2 Mini, [how many chats write at the same time](oldgpu/INKLING2_KV.md#several-chats-at-once) (more than one was
+   run with chats up to 32K only). The settings are written to `basalt_config.json`. A file that is there already is never replaced without
+   asking, and the old one is kept beside it.
 6. **Start.** Setup shows the command to start Tegel later, and starts it now if you like. Before that it offers to [tune](#tune), where there
    is something to tune; Enter alone means later. The page only shows the command for it.
 
@@ -69,13 +70,14 @@ The numbers are calculated from the sizes of the model's parts, for a chat of 12
   is free now, so closing other programs can change the answer.
 - **Slower: ... read from the SSD:** the experts do not all fit in RAM, and the missing ones are read when they are needed.
 - **Slower: ... leaves no room for experts:** a chat that fills `max-context` takes the VRAM that would hold them, and the CPU computes them.
-  In [Inkling 2 Mini](oldgpu/INKLING2.md#kv) the chat grows into that VRAM, so a short one still has them.
+  In [Inkling 2 Mini](oldgpu/INKLING2_KV.md#kv) the chat grows into that VRAM, so a short one still has them.
 - **Slower: ... run from RAM:** a model without experts does not fit in VRAM, and a part of its layers is computed from RAM.
 - **Very slow here:** more than a third of such a model runs from RAM. Setup advises against it, names a model that fits, and sets it up if you
   say so. The speed stands there if it was measured on such a card: Muse Glimmer 1.5 GSQ-RCO-IQ3_S on a GTX 1080 wrote 3.1 to 3.7 tok/s and read
   149 to 172 (prompts of 2,048 and 8,192 tokens, 64 written, `max-context` 16,896, with and without its drafter, one run each, 28 December 2026,
   commit ec3e3d813). With a longer `max-context` more of it lies in RAM. Where chats of 36K tokens or more leave all of the
-  model in VRAM, "Faster, shorter chats" is a choice in the settings, with the longest such chat.
+  model in VRAM, "Faster, shorter chats" is a choice in the settings, with the longest such chat. Qwen3.8-27B UD-IQ3_XXS on an
+  RTX 3070 with an RTX 2070 SUPER gets 40K that way, and answered a prompt of 37,318 tokens right (one run, commit 73f167e31).
 - **Not recommended: ... does not fit, ... does:** the file runs only with chats of up to the second length, and the numbers are for that one.
 - **Does not fit:** even that is not enough, and the size cannot be chosen. About 0.6 GB of each card count as taken by the driver and a desktop.
 
@@ -120,8 +122,8 @@ downloads one more file of 0.9 GB, the BF16 `mmproj` of the model's repository, 
 Nothing else in that file changes. If the step is cut off, setup puts the file back as it was, at the latest the next time you set this model up.
 
 The added part stays in RAM. It takes card memory only while a picture is read: the experts lend it about 215 MiB for a picture of 256 tokens,
-340 MiB for one of 1,024 and 860 MiB for the largest, 4,096 (the last is calculated from the others). [Pictures](oldgpu/PICTURES.md) has the
-times, what was tested, and the command to do it by hand.
+340 MiB for one of 1,024 and 832 MiB for one of 3,995; the largest has 4,096. The last was measured with Qwen4 only. [Pictures](oldgpu/PICTURES.md)
+has the times, what was tested, and the command to do it by hand.
 
 For a model you have already, start setup again and choose it under "On this PC". To turn it off, take `vision` out of the settings file.
 A chat kept on disk is read again from the start after such a change.

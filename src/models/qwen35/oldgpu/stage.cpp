@@ -30,36 +30,17 @@ bool good(cudaError_t e, const char* what, std::string& err) {
 }  // namespace
 
 Stage::~Stage() {
+    experts_.close();   // its cards still use the stream and the buffers below
     if (stream_ == nullptr) return;
     const core::OnDevice on(s_.device);
     cudaStreamSynchronize(stream_);
     cudaFree(arena_);
     for (void* p : owned_host_) cudaFreeHost(p);
+    if (routed_ev_ != nullptr) cudaEventDestroy(routed_ev_);
     cudaStreamDestroy(stream_);
 }
 
 // ---- weights ----------------------------------------------------------------------------------------------------------
-
-template <class T>
-bool Stage::room(T*& p, size_t count, const char* what, std::string& err) {
-    constexpr size_t kAlign = backend::WeightMemory::kAlign;
-    const size_t at = used_;
-    used_ += (count * sizeof(T) + kAlign - 1) / kAlign * kAlign;
-    if (counting_) return true;
-    if (used_ > arena_bytes_) return err = std::string(what) + ": past the memory planned for the stage", false;
-    p = reinterpret_cast<T*>(arena_ + at);
-    return true;
-}
-
-template <class T>
-bool Stage::host_room(T*& p, size_t count, std::string& err) {
-    if (counting_) return true;
-    void* v = nullptr;
-    if (!good(cudaHostAlloc(&v, count * sizeof(T), cudaHostAllocMapped), "page-locked memory", err)) return false;
-    owned_host_.push_back(v);
-    p = static_cast<T*>(v);
-    return true;
-}
 
 bool Stage::floats(const std::string& name, int64_t n, const float*& out, std::string& err) {
     const TensorInfo* t = s_.pack->find(name);
@@ -71,14 +52,29 @@ bool Stage::floats(const std::string& name, int64_t n, const float*& out, std::s
     return counting_ || good(cudaMemcpy(d, s_.pack->file->tensor_data(*t), static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice), name.c_str(), err);
 }
 
-/// The FP32 scale beside a matrix in a newer card's form: one, or one a row.
-bool Stage::scales(const std::string& matrix, Matrix& out, std::string& err) {
-    const std::string name = matrix.substr(0, matrix.rfind('.')) + ".scale";
-    const TensorInfo* t = s_.pack->find(name);
-    if (t == nullptr || t->type != kF32) return err = name + " is missing or not F32", false;
-    if (t->elements() != 1) return floats(name, out.n_out, out.scales, err);
-    std::memcpy(&out.scale, s_.pack->file->tensor_data(*t), sizeof out.scale);
+/// The FP32 scale of every row of `names`' matrices in a newer card's form, one matrix below another: the pack has one
+/// beside each matrix, or one a row.
+bool Stage::row_scales(std::initializer_list<std::string> names, std::vector<float>& out, std::string& err) {
+    for (const std::string& matrix : names) {
+        const std::string name = matrix.substr(0, matrix.rfind('.')) + ".scale";
+        const TensorInfo *t = s_.pack->find(name), *m = s_.pack->find(matrix);
+        if (t == nullptr || t->type != kF32 || m == nullptr || m->shape.size() != 2 || (t->elements() != 1 && t->elements() != m->shape[1]))
+            return err = name + " is missing, or not F32 with one value or one a row", false;
+        const float* v = reinterpret_cast<const float*>(s_.pack->file->tensor_data(*t));
+        for (uint64_t r = 0; r < m->shape[1]; ++r) out.push_back(v[t->elements() == 1 ? 0 : r]);
+    }
     return true;
+}
+
+/// `out`'s scale from row_scales: one where the rows agree, else one a row on the card.
+bool Stage::scales(std::initializer_list<std::string> names, Matrix& out, std::string& err) {
+    std::vector<float> v;
+    if (!row_scales(names, v, err)) return false;
+    if (std::all_of(v.begin(), v.end(), [&](float x) { return x == v[0]; })) return out.scale = v[0], true;
+    float* d = nullptr;
+    if (!room(d, v.size(), names.begin()->c_str(), err)) return false;
+    out.scales = d;
+    return counting_ || good(cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice), names.begin()->c_str(), err);
 }
 
 bool Stage::matrix(std::initializer_list<std::string> names, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, bool card) {
@@ -96,7 +92,7 @@ bool Stage::matrix(std::initializer_list<std::string> names, int64_t n_out, int6
             static_cast<int64_t>(t->shape[1] * names.size()) != n_out || part == 0)
             return err = name + " of type " + t->type_name() + " is no matrix this card's products take", false;
     }
-    if (stored != out.type && !scales(*names.begin(), out, err)) return false;
+    if (stored != out.type && !scales(names, out, err)) return false;
     dense_room_.need(out.type, out.n_in);
     const uint8_t* host = s_.pack->file->tensor_data(*first);
     uint8_t* d = nullptr;
@@ -119,12 +115,32 @@ bool Stage::matrix(std::initializer_list<std::string> names, int64_t n_out, int6
            (out.tail == 0 || good(cudaMemset(d + part * names.size(), 0, out.tail), names.begin()->c_str(), err));
 }
 
+bool Stage::as_one(std::initializer_list<std::string> names, std::initializer_list<const Matrix*> parts, Matrix& out, std::string& err) {
+    const Matrix& first = **parts.begin();
+    for (const Matrix* m : parts)
+        if (m->type != static_cast<int>(backend::QuantFormat::NVFP4) || m->n_in != first.n_in || m->tail != 0 ||
+            matrix_bytes(m->type, m->n_out, m->n_in) % backend::WeightMemory::kAlign != 0)
+            return true;
+    std::vector<float> each;
+    float* d = nullptr;
+    if (!row_scales(names, each, err) || !room(d, each.size(), names.begin()->c_str(), err)) return false;
+    out = first;
+    out.n_out = static_cast<int>(each.size()), out.scale = 1.0f, out.scales = d, out.int8 = false, out.on_cpu = false;
+    if (counting_) return true;
+    const uint8_t* next = first.w;
+    for (const Matrix* m : parts) {
+        if (m->w != next) return err = *names.begin() + ": the matrices to read as one do not lie one after the other", false;
+        next += matrix_bytes(m->type, m->n_out, m->n_in);
+    }
+    return good(cudaMemcpy(d, each.data(), each.size() * 4, cudaMemcpyHostToDevice), names.begin()->c_str(), err);
+}
+
 bool Stage::attention_weights(const std::string& p, Layer& l, std::string& err) {
     const dense::Geometry& g = s_.pack->geo;
     const int64_t E = g.n_embd, D = g.head_dim, q = g.n_head * D, kv = g.n_kv * D;
     l.state = n_attention_++;
-    return matrix({p + "attn_q.weight"}, 2 * q, E, l.q, err) && matrix({p + "attn_k.weight"}, kv, E, l.k, err) && matrix({p + "attn_v.weight"}, kv, E, l.v, err) &&
-           matrix({p + "attn_output.weight"}, E, q, l.o, err) && floats(p + "attn_q_norm.weight", D, l.q_norm, err) && floats(p + "attn_k_norm.weight", D, l.k_norm, err);
+    return matrix({p + "attn_k.weight"}, kv, E, l.k, err) && matrix({p + "attn_v.weight"}, kv, E, l.v, err) && matrix({p + "attn_q.weight"}, 2 * q, E, l.q, err) &&
+           as_one({p + "attn_k.weight", p + "attn_v.weight", p + "attn_q.weight"}, {&l.k, &l.v, &l.q}, l.kvq, err) && matrix({p + "attn_output.weight"}, E, q, l.o, err) && floats(p + "attn_q_norm.weight", D, l.q_norm, err) && floats(p + "attn_k_norm.weight", D, l.k_norm, err);
 }
 
 bool Stage::mlp_weights(const std::string& p, Layer& l, bool card, std::string& err) {
@@ -143,8 +159,13 @@ bool Stage::load(std::string& err) {
         l.recurrent = g.kinds[static_cast<size_t>(i)] == dense::Mixer::Gdn;
         const int at = i - s_.first, all = s_.last - s_.first;
         if (at * s_.hosted / all != (at + 1) * s_.hosted / all) l.hosted = at * s_.hosted / all;
-        if (!mlp_weights(p, l, l.hosted < 0, err)) return false;
-        share_with_cpu(l.mlp);
+        if (moe()) {
+            l.tier = at;
+            if (!routed_weights(p, l, err)) return false;
+        } else {
+            if (!mlp_weights(p, l, l.hosted < 0, err)) return false;
+            share_with_cpu(l.mlp);
+        }
         if (l.hosted >= 0) {
             host_place_ = std::max(host_place_, basalt::oldgpu::HostMlps::bytes(l.mlp));
             if (!counting_ && !host_.add(l.mlp, err)) return false;
@@ -155,6 +176,7 @@ bool Stage::load(std::string& err) {
         } else {
             l.state = n_recurrent_++;
             if (!matrix({p + "attn_qkv.weight"}, gdn_.channels(), E, l.qkv, err) || !matrix({p + "attn_gate.weight"}, gdn_.width(), E, l.z, err) ||
+                !as_one({p + "attn_qkv.weight", p + "attn_gate.weight"}, {&l.qkv, &l.z}, l.qkv_z, err) ||
                 !matrix({p + "ssm_alpha.weight", p + "ssm_beta.weight"}, 2 * HV, E, l.ab, err) || !matrix({p + "ssm_out.weight"}, E, gdn_.width(), l.out, err) ||
                 !floats(p + "ssm_conv1d.weight", static_cast<int64_t>(gdn_.channels()) * gdn::kTaps, l.gdn.taps, err) || !floats(p + "ssm_dt.bias", HV, l.gdn.dt, err) ||
                 !floats(p + "ssm_a", HV, l.gdn.ssm_a, err) || !floats(p + "ssm_norm.weight", gdn::kDim, l.gdn.norm, err))
@@ -164,10 +186,11 @@ bool Stage::load(std::string& err) {
     }
     if (!last()) return true;
     if (!matrix({"output.weight"}, g.n_vocab, E, head_, err) || !floats("output_norm.weight", E, output_norm_, err)) return false;
-    if (!windows()) return true;
+    if (!s_.mtp) return true;
     draft_head_ = head_;
     draft_head_.n_out = std::min(g.n_vocab, kDraftVocab);
-    return matrix({"mtp.fc.weight"}, E, 2 * E, fc_, err) && mlp_weights("mtp.", draft_, true, err) && attention_weights("mtp.", draft_, err) &&
+    if (moe()) draft_.tier = s_.last - s_.first;   // behind the stage's layers (drafter_tier)
+    return matrix({"mtp.fc.weight"}, E, 2 * E, fc_, err) && (moe() ? routed_weights("mtp.", draft_, err) : mlp_weights("mtp.", draft_, true, err)) && attention_weights("mtp.", draft_, err) &&
            floats("mtp.pre_fc_norm_embedding.weight", E, token_norm_, err) && floats("mtp.pre_fc_norm_hidden.weight", E, hidden_norm_, err) &&
            floats("mtp.norm.weight", E, draft_norm_, err);
 }
@@ -185,10 +208,10 @@ bool Stage::buffers(std::string& err) {
     }
     for (int i = 0; i < (windows() ? 2 : 1); ++i)
         if (!room(gdn_state_[i], N * gdn_.state_floats(), "the recurrent state", err) || !room(gdn_history_[i], N * gdn_.history_floats(), "the recurrent state", err)) return false;
-    beside_ += N * (gdn_.state_floats() + gdn_.history_floats()) * 4 + backend::WeightMemory::kPage;   // the server's copy, which a checkpoint leaves by
-    const size_t cells = static_cast<size_t>(n_attention_) * attention_ops::Cache::values(g.n_kv, s_.context);
+    (moe() ? later_ : beside_) += N * (gdn_.state_floats() + gdn_.history_floats()) * 4 + backend::WeightMemory::kPage;   // the server's copy, which a checkpoint leaves by
+    const size_t cells = static_cast<size_t>(n_attention_) * attention_ops::Cache::values(g.n_kv, s_.context, cells_form());
     kv_bytes_ = 4 * cells;
-    if (!room(kv_k_, cells, "the KV cache", err) || !room(kv_v_, cells, "the KV cache", err)) return false;
+    if (moe() ? !caches_room(err) || !routed_buffers(err) : !room(kv_k_, cells, "the KV cache", err) || !room(kv_v_, cells, "the KV cache", err)) return false;
     const char* what = "the rows' buffers";
     uint8_t* scratch = nullptr;
     if (!room(x_, R * E, what, err) || !room(update_, R * E, what, err) || !room(normed_, P * E, what, err) || !room(work_, P * work, what, err) ||
@@ -206,7 +229,7 @@ bool Stage::buffers(std::string& err) {
         if (!room(hidden_, R * E, what, err) || !room(logits_, W * vocab, what, err) || !room(best_, W, what, err) || !room(log_chance_, W, what, err) ||
             !host_room(logits_h_, vocab, err) || !host_room(best_h_, W, err) || !host_room(log_chance_h_, W, err))
             return false;
-        if (windows() && (!room(carried_, E, what, err) || !room(next_, P * E, what, err) || !room(draft_x_, P * E, what, err) || !room(draft_update_, W * E, what, err) ||
+        if (s_.mtp && (!room(carried_, E, what, err) || !room(next_, P * E, what, err) || !room(draft_x_, P * E, what, err) || !room(draft_update_, W * E, what, err) ||
                           !room(draft_out_, E, what, err) || !room(draft_logits_, static_cast<size_t>(draft_head_.n_out), what, err)))
             return false;
     }
@@ -244,8 +267,8 @@ uint64_t Stage::need(const Setup& s, std::string& err) {
 bool Stage::open(const Setup& s, std::string& err) {
     s_ = s;
     const dense::Geometry& g = s.pack->geo;
-    if (g.head_dim != attention_ops::kDim || g.gdn_state != gdn::kDim || g.gdn_conv != gdn::kTaps || g.gdn_gate != kernels::GdnGate::Silu || g.moe_experts > 0)
-        return err = "a geometry this card's runtime does not run", false;
+    if (const std::string why = refusal(g); !why.empty()) return err = why, false;
+    if (moe() && s.hosted > 0) return err = "a model with routed experts keeps its shared experts on the card", false;
     gdn_ = {g.gdn_k_heads, g.gdn_v_heads, g.eps};
     attn_.heads = g.n_head, attn_.kv_heads = g.n_kv, attn_.eps = g.eps, attn_.rot = g.rope.rot;
     if (counting_) return load(err) && buffers(err);
@@ -258,7 +281,7 @@ bool Stage::open(const Setup& s, std::string& err) {
         !good(cudaMalloc(reinterpret_cast<void**>(&arena_), arena_bytes_), "the layers' memory", err) || !load(err) || !buffers(err))
         return false;
     const auto ready = [&](Layer& l) {
-        for (Matrix* m : {&l.qkv, &l.z, &l.ab, &l.out, &l.q, &l.k, &l.v, &l.o})
+        for (Matrix* m : {&l.qkv, &l.z, &l.ab, &l.out, &l.q, &l.k, &l.v, &l.o, &l.router})
             if (m->w != nullptr) dense_.load(*m);
         for (Matrix* m : {&l.mlp.gate, &l.mlp.up, &l.mlp.down})
             if (l.hosted < 0 && m->w != nullptr) dense_.load(*m);
@@ -266,7 +289,20 @@ bool Stage::open(const Setup& s, std::string& err) {
     for (Layer& l : layers_) ready(l);
     ready(draft_);
     if (fc_.w != nullptr) dense_.load(fc_);
-    return host_.open(dense_, host_place_, err) && reset(err);
+    if (!host_.open(dense_, host_place_, err)) return false;
+    if (!moe()) return reset(err);
+    // the experts take what the card has left: after everything else has its memory
+    return good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) && experts_.open(experts_setup(), err) && reset(err) &&
+           experts_.fill(s.keep_free, err) && experts_.hold(err);
+}
+
+std::string Stage::refusal(const dense::Geometry& g) {
+    if (g.head_dim != attention_ops::kDim || g.gdn_state != gdn::kDim || g.gdn_conv != gdn::kTaps || g.gdn_gate != kernels::GdnGate::Silu)
+        return "a geometry this card's runtime does not run";
+    if (g.moe_experts == 0) return {};
+    if (g.moe_experts > 512 || g.moe_used > 16 || g.moe_used > g.moe_experts) return "this card's router takes up to 16 of up to 512 experts a row";
+    if (g.n_kv > 2) return "this card's runtime grows the K/V of at most two key/value heads a layer";
+    return {};
 }
 
 bool Stage::reset(std::string& err) {
@@ -290,9 +326,26 @@ void Stage::running_state(std::vector<core::DeviceRegion>& r) const {
 
 std::vector<attention_ops::Cache> Stage::caches() const {
     std::vector<attention_ops::Cache> all;
-    const size_t head = attention_ops::Cache::values(1, s_.context);
-    for (size_t i = 0; i < static_cast<size_t>(n_attention_) * static_cast<size_t>(attn_.kv_heads); ++i) all.push_back({kv_k_ + i * head, kv_v_ + i * head, s_.context});
+    const int64_t head = static_cast<int64_t>(attention_ops::Cache::values(1, s_.context, cells_form()));
+    for (int i = 0; i < n_attention_; ++i) {
+        const attention_ops::Cache c = cache(i);
+        for (int64_t h = 0; h < attn_.kv_heads; ++h)
+            all.push_back({c.k + h * (c.k_next != 0 ? c.k_next : head), c.v + h * (c.v_next != 0 ? c.v_next : head), s_.context, 0, 0, c.form});
+    }
     return all;
+}
+
+attention_ops::Cache Stage::cache(int i) const {
+    if (!grows_) {
+        const size_t at = static_cast<size_t>(i) * attention_ops::Cache::values(attn_.kv_heads, s_.context, cells_form());
+        return {kv_k_ + at, kv_v_ + at, s_.context, 0, 0, cells_form()};
+    }
+    // the heads were reserved one by one: the way from the first to the second, in words of 16 bits
+    const size_t h = static_cast<size_t>(i) * static_cast<size_t>(attn_.kv_heads);
+    attention_ops::Cache c{head_k_[h], head_v_[h], s_.context, 0, 0, cells_form()};
+    const auto apart = [](const uint16_t* a, const uint16_t* b) { return (reinterpret_cast<intptr_t>(b) - reinterpret_cast<intptr_t>(a)) / static_cast<intptr_t>(sizeof(uint16_t)); };
+    if (attn_.kv_heads > 1) c.k_next = apart(head_k_[h], head_k_[h + 1]), c.v_next = apart(head_v_[h], head_v_[h + 1]);
+    return c;
 }
 
 // ---- the forward ------------------------------------------------------------------------------------------------------
@@ -310,12 +363,14 @@ bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_)
 bool Stage::recurrent(const Layer& l, float* out, int rows, bool window, bool cores, std::string& err) {
     const size_t n = static_cast<size_t>(rows), C = static_cast<size_t>(gdn_.channels()), V = static_cast<size_t>(gdn_.width()), HV = static_cast<size_t>(gdn_.v_heads);
     const size_t log = static_cast<size_t>(l.state) * static_cast<size_t>(s_.window);
-    float *z = work_, *o = z + n * V, *raw = o + n * V, *h = raw + n * C, *ab = h + n * C;
+    float *raw = work_, *z = raw + n * C, *o = z + n * V, *h = o + n * V, *ab = h + n * C;
+    const bool one = rows == 1 && !cores && !window && l.qkv_z.n_out != 0;   // raw and z are its row
     if (window) raw = raw_log_ + log * C, h = h_log_ + log * C, ab = ab_log_ + log * 2 * HV;
     const int before = now_, after = window ? now_ ^ 1 : now_;
-    if (!dense_.run(stream_, l.qkv, normed_, raw, rows, cores, err) || !dense_.run(stream_, l.z, normed_, z, rows, cores, err, true) ||
-        !dense_.run(stream_, l.ab, normed_, ab, rows, cores, err, true))
+    if (one ? !dense_.run(stream_, l.qkv_z, normed_, raw, 1, false, err)
+            : !dense_.run(stream_, l.qkv, normed_, raw, rows, cores, err) || !dense_.run(stream_, l.z, normed_, z, rows, cores, err, true))
         return false;
+    if (!dense_.run(stream_, l.ab, normed_, ab, rows, cores, err, true)) return false;
     if (cores && !window && gdn_chunks_ != nullptr) {   // a prompt's rows, in place: the convolution, the norm of q and k and the history inside
         basalt::oldgpu::gdn_chunk_solve(stream_, {raw, reinterpret_cast<const uint8_t*>(l.gdn.taps), backend::QuantFormat::F32, gdn::kTaps * 4, history(l, now_), gdn_.eps, ab,
                                                   ab + HV, l.gdn.dt, l.gdn.ssm_a, state(l, now_), o, gdn_chunks_, rows, gdn_.k_heads, gdn_.v_heads, static_cast<int>(2 * HV), true});
@@ -331,12 +386,14 @@ bool Stage::recurrent(const Layer& l, float* out, int rows, bool window, bool co
 bool Stage::attention(const Layer& l, float* out, int rows, int64_t pos0, bool cores, std::string& err) {
     const size_t n = static_cast<size_t>(rows), width = static_cast<size_t>(attn_.heads) * attention_ops::kDim, kv = static_cast<size_t>(attn_.kv_heads) * attention_ops::kDim;
     float *k = work_, *v = k + n * kv, *qg = v + n * kv, *q = qg + n * 2 * width, *o = q + n * width;
-    const size_t at = static_cast<size_t>(l.state) * attention_ops::Cache::values(attn_.kv_heads, s_.context);
-    const attention_ops::Cache cache{kv_k_ + at, kv_v_ + at, s_.context};
-    if (!dense_.run(stream_, l.k, normed_, k, rows, cores, err) || !dense_.run(stream_, l.v, normed_, v, rows, cores, err, true)) return false;
+    const attention_ops::Cache cache = this->cache(l.state);
+    const bool one = rows == 1 && !cores && out != nullptr && l.kvq.n_out != 0;   // k, v and qg are its row
+    if (one ? !dense_.run(stream_, l.kvq, normed_, k, 1, false, err)
+            : !dense_.run(stream_, l.k, normed_, k, rows, cores, err) || !dense_.run(stream_, l.v, normed_, v, rows, cores, err, true))
+        return false;
     attention_ops::store(attn_, cache, k, v, l.k_norm, pos0, rows, stream_);
     if (out == nullptr) return true;
-    if (!dense_.run(stream_, l.q, normed_, qg, rows, cores, err, true)) return false;
+    if (!one && !dense_.run(stream_, l.q, normed_, qg, rows, cores, err, true)) return false;
     attention_ops::queries(attn_, qg, l.q_norm, pos0, rows, q, stream_);
     attention_ops::attend(attn_, cache, q, qg, pos0, rows, cores && s_.half_cores, attend_scratch_, o, stream_);
     return dense_.run(stream_, l.o, o, out, rows, cores, err);
@@ -363,32 +420,49 @@ bool Stage::mlp(const Layer& l, float* out, int rows, bool cores, std::string& e
     return dense_.run(stream_, m.down, up, out, rows, cores, err) && (l.hosted < 0 || host_.used(l.hosted, stream_, err));
 }
 
-bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
+bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, std::string& err) try {
     const core::OnDevice on(s_.device);
     const dense::Geometry& g = s_.pack->geo;
     if (rows < 1 || rows > s_.chunk || (how == Rows::window && rows > s_.window) || pos0 + rows > s_.context)
         return err = "rows outside the stage's chunk or context", false;
-    const bool cores = how == Rows::long_prompt, window = how == Rows::window && windows();
+    const bool cores = how == Rows::long_prompt, window = how == Rows::window && windows(), prompt = how != Rows::window, routes = moe();
+    if (routes && !cores && rows > kFewRows) return err = "more rows than are computed one by one", false;
     const size_t E = static_cast<size_t>(g.n_embd);
-    bool any = false;
-    for (const Layer& l : layers_) {
-        if (how != Rows::window && !stop_.go_on(stream_, err)) return false;
+    // the experts that decoded tokens missed take their places now, and a prompt's first layer sends its experts ahead
+    if (routes && (!drain(err) || !ready(rows, err) || !experts_.begin(prompt, cores, err) || (prompt && !experts_.read_ahead(0, rows, err)))) return false;
+    bool owed = false;   // update_ holds a sublayer's rows that x_ lacks
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        const Layer& l = layers_[i];
+        const int layer = s_.first + static_cast<int>(i);
+        if (!routes && prompt && !stop_.go_on(stream_, err)) return false;
         for (int r = 0; r < rows; r += kPiece) {
             const int n = std::min(kPiece, rows - r);
             float *x = x_ + static_cast<size_t>(r) * E, *update = update_ + static_cast<size_t>(r) * E;
-            add_norm(x, any ? update : nullptr, l.attn_norm, n, g.n_embd, g.eps, normed_, stream_);
+            add_norm(x, owed ? update : nullptr, l.attn_norm, n, g.n_embd, g.eps, normed_, stream_);
             if (!(l.recurrent ? recurrent(l, update, n, window, cores, err) : attention(l, update, n, pos0 + r, cores, err))) return false;
+            if (routes) continue;
             add_norm(x, update, l.ffn_norm, n, g.n_embd, g.eps, normed_, stream_);
             if (!mlp(l, update, n, cores, err)) return false;
         }
-        any = true;
+        if (routes) {   // the routed FFN takes the chunk's rows at once: an expert's rows share its upload and its product
+            add_norm(x_, update_, l.ffn_norm, rows, g.n_embd, g.eps, h_, stream_);
+            if (!routed(l, update_, rows, how, err)) return false;
+            if (prompt && (!stop_.go_on(stream_, err) || (l.tier + 1 < layers() && !experts_.read_ahead(l.tier + 1, rows, err)))) return false;   // before the next experts are sent
+        }
+        owed = true;
+        if (tap && std::find(s_.taps.begin(), s_.taps.end(), layer) != s_.taps.end()) {
+            add(x_, update_, static_cast<int64_t>(rows) * g.n_embd, stream_);
+            owed = false;
+            if (!tap(layer, x_, rows, err)) return false;
+        }
     }
+    if (routes) experts_.end(rows);
     if (window) now_ ^= 1;
     if (!last()) {
-        add(x_, update_, static_cast<int64_t>(rows) * g.n_embd, stream_);
+        if (owed) add(x_, update_, static_cast<int64_t>(rows) * g.n_embd, stream_);
         return true;
     }
-    add_norm(x_, update_, output_norm_, rows, g.n_embd, g.eps, hidden_, stream_);
+    add_norm(x_, owed ? update_ : nullptr, output_norm_, rows, g.n_embd, g.eps, hidden_, stream_);
     forward_pos_ = pos0, forward_rows_ = rows;
     return carried_ == nullptr || good(cudaMemcpyAsync(carried_, hidden_ + static_cast<size_t>(rows - 1) * E, E * 4, cudaMemcpyDeviceToDevice, stream_), "the last row", err);
 } catch (const std::exception& e) {
@@ -450,8 +524,14 @@ bool Stage::draft_rows(float* hidden, const float* next, int64_t cell0, int rows
     if (!attention(draft_, answer ? draft_update_ : nullptr, rows, cell0, cores, err)) return false;
     if (!answer) return true;
     const size_t tail = static_cast<size_t>(rows - 1) * static_cast<size_t>(E);   // only the last row answers
-    add_norm(draft_x_ + tail, draft_update_ + tail, draft_.ffn_norm, 1, E, g.eps, normed_, stream_);
-    if (!mlp(draft_, draft_update_, 1, cores, err)) return false;
+    if (moe() && (!drain(err) || !ready(1, err))) return false;   // its one row has the stage's own buffers, as a written token's
+    add_norm(draft_x_ + tail, draft_update_ + tail, draft_.ffn_norm, 1, E, g.eps, moe() ? h_ : normed_, stream_);
+    if (moe()) {   // the drafter's experts are the tier's last layer; a draft is no token of the conversation, so their use ages nothing
+        if (!drain(err) || !experts_.begin(false, false, err) || !routed(draft_, draft_update_, 1, Rows::window, err)) return false;
+        experts_.end(0);
+    } else if (!mlp(draft_, draft_update_, 1, cores, err)) {
+        return false;
+    }
     add_norm(draft_x_ + tail, draft_update_, draft_norm_, 1, E, g.eps, draft_out_, stream_);
     return true;
 }

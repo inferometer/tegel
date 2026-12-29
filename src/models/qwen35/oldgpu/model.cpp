@@ -1,6 +1,7 @@
 // src/models/qwen35/oldgpu/model.cpp - see model.hpp.
 #include "models/qwen35/oldgpu/model.hpp"
 
+#include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/lowbit_decode.hpp"
 #include "backend/common/lowbit_geometry.hpp"
 #include "basalt/core/device.hpp"
@@ -8,12 +9,15 @@
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "models/qwen35/meta.hpp"
+#include "models/qwen35/sizing.hpp"
 #include "oldgpu/cells.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <exception>
+#include <functional>
+#include <iterator>
 #include <utility>
 
 namespace basalt::models::qwen35::oldgpu {
@@ -45,15 +49,27 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         s.device = cards.empty() ? 0 : cards[i].device;
         s.last = layers;
         s.context = context_, s.chunk = static_cast<int>(std::min<int64_t>(chunk_, context_)), s.window = window_;
+        s.mtp = mtp_, s.taps = block_.target_layers;
         s.threads = req.pool_workers;
+        s.int8_kv = int8_kv_;
         setups.push_back(s);
         const core::OnDevice on(s.device);
         size_t f = 0, all = 0;
         if (const cudaError_t e = cudaMemGetInfo(&f, &all); e != cudaSuccess) return err_ = std::string("free memory: ") + cudaGetErrorString(e), false;
         free.push_back(static_cast<int64_t>(f) - static_cast<int64_t>(reserve + kKernels));
     }
-    const bool cores = core::devices_tensor_cores({setups.front().device, setups.back().device});
-    for (Stage::Setup& s : setups) s.half_cores = s.few_codes = cores;   // few_codes: unless an MLP goes to host memory, below
+    half_cores_ = core::devices_tensor_cores({setups.front().device, setups.back().device});
+    few_rows_ = half_cores_;
+    for (const Stage::Setup& s : setups) {   // q8_few_kernel's copies to shared memory: sm_80 and newer
+        int major = 0;
+        few_rows_ = few_rows_ && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, s.device) == cudaSuccess && major >= 8;
+    }
+    for (Stage::Setup& s : setups) s.half_cores = s.few_codes = half_cores_;   // few_codes: unless an MLP goes to host memory, below
+    if (block_.present) {   // beside the last stage
+        uint64_t bytes = 0;
+        if (!basalt::oldgpu::Dflash2::need(drafter(nullptr), bytes, err_)) return false;
+        free.back() -= static_cast<int64_t>(bytes);
+    }
     /// The bytes setup i leaves free on its card, below 0 when it does not fit.
     const auto left = [&](size_t i, int64_t& out) {
         const uint64_t need = Stage::need(setups[i], err_);
@@ -98,8 +114,10 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         s.hosted = lo;
     }
     // the CPU's rows are FP32, and an MLP's arithmetic must not hang on where it lies
-    if (std::any_of(setups.begin(), setups.end(), [](const Stage::Setup& s) { return s.hosted > 0; }))
+    if (std::any_of(setups.begin(), setups.end(), [](const Stage::Setup& s) { return s.hosted > 0; })) {
         for (Stage::Setup& s : setups) s.few_codes = false;
+        few_rows_ = false;
+    }
     return true;
 }
 
@@ -112,29 +130,76 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     for (const TensorInfo& t : pack_.file->tensors()) pack_.tensors[t.name] = &t;
     pack_.geo = geometry(*pack_.file, err_);
     if (!err_.empty()) return fail(err_);
+    if (const std::string why = Stage::refusal(pack_.geo); !why.empty()) return {model::Status::NotImplemented, "qwen35: " + why};
     desc_ = describe_meta(*pack_.file);
+    const bool moe = pack_.moe();
+    if (moe) {
+        desc_.n_expert = pack_.geo.moe_experts, desc_.n_expert_used = pack_.geo.moe_used, desc_.n_ff_exp = pack_.geo.moe_ff, desc_.n_expert_shared = 1;
+        if (!open_experts(req.paths.front(), pack_, map_, err_)) return fail(err_);
+    }
     const int64_t longest = pack_.geo.context_length;
     context_ = req.max_context > 0 ? req.max_context : longest > 0 ? std::min(kContext, longest) : kContext;
     if (longest > 0 && context_ > longest) return fail("--max-context " + std::to_string(context_) + " is over the model's " + std::to_string(longest));
-    if (req.draft && req.spec > 1 && pack_.find("mtp.fc.weight") != nullptr) window_ = std::min(req.spec, Stage::kWindow);
+    if (req.draft && req.spec > 1 && pack_.find("dflash.fc.weight") != nullptr) {
+        if (!block_meta(*pack_.file, block_, pack_.geo.n_embd, pack_.geo.n_layers, err_)) return {model::Status::Error, err_};
+        const MetaValue* ff = pack_.file->get("qwen35.dflash.feed_forward_length");
+        block_ff_ = ff != nullptr ? static_cast<int>(ff->u) : 0;
+        // what the shared drafter runs: taps in the layers' order, each a bit of its 32, and its kernels' shapes
+        const std::vector<int>& taps = block_.target_layers;
+        if (block_ff_ <= 0 || block_.conv_group <= 0 || block_.head_dim != basalt::oldgpu::gqa::kDim || block_.n_head / block_.n_kv < 4 || taps.size() > 32 ||
+            std::adjacent_find(taps.begin(), taps.end(), std::greater_equal<int>()) != taps.end())
+            return fail("the pack's block drafter has a shape this card's runtime does not run");
+        window_ = std::min({req.spec, block_.block, Stage::kWindow});
+    } else if (req.draft && req.spec > 1 && pack_.find("mtp.fc.weight") != nullptr && (!moe || pack_.drafter_experts())) {
+        // the drafter's layer of the routed-expert variant has experts of its own: without them in the pack it does not draft
+        mtp_ = true, window_ = std::min(req.spec, moe ? Stage::kWindow : Stage::kLayerWindow);
+    }
+
+    int8_kv_ = req.kv == "int8";
 
     std::vector<Stage::Setup> setups;
-    if (!place(req, setups)) return fail(err_);
-    if (chunk_ < kLongChunk && std::any_of(setups.begin(), setups.end(), [](const Stage::Setup& s) { return s.hosted > 0; })) {
-        chunk_ = kLongChunk, setups.clear();
+    if (moe) {
+        if (!lay_experts(req, setups)) return fail(err_);
+    } else {
         if (!place(req, setups)) return fail(err_);
+        if (chunk_ < kLongChunk && std::any_of(setups.begin(), setups.end(), [](const Stage::Setup& s) { return s.hosted > 0; })) {
+            chunk_ = kLongChunk, setups.clear();
+            if (!place(req, setups)) return fail(err_);
+        }
     }
     const size_t row = static_cast<size_t>(pack_.geo.n_embd);
-    if (const cudaError_t e = cudaHostAlloc(reinterpret_cast<void**>(&rows_h_), static_cast<size_t>(chunk_) * row * 4 * (window_ > 1 ? 2 : 1), cudaHostAllocPortable); e != cudaSuccess)
+    if (const cudaError_t e = cudaHostAlloc(reinterpret_cast<void**>(&rows_h_), static_cast<size_t>(chunk_) * row * 4 * (mtp_ ? 2 : 1), cudaHostAllocPortable); e != cudaSuccess)
         return fail(std::string("page-locked memory: ") + cudaGetErrorString(e));
     for (const Stage::Setup& s : setups) {
         stages_.push_back(std::make_unique<Stage>());
         if (!stages_.back()->open(s, err_)) return fail(err_);
-        basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, fp16 KV %s%s", s.device, s.first, s.last - 1, s.hosted,
-                          static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.window > 1 && s.last == pack_.geo.n_layers ? ", the drafter" : "");
+        if (moe) {
+            const Stage& t = *stages_.back();
+            basalt::log::info("basalt qwen35", "card %d: layers %d to %d, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, %s KV %s at the full context, %lld of the experts' places lent to prompt chunks over %d tokens, %d CPU workers%s%s",
+                              s.device, s.first, s.last - 1, static_cast<long long>(t.experts().slots()), static_cast<long long>(t.experts().total()),
+                              static_cast<double>(t.experts().bytes()) / kGiB, static_cast<double>(t.experts().held_bytes()) / kGiB, static_cast<long long>(context_),
+                              kv_name(), gib(t.kv_bytes()).c_str(), static_cast<long long>(t.lends() ? t.experts().lendable() : 0), Dense::kPiece, backend::common::cpu_task_threads(0),
+                              s.helper >= 0 ? ", a helper card for experts" : "", s.mtp && s.last == pack_.geo.n_layers ? ", the drafter" : "");
+            // the plan's promise against what the card gave: the free memory it was calculated from may have moved since
+            if (auto_split_ && t.experts().slots() < t.experts().total())
+                basalt::log::warn("basalt qwen35", "gpu-mode auto divided the layers expecting a place for every expert, and card %d has %lld of %lld: --gpu-mode peer may be the faster one",
+                                  s.device, static_cast<long long>(t.experts().slots()), static_cast<long long>(t.experts().total()));
+            continue;
+        }
+        basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, %s KV %s%s", s.device, s.first, s.last - 1, s.hosted,
+                          static_cast<long long>(context_), kv_name(), gib(stages_.back()->kv_bytes()).c_str(), s.mtp && s.last == pack_.geo.n_layers ? ", the drafter" : "");
     }
-    if (split() && !behind_.open(static_cast<size_t>(chunk_) * row * (window_ > 1 ? 2 : 1), [this](const float* in, int rows, int64_t pos, std::string& err) { return read(in, rows, pos, err); }, err_))
-        return fail(err_);
+    if (split()) {
+        if (!behind_.open(static_cast<size_t>(chunk_) * row * (mtp_ ? 2 : 1), [this](const float* in, int rows, int64_t pos, std::string& err) { return read(in, rows, pos, err); }, err_))
+            return fail(err_);
+        crossing_ = behind_.buffer(err_);
+    }
+    if (block_.present) {
+        drafter_ = std::make_unique<basalt::oldgpu::Dflash2>();
+        if (!drafter_->open(drafter(&last()), err_)) return fail(err_);
+        basalt::log::info("basalt qwen35", "drafter: DFlash 2 on card %d, %d layers, blocks of %d, %s", last().device(), static_cast<int>(block_.layers.size()), block_.block,
+                          gib(drafter_->bytes()).c_str());
+    }
     return {};
 } catch (const std::exception& e) {
     return {model::Status::Error, std::string("qwen35: ") + e.what()};
@@ -142,7 +207,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
 
 model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (stages_.empty()) return {model::Status::Error, "qwen35: the model is not planned"};
-    sessions.push_back(model::make_conversation_session(*this, "fp16"));
+    sessions.push_back(model::make_conversation_session(*this, kv_name()));
     return {};
 }
 
@@ -150,7 +215,7 @@ bool Model::reset() {
     std::string dropped;   // a failed prompt's state goes with it
     if (split()) (void) behind_.settle(dropped);
     err_.clear();
-    pos_ = 0, fed_rows_ = 0;
+    pos_ = 0, fed_rows_ = 0, read_to_ = written_ = 0;
     for (const auto& s : stages_)
         if (!s->reset(err_)) return false;
     return true;
@@ -178,13 +243,66 @@ bool Model::embed(const int32_t* tokens, int n, float* out) {
     return true;
 }
 
+basalt::oldgpu::Dflash2::Setup Model::drafter(const Stage* last) {
+    basalt::oldgpu::Dflash2::Setup d;
+    basalt::oldgpu::Dflash2Shape& sh = d.shape;
+    sh.layers = static_cast<int>(block_.layers.size()), sh.block = block_.block, sh.mask_id = block_.mask_id;
+    sh.n_head = block_.n_head, sh.n_kv = block_.n_kv, sh.hd = block_.head_dim, sh.n_ff = block_ff_, sh.window = block_.window;
+    sh.conv_group = block_.conv_group, sh.rank = block_.rank, sh.top_k = block_.top_k, sh.taps = static_cast<int>(block_.target_layers.size());
+    sh.eps = block_.eps, sh.rope_base = block_.theta;
+    sh.width = pack_.geo.n_embd, sh.vocab = pack_.geo.n_vocab;
+    d.pack = [this](const std::string& name, basalt::oldgpu::PackTensor& out) {
+        const TensorInfo* t = pack_.find("dflash." + name);
+        if (t != nullptr) out = {static_cast<int>(t->type), pack_.file->tensor_data(*t), tensor_payload_bytes(*t)};
+        return t != nullptr;
+    };
+    d.context = context_, d.chunk = static_cast<int>(std::min<int64_t>(chunk_, context_)), d.half_cores = half_cores_;
+    if (half_cores_) d.few_types = basalt::oldgpu::kFewLow | basalt::oldgpu::kFewMore;   // a checked window's taps, as the stage's own rows
+    d.embed = [this](const int32_t* tokens, int rows, float* out, std::string& err) {
+        if (embed(tokens, rows, out)) return true;
+        err = err_;
+        return false;
+    };
+    if (last == nullptr) return d;
+    d.device = last->device(), d.stream = last->stream(), d.head = &last->head_matrix();
+    for (const int layer : block_.target_layers) d.crossing += layer < last->first();
+    return d;
+}
+
+// A step's price by the rows it checks, with every MLP on cards that have q8_few_kernel: one row and two take the chains, and
+// from the few-row kernel on a further row costs about a fortieth of the first. Measured on an RTX A4000 with the UD-IQ3_XXS file at a
+// depth of 8,192 (docs/oldgpu/QWEN38_27B.md); the server's own times replace them as rounds are timed.
+int Model::window_shape(double* check, double* rest, int n) const {
+    if (!few_rows_ || mtp_) return 0;   // the layer drafter's steps are not in the table
+    static constexpr double kCheck[] = {40.0, 47.0, 56.0, 59.0, 62.0, 63.0, 64.0, 65.0};
+    const int rows = std::min({n, window_, static_cast<int>(std::size(kCheck))});
+    for (int t = 0; t < rows; ++t) check[t] = kCheck[t], rest[t] = !drafter_ ? 0.0 : t == 0 ? 8.0 : 10.5;   // the drafter's pass, head and taps
+    return rows;
+}
+
+Stage::Tap Model::taps(const Stage& s, Stage::Rows how, int slot) {
+    if (!drafter_) return {};
+    return [this, cores = how == Stage::Rows::long_prompt, slot, from = &s == &last() ? nullptr : s.stream()](int layer, const float* x, int rows, std::string& err) {
+        const std::vector<int>& of = block_.target_layers;
+        return drafter_->tap(static_cast<int>(std::find(of.begin(), of.end(), layer) - of.begin()), x, 0, rows, cores, from, slot, err);
+    };
+}
+
+bool Model::last_part(const float* in, int rows, int64_t pos, Stage::Rows how, std::string& err) {
+    Stage& s = last();
+    const bool cores = how == Stage::Rows::long_prompt;
+    // the taps of the first card's layers lie in host memory since its give()
+    return s.take(in, rows, err) && (!drafter_ || drafter_->begin(rows, cores, nullptr, s.spare_rows(), slot(in), err)) &&
+           s.forward(rows, pos, how, taps(s, how, slot(in)), err) && (!drafter_ || drafter_->commit(rows, pos, cores, err));
+}
+
 bool Model::read(const float* in, int rows, int64_t pos, std::string& err) {
     Stage& s = last();
     const float* tokens = in + static_cast<size_t>(rows) * static_cast<size_t>(pack_.geo.n_embd);
-    const int pending = window_ > 1 ? static_cast<int>(pos - s.followed()) : 0;   // the position before the chunk's
+    const int pending = mtp_ ? static_cast<int>(pos - s.followed()) : 0;   // the position before the chunk's
     if (pending > 0 && !s.follow(tokens, 1, Stage::Rows::window, err)) return false;
-    if (!s.take(in, rows, err) || !s.forward(rows, pos, how_, err)) return false;
-    if (window_ > 1 && rows > 1 && !s.follow(tokens + pack_.geo.n_embd, rows - 1, how_, err)) return false;
+    if (!last_part(in, rows, pos, how_, err)) return false;
+    if (mtp_ && rows > 1 && !s.follow(tokens + pack_.geo.n_embd, rows - 1, how_, err)) return false;
     return s.drain(err);
 }
 
@@ -204,26 +322,28 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     err_.clear();
     if (n < 1 || n > (prompt ? chunk_ : window_) || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     if (!prompt && !settle()) return false;
+    const basalt::oldgpu::FeedRoom room = basalt::oldgpu::feed_room(pos_, n, prompt, context_, read_to_, written_);
+    if (!hold_kv(room.positions, room.give_back)) return false;
     const size_t E = static_cast<size_t>(pack_.geo.n_embd), values = static_cast<size_t>(n) * E;
-    const bool drafting = window_ > 1;
+    const Stage::Rows how = prompt ? how_ : Stage::Rows::window;
     // a prompt's later chunks leave one cell open, which read() fills
-    if (drafting && !(prompt && fed_prompt_) && (!settle() || !catch_up(tokens[0]))) return false;
+    if (mtp_ && !(prompt && fed_prompt_) && (!settle() || !catch_up(tokens[0]))) return false;
     Stage& s = *stages_.front();
     if (!s.drain(err_) || !embed(tokens, n, rows_h_)) return false;   // the last chunk may still read rows_h_
     if (split()) {
-        if (!s.take(rows_h_, n, err_) || !s.forward(n, pos_, prompt ? how_ : Stage::Rows::window, err_)) return false;
+        // the buffer before the forward: until it is free the chunk two back may read the block drafter's slot that goes with it
         float* across = behind_.buffer(err_);
-        if (across == nullptr || !s.give(across, n, err_)) return false;
+        if (across == nullptr || !s.take(rows_h_, n, err_) || !s.forward(n, pos_, how, taps(s, how, slot(across)), err_) || !s.give(across, n, err_)) return false;
         if (prompt) {
-            if (drafting) std::copy_n(rows_h_, values, across + values);
+            if (mtp_) std::copy_n(rows_h_, values, across + values);
             behind_.queue(n, pos_);
-        } else if (!last().take(across, n, err_) || !last().forward(n, pos_, Stage::Rows::window, err_)) {
+        } else if (!last_part(across, n, pos_, how, err_)) {
             return false;
         }
     } else if (prompt) {
-        if (drafting) std::copy_n(rows_h_, values, rows_h_ + values);
+        if (mtp_) std::copy_n(rows_h_, values, rows_h_ + values);
         if (!read(rows_h_, n, pos_, err_)) return false;
-    } else if (!s.take(rows_h_, n, err_) || !s.forward(n, pos_, Stage::Rows::window, err_)) {
+    } else if (!last_part(rows_h_, n, pos_, how, err_)) {
         return false;
     }
     if (!prompt) {
@@ -264,7 +384,9 @@ bool Model::draft(int32_t anchor, int n, const std::function<bool(int, int)>& ne
     if (!settle()) return false;
     Stage& s = last();
     n = static_cast<int>(std::min<int64_t>(n, context_ - pos_ - 1));
-    if (window_ < 2 || pos_ == 0 || n < 1 || s.followed() >= pos_) return true;
+    if (drafter_) return drafter_->draft(anchor, pos_, std::clamp(n, 0, drafter_->drafts()), ids, chance, made, err_);
+    if (!mtp_ || pos_ == 0 || n < 1 || s.followed() >= pos_) return true;
+    if (!hold_kv(std::min(pos_ + n, context_), false)) return false;   // the drafter's cells of the tokens it proposes
     if (!catch_up(anchor)) return false;
     for (;;) {
         if (!s.drafted(ids[made], chance[made], err_)) return false;
@@ -275,25 +397,29 @@ bool Model::draft(int32_t anchor, int n, const std::function<bool(int, int)>& ne
 }
 
 void Model::restored(int64_t position) {
-    pos_ = position, fed_rows_ = 0;
+    pos_ = position, fed_rows_ = 0, read_to_ = 0;
     for (const auto& s : stages_) s->restored(position);
 }
 
 void Model::running_state(core::RunningState& s) const {
     stages_.front()->running_state(s.regions);
     s.stream = stages_.front()->stream();
-    if (!split()) return;
-    last().running_state(s.peer_regions);
-    s.peer_stream = last().stream();
-    s.peer_device = last().device();
+    if (split()) {
+        last().running_state(s.peer_regions);
+        s.peer_stream = last().stream();
+        s.peer_device = last().device();
+    }
+    // the drafter's behind all layers', so that a saved state has the same bytes wherever the cards divide the layers
+    if (drafter_) drafter_->rings(split() ? s.peer_regions : s.regions);
 }
 
 std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
     std::vector<model::ConversationCells> all;
-    constexpr size_t kRow = basalt::oldgpu::attention::kDim * sizeof(uint16_t);
     for (const auto& s : stages_)
-        for (const basalt::oldgpu::attention::Cache& c : s->caches())
-            all.push_back(basalt::oldgpu::cells_of(s->device(), positions, 1, basalt::oldgpu::attention::kDim, {{c.k, kRow}, {c.v, kRow}}));
+        for (const basalt::oldgpu::attention::Cache& c : s->caches()) {
+            const size_t row = static_cast<size_t>(basalt::oldgpu::attention::cell_words(c.form)) * sizeof(uint16_t);
+            all.push_back(basalt::oldgpu::cells_of(s->device(), positions, 1, basalt::oldgpu::attention::kDim, {{c.k, row}, {c.v, row}}, int8_kv_ ? 1 : 0));
+        }
     return all;
 }
 
@@ -305,7 +431,11 @@ bool Model::copy_cells(int device, void* to, const void* from, size_t bytes, boo
 
 model::WeightPlaces Model::weight_places() const {
     model::WeightPlaces w;
-    for (const auto& s : stages_) w.trunk_host += s->hosted_bytes();
+    for (const auto& s : stages_) {
+        const basalt::oldgpu::ExpertTally t = s->tally();
+        w.experts_vram += t.vram, w.experts_ram += t.ram, w.experts_file += t.file;
+        w.trunk_host += s->hosted_bytes();
+    }
     if (const TensorInfo* t = pack_.find("token_embd.weight")) w.trunk_host += tensor_payload_bytes(*t);
     return w;
 }

@@ -106,6 +106,78 @@ EXPERT_HD inline float swiglu_softcapped(float g, float u, float gate_cap, float
     return softcap(g, gate_cap) / one_plus_exp_neg(g) * softcap(u, up_cap);
 }
 
+// The functions from here to ByColumn are the later forms: GELU experts and capped logits, SwiGLU with hard limits, and
+// the routers' gates of src/oldgpu/routing.hpp. The same
+// rule: FMAs and single operations only, so that a compiler has nothing to contract and card and CPU agree bit for bit.
+
+/// exp(x), the argument clamped to the normal range.
+EXPERT_HD inline float exp_any(float x) {
+    float y = x < kExpLo ? kExpLo : x;
+    y = y > kExpHi ? kExpHi : y;
+#if defined(__CUDA_ARCH__)
+    const float n = rintf(y * kLog2e);
+#else
+    const float n = std::nearbyint(y * kLog2e);
+#endif
+    float r = fma32(n, -kLn2Hi, y);
+    r = fma32(n, -kLn2Lo, r);
+    return exp_poly(r) * pow2(static_cast<int32_t>(n));
+}
+/// tanh(x).
+EXPERT_HD inline float tanh_any(float x) { return softcap(x, 1.0f); }
+/// GELU in its tanh form: 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))).
+EXPERT_HD inline float gelu_tanh(float x) {
+    const float inner = fma32(0.044715f * (x * x), x, x);
+    const float half = 0.5f * x;
+    return fma32(half, tanh_any(0.7978845608028654f * inner), half);
+}
+/// SwiGLU with hard limits: silu(min(g, gate_max)) * clamp(u, -up_limit, up_limit). A limit of 0 is none.
+EXPERT_HD inline float swiglu_clamped(float g, float u, float gate_max, float up_limit) {
+    if (gate_max > 0.0f && g > gate_max) g = gate_max;
+    if (up_limit > 0.0f) u = u > up_limit ? up_limit : u < -up_limit ? -up_limit : u;
+    return silu(g) * u;
+}
+/// log(x) for a normal x > 0, after Cephes' logf (S. Moshier; the polynomial on [sqrt(1/2), sqrt(2)]).
+EXPERT_HD inline float log_normal(float x) {
+#if defined(__CUDA_ARCH__)
+    const uint32_t bits = __float_as_uint(x);
+#else
+    uint32_t bits;
+    std::memcpy(&bits, &x, sizeof bits);
+#endif
+    int32_t e = static_cast<int32_t>((bits >> 23) & 0xffu) - 126;
+    const uint32_t frac = (bits & 0x007fffffu) | 0x3f000000u;   // the mantissa in [0.5, 1)
+#if defined(__CUDA_ARCH__)
+    float m = __uint_as_float(frac);
+#else
+    float m;
+    std::memcpy(&m, &frac, sizeof m);
+#endif
+    if (m < 0.707106781186547524f) e -= 1, m = m + m - 1.0f;
+    else m = m - 1.0f;
+    const float z = m * m;
+    float p = 7.0376836292e-2f;
+    p = fma32(p, m, -1.1514610310e-1f);
+    p = fma32(p, m, 1.1676998740e-1f);
+    p = fma32(p, m, -1.2420140846e-1f);
+    p = fma32(p, m, 1.4249322787e-1f);
+    p = fma32(p, m, -1.6668057665e-1f);
+    p = fma32(p, m, 2.0000714765e-1f);
+    p = fma32(p, m, -2.4999993993e-1f);
+    p = fma32(p, m, 3.3333331174e-1f);
+    const float fe = static_cast<float>(e);
+    float y = p * m * z;
+    y = fma32(fe, kLn2Lo, y);
+    y = fma32(-0.5f, z, y);
+    return fma32(fe, kLn2Hi, m + y);
+}
+/// log(1 + exp(x)).
+EXPERT_HD inline float softplus(float x) {
+    if (x > 24.0f) return x;              // exp(-x) is below half an ulp of x
+    if (x < -15.0f) return exp_any(x);    // log(1 + t) = t within t^2 / 2
+    return log_normal(one_plus_exp_neg(-x));
+}
+
 /// Where a matrix stored by column has its bytes, as many as by row; rows and cols are multiples of 32.  Its type has
 /// four bits a value and one scale for 32 values of a row: MXFP4 (an exponent byte) or Q4_0 (an FP16).  The scales come
 /// first, a run of all rows for each 32 columns.  Then every lane has its columns one after another, l, l + 32, ...: a

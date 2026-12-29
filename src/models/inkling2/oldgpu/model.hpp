@@ -84,7 +84,7 @@ private:
     /// Room in every stage's caches for the first `positions` positions, before anything of a feed is computed.
     bool hold_kv(int64_t positions, bool give_back, bool left = false);
 
-    static constexpr int kChunk = 4096;   ///< a prompt's rows at a time
+    static constexpr int kChunk = 4096, kLongChunk = 8192;   ///< a prompt's rows at a time: beside a helper card, and elsewhere
     static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gets back the experts' room a long one took
     static constexpr int kParts = 2;      ///< of a feed, side by side in the chunk's buffers
 public:

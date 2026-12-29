@@ -6855,9 +6855,11 @@ int OldGpuQwen4Runtime::generate() {
         std::copy(std::begin(chance), std::end(chance), stated);
         made = 0;
         const bool again = !stop && policy.draft_next();
+        const auto t_draft = std::chrono::steady_clock::now();
         if (again && !draft_ahead()) return 1;
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_round).count();
-        policy.observe_round(drafted, again, rows, kept, ms);
+        const auto t_done = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t_done - t_round).count();
+        policy.observe_round(drafted, again, rows, kept, ms, again ? std::chrono::duration<double, std::milli>(t_done - t_draft).count() : 0.0);
         policy.observe_window(stated, rows, kept - 1, ms);
     }
     const auto t_end = std::chrono::steady_clock::now();

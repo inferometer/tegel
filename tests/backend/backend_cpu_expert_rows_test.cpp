@@ -3,6 +3,7 @@
 // include/basalt/artifact/dequant.hpp.  No packed type falls back to the scalar rows for its width.  The engine applies the
 // scales behind an NVFP4 expert.
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "backend/common/cpu_expert_kernels.hpp"
 #include "backend/common/cpu_expert_quant.hpp"
 #include "backend/common/cpu_expert_run.hpp"
@@ -46,7 +47,7 @@ void fail(QuantFormat fmt, const char* what) {
 
 bool avx2() {
 #if defined(__GNUC__) && defined(__x86_64__)
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+    return basalt::platform::cpu_has_avx2();
 #else
     return false;
 #endif

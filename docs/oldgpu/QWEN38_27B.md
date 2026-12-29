@@ -2,7 +2,7 @@
 
 An old-GPU build runs the dense Qwen models (`qwen35`: Qwen3.8-27B, Qwen3.5) on a runtime of its own,
 `src/models/qwen35/oldgpu`, with the shared kernels of `src/oldgpu`. The upstream runtime needs FP8 and FP4 tensor cores.
-`qwen35moe` still uses the older path.
+The routed-expert variant `qwen35moe` runs on the same runtime, not yet with a real model: [Qwen3.6-35B-A3B on old cards](QWEN36_35B.md).
 
 ## Pack
 
@@ -92,8 +92,24 @@ conversation; the server also stops at its checkpoints, so the last few tokens o
 
 ## Drafting
 
-`--spec N` checks windows of up to 4 tokens; `--spec 0` turns drafting off. A draft reads only the first 65,536 rows of the output head,
-since token ids run roughly by frequency; a wrong draft costs time and never changes the text.
+A pack with the DFlash 2 block drafter ([z-lab/Qwen3.8-27B-DFlash2](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)) drafts with it: up
+to 7 tokens at once, from the rows of five of the model's layers, and `--spec N` checks windows of up to 8 tokens. It runs on the card with
+the output head, with the code Muse Glimmer's drafter uses; with two cards the first card's rows cross to it with each chunk.
+
+Where every MLP is on cards with the few-row kernel (RTX 30 and newer), the model hands the server's draft policy the price of a step
+by the rows it checks, so the first request already offers the widest window that pays. The prices are measured on one RTX A4000 at 140 W
+with the UD-IQ3_XXS file (step logs of jobs dense-d2 and dense-d3, `--draft-log`): checking 1 row 40 ms, 2 rows 47, 3 rows 56, 4 rows 58
+to 59, 5 rows 61 to 64, 8 rows 64 after 2,048 tokens and 68 after 8,192; the drafter after a step 8 to 9.5 ms (handed over as 8 and 10.5). The server's own times
+replace them as steps are timed, so another card or file corrects itself. Measured with them, same card, cold, 128 tokens written,
+`--spec 8`: 56.8 and 56.6 tok/s after 2,048 tokens (31 steps, 97 drafts kept of 203) against 49.2 without the prices (40 steps) and 24.4
+plain; 45.9 and 45.9 after 8,192 (38 steps, 91 of 200) against 46.2 and 24.0. llama.cpp b13708 with the same files and its best count
+of drafts (5 a step): 55.3 after 2,048 (another reply) and 46.0 after 8,192 (the same reply as ours). The reply is the plain one's in
+every case.
+
+Without it the MTP layer drafts one token a step, and `--spec N` checks windows of up to 4 tokens. Such a draft reads only the first 65,536
+rows of the output head, since token ids run roughly by frequency.
+
+`--spec 0` turns drafting off. A wrong draft costs time and never changes the text.
 
 ## Speed
 
@@ -151,4 +167,13 @@ MLPs in host memory (not timed). With 131,072 none starts, and the error says ho
 
 ## Not there yet
 
-One conversation at a time, no images, no `--kv` but fp16, no `--kv-resident`, no rope scaling, and at most two cards.
+One conversation at a time, no images, `--kv fp16` only, no `--kv-resident`, no rope scaling, and at most two cards.
+
+`--kv int8` is refused for this model on these cards. The attention it shares with Qwen3.6-35B-A3B has 8-bit cells (codes with a scale
+for each 32 values, 272 bytes a cell instead of 512), and there they are measured
+([QWEN36_35B.md](QWEN36_35B.md#flags)); with this model, and beside its block drafter, they have not run.
+
+A long prompt read in one piece and the same prompt cut by the conversation cache (the default: the server reads up to a state it keeps, then
+the rest) have different last digits, because a long piece's rounding depends on the rows it holds. That is the server's and this runtime's
+shared code; it was measured with Qwen3.6-35B-A3B ([there](QWEN36_35B.md#on-the-real-model): mean KLD 0.00133 between the two, both level
+against llama.cpp), not with this model.
