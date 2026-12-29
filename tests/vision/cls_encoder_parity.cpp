@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <random>
 #include <string>
@@ -24,6 +25,7 @@
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/long_work.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/vision/encoder_cpu.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "vision_kernels.cuh"
@@ -502,7 +504,11 @@ void bench() {
 
 int main() {
     if (cudaFree(nullptr) != cudaSuccess) { std::printf("no CUDA device\n"); return 77; }
-    const std::string path = "cls_encoder_parity.gguf";
+    // TEGEL: the made-up projector (112 MB) goes to the temporary folder, not to the folder the test is started from, and
+    // leaves with the test however it ends: a library that cannot load ends the program from inside.
+    static const std::string path =
+        (std::filesystem::temp_directory_path() / ("cls_encoder_parity_" + std::to_string(basalt::platform::process_id()) + ".gguf")).string();
+    std::atexit([] { std::remove(path.c_str()); });
     write_gguf(path.c_str());
     check_patch_rows(57, 23);
     check_patch_rows(40, 40);
