@@ -23,6 +23,8 @@
 #include "basalt/backend/types.hpp"
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -141,6 +143,33 @@ inline constexpr bool gdn_in_chunks(int64_t gdn_value_heads) { return gdn_value_
 /// arithmetic it held at 16,000 and 32,000 tokens and not at 60,000. Flash-Next did not hold at 32,000
 /// (docs/oldgpu/TECHNIQUES.md) and has no such choice.
 inline constexpr bool attention_once_offered(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
+/// Whether --prompt-attention accurate-fp16 exists for the model: its prompt attention then sums the second halves'
+/// products in FP16 (QsaAttnPlan::half_sums). The 35B-A3B, as a choice. Flash-Next's outputs are not measured with it.
+inline constexpr bool attention_half_sums_offered(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
+/// Whether --prompt-attention accurate takes those sums where the cards' rates say they are the faster ones
+/// (sums_at_half_rate): no model, as none's outputs with them have passed the project's limits against the exact
+/// arithmetic; accurate keeps FP32 sums on every card.
+inline constexpr bool attention_sums_by_rate(int64_t) { return false; }
+/// Whether a card's tensor cores sum in FP32 at half the rate of FP16 sums. `ratios`: the first rate over the second,
+/// each pair timed in turn. The cards measured lie near 0.5 (RTX 3070, RTX 2070 SUPER) or near 1 (RTX 3060, RTX A4000);
+/// the median decides, so that one disturbed pair does not, and a median that is near neither says no: the form changes
+/// bits and must not follow what else the card was doing.
+inline bool sums_at_half_rate(std::vector<double> ratios) {
+    if (ratios.empty()) return false;
+    const auto mid = ratios.begin() + static_cast<std::ptrdiff_t>(ratios.size() / 2);
+    std::nth_element(ratios.begin(), mid, ratios.end());
+    return *mid >= 0.4 && *mid <= 0.6;
+}
+/// Whether no FP16 sum of QsaAttnPlan::half_sums can pass FP16's range. `q_weight` and `k_weight`: the largest norm weights
+/// of the attention's queries and keys, which are rows of RMS 1 times those weights, so no longer than sqrt(head_dim)
+/// times them. A second half is at most 2^-11 of its value: a run of a score sums at most 2^-11 |q| |k| with FP16 keys and
+/// 2^-11 * 8 |q| with 64 INT8 codes below 1. A run of a value sums 32 weights of at most 2^-11 times values in range, by
+/// its form.
+inline bool half_sums_in_range(double q_weight, double k_weight, int64_t head_dim) {
+    constexpr double kMost = 65504.0;
+    const double q = std::sqrt(static_cast<double>(head_dim)) * q_weight, k = std::sqrt(static_cast<double>(head_dim)) * k_weight;
+    return std::isfinite(q) && std::isfinite(k) && q <= kMost && k <= kMost && std::ldexp(q * std::max(k, 8.0), -11) <= 0.5 * kMost;
+}
 /// Whether a long prompt's hyper-connection products run on the FP16 tensor cores of RTX cards: the 35B-A3B, whose
 /// outputs came closer to the reference with them. Flash-Next keeps the integer products until measured.
 inline constexpr bool hc_on_cores(int64_t gdn_value_heads) { return gdn_value_heads == 32; }

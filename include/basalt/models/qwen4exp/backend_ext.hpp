@@ -544,6 +544,11 @@ struct QsaAttnPlan {
     /// On tensor cores the prompt attention rounds queries and softmax weights to FP16 once; else each is two FP16 halves,
     /// within 2e-5 of FP32 at twice the products.
     bool one_rounding = false;
+    /// With two halves, the second halves' products are summed in FP16 over runs of 64 values (scores) and 32 keys
+    /// (values) and each run is added to the FP32 sum.  For cards whose tensor cores sum in FP32 at half the rate of FP16
+    /// sums: other bits than FP32 sums throughout, as close to the exact sum.  The caller has checked that no run can
+    /// pass FP16's range.
+    bool half_sums = false;
 };
 
 /// QSA attention call.  The model produces q/q_full (normed + rotated), new_k/new_v (normed + rotated), indexer
@@ -722,9 +727,10 @@ struct PromptProductsArgs {
     int64_t cols = 0;    ///< the most columns of a matrix
     std::vector<std::pair<backend::QuantFormat, int64_t>> matrices;   ///< the dense matrices' formats and rows
     std::vector<RoutedExpertsPlan> experts;                           ///< the layers' experts
-    QsaKvMode kv_mode = QsaKvMode::F16;                               ///< QsaAttnPlan's, as are fp32 and one_rounding
+    QsaKvMode kv_mode = QsaKvMode::F16;                               ///< QsaAttnPlan's, as are fp32, one_rounding and half_sums
     bool fp32 = false;
     bool one_rounding = false;
+    bool half_sums = false;
     bool dense8 = false;   ///< dense products take their rows in 8-bit codes, not 16-bit ones
     bool gdn_chunks = false;   ///< the GDN recurrence takes 16 rows at once on FP16 tensor cores, where every card has them
     bool hc_cores = false;     ///< the hyper-connections' products take FP16 rows on those cores, not integer codes

@@ -367,6 +367,35 @@ every model of this runtime with 256-wide heads, and the runtime says which form
 one rounding its KLD held (upper bound +0.0004 over eight reads) but its best token did not at 32,000 tokens (-0.67
 points, lower bound -1.11 over 597 rows, against a limit of -0.3).
 
+The two halves' second products can be summed in FP16 (`QsaAttnPlan::half_sums`, `--prompt-attention accurate-fp16` on
+Qwen4-35B-A3B). The tensor cores of some cards sum FP16 products in FP32 at half the rate at which they sum them in FP16:
+of the cards measured an RTX 3070 and an RTX 2070 SUPER do (22.7 against 44.6 T products a second on the RTX 3070), an
+RTX 3060 and an RTX A4000 do not (26.9 and 26.6, 44.9 and 45.5). A second half is at most 2^-11 of its value, so its
+products are small: they are summed in FP16 over a run of 64 values of a score, or of 32 keys of a value, and each run
+is added to the FP32 sum, while the first halves keep FP32 sums. Against the exact sum the scores are no further off
+than with FP32 sums throughout: on 37.6 M scores of a 60,000-token chat the rms error was 2.5e-7 of the scores' rms
+with the runs and 4.2e-7 without (FP32 sums round 32 times a score, the runs 17 times; rounding once gives 1.3e-4).
+No run can pass FP16's range: the runtime bounds a run from the file's norm weights at load
+(`shape::half_sums_in_range`; 0.77 against 65,504 for the UD-IQ4_XS file) and keeps FP32 sums otherwise. The kernel
+alone, 2,048 rows at 8,192 cells, three sizes of a tile's union, two runs a form: on the RTX 3070 10 to 27 % sooner
+with 16-bit K/V (5,370 to 4,330 us at 512 blocks a tile) and 7 to 20 % with INT8 K/V; on the RTX 2070 SUPER 9 to 18 %
+sooner in five of the six cases and level in one, its two runs of a form up to 15 % apart; on the RTX 3060 4 to 7 %
+later (medians of three runs), on the RTX A4000 1 to 7 % later. The form is Basalt's for its dense prompt attention (`src/models/deepseek41/kernels/prefill_attn.cu`, FP16
+sums gathered into FP32); here it serves the second halves alone. The rates are timed at each start
+(`core_sum_rates`, the median of five pairs), and the log names them.
+
+| `--prompt-attention` | Queries and softmax weights | Sums | Fastest where | Output from card to card |
+|---|---|---|---|---|
+| `accurate` (default) | two FP16 halves | FP32 | of the accurate forms: where FP32 sums run at the full rate (RTX 3060, RTX A4000) | the same bits on every RTX card |
+| `accurate-fp32` | two FP16 halves | FP32 | as `accurate` | the same bits on every RTX card |
+| `accurate-fp16` | two FP16 halves | first halves FP32, second halves FP16 runs | of the accurate forms: where FP32 sums run at half the rate (RTX 3070, RTX 2070 SUPER) | the same bits on every RTX card; other last bits than `accurate` |
+| `fast` | rounded to FP16 once | FP32 | everywhere | the same bits on every RTX card; outside the limits at 60,000 tokens |
+
+`accurate` does not take the FP16 runs by itself on any card (`shape::attention_sums_by_rate`): their output has not
+been measured against the exact arithmetic yet. In a split both cards take the form the flag names. A chat stored on
+disk with one form is not continued with another. GTX cards, and RTX cards beside one, compute this attention in FP32,
+and none of the values changes that.
+
 ### 36 FP32 prompt attention in tiles
 - **What:** a row and a key head a block read four bytes of shared memory for every multiply-add, and waited for that. In a tile a read of four of a
   query's values serves four keys, a read of four weights serves four values of each, and two rows share the reads of the cache.

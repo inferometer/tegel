@@ -29,6 +29,7 @@
 #endif
 #endif
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -302,6 +303,21 @@ constexpr uint64_t kGiB = 1073741824ull;
 constexpr uint64_t kMiB = 1048576ull;
 
 // ---- tests ----------------------------------------------------------------------------------------------------
+
+void test_attention_sums() {
+    using namespace shape;
+    check(sums_at_half_rate({0.50, 0.51, 0.49, 0.50, 0.52}), "a card at half the rate takes FP16 sums");
+    check(!sums_at_half_rate({0.99, 1.01, 0.97, 1.00, 1.02}), "a card at the full rate keeps FP32 sums");
+    check(sums_at_half_rate({0.50, 0.95, 0.51, 0.20, 0.49}), "two disturbed pairs of five do not decide");
+    check(!sums_at_half_rate({0.50, 0.95, 0.90, 0.85, 0.49}), "three disturbed pairs do, towards FP32 sums");
+    check(!sums_at_half_rate({0.75, 0.74, 0.76, 0.75, 0.75}), "the empty middle keeps FP32 sums");
+    check(!sums_at_half_rate({0.61}) && sums_at_half_rate({0.60}) && sums_at_half_rate({0.40}) && !sums_at_half_rate({0.39}), "the group near a half is 0.4 to 0.6");
+    check(!sums_at_half_rate({}) && !sums_at_half_rate({0.0}), "no measurement keeps FP32 sums");
+    check(half_sums_in_range(2.0547, 3.0156, 256), "the 35B-A3B's norm weights keep every run in range");
+    check(!half_sums_in_range(2000.0, 3000.0, 256), "norm weights whose run could pass 32,752 do not");
+    check(!half_sums_in_range(5000.0, 0.001, 256), "a query past FP16's range does not");
+    check(!half_sums_in_range(std::nan(""), 1.0, 256) && !half_sums_in_range(1.0, INFINITY, 256), "a weight that is no number does not");
+}
 
 void test_abi_metadata() {
     check(std::string(op_name(OpBit::Linear)) == "linear", "op_name linear");
@@ -807,6 +823,7 @@ void test_required_ops_without_ple_geometry() {
 
 int main() {
     test_abi_metadata();
+    test_attention_sums();
     test_extension_lookup_through_device();
     test_experts_layout_parser();
     test_planner_refusals();
