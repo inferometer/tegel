@@ -170,14 +170,14 @@ class Bench {
 public:
     /// `lent`: bytes the stage borrows for chunks over kOwn rows; 0: no chunk borrows. `kv_positions`: of a K/V that grows, 0: none;
     /// `two`: and of a second conversation's beside it.
-    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0, bool two = false, uint64_t pictures = 0)
+    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0, bool two = false, uint64_t pictures = 0, double prompt_use = 1.0)
         : model_(model), section_(section), lent_(lent) {
         cudaSetDevice(main_card);
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
         const int layers = static_cast<int>(model.shape().layers.size());
         RoutedExperts::Setup s;
         s.model = &model, s.blobs = section.data(), s.file = basalt::core::FileRange(path, 0, model.section()), s.most_ram = most_ram;
-        s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.reply_places = lent > 0, s.full_chunks = lent == 0, s.device = main_card, s.helper = helper, s.stream = stream, s.later_bytes = later_bytes, s.picture_bytes = pictures;
+        s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.full_chunks = lent == 0, s.device = main_card, s.helper = helper, s.stream = stream, s.later_bytes = later_bytes, s.picture_bytes = pictures, s.prompt_use = prompt_use;
         for (int e = 0; e < kExperts; ++e)
             for (int l = 0; l < layers; ++l) s.ranked.emplace_back(l, e);
         if (kv_positions > 0) {
@@ -429,6 +429,21 @@ void uncounted(const Named& model, const std::vector<uint8_t>& section, const st
     check(ok && b.first_hits > 0, "one counted row brought them onto it: " + std::to_string(b.first_hits) + " hits on the next row's first visits " + b.err);
 }
 
+/// A prompt's use counts what the setup says: experts that written rows have used on four visits give way to those that four rows
+/// of a prompt use (eight visits), and keep their places where a prompt row counts 0.3 of a written one.
+void prompt_use(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
+    for (const double use : {1.0, 0.3}) {
+        Bench b(0, -1, model, section, path, 27.0, UINT64_MAX, 0, 0, 0, false, 0, use);
+        const auto cold = [](int j) { return kExperts - 1 - j; };
+        bool ok = true;
+        for (int twice = 0; twice < 2; ++twice)
+            for (int first = 0; first + 2 * kUsed <= kExperts; first += kUsed) ok &= b.forward(1, false, false, [first](int j) { return first + j; });
+        ok &= b.forward(4, true, false, cold) && b.forward(1, false, false, cold) && b.forward(1, false, false, cold);
+        check(ok && (b.first_hits > 0) == (use == 1.0), "a prompt's use counting " + std::to_string(use).substr(0, 3) + (use == 1.0 ? " brings its experts onto the card: " : " leaves the written rows' experts there: ") +
+                                                            std::to_string(b.first_hits) + " hits on the next row's first visits " + b.err);
+    }
+}
+
 /// A card without room for a long chunk's buffers beside its reserve still opens: they are taken, and no expert has a place.
 void no_room(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
     Bench b(0, -1, model, section, path, 2.5, UINT64_MAX, kLent);
@@ -592,6 +607,7 @@ int main() {
     late_lending(large, section, path.string());
     apart(large, section, path.string()), no_room(large, section, path.string());
     uncounted(model, section, path.string());
+    prompt_use(model, section, path.string());
     std::printf("a K/V that grows\n");
     growing(-1, large, section, path.string(), 0), growing(-1, large, section, path.string(), kLent);
     if (cards > 1) growing(1, large, section, path.string(), kLent);

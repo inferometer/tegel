@@ -28,6 +28,10 @@ namespace {
 
 constexpr int kF32 = 0;
 constexpr float kDepthEps = 1e-6f;   // of the norms inside the depth mix and the controllers
+// A prompt's row counts 0.3 of a written token where experts take each other's places, so a reply's own experts get on
+// the card while it is written. The half-life stays at 300 tokens: 150 writes a little faster and costs the read after a
+// long reply 1.5 to 4.5 % on an RTX 2070, 50 costs every read of 800 tokens 3.6 %.
+constexpr double kPromptUse = 0.3;
 
 bool good(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
@@ -353,7 +357,7 @@ bool Stage::end_pictures(std::string& err) {
 bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     basalt::oldgpu::ExpertShape shape;
     shape.n_in = g_.n_embd, shape.n_ff = g_.n_ff_exp, shape.n_expert = g_.n_expert, shape.n_used = g_.n_used, shape.gated = true;
-    e.reply_places = true;
+    e.prompt_use = kPromptUse;
     for (int i = s_.first; i < s_.last; ++i) {
         const inkling2::ExpertLayer& p = s_.pack->experts[static_cast<size_t>(i)];
         if (!basalt::oldgpu::add_expert_layer(shape, i, p.up_type, p.d_type, p.offset, p.blob_bytes, err, p.gu_type)) return false;
