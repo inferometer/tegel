@@ -179,6 +179,14 @@ static __device__ __forceinline__ void ggml_cuda_memcpy_1(void * __restrict__ ds
 template <ggml_type type>
 struct ggml_cuda_type_traits;
 
+// Q2_K, IQ2_XS and IQ2_S again as tiles of bytes (the Q8_0 tile): the loader rounds each weight to a byte under one scale
+// per 32 values, after llama.cpp f863e4313 (Q2_K), 18e1bd7e5 (IQ2_XS) and 9a618ae3f (IQ2_S), ggml-cuda/mmq-load-tiles.cuh,
+// MIT.  That changes the weights by up to 1 % of a block's largest, so these are tile types of their own, taken only where
+// a run asks for them (prefill::mmq::round_to_bytes); the weights' bytes are those of the type each stands for.
+static constexpr ggml_type MMQ_TYPE_Q2_K_BYTES   = (ggml_type) (GGML_TYPE_COUNT + 1);
+static constexpr ggml_type MMQ_TYPE_IQ2_XS_BYTES = (ggml_type) (GGML_TYPE_COUNT + 2);
+static constexpr ggml_type MMQ_TYPE_IQ2_S_BYTES  = (ggml_type) (GGML_TYPE_COUNT + 3);
+
 #define MMQ_TYPE_TRAITS(T, QK, QR, QI, BLOCK)       \
     template <>                                     \
     struct ggml_cuda_type_traits<T> {               \
@@ -195,6 +203,7 @@ MMQ_TYPE_TRAITS(GGML_TYPE_Q4_1, QK4_1, QR4_1, QI4_1, block_q4_1);
 MMQ_TYPE_TRAITS(GGML_TYPE_Q5_0, QK5_0, QR5_0, QI5_0, block_q5_0);
 MMQ_TYPE_TRAITS(GGML_TYPE_Q5_1, QK5_1, QR5_1, QI5_1, block_q5_1);
 MMQ_TYPE_TRAITS(GGML_TYPE_Q2_K, QK_K, QR2_K, QI2_K, block_q2_K);
+MMQ_TYPE_TRAITS(MMQ_TYPE_Q2_K_BYTES, QK_K, QR2_K, QI2_K, block_q2_K);
 MMQ_TYPE_TRAITS(GGML_TYPE_Q3_K, QK_K, QR3_K, QI3_K, block_q3_K);
 MMQ_TYPE_TRAITS(GGML_TYPE_Q4_K, QK_K, QR4_K, QI4_K, block_q4_K);
 MMQ_TYPE_TRAITS(GGML_TYPE_Q5_K, QK_K, QR5_K, QI5_K, block_q5_K);
@@ -209,7 +218,9 @@ MMQ_TYPE_TRAITS(GGML_TYPE_IQ1_S, QK_K, QR1_S, QI1_S, block_iq1_s);
 MMQ_TYPE_TRAITS(GGML_TYPE_IQ1_M, QK_K, QR2_XS, QI2_XS, block_iq1_m);
 MMQ_TYPE_TRAITS(GGML_TYPE_IQ2_XXS, QK_K, QR2_XXS, QI2_XXS, block_iq2_xxs);
 MMQ_TYPE_TRAITS(GGML_TYPE_IQ2_XS, QK_K, QR2_XS, QI2_XS, block_iq2_xs);
+MMQ_TYPE_TRAITS(MMQ_TYPE_IQ2_XS_BYTES, QK_K, QR2_XS, QI2_XS, block_iq2_xs);
 MMQ_TYPE_TRAITS(GGML_TYPE_IQ2_S, QK_K, QR2_S, QI2_S, block_iq2_s);
+MMQ_TYPE_TRAITS(MMQ_TYPE_IQ2_S_BYTES, QK_K, QR2_S, QI2_S, block_iq2_s);
 MMQ_TYPE_TRAITS(GGML_TYPE_IQ3_XXS, QK_K, QR3_XXS, QI3_XXS, block_iq3_xxs);
 MMQ_TYPE_TRAITS(GGML_TYPE_IQ3_S, QK_K, QR3_S, QI3_S, block_iq3_s);
 MMQ_TYPE_TRAITS(GGML_TYPE_IQ4_NL, QK4_NL, QR4_NL, QI4_NL, block_iq4_nl);

@@ -1,10 +1,12 @@
 // tests/oldgpu/types_bench.cu - the speed of each quantized type's products on one card: a few rows (oldgpu::row_product)
 // and a prompt's tiles (prefill::mmq), over enough copies of a matrix to miss every cache.
 //
-//     types_bench [OUTxIN] [type ...]   a line a type; GB/s are of packed weights.  A prompt's tiles also give the bits of
-//                                       their result and how far its first 16 rows are from the FP32 rows' (relative, a row)
+//     types_bench [OUTxIN] [bytes] [type ...]   a line a type; GB/s are of packed weights.  A prompt's tiles also give the
+//                                       bits of their result and how far its first 16 rows are from the FP32 rows'
+//                                       (relative, a row).  bytes: the tiles as --prompt-weights bytes takes them
 #include "oldgpu/row_product.hpp"
 
+#include "basalt/core/prompt_weights.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "random_blocks.hpp"
 
@@ -63,6 +65,7 @@ constexpr size_t kRoom = size_t{256} << 20;
 int main(int argc, char** argv) {
     int kOut = 4096, kIn = 4096;   // or the first argument's, OUTxIN
     if (argc > 1 && std::sscanf(argv[1], "%dx%d", &kOut, &kIn) == 2) --argc, ++argv;
+    if (argc > 1 && std::strcmp(argv[1], "bytes") == 0) basalt::core::prompt_weights::bytes() = true, --argc, ++argv;
     cudaDeviceProp card;
     if (cudaGetDeviceProperties(&card, 0) != cudaSuccess) return std::printf("no CUDA device: skipped\n"), 77;
     uint8_t* w = nullptr;
