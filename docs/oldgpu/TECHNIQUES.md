@@ -927,10 +927,15 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 
   A step of 2,048 tokens costs 0.5 to 0.7 ms a card when the chat reaches it, the first 24,000 tokens at once 5 and 19 ms (split at 262,144,
   one run on 61b786fa4).
-- **The 209 above is a fault in v0.10.0-tegel.2 and v0.10.0-tegel.3.** Where the full K/V left too little room for a long chunk to borrow (5),
-  the chunk kept buffers of its own and the start lost some 390 experts, on a card alone with a context a little over 49,000. Now the
-  start takes the longest chunk that can borrow (`borrow_to_fit` in `src/oldgpu/fit.hpp`) and prints the MiB needed and free. A main card
-  with a helper keeps the longer chunk with buffers of its own.
+- **The 209 above is a fault in v0.10.0-tegel.2 and v0.10.0-tegel.3.** Where the full K/V left too little room for a chunk of 8,192 rows to
+  borrow (5), it kept buffers of its own and the start lost some 380 experts, on a card alone with a context from about 50,000 on. Now the
+  start takes the longest chunk that borrows, in steps of 512 rows down to half the longest (`borrow_to_fit` in `src/oldgpu/fit.hpp`), and
+  prints the MiB needed and free. A main card with a helper keeps the longer chunk with buffers of its own; the other is not measured there.
+- **What the experts and the longer chunk are worth,** RTX 2070 SUPER alone, fp16, PCIe 3.0 x8, two runs each, faf522d23 against the rule. At
+  61,440 8,192 rows of its own against 7,168 that borrow (209 and 587 experts): 12,000 tokens cold 15.0 and 15.4 s, 16,384 in two and three chunks
+  18.6 and 22.6 s, turns of 616 and 4,000 tokens the same, 128 tokens written after the first turn at 33.1 and 34.9 tok/s. At 122,880 4,096 of its own
+  against 3,072 that borrow (380 and 592): 12,000 cold 18.2 and 22.5 s, a turn of 4,000 5.0 and 7.2 s, written 36.0 and 37.4 tok/s, so there the
+  rule keeps the longer one. Same tokens. The limit of half the longest chunk comes from this one card and these two contexts.
 
 ### 20 K/V in RAM and in INT8
 - **K/V in RAM:** pays only where attention reads a few chosen blocks of the past: Qwen4, Flash-Next, NemoChonk. Full attention reads every cell for

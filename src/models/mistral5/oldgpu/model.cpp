@@ -99,8 +99,8 @@ bool fits(const Stage::Setup& s, std::string& why, std::string& err) {
     return true;
 }
 
-/// Gives the stages the longest prompt chunk with which each fits its card, halves of `chunk` down to `least`, and says whether
-/// it borrows. `why` is empty when there is one.
+/// Gives the stages the longest prompt chunk with which each fits its card and says whether it borrows: whole pieces down to
+/// `least`, beside a helper halves of `chunk`. `why` is empty when there is one.
 bool fit_chunk(const std::vector<Stage::Setup*>& stages, int chunk, int least, std::string& why, std::string& err) {
     bool read = true;
     const auto fit = [&](int rows, bool lends) {
@@ -113,12 +113,14 @@ bool fit_chunk(const std::vector<Stage::Setup*>& stages, int chunk, int least, s
         return !read || why.empty();
     };
     // beside a helper the main card's own experts are the smaller part, and the longer chunk stays: not measured there
-    if (stages.front()->helper < 0) (void) basalt::oldgpu::borrow_to_fit(chunk, least, Stage::kPiece, fit);
-    else (void) basalt::oldgpu::halve_to_fit(chunk, least, [&](int rows) { return fit(rows, false); });
-    if (!read || !why.empty()) return read;
-    for (Stage::Setup* s : stages) {   // a card of its own may borrow where another cannot
+    int rows = 0;
+    if (stages.front()->helper >= 0) rows = basalt::oldgpu::halve_to_fit(chunk, least, [&](int n) { return fit(n, false); });
+    else rows = basalt::oldgpu::borrow_to_fit(chunk, Stage::kPiece, {0}, [&](int n, int, bool lends) { return fit(n, lends); }).rows;
+    if (!read || rows == 0) return read;
+    why.clear();
+    for (Stage::Setup* s : stages) {   // where not every card can lend, one that can does
         std::string no;
-        s->lends = s->chunk > Stage::kPiece;
+        s->chunk = rows, s->lends = rows > Stage::kPiece;
         if (s->lends && !fits(*s, no, err)) return false;
         s->lends = s->lends && no.empty();
     }
@@ -139,10 +141,11 @@ bool say_chunk(const Stage::Setup& s, int asked, std::string& err) {
     };
     uint64_t own = 0, lent = 0, longer = 0;
     const bool may = s.chunk > Stage::kPiece, more = s.chunk < asked;
-    if (!free_on(s.device, free, err) || !needs(s.chunk, false, own) || (may && !needs(s.chunk, true, lent)) || (more && !needs(2 * s.chunk, s.helper < 0, longer))) return false;
+    const int next = s.helper < 0 ? std::min(asked, s.chunk + Stage::kPiece) : 2 * s.chunk;
+    if (!free_on(s.device, free, err) || !needs(s.chunk, false, own) || (may && !needs(s.chunk, true, lent)) || (more && !needs(next, s.helper < 0, longer))) return false;
     std::string why = s.lends ? "borrowed from the experts, " + std::to_string(mib(lent)) + " MiB needed" : "memory of its own, " + std::to_string(mib(own)) + " MiB needed";
     if (may && !s.lends) why += " (borrowing needs " + std::to_string(mib(lent)) + ")";
-    if (more) why += "; " + std::to_string(2 * s.chunk) + " tokens need " + std::to_string(mib(longer));
+    if (more) why += "; " + std::to_string(next) + " tokens need " + std::to_string(mib(longer));
     basalt::log::info("basalt mistral5", "card %d: prompt chunks of %d tokens, %s, %lld MiB free, with the whole K/V and the reserve", s.device, s.chunk, why.c_str(), static_cast<long long>(free >> 20));
     return true;
 }
@@ -337,7 +340,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
             return fail(why + (longest > 0 ? ": --max-context " + std::to_string(longest) + " is the most that fits" + slow : ": no context fits") +
                         ", or free some of the card's memory" + (two ? "" : ", or add a card with --gpu 0,1"));
         }
-        if (s.chunk < chunk) {
+        if (s.chunk < std::min(chunk, kChunk)) {
             const int64_t longest = longest_context(setups, context_, chunk);
             const std::string better = longest > 0 ? "; --max-context " + std::to_string(longest) + " gives up the longer context and keeps the speed" : "";
             basalt::log::warn("basalt mistral5", "a context of %lld tokens leaves VRAM for %d tokens of a prompt at a time, not %d: a longer prompt can take several times as long%s",
