@@ -111,6 +111,9 @@ basalt_embed_manifest(engine_session_test)
 basalt_cpu_test(NAME engine_session_test COMMAND engine_session_test)
 set_tests_properties(engine_session_test PROPERTIES TIMEOUT 60)
 if(Python3_Interpreter_FOUND)
+  # which old-GPU models' copies may be wider than their drafted windows, from the sources
+  basalt_cpu_test(NAME copy_widths_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/spec/copy_widths_test.py)
+  set_tests_properties(copy_widths_test PROPERTIES TIMEOUT 30)
   basalt_cpu_test(NAME bench_windows_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_windows_test.py
                           $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)

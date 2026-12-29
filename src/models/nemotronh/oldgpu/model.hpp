@@ -52,6 +52,7 @@ private:
     bool logits(int row, std::vector<float>& out) override;
     bool shortlist(int row, int n, float temperature, model::ShortList& out) override;
     int window_rows() const override { return window_; }
+    int lookup_rows() const override { return lookup_; }
     bool keep(int64_t position) override;
     double off_card_expert_share() const override;
     void running_state(core::RunningState& s) const override;
@@ -66,14 +67,15 @@ private:
     const std::string& error() const override { return err_; }
 
     static constexpr int kChunk = 4096;   ///< a prompt's rows at a time
-    static constexpr int kWindow = 8;     ///< rows a decoded feed has at most
+    static constexpr int kWindow = 8;     ///< rows a drafted window has at most
+    static constexpr int kLookup = 16;    ///< a window of copies: the server's draft policy goes that wide only where copies have held
 
     Pack pack_;
     model::ModelDesc desc_;
     platform::MappedFile map_;
     int64_t context_ = 0;
     int chunk_ = kChunk;
-    int window_ = 1;                     ///< rows a decoded feed may hold (--spec)
+    int window_ = 1, lookup_ = 1;        ///< rows a drafted window may hold (--spec), and one of copies
     std::unique_ptr<Stage> first_;
     std::unique_ptr<basalt::oldgpu::SecondStage<Stage>> second_;
     std::vector<Stage*> stages_;         ///< first_ and the second card's

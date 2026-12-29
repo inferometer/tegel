@@ -553,6 +553,10 @@ static void copies_end() {
         Copying c;
         const auto s = make_conversation_session(c, "none");
         check(s->max_lookup_window() == 16 && s->lookup_held(), "the session offers the copies' windows");
+        check(s->policy_window() == s->max_window(), "the draft policy does not choose a window that is read as a prompt");
+        Counting plain;
+        const auto same = make_conversation_session(plain, "none");
+        check(same->max_lookup_window() == same->max_window() && same->policy_window() == same->max_window(), "without a width of their own copies are as wide as drafted windows");
         // the copy says 3 where single rows say 0 and a prompt's rows 2
         check(run(c, *s, window(12, 3), -1, false) && c.cuts == 1 && kept == 6 && c.position() == 6 && picks[5] == 0,
               "a copy that ends inside a window: the token behind it comes from single rows");

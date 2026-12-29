@@ -257,7 +257,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.context = context_;
     s.fp8_kv = req.kv == "fp8";
     s.chats = std::max(1, req.sessions);
-    s.window = window_ = std::clamp(req.spec, 1, kWindow);
+    window_ = std::clamp(req.spec, 1, kWindow);
+    s.window = lookup_ = window_ > 1 ? kLookup : 1;
     // every chunk brings up most of the experts off the card, so a long prompt goes in fewer; a short context keeps the room
     const bool given = req.prompt_chunk > 0;
     const int chunk = static_cast<int>(std::min<int64_t>(given ? req.prompt_chunk : context_ > kLongChunk ? kLongChunk : kChunk, context_));
@@ -505,7 +506,7 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
 
 bool Model::advance(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
-    if (!prompt && n > window_) return err_ = "this runtime decodes up to " + std::to_string(window_) + " tokens at a time", false;
+    if (!prompt && n > lookup_) return err_ = "this runtime decodes up to " + std::to_string(lookup_) + " tokens at a time", false;
     Stage& s = *first_;
     const bool cores = prompt && (rounded_ || n > Stage::kFewRows);
     const int aside = prompt ? std::exchange(aside_next_, -1) : -1;
