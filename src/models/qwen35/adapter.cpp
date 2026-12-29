@@ -58,6 +58,7 @@ public:
     }
     // peer: one prompt stage (on this card's runtime with routed experts: a helper card for experts); split: up to 8 cards
     // (this card's runtime: two)
+    bool shares_prompt_experts() const override { return own() && moe_; }   // the expert tier of this card's runtime
     program::GpuModes gpu_modes() const override { return own() ? oldgpu_modes() : program::GpuModes{2, 8, 0}; }
 
 
