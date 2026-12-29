@@ -47,7 +47,7 @@ class SessionDates:
             return
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):   # the last: brackets nested too deep
             return
         if not isinstance(raw, dict):
             return

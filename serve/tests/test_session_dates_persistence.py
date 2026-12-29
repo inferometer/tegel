@@ -38,8 +38,9 @@ class SessionDatesPersistence(unittest.TestCase):
 
     def test_corrupt_or_bad_entries_are_ignored(self):
         self.path.parent.mkdir(parents=True)
-        self.path.write_text("{not json", encoding="utf-8")
-        self.assertIsNone(SessionDates(4, self.path).lookup("s1"))
+        for damaged in (b"", b"{not json", b"\xff\x00\xfe", b"[]", b"[" * 200_000):
+            self.path.write_bytes(damaged)
+            self.assertEqual(len(SessionDates(4, self.path)), 0)
         self.path.write_text(json.dumps({
             "zzzz": "2026-12-26",                                  # not hex
             "00" * 15: "2026-12-26",                               # wrong key length
@@ -59,6 +60,19 @@ class SessionDatesPersistence(unittest.TestCase):
         store.seed("s1", "2026-12-26")
         self.assertEqual(store.lookup("s1"), "2026-12-26")
         self.assertIsNone(SessionDates(4).lookup("s1"))
+
+    def test_a_folder_that_cannot_be_made_keeps_pins_in_memory(self):
+        self.path.parent.write_text("a file where the folder should be", encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            store = SessionDates(4, self.path)
+            store.seed("s1", "2026-12-26")
+        self.assertEqual(store.lookup("s1"), "2026-12-26")
+
+    def test_the_file_holds_no_session_name(self):
+        SessionDates(4, self.path).seed("my private chat", "2026-12-26")
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(list(saved.values()), ["2026-12-26"])
+        self.assertNotIn("private", self.path.read_text(encoding="utf-8"))
 
     def test_failed_write_warns_once_and_retries_on_unchanged_seed(self):
         store = SessionDates(4, self.path)
