@@ -168,6 +168,7 @@ private:
     bool half_cores_ = false;            ///< every card has FP16 tensor cores
     basalt::oldgpu::RowCards cards_;     ///< what the run's cards give rounded rows (--row-inputs)
     const char* rows_why_ = "";          ///< why the written rows have their form, for the start's line
+    bool rows_reach_ = true;             ///< the form asked for has a matrix among this file's layers
     bool mtp_ = false;                   ///< the one-layer drafter drafts
     dense::BlockDrafter block_;          ///< the block drafter's shape, when that one drafts
     int block_ff_ = 0;                   ///< its MLPs' width

@@ -125,8 +125,9 @@ conversation; the server also stops at its checkpoints, so the last few tokens o
   against 0.01330, bound of the difference +0.00019 (limit +0.002); first choice right 95.15 and 95.27 %, bound -0.26 points
   (limit -0.3). The 5 conversations of 16,000 tokens and more missed the limit: first choice 95.78 against 96.56 %, bound -1.14
   points (5 rows of 640, each near a tie). The same first token as the FP32 rows in 99.44 % of the rows. It has no depth test:
-  the file needs two cards of 16 GB. `--row-inputs int16`, the default on RTX 30 cards, leaves the NVFP4 matrices in FP32: no
-  run measured them in 16 bits.
+  the file needs two cards of 16 GB. `--row-inputs int16`, the default on RTX 30 cards, has no rows for NVFP4 matrices: no
+  run measured them in 16 bits. With this file the written rows are therefore FP32 by default, and each card's start line says
+  for how many of its matrices a form holds (`row inputs int8 for N of M matrices, the rest FP32`).
 - More than 64 tokens round the activations to 8 bits for the integer products, and use FP16 tensor cores for attention and for BF16 and
   MXFP8 matrices. This holds for all of them, whatever the chunk size and wherever an MLP sits. When a GTX 10 or GTX 16 card takes part, no
   card uses the FP16 cores.

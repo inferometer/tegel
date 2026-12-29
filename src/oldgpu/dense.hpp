@@ -59,6 +59,8 @@ constexpr uint64_t few_types(std::initializer_list<backend::QuantFormat> types) 
 /// With the others Muse's rows of long conversations missed the limits, so a model adds them only on its own gate's word.
 inline constexpr uint64_t kFewLow = few_types({backend::QuantFormat::IQ1_S, backend::QuantFormat::IQ1_M, backend::QuantFormat::IQ2_XXS, backend::QuantFormat::IQ2_XS,
                                                backend::QuantFormat::IQ2_S, backend::QuantFormat::IQ3_XXS, backend::QuantFormat::IQ3_S});
+/// Whether the rounded rows of the types `types` take a matrix of this type and width.
+bool few_takes(uint64_t types, int type, int64_t n_in);
 /// The other types q8_rows.hpp has, but for Q8_0.
 inline constexpr uint64_t kFewMore = few_types({backend::QuantFormat::IQ4_XS, backend::QuantFormat::IQ4_NL, backend::QuantFormat::Q2_K, backend::QuantFormat::Q3_K,
                                                 backend::QuantFormat::Q4_K, backend::QuantFormat::Q5_K, backend::QuantFormat::Q6_K});
@@ -83,7 +85,11 @@ public:
         int few = 0;          ///< above 0: rows without `cores` go through q8_rows.hpp, so many at a time, for the types of few_types
         uint64_t few_types = kFewLow;   ///< a bit a type
         bool few_fine = false;   ///< their activations in 16 bits (q16_rows.hpp) instead of 8
+        int matrices = 0;        ///< need()'s calls: the matrices, where a model calls it once for each
+        int takes[64] = {};      ///< of them, by type, those of a width q8_rows.hpp takes
         void need(int type, int width);
+        /// The matrices whose few rows are rounded, of `matrices`.
+        int rounded() const;
         uint64_t bytes() const;   ///< on the card
     };
 

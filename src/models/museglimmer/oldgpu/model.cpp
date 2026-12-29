@@ -180,18 +180,18 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     Cut cut;
     if (!choose(req, cut)) return fail(err_);
     const basalt::oldgpu::RowChoice rows = basalt::oldgpu::choose_row_inputs(req.row_inputs, cards_, cut.hosted);
-    const char* inputs = name(rows.form);
     for (const Stage::Setup& s : stages_of(cut, req)) {
         chunk_ = s.chunk, lookup_ = s.window, window_ = std::clamp(req.spec, 1, std::min(kRows, lookup_));
         stages_.push_back(std::make_unique<Stage>());
         if (!stages_.back()->open(s, err_)) return fail(err_);
         const std::string hosted = s.hosted > 0 ? ", " + std::to_string(s.hosted) + " of their MLPs in host memory" : "";
-        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s, written attention %s, row inputs %s (%s)", s.device, s.first, s.last - 1, hosted.c_str(),
-                          s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.few_cores ? "cores" : "fp32", inputs, rows.why);
+        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s, written attention %s, row inputs %s", s.device, s.first, s.last - 1, hosted.c_str(),
+                          s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.few_cores ? "cores" : "fp32",
+                          basalt::oldgpu::row_inputs_text(rows.form, stages_.back()->dense_room().rounded(), stages_.back()->dense_room().matrices, rows.why).c_str());
     }
     if (stages_.size() > 1) two_cards_ = "split:" + std::to_string(cut.first) + "/" + std::to_string(g.n_layers);
     if (half_cores_ && req.written_attention_cores) { rounding_ = "written-attention"; }   // as the stages take it (stages_of)
-    if (inputs != std::string_view("fp32")) { rounding_ += rounding_.empty() ? "row-inputs" : ",row-inputs"; }
+    if (rows.form != basalt::oldgpu::RowInputs::Fp32) { rounding_ += rounding_.empty() ? "row-inputs" : ",row-inputs"; }
     if (stages_.size() > 1)
         for (Crossing& c : crossing_) {
             if (!good(cudaHostAlloc(reinterpret_cast<void**>(&c.rows), static_cast<size_t>(chunk_) * static_cast<size_t>(g.n_embd) * 8, cudaHostAllocPortable), "the cards' exchange", err_)) return fail(err_);

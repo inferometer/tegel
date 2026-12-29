@@ -46,6 +46,9 @@ int main() {
         check(c.why[0] != 0, "every choice says why");
     check(std::string_view(choose_row_inputs("auto", rtx30, 1).why).find("host memory") != std::string_view::npos, "a hosted MLP is named as the reason");
     check(std::string_view(choose_row_inputs("auto", rtx20, 0).why).find("RTX 30") != std::string_view::npos, "an older card is named as the reason");
+    check(basalt::oldgpu::row_inputs_text(RowInputs::Int16, 12, 412, "asked for") == "int16 for 12 of 412 matrices, the rest FP32 (asked for)", "a start line counts what the form reaches");
+    check(basalt::oldgpu::row_inputs_text(RowInputs::Int8, 412, 412, "asked for") == "int8 for all 412 matrices (asked for)" &&
+              basalt::oldgpu::row_inputs_text(RowInputs::Fp32, 0, 412, "asked for") == "fp32 (asked for)", "and names no rest where there is none");
     std::printf(failed == 0 ? "ok\n" : "%d checks failed\n", failed);
     return failed == 0 ? 0 : 1;
 }
