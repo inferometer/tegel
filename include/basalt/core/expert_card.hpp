@@ -96,7 +96,7 @@ public:
     /// the part's experts are to lie, for a size that has a form.
     bool send(const std::vector<Source>& experts, Size size, std::string& err, bool ram_form = false);
     int parts() const { return parts_; }
-    /// `parts` more in memory of the owner's, which has other uses: the ring has them while use_more(true) says so.
+    /// `parts` more in memory of the owner's, which has other uses: the ring has the first `parts` of them after use_more(parts).
     bool more_parts(uint8_t* at, int parts, std::string& err);
     /// Waits for the ring's copies and those of done(), so nothing of them reaches memory that changes its use.
     bool use_more(int parts, std::string& err);

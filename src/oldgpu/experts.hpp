@@ -77,10 +77,9 @@ public:
     /// card, and lent() is the owner's memory. The buffers end where the longest chunk's do, so a chunk that needs less
     /// leaves the places before them their experts. A shorter one, or a decoded row, gives the places back, empty, and the
     /// experts used next take them.
-    /// `held`: the rows the chunk's buffers hold, when the owner's are smaller for a shorter chunk (0: the longest chunk's).
-    /// The experts' side then borrows in the same measure (ExpertSide::loan). `ring`: the upload ring's parts beside a side's
-    /// own for this chunk (-1: by its rows).
-    bool ready(int rows, uint64_t bytes, std::string& err, int held = 0, int ring = -1);
+    /// `ring`: the upload ring's parts beside a side's own for this chunk (-1: all it has); with fewer the loan begins
+    /// later (ExpertSide::loan).
+    bool ready(int rows, uint64_t bytes, std::string& err, int ring = -1);
     uint8_t* lent() const { return lent_at_ + lent_begin_; }
     /// The main card's last places for a picture encoder, at least `bytes`, with no work on the stage's streams: their experts
     /// leave the card as a long chunk's do, and the next ready() gives the places back, empty. Null without `err`: they are too
@@ -239,12 +238,12 @@ private:
     int64_t taken_ = 0, taken_most_ = 0;         ///< the places the K/V has now, and at the full context
     enum class Loan { None, Chunk, Pictures };
     /// Gives the last places to a long chunk's buffers of `need` bytes or to the picture encoder, or back to the experts.
-    bool lend(Loan to, uint64_t need, int held, int ring, std::string& err);
+    bool lend(Loan to, uint64_t need, int ring, std::string& err);
     Loan loan_ = Loan::None;                     ///< since the last ready() or lend_pictures()
     uint64_t lent_now_ = 0;                      ///< bytes of the owner's buffers while a chunk has the loan
     uint8_t* picture_at_ = nullptr;              ///< the encoder's memory while it has the loan, and its bytes; null: too few places
     uint64_t picture_room_ = 0;
-    int held_now_ = 0, ring_now_ = -1;           ///< the rows the loan's buffers hold, and the ring's parts asked for
+    int ring_now_ = -1;                          ///< the ring's parts the loan was asked with
     uint64_t lent_begin_ = 0;                    ///< where the owner's memory of this loan begins, from lent_at_
     uint8_t* lent_at_ = nullptr;                 ///< the owner's, of the longest chunk
     static constexpr uint64_t kLentGap = core::ExpertCache::kReadPast;   ///< before the buffers, zeros: the last loads of the place before read them

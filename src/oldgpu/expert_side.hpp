@@ -59,11 +59,11 @@ public:
         uint64_t buffers = 0;                    ///< the side's buffers, the longest chunk's for every loan
         int parts = 0;
     };
-    /// The loan of a chunk whose buffers hold `rows` rows. `parts`: the ring's parts beside the side's own (-1: as many of
-    /// them as the rows are of the longest chunk's; the experts a layer needs come over the link in the same time whatever
-    /// its rows, and a short layer cannot run far behind them).
-    static Loan loan(const Setup& s, int rows, uint64_t owner_most, uint64_t owner_bytes, int parts = -1);
-    Loan loan(int rows, uint64_t owner_most, uint64_t owner_bytes, int parts = -1) const { return loan(s_, rows, owner_most, owner_bytes, parts); }
+    /// A chunk's loan. `parts`: the ring's parts beside the side's own (-1: all the longest chunk has). Fewer for a shorter chunk empties fewer places, and did not pay with Inkling 2 Mini on an RTX
+    /// 2070: with none at 1,024 rows and one at 2,560 the turns took as long, and the replies found 1.4 to 2.5 points fewer
+    /// experts on the card.
+    static Loan loan(const Setup& s, uint64_t owner_most, uint64_t owner_bytes, int parts = -1);
+    Loan loan(uint64_t owner_most, uint64_t owner_bytes, int parts = -1) const { return loan(s_, owner_most, owner_bytes, parts); }
     /// From here on the lent buffers with `parts` of the ring's parts beside its own, or its own again (-1): once everything
     /// queued on the card has run.
     bool use_lent(int parts, std::string& err);

@@ -78,10 +78,10 @@ bool ExpertSide::lend(uint8_t* at, std::string& err) {
     return make(lent_, s_.max_rows, at + static_cast<size_t>(more_parts(s_)) * part(s_), err);
 }
 
-ExpertSide::Loan ExpertSide::loan(const Setup& s, int rows, uint64_t owner_most, uint64_t owner_bytes, int parts) {
+ExpertSide::Loan ExpertSide::loan(const Setup& s, uint64_t owner_most, uint64_t owner_bytes, int parts) {
     const int more = more_parts(s);
     Loan l;
-    l.parts = parts < 0 ? static_cast<int>(static_cast<int64_t>(more) * std::min(rows, s.max_rows) / s.max_rows) : std::min(parts, more);
+    l.parts = parts < 0 ? more : std::min(parts, more);
     l.ring = owner_most + static_cast<uint64_t>(more - l.parts) * part(s);
     l.begin = l.ring - std::min(owner_bytes, owner_most);
     l.buffers = owner_most + static_cast<uint64_t>(more) * part(s);

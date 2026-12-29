@@ -37,7 +37,7 @@ void RoutedExperts::close() {
         const core::OnDevice on(device);
         cudaFree(p);
     }
-    apart_.clear(), lent_at_ = nullptr, loan_ = Loan::None, lent_now_ = 0, held_now_ = 0, ring_now_ = -1, lent_begin_ = 0, picture_at_ = nullptr, picture_room_ = 0;
+    apart_.clear(), lent_at_ = nullptr, loan_ = Loan::None, lent_now_ = 0, ring_now_ = -1, lent_begin_ = 0, picture_at_ = nullptr, picture_room_ = 0;
     ram_.close();
     slots_ = taken_ = taken_most_ = n_layers_ = 0, held_bytes_ = 0;
     owner_.clear(), landing_.clear(), missed_.clear(), blobs_.clear(), arriving_.clear(), share_.clear();
@@ -240,25 +240,25 @@ int64_t RoutedExperts::lendable() const {
     return n;
 }
 
-bool RoutedExperts::ready(int rows, uint64_t bytes, std::string& err, int held, int ring) {
+bool RoutedExperts::ready(int rows, uint64_t bytes, std::string& err, int ring) {
     const uint64_t need = s_.own_rows > 0 && rows > s_.own_rows ? std::min(bytes, s_.lent_bytes) : 0;
-    return lend(need > 0 ? Loan::Chunk : Loan::None, need, need > 0 ? (held > 0 ? held : s_.max_rows) : 0, need > 0 ? ring : -1, err);
+    return lend(need > 0 ? Loan::Chunk : Loan::None, need, need > 0 ? ring : -1, err);
 }
 
 uint8_t* RoutedExperts::lend_pictures(uint64_t bytes, std::string& err) {
     if (picture_at_ == nullptr || bytes > picture_room_) return nullptr;
-    return lend(Loan::Pictures, 0, 0, -1, err) ? picture_at_ : nullptr;
+    return lend(Loan::Pictures, 0, -1, err) ? picture_at_ : nullptr;
 }
 
-bool RoutedExperts::lend(Loan to, uint64_t need, int held, int ring, std::string& err) {
-    if (to == loan_ && need == lent_now_ && held == held_now_ && ring == ring_now_) return true;
+bool RoutedExperts::lend(Loan to, uint64_t need, int ring, std::string& err) {
+    if (to == loan_ && need == lent_now_ && ring == ring_now_) return true;
     // nothing may be on its way into a place or out of one, nor into a part of the ring
     if (!settle_arrivals(err) || !land(true, err)) return false;
     // one loan's places are the experts' again before another takes its own
-    if (to != Loan::None && loan_ != Loan::None && to != loan_ && !lend(Loan::None, 0, 0, -1, err)) return false;
+    if (to != Loan::None && loan_ != Loan::None && to != loan_ && !lend(Loan::None, 0, -1, err)) return false;
     for (size_t i = 0; i < sides_.size(); ++i) {
         ExpertSide& side = *sides_[i];
-        const ExpertSide::Loan chunk = side.loan(held, i == 0 ? s_.lent_bytes : 0, i == 0 ? need : 0, ring);
+        const ExpertSide::Loan chunk = side.loan(i == 0 ? s_.lent_bytes : 0, i == 0 ? need : 0, ring);
         if (!side.use_lent(to == Loan::Chunk ? chunk.parts : -1, err)) return false;
         const int64_t all = side.lent_from, end = side.lent_to;
         const core::ExpertCache& places = side.card.cache();
@@ -287,7 +287,7 @@ bool RoutedExperts::lend(Loan to, uint64_t need, int held, int ring, std::string
         if (from > was) heat_.reclaim(was, from);
         side.lent_now = static_cast<int32_t>(from);
     }
-    loan_ = to, lent_now_ = need, held_now_ = held, ring_now_ = ring;
+    loan_ = to, lent_now_ = need, ring_now_ = ring;
     return true;
 }
 
