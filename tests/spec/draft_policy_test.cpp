@@ -546,7 +546,7 @@ int run_wide_copy_test() {
     constexpr int kNeural = 4, kLookup = 32, kShort = 5, kStrong = SuffixDrafter::LONG_ORDER, kSure = 2 * SuffixDrafter::LONG_ORDER;
     // the rows a copy behind `match` gets with plenty of room: what the solo loop and a slot's window ask
     const auto rows = [&](const WideCopy& w, int match, bool greedy, bool constrained) {
-        return SuffixDrafter::lookup_rows(kNeural, kLookup, 1000, greedy, constrained, w.cap(kNeural, kLookup, match));
+        return SuffixDrafter::lookup_rows(kNeural, kLookup, 1000, WideCopy::earned(greedy, constrained, false), w.cap(kNeural, kLookup, match));
     };
     const auto copied = [&](WideCopy& w, int match, int t, int accepted) { w.observe(kNeural, kLookup, true, match, t, accepted); };
     const auto plain = [&](WideCopy& w) { w.observe(kNeural, kLookup, false, 0, kNeural, 1); };
@@ -624,6 +624,19 @@ int run_wide_copy_test() {
         copied(same, 32, 8, 7);
         check(same.cap(8, 8, 32) == 8 && same.series_cap(8, 8) == 8 && same.cap(1, 1, 32) == 1,
               "a verifier no wider than the drafter's window has no wide copies");
+    }
+    {   // a model with prices: a greedy request earns its wide copies too, and a series is as wide as they are
+        constexpr int kDraft = 8, kWide = 16;
+        const auto priced_rows = [&](const WideCopy& w, int match) {
+            return SuffixDrafter::lookup_rows(kDraft, kWide, 1000, WideCopy::earned(true, false, true), w.cap(kDraft, kWide, match));
+        };
+        WideCopy w;
+        check(!WideCopy::earned(true, false, false) && WideCopy::earned(true, false, true), "prices make a greedy request earn its width");
+        check(priced_rows(w, kSure) == kDraft && w.series_cap(kDraft, kWide, true) == kDraft, "the first copy and the first series stay in the drafter's window");
+        w.observe(kDraft, kWide, true, kSure, kDraft, kDraft - 1);
+        check(priced_rows(w, kStrong) == kWide && w.series_cap(kDraft, kWide, true) == kWide, "a copy that held opens the wide window");
+        w.observe(kDraft, kWide, true, kStrong, kWide, 1);
+        check(priced_rows(w, kStrong) == kDraft && w.series_cap(kDraft, kWide, true) == kDraft, "a wide copy that broke off closes it");
     }
     {   // greedy copies that always hold say nothing about sampled ones
         DraftPolicy p(DraftPolicy::kMaxT);

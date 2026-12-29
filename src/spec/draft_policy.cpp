@@ -522,7 +522,8 @@ int WideCopy::cap(int neural, int lookup, int match) const {
     return match >= kLong ? std::max(held, std::min(lookup, std::max(neural, 8))) : held;
 }
 
-int WideCopy::series_cap(int neural, int lookup) const {
+int WideCopy::series_cap(int neural, int lookup, bool priced) const {
+    if (priced) return cap(neural, lookup, 0);
     if (lookup <= neural || wide_cooldown_ > 0 || series_misses_ >= kSeriesMisses) return neural;
     return std::max(std::clamp(wide_cap_, neural, lookup), std::min(lookup, 2 * SuffixDrafter::LONG_ORDER));
 }
