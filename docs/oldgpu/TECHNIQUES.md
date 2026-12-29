@@ -1008,8 +1008,8 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   copied text in wide windows; written new here). A lookup window has 4 rows because the rows' path is exact and costs by the row. A long chunk
   costs about 170 ms and then 1 ms a row, in a prompt's arithmetic. So a copy that has held is verified in windows of up to ROWS tokens that are
   read as a prompt is. The width is earned (`HeldCopy`): a copy that held `s` tokens holds `w` more with a chance of `s / (s + w)`, and the width
-  with the most tokens a millisecond of the server's own measured rounds is taken; the first wide window comes after a quarter of the session's widest (64 tokens of 256, also behind a short proposal), and
-  a wide window that broke off doubles that wait.
+  with the most tokens a millisecond of the server's own measured rounds is taken; the first wide window comes after a quarter of the session's
+  widest (64 tokens of 256, also behind a short proposal), and a wide window that broke off doubles that wait.
   - **Why it gains, and what the single rows are for.** A wide window is fast because its rows are rounded as a prompt's are: above 64
     tokens the dense products take activations in 8 bits (13), RTX cards take FP16 attention (14) and a chunk's rows are rounded once for
     its experts (43). Up to 64 tokens a feed takes the rows' path, exact and with a written row's bits, but at a row's price for each row:
