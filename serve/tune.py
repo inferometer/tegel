@@ -600,6 +600,7 @@ class Tuning:
     def show(self) -> None:
         """What a tune would do, before the question whether to. Why it leaves the other settings out stands there with --full."""
         self.free_cards()
+
         def listed(text: str, titles: list[str]) -> None:
             if titles:
                 say(text)
@@ -608,8 +609,6 @@ class Tuning:
                 say((title, "label"), ": " + (c.text or " or ".join([c.now, *(label for label, _ in c.others)])), indent=2, hang=4)
         exact, more = ([t for t in self.trials if (t in self.rounding) == which] for which in (False, True))
         listed(f"Tune measures on this PC what is faster for {self.name}:\n", exact)
-        listed(("\nIt also" if exact else f"For {self.name} tune") + " measures what rounds more and so changes the model's output a little. "
-               "It asks before it turns any of these on:\n", more)
         if self.full:
             for title, why in self.left_out.items():
                 say((f"Not {title}: {why}", "secondary"), indent=2, hang=4)
@@ -618,6 +617,8 @@ class Tuning:
             none = [title for title in self.left_out if title not in later]
             say((" ".join([*([f"Nothing to choose here: {', '.join(none)}."] if none else []), *([f"Only with --full: {', '.join(later)}."] if later else [])]),
                  "secondary"), indent=2, hang=4)
+        listed(("\nIt also" if exact else f"For {self.name} tune") + " measures what rounds more and so changes the model's output a little. "
+               "It asks before it turns any of these on:\n", more)
         say("\nIt starts the model again for each of them, "
             + ("one to four times, half a minute to some minutes each." if self.full else f"for about {LIMIT_S // 60} minutes at most.")
             + " The cards must stay free, so start no game and no other program that uses them. Ctrl+C stops it and changes nothing.")
