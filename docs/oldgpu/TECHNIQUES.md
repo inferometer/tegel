@@ -67,6 +67,7 @@ The last two are dense: they have no experts.
 | [44 Experts of a few tokens in several queues](#44-experts-of-a-few-tokens-in-several-queues) | yes | yes (f) | **COULD** | **COULD** | **COULD** | - | - |
 | [46 Written tokens with inputs in 16 bits](#46-written-tokens-with-inputs-in-16-bits) (option) | yes | **COULD** | **COULD** | **COULD** | **COULD** | - | - |
 | [47 A prompt's last layer stops at the keys and values](#47-a-prompts-last-layer-stops-at-the-keys-and-values) | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** | yes | yes |
+| [48 An invalid number ends the run](#48-an-invalid-number-ends-the-run) | yes | yes | yes | yes | yes | yes | yes |
 | [44 One attention kernel on tensor cores for wide heads, written rows in two terms](#44-one-attention-kernel-on-tensor-cores-for-wide-heads-written-rows-in-two-terms) (RTX) | (n) | (n) | (n) | (n) | (n) | (n) | (r) |
 
 - (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
@@ -951,7 +952,8 @@ has the same bits beside any others, in any block and on any card of a run.
   are whole numbers of 16 bits. Byte dot products (tensor cores for the wider windows on RTX 30) then add a group's weights
   times inputs up exactly, and one float step follows per group. A product moves by about 5e-5 of its size; the 8 bits of 40 move one by 5e-3.
 - **Which products:** the layers' matrices with 2,048 outputs or more and up to 8,192 inputs, the output matrix, and the routed experts, in 15 types from
-  IQ1 to Q8_0. The hyper-connections, the router, the shared expert and the prompt's arithmetic stay as they are.
+  IQ1 to Q8_0. The hyper-connections, the router, the shared expert, the smaller matrices of a layer (attention's K, V and index, the GDN's alpha and
+  beta), the n-gram embedding's and the prompt's arithmetic stay as they are.
 - **One arithmetic for a run:** the CPU's experts have the same products (AVX2, `cpu_int16_rows.hpp`), so a token's bits do not go by where an expert
   lies, by the card, or by the rows of a window. The kernel tests compare every type on the card with the CPU's rows. In the model, 63 tokens read and
   200 written gave the same logits on a GTX 1080, an RTX 2070 and an RTX 3070, plain and in windows, with 70 to 92 % of the experts found on the card. A CPU
@@ -1715,6 +1717,22 @@ it. The CPU's experts in 3 use AVX2 at most.
 - **Cost:** the experts that stay cannot make room for others.
 - **Output:** same bits.
 
+### 48 An invalid number ends the run
+- **What:** a damaged file, or a page of it that the system read wrongly, can put infinity or NaN into a calculation. The run then ends with an
+  error that says so, instead of a text that looks right.
+- **Why it needs care:** a rounding takes the largest value of a group. `fmaxf` skips NaN, and a limit of 65,504 turns infinity into an ordinary
+  scale, so both came out as plausible numbers.
+- **Roundings:** compare magnitudes by their bits (`kernels::magnitude_bits`), where infinity lies above every finite value and NaN above that. The
+  group's scale is then no number, and neither are the row's products. `kernels::half_held` holds finite values only.
+- **Routers:** a row with such a logit gets the expert -1, and `RoutedExperts::run` ends the run. So each expert layer checks every row.
+- **Dense models:** the norm before each sublayer sums a row's squares anyway. `add_norm` sets an `InvalidFlag` when that sum is not finite, and the
+  stage reads it at the next chunk and before any result leaves the card.
+- **Draws:** the host's sampler, the short list (17) and the picks on the card refuse such a row. In a drafter it costs only the draft; one with
+  routed experts of its own (Qwen3.6) ends the run at its router.
+- **N-gram table:** a start reads little of it, so each row is checked when it is read, by its scales alone (`oldgpu_table_check.hpp`). The error names
+  the file, the row and the byte.
+- **Output:** same bits for finite values.
+
 ## For a new model
 
 1. **Start with the shared parts:** `Dense`, `RoutedExperts` with `RowExperts`, `HostMlps`, `SecondStage`, `top_logits`, `cells.hpp`. They bring 2, 3,
@@ -1752,6 +1770,7 @@ it. The CPU's experts in 3 use AVX2 at most.
 | Qwen4's residual rows and expert outputs of a prompt in FP16, not FP32, in the card's memory | pair at 16,384 tokens +3.8 to +5.9 %, at 8,192 +3.2 %. Conversations within the limits, but at a depth of 16,000 tokens the KL bound against the exact arm was +0.0055 (limit +0.002; mean +0.0024, 8,955 rows) | 43 is what of it keeps the bits |
 | Flash-Next's hyper-connections in INT8 | reading 8 to 10.5 % faster, not merged | mean KL rose by 0.0016, over the limit of 0.0008 |
 | A long prompt leaves the expert tier alone | first 25 tokens 3 to 22 % slower | likely: the answer needs the prompt's experts |
+| Qwen4: the experts' heat halves every 40 or 60 tokens in place of 25 | UD-IQ4_XS, a chat of 8,192 tokens and nine turns of 300 to 2,000 read, 128 or 256 written each, no drafts, same text: 60 writes 0.8 % faster on an RTX 2070 and 1.0 % on an RTX 3070 (its two runs 0.2 and 1.9 %, those with 25 0.7 % apart), 40 0.6 % on the RTX 2070; reads equal and 0.9 % faster | a replay of recorded choices has the same hits within 0.5 points and a third to half fewer uploads, likely those mostly fit beside the work; the limit set before the runs was 1 %, which the RTX 2070 misses and one of two runs on the RTX 3070 |
 | First card runs the next window ahead (Qwen4 split) | code +4.6 %, chat +0.4 %, prose -1.0 to -1.5 % | a wrong guess is lost work |
 | Each reply's plain rounds after a failed drafter probe start at 16 again, not at the length the replies before it reached (up to 256) | nine texts after a chat switch, 200 tokens, two runs each: GTX 1080 +0.1 % (chat +11 %, story, essay and short chat -3 to -4 %), RTX 3070 with RTX 2070 SUPER +0.7 % (f8db32965 against 6a5ee62a9, not merged) | texts that draft badly pay for the probes |
 | A trial of three ways for each length of Muse's draft windows | 128 tokens took 26 to 29 % longer, RTX 3070 | 16 lengths, each timed by trial walks (1f94cf8b6); the rule in 8 needs none |

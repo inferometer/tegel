@@ -108,7 +108,7 @@ __global__ void hc_down_sum_kernel(HcChunkArgs a, int width, int segments) {
     if (o < a.lr) {
         const float v = math::silu(sum / static_cast<float>(a.hc));
         a.lo[static_cast<size_t>(r) * a.lr + o] = v;
-        lo_half(a, width, segments)[static_cast<size_t>(r) * a.lr + o] = __half_as_ushort(__float2half_rn(fminf(fmaxf(v, -kMost), kMost)));
+        lo_half(a, width, segments)[static_cast<size_t>(r) * a.lr + o] = __half_as_ushort(__float2half_rn(basalt::kernels::half_held(v)));
     } else {
         a.inject_out[static_cast<size_t>(r) * a.hc + o - a.lr] = sum;
     }

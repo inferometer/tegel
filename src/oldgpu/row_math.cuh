@@ -184,10 +184,9 @@ ROW_HD inline int round_nearest_even_i32(float x) {
 #endif
 }
 
-/// The q8_1 finite clamp (basalt/kernels/q8_1_finite.hpp): values past fp16's max are held to +-65504, NaN stays
-/// NaN.  Shared by F16 KV append (f16_from_f32(q8_1_finite(x))) and INT8 KV group quantization.
+/// Finite values past fp16's max are held to +-65504; infinity and NaN stay as they are.  Shared by F16 KV append (f16_from_f32(q8_1_finite(x))) and INT8 KV group quantization.
 ROW_HD inline float clamp_half_finite(float v) {
-    return abs_f32(v) > 65504.0f ? copysign_f32(65504.0f, v) : v;
+    return abs_f32(v) > 65504.0f && f32_to_bits(abs_f32(v)) < 0x7f800000u ? copysign_f32(65504.0f, v) : v;
 }
 
 /// INT8 KV group (KV_Q8_GROUP = 64 values) quantization parameters, transcribed from
@@ -199,7 +198,12 @@ struct Q8Group {
     int qcap = 0;
 };
 
+/// The larger of two magnitudes; infinity is above the finite ones and NaN above infinity.
+ROW_HD inline float max_magnitude(float a, float b) { return f32_to_bits(a) > f32_to_bits(b) ? a : b; }
+
+/// `amax`: the group's max_magnitude. Where it is no number the scale is NaN, and so is every value read back.
 ROW_HD inline Q8Group q8_group_quant(float amax) {
+    if (f32_to_bits(amax) >= 0x7f800000u) return {0x7e00, bits_to_f32(0x7fc00000u), 0};
     const uint16_t sbits = amax > 0.0f ? f32_to_fp16(min_f32(amax / 127.0f, 65504.0f)) : 0;
     const float sf = fp16_bits_to_f32(sbits);
     const int qcap = sf > 0.0f ? static_cast<int>(min_f32(127.0f, floor_f32(65504.0f / sf))) : 0;

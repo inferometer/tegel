@@ -156,6 +156,31 @@ void test_picks(Card& card) {
     std::printf("  %d draws from %d lists, %d of them left to the row, %d different picks a list on average\n", drawn, lists, undecided, picks / std::max(lists, 1));
 }
 
+/// No token from a row with a value that is no number: the list leaves it to the whole row, or either refuses.
+void test_invalid(Card& card) {
+    constexpr int kCols = 248320;
+    for (const float bad : {NAN, INFINITY})
+        for (const bool all : {false, true})
+            for (const float temperature : {0.0f, 0.8f}) {
+                std::vector<float> x = row_of(0, kCols);
+                if (all) std::fill(x.begin(), x.end(), bad);
+                else x[123457] = bad;
+                card.rows(x);
+                SamplerParams p;
+                p.top_k = 20, p.temperature = 0.8f;
+                HostDraw d;
+                const std::string what = std::string(all ? "a row of " : "a row with a ") + (std::isnan(bad) ? "NaN" : "infinity");
+                int32_t token = -1;
+                std::string err;
+                const ShortList list = listed(card.top(1, kCols, 21, temperature), 0, 21);
+                if (!list.ids.empty()) check(!basalt::model::sample_short(list, p, d, token, err) || token == -1, what + ": no pick from its list");
+                for (const bool greedy : {false, true}) {
+                    p.greedy = greedy, err.clear();
+                    check(!basalt::model::sample_host(x.data(), kCols, p, d, token, err) && err.find("checksum") != std::string::npos, what + ": no pick from it, and why");
+                }
+            }
+}
+
 /// Settings that no short list serves.
 void test_whole_rows() {
     SamplerParams p;
@@ -217,6 +242,7 @@ int main() {
         Card card;
         test_lists(card);
         test_picks(card);
+        test_invalid(card);
         bench(card, 248320);
     }
     std::printf("top_logits_test: %s\n", failures == 0 ? "ok" : "FAILED");

@@ -6,6 +6,7 @@
 #include "models/museglimmer/oldgpu/kernels.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "oldgpu/dense.hpp"
+#include "oldgpu/invalid_flag.hpp"
 #include "oldgpu/memory.hpp"
 #include "oldgpu/host_mlp.hpp"
 #include "oldgpu/read_stop.hpp"
@@ -120,6 +121,7 @@ private:
     basalt::oldgpu::Tensors pack_;
     Memory mem_;
     basalt::oldgpu::ReadStop stop_;
+    basalt::oldgpu::InvalidFlag invalid_;   ///< raised by a row of the residual
     cudaStream_t stream_ = nullptr;
     std::vector<Layer> layers_;
     basalt::oldgpu::HostMlps host_;

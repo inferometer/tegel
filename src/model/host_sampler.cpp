@@ -1,6 +1,7 @@
 // src/model/host_sampler.cpp - see host_sampler.hpp.
 #include "model/host_sampler.hpp"
 
+#include "basalt/core/invalid_number.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/platform/compiler.hpp"
 
@@ -79,13 +80,16 @@ inline double exp_neg(double x) {
     return x > -700.0 ? scaled : 0.0;
 }
 
+/// The highest value; NaN where there is one.
 float largest(const float* l, int n) {
     float m[kLanes];
+    int32_t nan[kLanes] = {};
     std::fill_n(m, kLanes, -INFINITY);
     int v = 0;
     for (; v + kLanes <= n; v += kLanes)
-        for (int j = 0; j < kLanes; ++j) m[j] = l[v + j] > m[j] ? l[v + j] : m[j];
-    for (; v < n; ++v) m[0] = l[v] > m[0] ? l[v] : m[0];
+        for (int j = 0; j < kLanes; ++j) m[j] = l[v + j] > m[j] ? l[v + j] : m[j], nan[j] |= l[v + j] != l[v + j] ? 1 : 0;
+    for (; v < n; ++v) m[0] = l[v] > m[0] ? l[v] : m[0], nan[0] |= l[v] != l[v] ? 1 : 0;
+    if (std::any_of(nan, nan + kLanes, [](int32_t x) { return x != 0; })) return NAN;
     return *std::max_element(m, m + kLanes);
 }
 
@@ -263,7 +267,7 @@ bool sample_host(const float* logits, int n_vocab, const kernels::SamplerParams&
     logits = changed(logits, n_vocab, p, d, own);
     const float highest = largest(logits, n_vocab);
     if (!std::isfinite(highest)) {
-        err = "no token is left to draw";
+        err = highest == -INFINITY ? "no token is left to draw" : core::invalid_number("the logits");
         return false;
     }
     token = greedy ? static_cast<int32_t>(std::find(logits, logits + n_vocab, highest) - logits)

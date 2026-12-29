@@ -236,7 +236,9 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
             ss += v * v;
         }
     if (!f.next_w) return;
-    const float in = 1.0f / sqrtf(block_sum<kEndThreads>(ss) / (float) width + f.eps);
+    const float all = block_sum<kEndThreads>(ss);
+    if (f.invalid && tid == 0 && !isfinite(all)) *f.invalid = 1;
+    const float in = 1.0f / sqrtf(all / (float) width + f.eps);
 #pragma unroll
     for (int j = 0; j < kEndHeld; ++j)
         if (j < n) {

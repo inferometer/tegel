@@ -46,8 +46,14 @@ if(BUILD_TESTING)
     basalt_cpu_test(NAME runpath_cublas_test
                     COMMAND ${CMAKE_COMMAND} -E env --unset=LD_LIBRARY_PATH
                             ${BASALT_LD_SO} --inhibit-cache $<TARGET_FILE:basalt> doctor)
-    set_tests_properties(runpath_cublas_test PROPERTIES PASS_REGULAR_EXPRESSION
-      "tegel doctor: cuBLAS [0-9.]+ \\(${_cuda_lib_re}/libcublas\\.so\\.[0-9]+\\)")
+    # TEGEL: a toolkit folder without cuBLAS (the old-card runtimes need none) has nothing to find: the test is skipped
+    file(GLOB _toolkit_cublas "${CUDAToolkit_LIBRARY_DIR}/libcublas.so.*")
+    if(_toolkit_cublas)
+      set_tests_properties(runpath_cublas_test PROPERTIES PASS_REGULAR_EXPRESSION
+        "tegel doctor: cuBLAS [0-9.]+ \\(${_cuda_lib_re}/libcublas\\.so\\.[0-9]+\\)")
+    else()
+      set_tests_properties(runpath_cublas_test PROPERTIES SKIP_REGULAR_EXPRESSION "tegel doctor: warning: cuBLAS is not installed")
+    endif()
   endif()
 endif()
 if(BUILD_TESTING AND BASALT_TEGEL_OLDGPU AND BASALT_MODEL_QWEN4EXP)

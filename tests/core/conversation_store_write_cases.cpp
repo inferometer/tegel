@@ -670,7 +670,8 @@ void same_name_again(const std::string& dir, uint64_t id) {
             kv_bytes += cells * (uint64_t) (2 * kHeads * kDim + 2 * kHeads * 4) +
                         (k.pooled_rows > 0 ? rows * (uint64_t) (kIdx * 4) : 0);
         const uint64_t states = (uint64_t) ids.size() * 12 + live * 3;
-        CHECK(st.load_bytes(m, false) == states + (32ull << 20));
+        // the read buffers: 8 reads of 4 MiB in flight, one on a drive that rotates
+        CHECK((st.readers() == 8 || st.readers() == 1) && st.load_bytes(m, false) == states + (uint64_t) st.readers() * (4ull << 20));
         CHECK(st.load_bytes(m) == states + kv_bytes);
         CHECK(ConversationStore::write_bytes(1000) == (10ull << 20) + 8000);
         remove_dir(dir);
