@@ -57,6 +57,18 @@ duplicated `token_embd` / `output` / `output_norm` are ignored. `--mmproj` adds 
 `vision/mmproj` plus `vision/text_vocab`. `--dry-run` prints the section plan; `--verify` checks the pack against a
 repeat of the conversion.
 
+`--drafter FILE` adds the DFlash 2 block drafter's GGUF
+([z-lab/Qwen3.8-27B-DFlash2-GGUF](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF), `general.architecture`
+`dflash`): its 81 tensors as `dflash.*`, under the names of [Muse Glimmer's packs](museglimmer.md), every byte as stored
+(F32 norms and convolution bases, the matrices Q4_K and Q6_K in the Q4_K_M file), and its settings as `qwen35.dflash.*`.
+Its feature projection stays one matrix, `dflash.fc.weight` (25,600 columns, 5,120 per target layer), where the
+checkpoint's route writes `dflash.fc.N`. llama.cpp numbers a target layer by the layer that reads its output, the pack by
+the one that writes it (`[6, 20, 34, 48, 62]` becomes `[5, 19, 33, 47, 61]`). `--verify` takes the same `--drafter FILE`.
+
+```sh
+python3 tools/convert/convert.py --gguf Qwen3.8-27B-UD-Q4_K_XL.gguf --drafter Qwen3.8-27B-DFlash2-Q4_K_M.gguf --compat-bf16 --out Qwen3.8-27B-UD-Q4_K_XL-DFlash2.basalt
+```
+
 ## UBTree drafter
 
 `--drafter` also accepts [inclusionAI/Qwen3.8-27B-UBTree](https://huggingface.co/inclusionAI/Qwen3.8-27B-UBTree):

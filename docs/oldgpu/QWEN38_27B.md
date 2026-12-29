@@ -92,8 +92,15 @@ conversation; the server also stops at its checkpoints, so the last few tokens o
 
 ## Drafting
 
-`--spec N` checks windows of up to 4 tokens; `--spec 0` turns drafting off. A draft reads only the first 65,536 rows of the output head,
-since token ids run roughly by frequency; a wrong draft costs time and never changes the text.
+A pack with the DFlash 2 block drafter ([z-lab/Qwen3.8-27B-DFlash2](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)) drafts with it: up
+to 7 tokens at once, from the rows of five of the model's layers, and `--spec N` checks windows of up to 8 tokens. It runs on the card with
+the output head, with the code Muse Glimmer's drafter uses; with two cards the first card's rows cross to it with each chunk. Its speed has
+not been measured yet.
+
+Without it the MTP layer drafts one token a step, and `--spec N` checks windows of up to 4 tokens. Such a draft reads only the first 65,536
+rows of the output head, since token ids run roughly by frequency.
+
+`--spec 0` turns drafting off. A wrong draft costs time and never changes the text.
 
 ## Speed
 

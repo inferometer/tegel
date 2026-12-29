@@ -223,7 +223,7 @@ def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None,
         return hy4flash_bf16.verify(pack, first_gguf, workers)
     if meta.get("arch") == "qwen35":
         from arch import qwen35 as Q35
-        return Q35.verify(pack, first_gguf, workers)
+        return Q35.verify(pack, first_gguf, workers, drafter)
     if meta.get("arch") == "mistral5":
         from arch import mistral5 as M5
         return M5.verify(pack, first_gguf, workers)
