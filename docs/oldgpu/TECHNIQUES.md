@@ -864,6 +864,25 @@ has the same bits beside any others, in any block and on any card of a run.
   | 8 texts at 60,000 tokens | -0.00170 | +0.00102 | +0.050 | -0.021 |
 
   A greedy text can still get another word where two are nearly equal.
+- **Faster on RTX 30,** RTX 3060 12 GB held at 100 W, Qwen4-35B-A3B-UD-IQ4_XS, 16-bit K/V, 256 written, side queues (44) in both arms, 4798fa1ab.
+  ms a step by its rows, 2,000 tokens read, every draft right, each arm twice (once up and once down the rows, within 0.6 %), equal texts, 95 % of
+  the experts found on the card:
+
+  | rows | FP32 | int16 | steps a second |
+  |---:|---:|---:|---:|
+  | 1 | 14.8 | 13.7 | +7.9 % |
+  | 2 | 19.6 | 17.7 | +10.7 % |
+  | 3 | 24.2 | 22.0 | +9.8 % |
+  | 4 | 28.6 | 25.0 | +14.2 % |
+  | 5 | 38.1 | 29.3 | +30.2 % |
+  | 8 | 47.6 | 38.1 | +24.7 % |
+
+  With the block drafter, 12 texts, 2,048 read, every text read once before the timing, each arm twice in turn: 95.0 to 105.4 tok/s, +10.9 %; each
+  text gained, +6.5 to +18.9 %, and five of the twelve replies went another way after 123 to 236 tokens. Without drafts after 32,000 tokens, one
+  text: 66.0 to 71.2 tok/s, +7.9 %. Prompts are read as fast as before.
+- **With few experts on the card it gains less:** the CPU's products in 16 bits take a little longer than its FP32 ones. RTX A4000 with 8 GiB held
+  back, 81 to 85 % of the experts found on the card, before 44: 25.2 to 23.3 ms a step of 4 rows (+7.9 %) and 41.4 to 36.0 of 8 (+15 %), of which the
+  CPU's experts lose 0.4 and 0.3 ms. Measured with one kind of CPU.
 - **Slower on GTX 10 and RTX 20,** ms a step by its rows, Qwen4-35B-A3B-UD-IQ4_XS, 2,000 tokens read, 256 written, every draft right, each arm twice (once up
   and once down the rows), equal texts, 84 to 90 % of the experts found on the card, the kernels of 461d46427:
 
