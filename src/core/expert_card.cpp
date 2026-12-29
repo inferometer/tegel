@@ -52,9 +52,9 @@ bool ExpertCard::more_parts(uint8_t* at, int parts, std::string& err) {
     return true;
 }
 
-bool ExpertCard::use_more(bool yes, std::string& err) {
+bool ExpertCard::use_more(int parts, std::string& err) {
     if (!good(cudaStreamSynchronize(copy_), "the experts' copies", err) || !settled(err)) return false;
-    parts_ = yes ? static_cast<int>(ring_.size()) : s_.parts;
+    parts_ = s_.parts + std::min(parts, static_cast<int>(ring_.size()) - s_.parts);
     next_ = 0, ahead_ = 0;
     return true;
 }
