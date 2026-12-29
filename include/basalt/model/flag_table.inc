@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 5a3af27ace46cb581a5a2a59719642cba5a7000ae12c68d2112176d0e4d758ce
+// table sha256 d197a1f3f03621875f440d814872fdf4589d298a759902e1b407d5bcc245fe5b
 // models sha256 248d349094d13d75208990c8a03f089c450f515d6bf522fecce85e1d7af1394f
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -167,6 +167,7 @@ BASALT_FLAG(vram_elastic, "--vram-elastic", Switch, false, false, 0x1, 0x0, 0, "
 BASALT_FLAG(vram_reserve_mib, "--vram-reserve-mib", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(vram_segment_mib, "--vram-segment-mib", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(wait_stats, "--wait-stats", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(written_attention, "--written-attention", Choice, false, false, 0x400, 0x0, 0, "fp32|cores", "--written-attention: fp32 or cores, got '{value}'", "basalt")
 BASALT_FLAG(yarn_attn_factor, "--yarn-attn-factor", F64, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(yarn_beta_fast, "--yarn-beta-fast", F64, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(yarn_beta_slow, "--yarn-beta-slow", F64, false, false, 0xd, 0x0, 0, "", "", "basalt")

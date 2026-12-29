@@ -289,7 +289,7 @@ void attention(const Layer& l, std::mt19937& rng) {
             gqa::attend_few_on_cores(w, few, room.p, nullptr);
             const Floats in_window = window.host();
             const double e2 = off(in_window, Floats(want.begin(), want.begin() + static_cast<size_t>(few) * qd));
-            expect(e2 < 1e-3, "attend_few_on_cores against the reference" + tag + ": off by " + std::to_string(e2) + " of the largest");
+            expect(e2 < 2e-4, "attend_few_on_cores against the reference" + tag + ": off by " + std::to_string(e2) + " of the largest");
             alone = true;
             for (const int r : {0, few / 2, few - 1}) {
                 Dev<float> one(static_cast<size_t>(qd));

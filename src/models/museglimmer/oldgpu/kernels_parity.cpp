@@ -283,7 +283,7 @@ void attention(const Case& c, int64_t positions, int rows) {
     gqa::attend_few_on_cores(sc, seen, room.p, nullptr);
     const auto few = out.host();
     e = row_error(few.data(), want, D);
-    expect(e < 3e-3, std::string(c.name) + ": attend_few_on_cores " + num(e));
+    expect(e < 2e-4, std::string(c.name) + ": attend_few_on_cores " + num(e));
     own = true;
     for (const int r : {0, seen / 2, seen - 1}) {
         gqa::Cores b = sc;

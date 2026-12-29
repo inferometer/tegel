@@ -20,6 +20,8 @@ namespace basalt::models::museglimmer::oldgpu {
 
 class Model final : public model::LoadedModel, private model::Conversation {
 public:
+    /// --written-attention cores: written rows' attention on FP16 tensor cores where every card has them.
+    static bool& written_on_cores();
     ~Model() override;
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return context_; }
