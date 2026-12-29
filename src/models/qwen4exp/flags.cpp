@@ -93,6 +93,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         }
         break;
     case Flag::short_read: o.short_read = value.number; break;
+    case Flag::row_inputs: o.row_inputs = text; break;
     case Flag::prompt_attention: o.attention_once = text == "fast"; break;
     case Flag::copy_window: o.copy_window = (int) value.number; break;
     case Flag::side_queues: o.side_queues = text; break;
@@ -191,6 +192,11 @@ std::optional<int> finish_flags(Options& o) {
     if (o.head_shortlist > 0.0f) {
         std::snprintf(effect, sizeof effect, "--head-shortlist %g scores only the tokens an estimate names and may miss one", (double) o.head_shortlist);
         o.lossy.push_back({"--head-shortlist", effect});
+    }
+    if (o.row_inputs != "fp32") {
+        std::snprintf(effect, sizeof effect, "--row-inputs %s rounds the inputs of written tokens' large products to 16 bits%s", o.row_inputs.c_str(),
+                      o.row_inputs == "auto" ? " on RTX 30 cards" : "");
+        o.lossy.push_back({"--row-inputs " + o.row_inputs, effect});
     }
     return model::finish_route_flags(o, kTopK, kRoutePriorBare, "basalt");
 }

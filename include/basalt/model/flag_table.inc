@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 ce957bc5e776df366074079f003f9c7116351fd13ea692c971bc1e595848f08e
+// table sha256 76a49c03a5a6f59cc67875a045e40717886033adf953c637cf36b2313c68945f
 // models sha256 248d349094d13d75208990c8a03f089c450f515d6bf522fecce85e1d7af1394f
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -138,6 +138,7 @@ BASALT_FLAG(rope_scale, "--rope-scale", F64, false, false, 0xd, 0x0, 0, "", "", 
 BASALT_FLAG(rope_scaling, "--rope-scaling", String, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(route_prior, "--route-prior", Custom, false, false, 0x53, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(route_tail_skip, "--route-tail-skip", Custom, false, false, 0x53, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(row_inputs, "--row-inputs", Choice, false, false, 0x1, 0x0, 0, "auto|fp32|int16", "--row-inputs: auto, fp32 or int16, got '{value}'", "basalt")
 BASALT_FLAG(script_filter, "--script-filter", Choice, true, false, 0x0, 0x0, 0, "auto|ban-cjk|ban-latin|off", "--script-filter: auto, ban-cjk, ban-latin or off", "basalt")
 BASALT_FLAG(seed, "--seed", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(serve, "--serve", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")

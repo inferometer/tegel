@@ -65,6 +65,7 @@ The last two are dense: they have no experts.
 | [40 Written rows in 8 bits, read where the weights lie](#40-written-rows-in-8-bits-read-where-the-weights-lie) | (m) | (m) | (m) | (m) | (m) | yes | yes |
 | [43 A chunk's rows rounded once for its experts](#43-a-chunks-rows-rounded-once-for-its-experts) | yes | yes | **COULD** | **COULD** | **COULD** | - | - |
 | [44 Experts of a few tokens in several queues](#44-experts-of-a-few-tokens-in-several-queues) | yes | yes (f) | **COULD** | **COULD** | **COULD** | - | - |
+| [46 Written tokens with inputs in 16 bits](#46-written-tokens-with-inputs-in-16-bits) (option) | yes | **COULD** | **COULD** | **COULD** | **COULD** | - | - |
 | [44 One attention kernel on tensor cores for wide heads, written rows in two terms](#44-one-attention-kernel-on-tensor-cores-for-wide-heads-written-rows-in-two-terms) (RTX) | (n) | (n) | (n) | (n) | (n) | (n) | (r) |
 
 - (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
@@ -819,6 +820,47 @@ has the same bits beside any others, in any block and on any card of a run.
   (Inkling 2 Mini). With 8 rows the spread grid was slower (5.63 to 6.99 us) and with 16 three times slower, so more rows keep one block
   a row. What it brings in a written token of a model has not been timed yet.
 - **Output:** same bits; every value's sum keeps its order.
+
+### 46 Written tokens with inputs in 16 bits
+- **What:** `--row-inputs int16`, off by default: **it changes output** a little. The large products of written tokens and draft windows read
+  their inputs in FP32: every weight becomes a float, is multiplied and added. With this option 32 neighbouring inputs share a step, a 32,639th of
+  their largest, and are whole numbers of 16 bits. Byte dot products (tensor cores for the wider windows on RTX 30) then add a group's weights
+  times inputs up exactly, and one float step follows per group. A product moves by about 5e-5 of its size; the 8 bits of 40 move one by 5e-3.
+- **Which products:** the layers' matrices with 2,048 outputs or more and up to 8,192 inputs, the output matrix, and the routed experts, in 15 types from
+  IQ1 to Q8_0. The hyper-connections, the router, the shared expert and the prompt's arithmetic stay as they are.
+- **One arithmetic for a run:** the CPU's experts have the same products (AVX2, `cpu_int16_rows.hpp`), so a token's bits do not go by where an expert
+  lies, by the card, or by the rows of a window. The kernel tests compare every type on the card with the CPU's rows. In the model, 63 tokens read and
+  200 written gave the same logits on a GTX 1080, an RTX 2070 and an RTX 3070, plain and in windows, with 70 to 92 % of the experts found on the card. A CPU
+  without AVX2 keeps the experts in FP32, on the cards too; the start says so.
+- **When:** `auto` takes it where every card of the run is an RTX 30, else FP32 (`rows_in_int16()`). `tegel tune` times it on such cards. The flag works on every card, but older ones lose by it.
+- **Where:** `src/oldgpu/q16_rows.*` with the kernels of 40 (`q8_block.cuh`), `row_experts_int16.*`, `src/backend/common/cpu_expert_rows_int16.cpp`;
+  `fine()` and `experts_int16()` in Qwen4's runtime. Qwen4-35B-A3B has it.
+- **What it costs in accuracy:** nothing was found, Qwen4-35B-A3B-UD-IQ4_XS on an RTX A4000, every scored row by the written tokens' path, 16 bits minus FP32.
+  The conversations are scored against the BF16 model, the long texts against exact FP32 arithmetic. The bounds hold at 95 % on one side; the limits, set
+  before the runs, were +0.002 and -0.3 points:
+
+  | text | KLD | at most | best token, points | at least |
+  |---|---:|---:|---:|---:|
+  | 136 conversations | -0.00028 | +0.00012 | +0.011 | -0.044 |
+  | 9 texts at 16,000 tokens | +0.00043 | +0.00091 | +0.034 | -0.058 |
+  | 9 texts at 32,000 tokens | -0.00003 | +0.00004 | +0.168 | +0.050 |
+  | 8 texts at 60,000 tokens | -0.00170 | +0.00102 | +0.050 | -0.021 |
+
+  A greedy text can still get another word where two are nearly equal.
+- **Slower on GTX 10 and RTX 20,** ms a step by its rows, Qwen4-35B-A3B-UD-IQ4_XS, 2,000 tokens read, 256 written, every draft right, each arm twice (once up
+  and once down the rows), equal texts, 84 to 90 % of the experts found on the card, the kernels of 461d46427:
+
+  | rows | RTX 2070, FP32 | int16 | | GTX 1080 (PCIe x8), FP32 | int16 | |
+  |---:|---:|---:|---:|---:|---:|---:|
+  | 1 | 14.1 | 14.8 | +5 % | 22.0 | 46.2 | +110 % |
+  | 2 | 20.1 | 21.8 | +9 % | 31.5 | 65.6 | +109 % |
+  | 3 | 25.2 | 31.4 | +24 % | 40.8 | 99.3 | +143 % |
+  | 4 | 30.7 | 35.6 | +16 % | 49.7 | 101.7 | +105 % |
+  | 5 | 43.7 | 46.1 | +5 % | 67.4 | 145.4 | +116 % |
+  | 8 | 55.6 | 65.2 | +17 % | 91.9 | 202.7 | +121 % |
+
+  So do not turn it on there in the hope of speed.
+- **Gap:** the other models on `RowExperts` and `Dense` could have it, each after an accuracy test of its own.
 
 ### 30 Recurrence in chunks on tensor cores
 - **What:** a delta-rule recurrence takes a row after the other, each a walk over the state. 16 rows can be solved at once: their
