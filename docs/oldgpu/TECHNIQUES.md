@@ -822,14 +822,24 @@ has the same bits beside any others, in any block and on any card of a run.
 - **What:** a Q3_K value is d sc (q - 4) with sc in -32 to 31 and q in 0 to 7, so sc (4 - q) is a byte, exactly. The loader
   stores that byte and the tile is Q8_0's: one product a group of 32 values where the type's own layout took two, with a float
   scale a block. From llama.cpp ca6e2e460 (ggml-cuda `mmq-load-tiles.cuh`, MIT).
-- **When:** every prompt product of a Q3_K matrix on cards with int8 tensor cores. The legacy profile and the byte-dot instances
-  of GTX 16 keep the type's layout (`MMQ_KEEP_LAYOUTS`, `MMQ_DOTS`).
-- **Where:** `src/prefill/mmq/mmq_load_tiles.cuh`, `mmq_config.cuh` (`MMQ_BYTES_OR`), `mmq.cuh`.
+- **When:** every prompt product of a Q3_K matrix on the int8 tensor cores and on the byte dots of GTX 10, Tesla P100 and
+  V100, where a dot of 32 bytes with one scale replaces two of 16. Up to v0.10.0-tegel.3 the cards without tensor cores kept
+  the type's own layout. GTX 16 keeps it still (`MMQ_Q3_K_LAYOUT` in `mmq_config.cuh`), until one has run the byte tile:
+  nothing ships for a card family that never ran it.
+- **Where:** `src/prefill/mmq/mmq_load_tiles.cuh`, `mmq_config.cuh`, `mmq.cuh`, `mmq_dp4a.cuh`.
 - **Kernel alone,** 512 rows, RTX A4000 at 140 W, base and this, twice each (`oldgpu_types_bench`): 17,408 x 5,120 2.303 and
-  2.308 to 2.001 and 2.009 ms; 19,968 x 6,656 3.242 and 3.328 to 2.66 and 2.91 ms.
+  2.308 to 2.001 and 2.009 ms; 19,968 x 6,656 3.242 and 3.328 to 2.66 and 2.91 ms. On byte dots, GTX 1080 at 180 W, 19,968 x
+  6,656, own layout, this, this, own layout: 12.953 and 12.956 to 9.703 and 9.704 ms (1.33 times as fast). Muse Glimmer 1.5
+  GSQ-RCO-IQ3_S there (15 % of its weights are Q3_K; PCIe 3.0 x8, 26 of 52 MLPs in host memory, 2,048 tokens cold, context
+  16,896, no drafting; two reads each): 9.98 and 10.02 s to 9.40 and 9.45 s (+6.1 %).
 - **Output:** the integers are the same and the float scale is applied once a block instead of twice, so the bits change and
-  the distance to the FP32 rows does not (5.348e-3 of a row before and after, random weights). The 27B's gate with this, 30 and
-  the more types of 40 together: [figures](QWEN38_27B.md). GTX 1660 Ti: the same bits as before.
+  the distance to the FP32 rows does not (5.348e-3 of a row before and after on the A4000, 5.356e-3 before and after on the
+  GTX 1080: the bench's random weights and random inputs, not a model's). The reason holds for any weights: every product of
+  a byte and an activation code is the same integer, and only the float scale moves, from once per 16 values to once per 32.
+  The 27B's gate with this, 30 and the more types of 40 together: [figures](QWEN38_27B.md). On the cards without tensor
+  cores the bits of a prompt with Q3_K matrices changed with this layout, to the RTX cards' in the kernel test (GTX 1080 and
+  RTX 2070: 0edaac58 for the bench's chunk). GTX 16 keeps its bits (a GTX 1660 Ti gave the same as before), and so differs
+  from GTX 10 for a pack with Q3_K matrices.
 - **Q2_K, IQ2_XS and IQ2_S as bytes, `--prompt-weights bytes` (off unless asked for):** llama.cpp has the same step for these
   three (f863e4313, 18e1bd7e5, 9a618ae3f; ggml-cuda `mmq-load-tiles.cuh`, MIT), and there it is not exact. Q2_K: every 32
   values get a scale that is a power of two, under which the largest lands in 64 to 127, and each of the four values a group
