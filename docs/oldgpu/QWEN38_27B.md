@@ -3,8 +3,8 @@
 An old-GPU build runs the dense Qwen models (`qwen35`: Qwen3.8-27B, Qwen3.5) on a runtime of its own,
 `src/models/qwen35/oldgpu`, with the shared kernels of `src/oldgpu`. The upstream runtime needs FP8 and FP4 tensor cores.
 The routed-expert variant `qwen35moe` runs on the same runtime: unsloth's UD-IQ2_M file of Qwen3.6-35B-A3B was converted, verified
-and timed on an RTX 3060 12 GB and a GTX 1080 and answers as llama.cpp does; two cards together and the other file sizes are
-untested ([Qwen3.6-35B-A3B on old cards](QWEN36_35B.md)).
+and timed on an RTX 3060 12 GB, an RTX 2070, an RTX 3070 and a GTX 1080 and answers as llama.cpp does (compared on the RTX 3060); a split over two cards gave the
+same bytes, while the helper card, two cards' speeds and the other file sizes are untested ([Qwen3.6-35B-A3B on old cards](QWEN36_35B.md)).
 
 ## Pack
 
