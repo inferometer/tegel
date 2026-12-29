@@ -127,6 +127,7 @@ struct ProcessMemory {
 ProcessMemory process_memory();
 
 /// Whether the file at `path` is on a rotational disk (1), not (0) or unknown (-1); `dev` names the disk when known.
+/// Under WSL2 a 1 is unknown: its virtual disks all say so.
 int disk_rotational(const std::string& path, std::string& dev);
 
 /// The threads of this process in uninterruptible sleep (almost always waiting for the disk), counted by where in the
