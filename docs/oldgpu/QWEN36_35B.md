@@ -190,6 +190,9 @@ Q5_K and Q6_K), converted to a pack of the same size whose every section verifie
   same bytes) and repeat exactly in a second load (4 of 4), and the server's log shows one kept state inside each prompt.
 - Since the gated delta net reads long prompts in chunks (commit `903d91354`), a long prompt's rows have other last digits again (mean KLD
   0.00241 against before); against llama.cpp on the card they are level with before, 98.05 % and 0.00335 (before 97.97 % and 0.00328). Decoded rows kept their bytes (3 of 3).
+  The rows since that commit are the reference; the first build's read rows are not comparable any more.
+- Between RTX cards nothing changes a bit: an RTX 3070 with 8 GB (5,940 of the 10,240 experts on the card, PCIe 4.0 x8, `b3ce540ed`)
+  read and wrote the first three conversations with the bytes of the RTX 3060 that holds every expert (3 of 3 each).
 - The kernel tests passed on that card: `oldgpu_kernels_test` 176 checks, `oldgpu_dense_parity` 532, `oldgpu_hybrid_parity` 60,
   `oldgpu_experts_test` 120, `qwen35_oldgpu_moe_test` 25, `oldgpu_routing_parity`.
 
@@ -264,8 +267,11 @@ drafter, cold, two loads; 6,273 of 10,240 experts on the card, 9.10 GiB in RAM, 
 | 16,384 | 788 / 781 | 49.3 / 48.9 |
 
 - 93 to 95 % of a written token's experts were on the card. llama.cpp has not run this file on that PC.
-- Its written rows of three conversations are the RTX 3060's, byte for byte. Its read rows are computed without tensor cores and differ
-  as two programs do: first choice equal in 98.96 % of 384 rows, KLD 0.00137.
+- Its written rows of three conversations are the RTX 3060's, byte for byte. Its read rows repeat exactly from load to load but are
+  not an RTX card's: a GTX card has no FP16 tensor cores, so it takes a prompt's recurrence row by row in FP32 where an RTX card
+  solves 16 rows at once with FP16 products ([technique 30](TECHNIQUES.md)), and it computes a long piece's attention in FP32 too.
+  The two were not separated. Against the RTX 3060's rows of the same code (`32933aaad`, 384 rows): first choice equal in 98.44 %,
+  mean KLD 0.00199, the same NLL (0.2026).
 - CPU workers there (`--pool-workers`, 39 % of the experts in RAM, six cores; loads in the order all, 2, 4, 4, 2, all; `e5597727d`):
   four workers read and write within 1 % of all six (written 51.5 / 50.8 / 48.7 tok/s against 51.8 / 51.1 / 49.0) with 2.7 threads
   busy over a load in place of 3.7; two workers write 2 to 4 % slower (50.0 / 48.9 / 47.7) and read 1 to 3 % slower, with 2.0 busy.
