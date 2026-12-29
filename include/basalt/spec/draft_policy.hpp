@@ -208,14 +208,17 @@ public:
     /// After a round: whether its drafts were a copy, its rows `t` (wide above `regular`), the drafts accepted and its time
     /// (0: not timed, which widens nothing).
     void observe(bool copied, int regular, int t, int accepted, double round_ms);
-    void new_reply() { streak_ = 0; }
+    void new_reply() { streak_ = cut_ = wait_ = 0; }
 
     int streak() const { return streak_; }
     double cost_ms(int rows) const;   // of a wide window that holds; 0 before one was measured
 
 private:
+    static constexpr int kMostWait = 256;  // a copy that held this long is tried wide whatever broke off before it
     int streak_ = 0;                       // copied tokens accepted in a row
     int tried_ = 0;                        // wide windows that broke off before one was measured
+    int cut_ = 0;                          // wide windows that broke off in a row, in this reply
+    int wait_ = 0;                         // from the second of them: the copy that must hold before the next wide window
     double tok_ = 0.0, ms_ = 0.0;          // regular copy rounds: decayed sums of their tokens and time
     double n_ = 0.0, w_ = 0.0, t_ = 0.0, ww_ = 0.0, wt_ = 0.0;   // wide windows that held: decayed sums for the line
 };
