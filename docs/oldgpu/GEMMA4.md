@@ -87,7 +87,9 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
   (not measured). So a gain near the line gives the same way at every start. A trial costs half of its steps in the
   slower way, once a start: 128 of the first 256 written tokens where the gain is clear, 256 of 512 where it is not. Single rows and windows of the full `--spec` width are
   decided apart; narrower windows run in one queue until the windows are decided. A step in which an expert took a place
-  on a card or a K/V block was backed counts for neither way. The counts last over replies and chats. One line names
+  on a card or a K/V block was backed counts for neither way, but every step counts towards the end: after 512 written steps
+  the trial closes on the clean ones it has, and with fewer than 128 a way it keeps the way measured on cards of that kind and
+  says that too few were clean. The counts last over replies and chats. One line names
   the outcome (`--side-queues auto: a single row: the MLP beside after 128 steps a way of the replies: one queue 13.58 ms,
   the MLP beside 13.06 (...), gain +3.8 % +- 0.4 (standard error)`). While the ways take turns, a run's speed is a mix of
   both: a timed comparison sets `on` or `off`. The start timing is `time_side_ways()` and the trial `SideTrial` in

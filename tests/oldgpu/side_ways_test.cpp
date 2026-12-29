@@ -128,7 +128,7 @@ int main() {
                 if (order != nullptr) order->push_back(w);
                 double ms = 10.0 * (w == 1 ? one : 1.0) * (0.96 + 0.08 * noise());
                 if (far > 0 && steps % far == far - 1) ms *= 3.0;
-                const bool clean = unclean == 0 || steps % unclean != 0;
+                const bool clean = unclean == 0 || (unclean > 0 ? steps % unclean != 0 : steps % -unclean == 0);   // one in `unclean` is not; of -unclean, one is
                 t.took(w, clean ? ms : ms * 20.0, clean);
             }
             return steps;
@@ -187,7 +187,30 @@ int main() {
         seed = 11;
         n = run(h, 1.0, 0, 5000);
         check(h.decided() && h.way() == 0 && n == 32, "the most steps of a rule end an open trial with one queue");
+        // nine steps in ten are not clean: the end comes after 2 * most steps with about 25 clean ones a way
+        SideTrial k(SideTrial::Rule{.prior = 1});
+        n = run(k, 0.9, 0, 5000, nullptr, -10);
+        check(k.decided() && k.way() == 1 && n == 512 && k.found().few && k.found().steps < 128 &&
+                  k.line("a single row", names).rfind("--side-queues auto: a single row: beside, as measured on cards of its kind: of 512 written steps only ", 0) == 0 &&
+                  k.line("a single row", names).find("too few to tell") != std::string::npos,
+              "too few clean steps: the trial ends with the prior after twice the most steps, and the line says why");
+        // one step in three is not clean and the first check finds nothing: the end closes on the clean steps there are
+        SideTrial m(SideTrial::Rule{.prior = 1});
+        seed = 7;
+        n = run(m, 0.99, 0, 5000, nullptr, 3);
+        check(m.decided() && m.way() == 1 && n == 512 && m.found().open && !m.found().few && m.found().steps >= 128 && m.found().steps < 256, "an end with enough clean steps checks them and leaves nothing open");
         check(SideTrial().line("a single row", names) == "--side-queues auto: a single row: not decided", "no line before a decision");
+        // the steps of a model: single rows are not tried here, windows are, with the second way as their prior
+        basalt::oldgpu::SideSteps steps;
+        check(!steps.on() && steps.begin(1, 4) == -1 && !steps.timed(), "steps: nothing is tried before set()");
+        steps.set(false, true, 0, 1);
+        bool window = false;
+        check(steps.on() && steps.begin(1, 4) == -1 && !steps.timed() && steps.end(true, window) == nullptr, "steps: rows that are not tried keep their way and time nothing");
+        check(steps.begin(2, 4) == 1 && !steps.timed(), "steps: a window narrower than the full one runs the windows' prior way, untimed");
+        check(steps.begin(4, 4) == 0 && steps.timed() && steps.end(true, window) == nullptr && !steps.timed(), "steps: a full window is timed, in the trial's turn");
+        check(steps.begin(4, 4) == 1 && steps.timed(), "steps: the next full window takes the other way");
+        steps.drop();
+        check(!steps.timed() && steps.end(true, window) == nullptr && steps.begin(4, 4) == 1, "steps: a dropped step counts for nothing, and the turn stays");
     }
     std::printf(failed ? "%d failed\n" : "side ways: all passed\n", failed);
     return failed ? 1 : 0;

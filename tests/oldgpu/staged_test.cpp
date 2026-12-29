@@ -302,11 +302,13 @@ void trial() {
     expect(ok && turns(a.ways[1], 0) && a.decided[0] == 1, "the trial: full windows take turns, apart from the single rows");
     expect(a.reset() && a.write(4, true) && a.ways[1].back() == 0 && a.write(4, true) && a.ways[1].back() == 1, "the trial: its counts last over a new conversation");
 
-    // every step backs K/V here: none is clean, so nothing is decided, and the turns go on
+    // every step backs K/V here: none is clean, so the trial ends after 512 steps with the prior, one queue
     Trying b;
     ok = b.open(4, 0) && b.feed(prompt.data(), 40, true) && b.settle();
     for (int i = 0; i < 600 && ok; ++i) ok = b.write(1, true);
-    expect(ok && b.decided[0] == 0 && turns(b.ways[0], 0) && turns(b.ways[0], 592), "the trial: steps in which the K/V grew count for neither way");
+    expect(ok && b.decided[0] == 1 && b.kept[0] == 0 && turns(b.ways[0], 0) && turns(b.ways[0], 504) &&
+               std::all_of(b.ways[0].begin() + 512, b.ways[0].end(), [](int w) { return w == 0; }),
+           "the trial: steps in which the K/V grew count for neither way, and the turns end after 512 steps with the prior");
 }
 
 }  // namespace

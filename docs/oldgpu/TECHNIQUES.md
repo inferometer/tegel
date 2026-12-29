@@ -818,12 +818,24 @@ has the same bits beside any others, in any block and on any card of a run.
   name, one, beside, beside, one, the median of the differences, the 90th percentile in the start line; the steps are not counted by the
   experts' tier). With experts in RAM it does not time: such tokens used 37 % of their experts off the card where texts used 5 to 9 % (RTX
   2070), and the timing said -3 % where 500 to 624 written tokens were 2.8 and 3.2 % faster with the queue; there the two
-  ways take turns on the replies' own tokens and the medians of 128 or 256 steps a way decide, against the way measured on cards of that kind, which stays unless overturned by a margin (`SideTrial`, in the shared driver;
-  [GEMMA4.md](GEMMA4.md)). 26B A4B UD-IQ2_XXS, 128
+  ways take turns on the replies' own tokens and the medians of 128 or 256 steps a way decide, against the way measured on cards of that kind, which stays unless overturned by a margin (`SideTrial` and `SideSteps` in
+  `src/oldgpu/side_ways.hpp`, run by the shared driver; [GEMMA4.md](GEMMA4.md)). A trial ends after 512 written steps at the latest, whatever
+  share of them was clean, so no more than 256 run the slower way. 26B A4B UD-IQ2_XXS, 128
   tokens written after 2,048 / 8,192 / 16,384, same texts: RTX A4000 78.1 / 74.7 / 70.9 to 80.9 / 77.3 / 73.2 tok/s, RTX 3060 67.9 / 64.0 / 60.0
   to 70.5 / 66.2 / 62.2 (means of two; [GEMMA4.md](GEMMA4.md)). A bench of the kernels alone had the MLP beside the experts slower at one row on
   the RTX 3060 (187 against 165 us); in the engine, beside the router too, it gains there.
-- **Gap:** the trial on a reply's own tokens has Gemma 4 as its only user, and the start timing is still there for cards that hold every expert. No figure for windows with experts in RAM, for GTX cards or for two cards yet. Models on `RowExperts` could pass the queues to `row_experts()` too.
+- **Qwen3.6-35B-A3B:** the shared expert of a layer (three dense products) in a queue beside the routed experts, behind the router
+  (`Stage::routed()` in `src/models/qwen35/oldgpu`), for a single written row and for a window of up to 4, each chosen by the same timing at the
+  start. UD-IQ2_M, 128 tokens written after 2,048 / 8,192 / 16,384, same texts in every load. RTX 3060 at 100 W, loads `auto`, `off`,
+  `off`, `auto` (the code of `ebe2b05dd`): 83.5 / 82.5 / 78.8 tok/s with `off`, 86.0 and 87.8 / 85.0 and 86.7 / 81.1 and 82.8 with `auto`
+  (the first `auto` load was the first of the job), 87.8 / 86.9 / 82.8 with `on`; with windows of up to 4, 128.4 / 128.2 / 107.6 to
+  133.7 and 133.9 / 130.4 and 131.9 / 111.0 and 108.3. Its timing: a single row 11.3 ms in one queue, 10.7 beside; a window of 4, 20.3
+  against 19.4. With experts in RAM `auto` runs the trial on a reply's own tokens (above), from `feed()`. A step in which an expert takes a place on the card counts here, unlike for Gemma 4: 535 of 700 written steps brought one (RTX 2070), and when such steps counted for neither way the trial did not end in 700 tokens. With every step but those of K/V growth taken, five starts decided at the first check, +4.2 to +6.0 % +- 0.8 to 0.9 (`e9b7f0dd4`). What the trial must overturn comes from texts: RTX 2070
+  (47 % of the experts in RAM, 600 tokens written behind 2,048, loads off, on, on, off after two that do not count, `2e4268d8c`) 10.97 and
+  10.97 ms a token with `off`, 10.35 and 10.36 with `on` (5.6 %); with windows of up to 4, 7.19 and 7.61 against 7.01 and 7.30 (3.3 %, and
+  3.8 % in an earlier series), so on one RTX 20 card the queue is the way kept; GTX 1080: `on` 51.7 / 51.2 / 49.0 against `off` 51.7 / 50.8 / 48.9 tok/s, under
+  1 %, so there one queue is, and so it is for everything not measured: RTX 30 and GTX 16 cards and two cards with experts in RAM ([QWEN36_35B.md](QWEN36_35B.md#flags)).
+- **Gap:** the trial on a reply's own tokens has decided on RTX 20 cards only, for single rows (Gemma 4, Qwen3.6-35B-A3B), and the start timing is still there for cards that hold every expert. No figure for Gemma 4 in windows with experts in RAM or on GTX cards, and none for two cards yet. Models on `RowExperts` could pass the queues to `row_experts()` too.
 
 ### 16 Recurrence beside the next products
 - **What:** a recurrence has few threads and long waits. On a second stream the next piece's products fill the card.
