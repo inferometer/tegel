@@ -21,7 +21,7 @@
 // --bench: the full-attention layer's call (a window of 1..32 rows over every cell) at 4K..160K cells, fp16 and int8, us per
 // call and the K/V bytes read once per call over that time, the sliding layer's call, and DFlash 2's window call plain
 // and wide, with its ring in L2 and out of it, at Inkling's geometry and at Qwen4's (16 / 2 heads, windows of
-// 128..2048 positions on the drafter's splits).  Exit 77 without a GPU.
+// 128..2048 positions on the drafter's splits).  Exit 77 without a GPU, or on one below compute capability 8.0.
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "../common/card_below.hpp"
@@ -146,6 +146,7 @@ int main(int argc, char** argv) {
         std::printf("no GPU\n");
         return 77;
     }
+    if (basalt::test::card_below(8, 0, "the window attention of this test")) return 77;
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     int fails = 0;
     std::mt19937 rng(23);
