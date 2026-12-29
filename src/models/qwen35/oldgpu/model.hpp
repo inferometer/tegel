@@ -167,8 +167,8 @@ private:
     int window_ = 1, lookup_ = 1, chunk_ = kChunk;   ///< a drafted window's rows, a copied one's, a prompt chunk's
     bool half_cores_ = false;            ///< every card has FP16 tensor cores
     basalt::oldgpu::RowCards cards_;     ///< what the run's cards give rounded rows (--row-inputs)
+    basalt::oldgpu::RowFile row_file_;   ///< the file's rounded matrices by class of type (--row-inputs auto)
     const char* rows_why_ = "";          ///< why the written rows have their form, for the start's line
-    bool rows_reach_ = true;             ///< the form asked for has a matrix among this file's layers
     bool mtp_ = false;                   ///< the one-layer drafter drafts
     dense::BlockDrafter block_;          ///< the block drafter's shape, when that one drafts
     int block_ff_ = 0;                   ///< its MLPs' width

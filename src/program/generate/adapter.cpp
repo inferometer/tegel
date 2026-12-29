@@ -438,6 +438,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
         const std::string prof = basalt::platform::install_root() + "/data/profiles/" + key + ".prof";
         uint64_t bytes = 0;
         if (!key.empty() && basalt::platform::file_size(prof, bytes) && bytes > 0) lreq.expert_profile = prof;
+        else if (!key.empty()) basalt::log::info("basalt load", "no expert profile for %s in data/profiles", key.c_str());
     }
     lreq.expert_cache = o.expert_cache;
     lreq.resident_budget = o.resident_budget;

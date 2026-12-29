@@ -73,7 +73,14 @@ public:
     // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive);
     // tensor: two cards, each with half of every layer (experts split along their ff rows)
     bool shares_prompt_experts() const override { return true; }
+// TEGEL-BEGIN: the runtime for cards before RTX 40 runs one card, or two with their layers divided; a mode it does not run is
+// refused where the cards are chosen, with the mode it does run
+#if defined(BASALT_TEGEL_OLDGPU)
+    program::GpuModes gpu_modes() const override { return {0, 2, 0}; }
+#else
     program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 2, true}; }
+#endif
+// TEGEL-END
     bool before_sm80() const override { return true; }
     std::vector<model::Flag> unread_flags() const override { return oldgpu_unread_flags(); }
 

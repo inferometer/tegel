@@ -75,14 +75,8 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     half_cores_ = core::devices_tensor_cores({setups.front().device, setups.back().device});
     using basalt::oldgpu::RowInputs;
     cards_ = {half_cores_, core::devices_least_cc({setups.front().device, setups.back().device})};
-    const RowInputs asked = basalt::oldgpu::row_inputs_of(req.row_inputs, basalt::oldgpu::own_row_inputs(cards_));   // --row-inputs
-    // a form that reaches no matrix of the layers (int16 with an NVFP4 file) would only be a name: FP32 then
-    const uint64_t types = asked == RowInputs::Int16 ? basalt::oldgpu::kFewAll : Stage::kInt8Types;
-    rows_reach_ = asked == RowInputs::Fp32 || std::any_of(pack_.tensors.begin(), pack_.tensors.end(), [&](const auto& t) {
-        return t.first.starts_with("blk.") && t.second->shape.size() == 2 &&
-               basalt::oldgpu::few_takes(types, basalt::oldgpu::block_type(static_cast<int>(t.second->type)), static_cast<int64_t>(t.second->shape[0]));
-    });
-    const bool rounded = rows_reach_ && basalt::oldgpu::row_inputs(asked, half_cores_, 0) != RowInputs::Fp32;
+    const RowInputs asked = basalt::oldgpu::asked_row_inputs(req.row_inputs, cards_, row_file_);   // --row-inputs
+    const bool rounded = basalt::oldgpu::row_inputs(asked, half_cores_, 0) != RowInputs::Fp32;
     few_rows_ = rounded;
     for (const Stage::Setup& s : setups) {   // q8_few_kernel's copies to shared memory: sm_80 and newer
         int major = 0;
@@ -154,7 +148,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     }
     int hosted = 0;
     for (const Stage::Setup& s : setups) hosted += s.hosted;
-    rows_why_ = rows_reach_ ? basalt::oldgpu::choose_row_inputs(req.row_inputs, cards_, hosted).why : "no matrix of this file's layers has rows in the form asked for";
+    rows_why_ = basalt::oldgpu::choose_row_inputs(req.row_inputs, cards_, hosted, row_file_).why;
     if (basalt::oldgpu::row_inputs(asked, half_cores_, hosted) == RowInputs::Fp32) {
         for (Stage::Setup& s : setups) s.few_codes = false, s.window = window_;
         few_rows_ = false, lookup_ = window_;
@@ -168,7 +162,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (req.paths.empty()) return fail("no model path");
     if (req.sessions > 1) return {model::Status::Refused, "qwen35: one slot only on this card"};
     pack_.file = std::make_unique<GgufFile>(req.paths.front());
-    for (const TensorInfo& t : pack_.file->tensors()) pack_.tensors[t.name] = &t;
+    for (const TensorInfo& t : pack_.file->tensors()) {
+        pack_.tensors[t.name] = &t;
+        if (t.shape.size() >= 2 && (t.name.rfind("blk.", 0) == 0 || t.name == "output.weight"))   // what rounded rows read: --row-inputs auto
+            basalt::oldgpu::add_matrix(row_file_, basalt::oldgpu::block_type(static_cast<int>(t.type)), tensor_payload_bytes(t));
+    }
     pack_.geo = geometry(*pack_.file, err_);
     if (!err_.empty()) return fail(err_);
     if (const std::string why = Stage::refusal(pack_.geo); !why.empty()) return {model::Status::NotImplemented, "qwen35: " + why};

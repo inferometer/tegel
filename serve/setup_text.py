@@ -139,10 +139,15 @@ def preset(p: dict) -> str:
     return text + rest(p)
 
 
+LITTLE_RAM = 4096                           # MiB left to other programs under which a choice says so
+
+
 def rest(p: dict) -> str:
     """What is not plain good about a choice of settings."""
     cards = "the card" if len(p["fit"]["cards"]) == 1 else "the cards"
+    little = p.get("ram-left", LITTLE_RAM) < LITTLE_RAM
     return (f". {verdict(p['fit'])}" if p["fit"]["fit"] != "good" or p["fit"].get("near") else "") + (
+        f". About {p['ram-left'] / 1024:.0f} GB of RAM stay for other programs" if little else "") + (
         f". Close other programs before the start: they use {memory(p['busy'])} of {cards}" if p.get("busy") else "")
 
 

@@ -229,14 +229,19 @@ the texts are was not measured. In a split of such a card and an RTX both cards 
 the output does not depend on which card has which layer.
 
 GTX 10 and GTX 16 agree with each other: with the Qwen4 pack of the README's steps a GTX 1660 SUPER and a GTX 1080 Ti give the same
-logits after 4,000 prompt tokens (measured on 25 December 2026, not since). To check a GTX 16, compare it with a GTX 10, not with an RTX card. Q2_K matrices round their
+logits after 4,000 prompt tokens (measured on 25 December 2026, not since; that pack has no Q3_K matrix, and with one the two differ, see below). To check a GTX 16, compare it with a GTX 10, not with an RTX card. Q2_K matrices round their
 activations to 8 bits on every card: the kernel test's chunks of Q2_K have the same bits on a GTX 1080, an RTX 2070 and an RTX 3070.
-Up to v0.10.0-tegel.3 a GTX 10 or a Tesla P100, whose blocks have 48 KiB of shared memory, read them in FP32 rows, so its older
-logits of a pack with Q2_K matrices after a prompt of more than 64 tokens are void. The prompt arithmetic of these matrices is now
-the one RTX cards have had in every release. Muse Glimmer 1.5 GSQ-RCO-IQ3_S on a GTX 1080 (K/V FP16, context 16,896, no drafting,
-32 tokens written, 26 MLPs in host memory): 64 tokens 4a72fefb6a786b34 (unchanged), 2,048 tokens 5e49feaa8dbcc23b (was
-b8147fc252128cfc), both the Tesla V100's; the same pack at context 4,096 after another 2,048 tokens 58e2238f181b05b8 (was
-1f33b8a07c14ed3b). With Qwen4-35B-A3B UD-IQ4_XS, which has no Q2_K, a Tesla V100, a Tesla P100 and a GTX 1080 give the same logits
+Up to v0.10.0-tegel.3 a GTX 10 or a Tesla P100, whose blocks have 48 KiB of shared memory, read them in FP32 rows. One version
+longer the cards without tensor cores (GTX 10, GTX 16, Tesla P100 and V100) kept Q3_K's own tile layout, where a scale is
+applied per 16 values. GTX 16 keeps that layout until one has run the other, so with a pack that has Q3_K matrices a GTX 16
+and a GTX 10 no longer agree. On GTX 10, P100 and V100 both are now as on RTX cards: Q2_K as an integer product, Q3_K as bytes with one scale per 32 values (the same
+integers, so as near to the FP32 rows as before: 5.356e-3 of a row either way on a GTX 1080, measured with random weights and
+inputs, not with a model's). So older logits of a pack with Q2_K or Q3_K matrices after a prompt of more than 64 tokens are void
+on those cards. Muse Glimmer 1.5 GSQ-RCO-IQ3_S on a GTX 1080 (K/V FP16, context 16,896, no drafting,
+32 tokens written, 26 MLPs in host memory): 64 tokens 4a72fefb6a786b34 (unchanged), 2,048 tokens f161afd3e3dc7d8a (was
+5e49feaa8dbcc23b with Q2_K's change alone, b8147fc252128cfc before both); the same pack at context 4,096 after another 2,048
+tokens 2b6c6f8d3642eb87 (was 58e2238f181b05b8, and 1f33b8a07c14ed3b before both). The Tesla V100 gave the GTX 1080's two
+hashes before Q3_K's change and has not been run since; it runs the same code. With Qwen4-35B-A3B UD-IQ4_XS, which has no Q2_K, a Tesla V100, a Tesla P100 and a GTX 1080 give the same logits
 after 64, 4,000 and 8,192 prompt tokens.
 
 ## NVFP4 and FP8

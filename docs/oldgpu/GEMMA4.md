@@ -209,9 +209,12 @@ room for every expert and a helper card none to compute"), and both wrote the sa
 | old: the helper | 2,533 / 2,492 | 2,008 / 1,980 | 68.9 / 68.1 | 62.1 / 61.6 |
 | new: the split | 2,612 / 2,597 | 2,653 / 2,642 | 72.7 / 72.4 | 66.5 / 66.4 |
 
-Tokens a second, prompts read cold, 128 written, two loads each. The rule is asked through the shared layout
-(`LayAsk::helper_idle` in `src/oldgpu/lay.hpp`), which Gemma 4 alone answers so far; a forced `--gpu-mode peer` is not
-asked. On the home pair of 8 GB cards, where the main card has no room for every expert, `auto` still takes the helper.
+Tokens a second, prompts read cold, 128 written, two loads each. These figures are from the first form of the rule,
+in Gemma 4's own fit. The rule is now asked through the shared layout (`LayAsk::helper_idle` in `src/oldgpu/lay.hpp`),
+which Gemma 4 alone answers so far; a forced `--gpu-mode peer` is not asked. With that form the split case was not
+started on a card again (the rented cards were returned): the layout's host test covers it (`oldgpu_staged_test`). On
+the home pair of 8 GB cards, where the main card has no room for every expert, `auto` still takes the helper (one
+start, measured with the new form).
 
 **Where the time goes.** A kernel trace of 8,192 read and 128 written, before the ring grew (microseconds a token on
 the card, Tegel against llama.cpp): reading: attention of the window layers 171 against 16, of the full layers 145
