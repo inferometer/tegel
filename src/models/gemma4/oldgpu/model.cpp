@@ -26,7 +26,10 @@ constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 // --side-queues auto (oldgpu/side_ways.hpp): steps timed each way, kept short because the start waits for them, the warm ones
 // before, the rows of a window, the token every step writes, and the share of the time the side queue has to save
 constexpr int kQueueRows = 24, kQueueWarm = 4, kQueueWindow = 4;
-constexpr int64_t kQueueToken = 1000;
+/// The timing's text: 24 ordinary tokens spread evenly over the vocabulary, none special and none unused (read off the
+/// token types of the 26B A4B's file). No meaning is needed, only tokens as different as a text's.
+constexpr int32_t kQueueTokens[kQueueRows] = {5461,   16384,  27306,  38229,  49152,  60074,  70997,  81920,  92842,  103765, 114688, 125610,
+                                              136533, 147456, 158378, 169301, 180224, 191146, 202069, 212992, 223914, 234837, 245760, 251000};
 constexpr double kQueueGain = 0.01, kQueueClear = 0.03;
 constexpr uint64_t kDriverRounding = 16 * backend::WeightMemory::kPage;   // what the driver rounds each of the tier's allocations up to, which the count leaves out
 
@@ -49,16 +52,32 @@ bool Model::choose_queues(const std::string& setting, std::vector<std::string>& 
         for (Stage* s : stages_) s->beside(a, b);
     };
     const int window = std::min(window_, kQueueWindow);
-    if (setting == "auto" && pack_.geo.moe() && context_ >= int64_t{2} * (kQueueWarm + kQueueRows) * window) {
+    // Timed only where every expert is on a card: there a step is the same work whatever its tokens. With experts in RAM the
+    // list's tokens use far more of those than a text does (docs/oldgpu/GEMMA4.md), so their answer is not a text's.
+    int64_t off = 0, all = 0;
+    for (const Stage* s : stages_) off += s->experts().total() - s->experts().slots(), all += s->experts().total();
+    if (setting == "auto" && pack_.geo.moe() && off > 0) {
+        told.push_back(basalt::oldgpu::side_line_untimed(std::to_string(off) + " of " + std::to_string(all) + " experts are off the cards, where a start cannot time a text's tokens"));
+    } else if (setting == "auto" && pack_.geo.moe() && context_ >= int64_t{kQueueWarm + kQueueRows} * window) {
         static constexpr std::string_view names[] = {"one queue", "the MLP beside"};
-        // The whole model at once: a token crosses both cards of a split. Every step writes the same token again, so that the
-        // ways route alike (oldgpu/side_ways.hpp); the context behind it grows by a row a step, the same for both ways in the
-        // order there and back.
+        // The whole model at once: a token crosses both cards of a split. Step i writes the list's tokens from i * rows on at
+        // the positions of the same numbers, in one way and then again in the other (oldgpu/side_ways.hpp): the second writes
+        // the bits the first wrote. The tier counts nothing meanwhile, and reset() empties the conversation.
+        struct Uncounted {
+            const std::vector<Stage*>& stages;
+            explicit Uncounted(const std::vector<Stage*>& s) : stages(s) {
+                for (Stage* t : stages) t->uncounted(true);
+            }
+            ~Uncounted() {
+                for (Stage* t : stages) t->uncounted(false);
+            }
+        } uncounted(stages_);
         const auto time = [&](int rows, const std::string& what, bool& beside) {
-            int32_t ids[kQueueWindow];
-            std::fill(ids, ids + kQueueWindow, static_cast<int32_t>(std::min<int64_t>(kQueueToken, pack_.geo.n_vocab - 1)));
-            const auto step = [&](int way) {
+            const auto step = [&](int way, int i) {
+                int32_t ids[kQueueWindow];
+                for (int j = 0; j < rows; ++j) ids[j] = static_cast<int32_t>(kQueueTokens[(i * rows + j) % kQueueRows] % pack_.geo.n_vocab);
                 use(way == 1, way == 1);
+                restored(int64_t{i} * rows);
                 if (!feed(ids, rows, false)) return false;
                 for (Stage* s : stages_)
                     if (!s->drain(err_)) return false;

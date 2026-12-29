@@ -12,29 +12,33 @@
 
 namespace basalt::oldgpu {
 
-/// What time_side_ways() measured: for each way a step's median and its 90th percentile, in ms, and the way to take.
+/// What time_side_ways() measured: for each way a step's median and its 90th percentile, in ms, its gain on way 0, and the way to take.
 struct SideTimes {
     std::vector<double> ms, slow_ms;
+    std::vector<double> gain;   ///< the median over the steps of (way 0's time - this way's time of the same step), as a share of way 0's median; 0 for way 0
     int best = 0;
-    int steps = 0;   ///< the steps of a way that counted: all of them, or the way there alone where that was clear
+    int steps = 0;              ///< the steps that counted: all of them, or the first half where that was clear
+    double took_ms = 0.0;       ///< the whole timing, the warm steps included
 };
 
 /// Times `ways` ways of running one step (a written row, a window of rows) and chooses. Way 0 is the plain one, everything in one queue; another
-/// way is taken only if its median is under way 0's by the share `gain`, and of several the one with the least median.
+/// way is taken only if it gains the share `gain` on way 0, and of several the one that gains most.
 ///
-/// `step(way)` runs one step in that way and comes back when the cards have computed it; false ends the timing with the caller's error. Every way
-/// must run the same work (the same token again, the same experts on the cards), or the work is timed and not the way. Each way first runs `warm`
-/// steps that do not count. Then the ways run there and back (0 .. n-1, n-1 .. 0), half of `steps` each time, every step timed alone: a clock that
-/// rises at the start or a card that warms up meets every way alike, and the median drops a step that an interrupt lengthened.
+/// `step(way, i)` runs step i in that way and comes back when the cards have computed it; false ends the timing with the caller's error. Step i
+/// is the same work in every way: the same tokens at the same positions behind the same context, different from step to step as a text's are (a
+/// caller's fixed list of ordinary tokens, i-th of it at position i), so that the experts off the cards and the context are in it as in real
+/// tokens. A way changes no bits, so a way that writes a step's position again leaves the context as it was. The steps must leave no trace in
+/// what the model learns from its tokens (RoutedExperts::uncounted), and the caller empties what they wrote afterwards. Nothing is kept here.
 ///
-/// `clear` (a share, 0 = never) ends the timing after the way there, where the answer is plain: when the fastest other way's median is
-/// under way 0's by more than `clear`, or every other way's is over it by more than `clear`. A start then takes half as long. The way
-/// there alone is not there and back: way 0 runs first in it, so what still rises or falls after the warm steps counts for or against
-/// way 0. `clear` must be well over that drift (0.03 where two legs of a way differ by under 1 %); a result inside `clear` always runs
-/// the way back, so a drift smaller than `clear` cannot turn a close choice.
+/// Every step runs in all ways before the next one, in the order 0 .. n-1 for an even step and n-1 .. 0 for an odd one (with two ways: one,
+/// beside, beside, one), so that no way always finds the CPU's caches warm from the other, and a clock that rises or a card that warms up meets
+/// every way alike. The first `warm` steps do not count; `steps` more do. A way's gain is the median of the differences to way 0 step by step,
+/// not the difference of two medians: a step's own length, which its tokens and the context's depth make, is in both of a pair and leaves it.
 ///
-/// The caller runs it once the model is open and before the first request, a card of a pair by itself where each has its own way, and empties
-/// what the steps wrote afterwards. Nothing is kept here.
+/// `clear` (a share, 0 = never) ends the timing after half the steps, where the answer is plain: when a way's gain is over `clear`, or every
+/// other way's is under -`clear`. A result inside `clear` runs all the steps.
+///
+/// The caller runs it once the model is open and before the first request, a card of a pair by itself where each has its own way.
 ///
 /// Its limit: a way that is faster in the median and now and then much slower is not seen by the choice. The 90th percentile is in the result
 /// and in side_line() so that a start line shows it; a model that knows such a card overrules the result itself.
@@ -42,42 +46,46 @@ template <class Step, class Clock = std::chrono::steady_clock>
 bool time_side_ways(int ways, int warm, int steps, double gain, double clear, Step&& step, SideTimes& out) {
     out = {};
     if (ways < 1 || steps < 2) return true;
+    const auto begun = Clock::now();
     std::vector<std::vector<double>> times(static_cast<size_t>(ways));
-    for (int w = 0; w < ways; ++w)
-        for (int i = 0; i < warm; ++i)
-            if (!step(w)) return false;
-    const auto run = [&](int w, int n) {
-        for (int i = 0; i < n; ++i) {
-            const auto from = Clock::now();
-            if (!step(w)) return false;
-            times[static_cast<size_t>(w)].push_back(std::chrono::duration<double, std::milli>(Clock::now() - from).count());
-        }
-        return true;
-    };
-    for (int w = 0; w < ways; ++w)
-        if (!run(w, steps / 2)) return false;
     const auto median = [](std::vector<double> t) {
         std::sort(t.begin(), t.end());
-        return t[t.size() / 2];
+        return t.size() % 2 == 1 ? t[t.size() / 2] : (t[t.size() / 2 - 1] + t[t.size() / 2]) / 2.0;
     };
-    bool plain = clear > 0.0 && ways > 1;
-    if (plain) {
-        const double plain_way = median(times[0]);
-        double other = median(times[1]);
-        for (int w = 2; w < ways; ++w) other = std::min(other, median(times[static_cast<size_t>(w)]));
-        plain = other < plain_way * (1.0 - clear) || other > plain_way * (1.0 + clear);
+    const auto gains = [&] {
+        std::vector<double> g(static_cast<size_t>(ways), 0.0);
+        const double plain = median(times[0]);
+        for (size_t w = 1; w < g.size() && plain > 0.0; ++w) {
+            std::vector<double> d(times[0].size());
+            for (size_t i = 0; i < d.size(); ++i) d[i] = times[0][i] - times[w][i];
+            g[w] = median(std::move(d)) / plain;
+        }
+        return g;
+    };
+    const int half = steps / 2 - steps / 2 % 2;   // whole pairs of an even and an odd step: every way as often first as last
+    for (int i = 0; i < warm + steps; ++i) {
+        for (int n = 0; n < ways; ++n) {
+            const int w = i % 2 == 0 ? n : ways - 1 - n;
+            const auto from = Clock::now();
+            if (!step(w, i)) return false;
+            if (i >= warm) times[static_cast<size_t>(w)].push_back(std::chrono::duration<double, std::milli>(Clock::now() - from).count());
+        }
+        if (clear > 0.0 && ways > 1 && half > 0 && i + 1 == warm + half) {
+            const std::vector<double> g = gains();
+            if (*std::max_element(g.begin() + 1, g.end()) > clear || *std::max_element(g.begin() + 1, g.end()) < -clear) break;
+        }
     }
-    for (int w = ways - 1; w >= 0 && !plain; --w)
-        if (!run(w, steps - steps / 2)) return false;
     out.steps = static_cast<int>(times[0].size());
+    out.gain = gains();
     for (std::vector<double>& t : times) {
+        out.ms.push_back(median(t));
         std::sort(t.begin(), t.end());
-        out.ms.push_back(t[t.size() / 2]);
         out.slow_ms.push_back(t[std::min(t.size() - 1, t.size() * 9 / 10)]);
     }
     for (int w = 1; w < ways; ++w)
-        if (out.ms[static_cast<size_t>(w)] < out.ms[static_cast<size_t>(out.best)]) out.best = w;
-    if (out.ms[static_cast<size_t>(out.best)] >= out.ms[0] * (1.0 - gain)) out.best = 0;
+        if (out.gain[static_cast<size_t>(w)] > out.gain[static_cast<size_t>(out.best)]) out.best = w;
+    if (out.gain[static_cast<size_t>(out.best)] < gain) out.best = 0;
+    out.took_ms = std::chrono::duration<double, std::milli>(Clock::now() - begun).count();
     return true;
 }
 
@@ -88,11 +96,17 @@ inline std::string side_line(std::string_view what, std::span<const std::string_
     if (t.ms.size() != names.size() || names.empty()) return line + "not timed";
     line.append(names[static_cast<size_t>(t.best)]).append("; ms a step, median and 90th percentile of ").append(std::to_string(t.steps)).append(":");
     for (size_t w = 0; w < names.size(); ++w) {
-        char figures[64];
-        std::snprintf(figures, sizeof figures, " %.2f %.2f", t.ms[w], t.slow_ms[w]);
+        char figures[96];
+        if (w == 0) std::snprintf(figures, sizeof figures, " %.2f %.2f", t.ms[w], t.slow_ms[w]);
+        else std::snprintf(figures, sizeof figures, " %.2f %.2f, step by step %+.1f %%", t.ms[w], t.slow_ms[w], 100.0 * t.gain[w]);
         line.append(w > 0 ? ", " : " ").append(names[w]).append(figures);
     }
-    return line;
+    char took[48];
+    std::snprintf(took, sizeof took, "; timed in %.2f s", t.took_ms / 1000.0);
+    return line + took;
 }
+
+/// The start line of a model that did not time: it runs way 0, and `why` says what kept it from timing.
+inline std::string side_line_untimed(std::string_view why) { return std::string("--side-queues auto: one queue, not timed: ").append(why).append("; --side-queues on tries the other way"); }
 
 }  // namespace basalt::oldgpu

@@ -738,12 +738,15 @@ has the same bits beside any others, in any block and on any card of a run.
   and 60.19 to 61.00 and 61.14, code 42.89 and 43.02 to 43.34 and 43.40.
 - **Output:** same bits (97 tokens' logits, plain and in windows of 2, 4 and 8 rows).
 - **Gemma 4:** the dense MLP of a layer in a queue beside its router and experts (`Stage::forward()` in `src/models/gemma4/oldgpu`). Its `auto`
-  is not by the kind of card: 24 rows are written each way at the start and the faster stays (`time_side_ways()` in `src/oldgpu/side_ways.hpp`,
-  for any model: ways by name, there and back, medians, the 90th percentile in the start line). 26B A4B UD-IQ2_XXS, 128
+  is not by the kind of card: where every expert is on a card, 24 different tokens are written in both ways at the start, each at the same
+  position, and the side queue stays if it gains 1 % step by step (`time_side_ways()` in `src/oldgpu/side_ways.hpp`, for any model: ways by
+  name, one, beside, beside, one, the median of the differences, the 90th percentile in the start line; the steps are not counted by the
+  experts' tier). With experts in RAM it takes one queue untimed: such tokens used 37 % of their experts off the card where a text used 7 to
+  9 % (RTX 2070), and the timing said -3 % where the texts showed no difference ([GEMMA4.md](GEMMA4.md)). 26B A4B UD-IQ2_XXS, 128
   tokens written after 2,048 / 8,192 / 16,384, same texts: RTX A4000 78.1 / 74.7 / 70.9 to 80.9 / 77.3 / 73.2 tok/s, RTX 3060 67.9 / 64.0 / 60.0
   to 70.5 / 66.2 / 62.2 (means of two; [GEMMA4.md](GEMMA4.md)). A bench of the kernels alone had the MLP beside the experts slower at one row on
   the RTX 3060 (187 against 165 us); in the engine, beside the router too, it gains there.
-- **Gap:** no figure for an RTX 3070, an RTX 2070 SUPER or two cards yet. Models on `RowExperts` could pass the queues to `row_experts()` too.
+- **Gap:** with experts in RAM `auto` does not choose: the two ways want timing on a reply's own tokens, which is not written. No figure for two cards yet. Models on `RowExperts` could pass the queues to `row_experts()` too.
 
 ### 16 Recurrence beside the next products
 - **What:** a recurrence has few threads and long waits. On a second stream the next piece's products fill the card.

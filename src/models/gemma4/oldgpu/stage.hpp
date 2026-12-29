@@ -113,6 +113,8 @@ public:
     /// The dense MLP of a layer with experts goes into a queue of its own, beside the router and the experts, which need nothing
     /// of it: for a single row (`one`), for the other rows computed one by one (`few`). The sums and their order stay.
     void beside(bool one, bool few) { beside_one_ = one && side_.is_open(), beside_few_ = few && side_.is_open(); }
+    /// While on, rows leave nothing in what the experts' tier learns from tokens (RoutedExperts::uncounted).
+    void uncounted(bool on) { experts_.uncounted(on); }
     bool keep(int kept, std::string& err);
     /// `rest` is not used: the output matrix is whole on the last stage's card (see docs/oldgpu/GEMMA4.md, not written).
     bool logits(int row, HeadPart* rest, float* host, std::string& err);
