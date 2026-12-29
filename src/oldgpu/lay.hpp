@@ -1,7 +1,7 @@
 // src/oldgpu/lay.hpp - how a model's layers lie on one card or two before anything is loaded: the longest prompt chunk each
 // card has room for, a helper card (all layers on the first card, the second computes experts) or a split of the layers,
 // and the sentences a start prints or refuses with. Host arithmetic over the model's own Stage::Setup; the model says
-// whether a setup fits. The rules are NemoChonk's (src/models/mistral5/oldgpu/model.cpp), where they were measured.
+// whether a setup fits. The rules were measured in the first runtime with a helper card (docs/oldgpu/TECHNIQUES.md).
 #pragma once
 
 #include "oldgpu/fit.hpp"

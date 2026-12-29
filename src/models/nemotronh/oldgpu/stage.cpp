@@ -218,7 +218,7 @@ void Stage::use_rows(const ChunkRows& c) {
 
 bool Stage::ready(int rows, std::string& err) {
     if (!lends_ || (rows > kPiece) == (rows_ > kPiece)) return true;
-    if (!drain(err) || !experts_.ready(rows, err)) return false;
+    if (!drain(err) || !experts_.ready(rows, chunk_rows(nullptr, s_.chunk).bytes, err)) return false;
     use_rows(rows > kPiece ? chunk_rows(experts_.lent(), s_.chunk) : chunk_rows(own_rows_, kPiece));
     return true;
 }

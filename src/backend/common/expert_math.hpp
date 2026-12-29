@@ -106,8 +106,8 @@ EXPERT_HD inline float swiglu_softcapped(float g, float u, float gate_cap, float
     return softcap(g, gate_cap) / one_plus_exp_neg(g) * softcap(u, up_cap);
 }
 
-// The functions from here to ByColumn serve the models that came after the first ones (Gemma 4's GELU experts and capped
-// logits; the hard-clamped SwiGLU of Hy4, DeepSeek V4.1 and GLM 5.3; the routers' gates in src/oldgpu/routing.hpp). The same
+// The functions from here to ByColumn are the later forms: GELU experts and capped logits, SwiGLU with hard limits, and
+// the routers' gates of src/oldgpu/routing.hpp. The same
 // rule: FMAs and single operations only, so that a compiler has nothing to contract and card and CPU agree bit for bit.
 
 /// exp(x), the argument clamped to the normal range.

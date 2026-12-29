@@ -170,14 +170,14 @@ class Bench {
 public:
     /// `lent`: bytes the stage borrows for chunks over kOwn rows; 0: no chunk borrows. `kv_positions`: of a K/V that grows, 0: none;
     /// `two`: and of a second conversation's beside it.
-    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0, bool two = false)
+    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0, bool two = false, uint64_t pictures = 0)
         : model_(model), section_(section), lent_(lent) {
         cudaSetDevice(main_card);
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
         const int layers = static_cast<int>(model.shape().layers.size());
         RoutedExperts::Setup s;
         s.model = &model, s.blobs = section.data(), s.file = basalt::core::FileRange(path, 0, model.section()), s.most_ram = most_ram;
-        s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.full_chunks = lent == 0, s.device = main_card, s.helper = helper, s.stream = stream, s.later_bytes = later_bytes;
+        s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.full_chunks = lent == 0, s.device = main_card, s.helper = helper, s.stream = stream, s.later_bytes = later_bytes, s.picture_bytes = pictures;
         for (int e = 0; e < kExperts; ++e)
             for (int l = 0; l < layers; ++l) s.ranked.emplace_back(l, e);
         if (kv_positions > 0) {
@@ -215,8 +215,9 @@ public:
     /// A forward visits every layer twice, as a looped model does; `pick`: slot j's expert.
     template <class Pick>
     bool forward(int rows, bool prompt, bool rounded, const Pick& pick) {
-        bool good = tier.ready(rows, err);
-        if (lent_ > 0 && rows > kOwn) good = good && cudaMemsetAsync(tier.lent(), 0xff, lent_, stream) == cudaSuccess;
+        need_ = lent_ > 0 && rows > kOwn ? lent_ / kRows * static_cast<uint64_t>(rows) : 0;   // as a stage whose buffers grow with the rows
+        bool good = tier.ready(rows, need_, err);
+        if (need_ > 0) good = good && cudaMemsetAsync(tier.lent(), 0xff, need_, stream) == cudaSuccess;
         good = good && tier.begin(prompt, rounded, err);
         for (int l = 0; good && l < static_cast<int>(model_.shape().layers.size()); ++l) {
             int64_t hits[2] = {};
@@ -238,7 +239,7 @@ public:
             good = good && right(visits_[0]) && right(visits_[1]);
         }
         tier.end(rows);
-        return good && (lent_ == 0 || rows <= kOwn || untouched());
+        return good && (need_ == 0 || untouched());
     }
 
     static constexpr uint64_t kCell = 2048;
@@ -256,8 +257,8 @@ public:
 private:
     /// What the stage wrote into the memory it was lent.
     bool untouched() {
-        std::vector<uint8_t> v(lent_);
-        return cudaMemcpy(v.data(), tier.lent(), lent_, cudaMemcpyDeviceToHost) == cudaSuccess && std::all_of(v.begin(), v.end(), [](uint8_t b) { return b == 0xff; });
+        std::vector<uint8_t> v(need_);
+        return cudaMemcpy(v.data(), tier.lent(), need_, cudaMemcpyDeviceToHost) == cudaSuccess && std::all_of(v.begin(), v.end(), [](uint8_t b) { return b == 0xff; });
     }
     bool right(const Visit& v) {
         if (cudaMemcpy(got_.data(), v.out, static_cast<size_t>(v.rows) * kUsed * kWidth * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
@@ -276,6 +277,7 @@ private:
     const Named& model_;
     const std::vector<uint8_t>& section_;
     const uint64_t lent_;
+    uint64_t need_ = 0;   ///< bytes the chunk at hand borrows
     void* ballast_ = nullptr;
     Visit visits_[2];
     std::vector<float> got_ = std::vector<float>(kRows * kUsed * kWidth);
@@ -324,6 +326,50 @@ void late_upload(const std::vector<uint8_t>& section, const std::string& path) {
     check(late && ok, std::string("a place taken again before its expert arrived") + (late ? " " : ": the upload was not late ") + b.err);
 }
 
+/// A chunk of fewer rows borrows fewer places, and the next one, longer or shorter, finds its experts.
+void lending_by_rows(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
+    Bench b(0, -1, model, section, path, 130.0, UINT64_MAX, kLent);
+    const auto all = [](int j) { return j; };
+    const auto& side = *b.tier.sides()[0];
+    const auto lent = [&] { return side.lent_to - side.lent_now; };
+    bool ok = b.forward(kRows, true, true, all);
+    const int32_t whole = lent();
+    ok &= whole == side.lent_to - side.lent_from;
+    ok &= b.forward(kRows / 3, true, true, all);
+    const int32_t third = lent();
+    ok &= b.forward(kRows / 2, true, true, all);
+    const int32_t half = lent();
+    ok &= b.forward(kRows, true, true, all) && lent() == whole && b.forward(kRows / 3, true, true, all) && lent() == third;
+    ok &= b.forward(1, false, false, all) && b.forward(kRows / 2, true, true, all) && lent() == half && b.forward(1, false, false, all);
+    check(ok && third > 0 && third < half && half < whole,
+          "a shorter chunk borrows fewer places: " + std::to_string(third) + ", " + std::to_string(half) + " and " + std::to_string(whole) + " " + b.err);
+}
+
+/// A picture's encoder borrows the last places, then a chunk of the same prompt borrows its own, shorter and longer ones.
+void pictures_then_chunks(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
+    constexpr uint64_t kPictures = 14u << 20;   // more than the longest chunk: its places begin no later
+    Bench b(0, -1, model, section, path, 130.0, UINT64_MAX, kLent, 0, 0, false, kPictures);
+    const auto all = [](int j) { return j; };
+    const auto& side = *b.tier.sides()[0];
+    const auto lent = [&] { return side.lent_to - side.lent_now; };
+    const auto encode = [&] {
+        uint8_t* at = b.tier.lend_pictures(kPictures, b.err);
+        std::vector<uint8_t> v(kPictures);
+        return at != nullptr && cudaMemset(at, 0xee, kPictures) == cudaSuccess && cudaMemcpy(v.data(), at, kPictures, cudaMemcpyDeviceToHost) == cudaSuccess &&
+               std::all_of(v.begin(), v.end(), [](uint8_t x) { return x == 0xee; });
+    };
+    bool ok = b.forward(1, false, false, all) && encode();
+    const int32_t picture = lent();
+    ok &= b.forward(kRows / 3, true, true, all);
+    const int32_t third = lent();
+    ok &= b.forward(1, false, false, all) && encode() && lent() == picture && b.forward(kRows, true, true, all);
+    const int32_t whole = lent();
+    // from a chunk's loan straight to the encoder's, and back to a chunk
+    ok &= encode() && lent() == picture && b.forward(kRows / 3, true, true, all) && lent() == third && b.forward(1, false, false, all) && lent() == 0;
+    check(ok && third > 0 && third < whole && whole <= picture,
+          "a picture's places go back before a chunk takes its own: " + std::to_string(picture) + ", then " + std::to_string(third) + " and " + std::to_string(whole) + " " + b.err);
+}
+
 /// A chunk borrows places while experts from the file are still on their way there.
 void late_lending(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
     Bench b(0, -1, model, section, path, 130.0, 150u << 20, kLent);
@@ -365,10 +411,11 @@ void growing(int helper, const Named& model, const std::vector<uint8_t>& section
     constexpr int64_t kMost = 12 * kKvStep;
     Bench b(0, helper, model, section, path, lent > 0 ? 230.0 : 130.0, UINT64_MAX, lent, 0, kMost);
     const auto any = [&](int) { return static_cast<int>(b.rng() % kExperts); };
+    // the K/V moves after a chunk that has borrowed a part of the places
     const auto use = [&] {
-        bool good = b.forward(kRows, true, true, any) && b.forward(48, true, false, any);
+        bool good = true;
         for (int i = 0; i < 10; ++i) good = good && b.forward(1, false, false, any);
-        return good;
+        return good && b.forward(kRows, true, true, any) && b.forward(48, true, false, any) && b.forward(kRows / 3, true, true, any);
     };
     const int64_t first = b.tier.slots();
     bool ok = use(), kept = true, refused = false;
@@ -509,6 +556,8 @@ int main() {
     moving(-1, large, section, path.string(), UINT64_MAX, kLent, 130.0);
     moving(-1, large, section, path.string(), 150u << 20, kLent, 130.0);
     if (cards > 1) moving(1, large, section, path.string(), UINT64_MAX, kLent, 115.0);
+    lending_by_rows(large, section, path.string());
+    pictures_then_chunks(large, section, path.string());
     late_lending(large, section, path.string());
     apart(large, section, path.string()), no_room(large, section, path.string());
     std::printf("a K/V that grows\n");

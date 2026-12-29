@@ -45,6 +45,8 @@ public:
         int piece = 0;                    ///< rows projected at once (0: chunk); tap() takes any number up to chunk
         int hold = 0;                     ///< rows of forwards no longer than a block that wait for the next draft (0: none waits)
         bool half_cores = false;          ///< every card of the run has FP16 tensor cores
+        uint64_t few_types = 0;           ///< the types whose rows without int8 products (a checked window's taps, the head) meet 8-bit activations
+                                          ///< (Dense::Room::few_types); 0: FP32 rows. The drafts may differ by it, the text cannot
         int device = 0;
         cudaStream_t stream = nullptr;    ///< of the card's work on the model
         int crossing = 0;                 ///< the first taps come from another card

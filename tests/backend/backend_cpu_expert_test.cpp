@@ -4,6 +4,7 @@
 // independent scalar dequantizer from include/basalt/artifact/dequant.hpp.
 #include "basalt/backend/stages/cpu.hpp"
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "backend/common/cpu_expert_kernels.hpp"
 #include "backend/common/cpu_expert_quant.hpp"
 #include "backend/common/expert_math.hpp"
@@ -710,7 +711,7 @@ void check_avx2_rows(QuantFormat fmt, const std::vector<uint8_t>& w, int rows, c
 // random payloads under block scales of either sign, zero and subnormal ones included.
 void test_avx2_rows_have_the_oracle_bits() {
 #if defined(__GNUC__) && (defined(__x86_64__))
-    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) return;
+    if (!basalt::platform::cpu_has_avx2()) return;
     const int rows = 33;
     const uint16_t scales[] = {0x0C00, 0x8C00, 0x3C01, 0xBFFF, 0x0001, 0x83FF, 0x0000, 0x8000, 0x2ABC};
     const std::vector<float> x = avx_rows();
@@ -759,7 +760,7 @@ void test_avx2_rows_have_the_oracle_bits() {
 // Last, so the cases before it keep their random weights.
 void test_mxfp4_rows() {
 #if defined(__GNUC__) && (defined(__x86_64__))
-    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) return;
+    if (!basalt::platform::cpu_has_avx2()) return;
     const std::vector<uint8_t> w = make_weights(QuantFormat::MXFP4, 33, kAvxCols);
     check_avx2_rows(QuantFormat::MXFP4, w, 33, avx_rows());
 #endif
@@ -890,7 +891,7 @@ void test_down_by_column(QuantFormat fmt) {
         check(std::memcmp(&by_row, &got[static_cast<size_t>(r)], sizeof by_row) == 0, "scalar by column has the bits of by row");
     }
 #if defined(__GNUC__) && (defined(__x86_64__))
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c")) {
+    if (basalt::platform::cpu_has_avx2()) {
         const std::vector<float> scalar = got;
         check(common::cpu_expert_rows_by_column_avx2(fmt, turned.data(), n_embd, n_ff, &act, 1, &out, 32, n_embd - 32), "by column runs");
         check(std::memcmp(got.data(), scalar.data(), got.size() * sizeof(float)) == 0, "the AVX2 kernel has the scalar's bits");

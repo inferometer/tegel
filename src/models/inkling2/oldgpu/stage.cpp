@@ -322,12 +322,19 @@ void Stage::use_rows(const ChunkRows& c) {
     chunk_rows_ = c.n;
 }
 
+uint64_t Stage::lent_bytes(int held) const {
+    if (held <= kPiece) return 0;
+    return chunk_rows(nullptr, held).bytes + (index_.on() ? zha::Index::staged_bytes(index_.shape()) : 0);   // --kv zha's staged chunks lie behind the buffers
+}
+
 bool Stage::ready(int rows, std::string& err) {
-    if (!lends_ || (rows > kPiece) == (chunk_rows_ > kPiece)) return true;
-    if (!experts_.ready(rows, err)) return false;
-    const ChunkRows c = rows > kPiece ? chunk_rows(experts_.lent(), s_.chunk) : chunk_rows(own_rows_, kPiece);
+    // a chunk borrows the places its own rows need, in whole pieces: a turn of a chat takes few experts off the card
+    const int held = rows > kPiece ? std::min(s_.chunk, (rows + kPiece - 1) / kPiece * kPiece) : kPiece;
+    if (!lends_ || held == chunk_rows_) return true;
+    if (!experts_.ready(rows, lent_bytes(held), err)) return false;
+    const ChunkRows c = held > kPiece ? chunk_rows(experts_.lent(), held) : chunk_rows(own_rows_, kPiece);
     use_rows(c);
-    if (index_.on()) index_.lend(rows > kPiece ? experts_.lent() + c.bytes : nullptr);
+    if (index_.on()) index_.lend(held > kPiece ? experts_.lent() + c.bytes : nullptr);
     return true;
 }
 
@@ -340,7 +347,7 @@ uint8_t* Stage::lend_pictures(uint64_t bytes, std::string& err) {
 bool Stage::end_pictures(std::string& err) {
     const core::OnDevice on(s_.device);
     // as ready() left them: a long chunk's buffers borrowed, or none
-    return good(cudaStreamSynchronize(stream_), "the stage's work", err) && experts_.ready(lends_ && chunk_rows_ > kPiece ? chunk_rows_ : 1, err);
+    return good(cudaStreamSynchronize(stream_), "the stage's work", err) && experts_.ready(lends_ && chunk_rows_ > kPiece ? chunk_rows_ : 1, lent_bytes(chunk_rows_), err);
 }
 
 bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
