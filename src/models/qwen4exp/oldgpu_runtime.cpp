@@ -2131,6 +2131,14 @@ bool OldGpuQwen4Runtime::setup_layers() {
             L.qsa_idx_plan.eps = eps_;
             L.qsa_sel_plan = QsaSelectPlan{};
             L.qsa_sel_plan.shape = shape;
+            // a pooled key is a row of RMS 1 times these weights, then turned: no longer than their largest times sqrt(dim)
+            float most = 0.0f;
+            for (int64_t i = 0; i < gm_.idx_key_dim; ++i) {
+                float w;
+                std::memcpy(&w, dense_rows_.at(b + "indexer.k_norm.weight").data + i * 4, 4);
+                most = std::isfinite(w) ? std::max(most, std::fabs(w)) : INFINITY;
+            }
+            L.qsa_sel_plan.key_norm = std::sqrt(static_cast<float>(gm_.idx_key_dim)) * most * 1.001f;
             L.qsa_attn_plan = QsaAttnPlan{};
             L.qsa_attn_plan.shape = shape;
             L.qsa_attn_plan.kv_mode = o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16;

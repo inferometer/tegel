@@ -6,6 +6,11 @@
 // (src/models/qwen4exp/kernels/qsa_select_scores.cuh, 4aaccf2ab, itself adapted from NInfer's indexer_score_tile,
 // Apache-2.0: see THIRD_PARTY_LICENSES): a block holds a tile of queries as tensor-core fragments and walks the pooled
 // keys in stages, the next stage read under this one's products.
+//
+// The choice in two passes (qsa_select_band_kernel) is Basalt's idea (include/basalt/models/qwen4exp/kernels/qsa_two_pass.hpp
+// and src/models/qwen4exp/kernels/qsa_select_two_pass.cuh, Basalt-Ampere 4aaccf2ab, MIT, see THIRD_PARTY_LICENSES): score
+// every block cheaply, bound the error, score again exactly the blocks whose bound reaches the cut.  Written new: the cheap
+// scores are FP16 where Basalt's are TF32, which RTX 20 does not have, and the bound is one number a row.
 #include "basalt/core/device.hpp"
 #include "models/qwen4exp/backend_ext_cores.cuh"
 #include "models/qwen4exp/backend_ext_qsa.cuh"
@@ -409,6 +414,31 @@ __global__ void __launch_bounds__(256) qsa_select_cores_kernel(QsaSelectKernelAr
     }
 }
 
+/// A lane's elements of a row's query heads, for warp_score.
+__device__ __forceinline__ void lane_query(const QsaSelectKernelArgs& a, int64_t row, int lane, float (&q)[kCoreHeads][kCoreDim / 32]) {
+#pragma unroll
+    for (int h = 0; h < kCoreHeads; ++h)
+#pragma unroll
+        for (int u = 0; u < kCoreDim / 32; ++u) q[h][u] = a.q_idx[(row * kCoreHeads + h) * kCoreDim + lane + 32 * u];
+}
+
+/// The score of one key with the bits of qsa_select_scores_kernel, by a warp, in every lane.
+__device__ __forceinline__ float warp_score(const float* key, const float (&q)[kCoreHeads][kCoreDim / 32], int lane) {
+    float k[kCoreDim / 32], score = 0.0f;
+#pragma unroll
+    for (int u = 0; u < kCoreDim / 32; ++u) k[u] = key[lane + 32 * u];
+#pragma unroll
+    for (int h = 0; h < kCoreHeads; ++h) {
+        float d = 0.0f;
+#pragma unroll
+        for (int u = 0; u < kCoreDim / 32; ++u) d = fmaf(k[u], q[h][u], d);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xFFFFFFFFu, d, off);
+        if (d > 0.0f) score += d;
+    }
+    return score;
+}
+
 /// The unfinished block's score for the rows of qsa_select_cores_kernel, from the dead key and with the exact kernel's
 /// bits: a warp a row.
 __global__ void qsa_select_tail_kernel(QsaSelectKernelArgs a, float* scores) {
@@ -418,18 +448,99 @@ __global__ void qsa_select_tail_kernel(QsaSelectKernelArgs a, float* scores) {
     const int64_t n_kv = st[kQsaStepNKv], n_bid = st[kQsaStepNBid];
     if (n_bid < 0 || n_kv <= 0 || n_bid >= a.max_blocks) return;
     const int lane = threadIdx.x & 31;
-    float score = 0.0f;
-#pragma unroll
-    for (int h = 0; h < kCoreHeads; ++h) {
-        const float* q = a.q_idx + (row * kCoreHeads + h) * kCoreDim;
-        float d = 0.0f;
-#pragma unroll
-        for (int u = 0; u < kCoreDim / 32; ++u) d = fmaf(a.dead[lane + 32 * u], q[lane + 32 * u], d);
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xFFFFFFFFu, d, off);
-        if (d > 0.0f) score += d;
-    }
+    float q[kCoreHeads][kCoreDim / 32];
+    lane_query(a, row, lane, q);
+    const float score = warp_score(a.dead, q, lane);
     if (lane == 0) scores[row * a.max_blocks + n_bid] = n_kv % a.idx_block != 0 ? score + 1e9f : score;
+}
+
+constexpr int kBandThreads = 256;
+constexpr int kBandLook = 8;   ///< scores a thread looks at before the block scores the listed ones
+constexpr int64_t kBandFrom = 1;   ///< cells from which two passes have been seen to win
+
+/// The exact scores of the blocks near a row's cut, over the scores of qsa_select_cores_kernel, after a choice from those.
+///
+/// How far a cheap score S1 is from the exact one S.  Rounding to FP16 moves a value x by at most 2^-11 |x| + 2^-25, and
+/// no value here is past FP16's range (a query with such a value has an infinite bound).  For a head's query q and a key
+/// k of length at most K, with q', k' the rounded ones: q.k - q'.k' = q.(k - k') + (q - q').k', within
+/// 2^-11 |q| K (2 + 2^-11) + 2^-25 sqrt(128) (|q| + K) (1 + 2^-11).  The cores' sixteen steps are taken to be within 16 ulps
+/// each of the absolute sum of their nine addends (Basalt's allowance), 2^-15 |q'| |k'| in all, and the exact sum's fused
+/// products and five additions are within 2^-20 |q| K.  Taking a head's positive part moves no two numbers apart, and each
+/// sum over the heads is within 2^-22 of the sum of |q| K.  So, with A the sum of the heads' |q|,
+///     |S - S1| <= E = ((2^-10 + 2^-14) K A + 2^-25 sqrt(128) (A + 4 K)) (1 + 2^-10),
+/// the last factor for the rounding of A and E themselves.
+///
+/// The cut.  A choice takes the blocks whose key is above T and then those at T in block order, T the largest key at or
+/// above which the cells reach the width.  Let T1 be the lowest cheap score among the blocks the first choice took.  Those
+/// blocks hold the width and have S >= T1 - E, so T >= T1 - E; the blocks with S > T1 + E have S1 > T1 and do not hold
+/// the width, so T <= T1 + E.  A block with S1 > T1 + 2 E is above T and one with S1 < T1 - 2 E below it, by its cheap
+/// score as by its exact one; every other block, so every block at T, gets its exact score here.  The choice from the
+/// mixed scores is then the choice from the exact ones.  The unfinished block's score is exact from the start.
+__global__ void __launch_bounds__(kBandThreads) qsa_select_band_kernel(QsaSelectKernelArgs a, float* scores, float key_norm) {
+    __shared__ uint32_t list[kBandThreads * kBandLook], s_listed;
+    __shared__ float s_square[kCoreHeads], s_most[kCoreHeads], s_least[kBandThreads / 32];
+    const int64_t row = blockIdx.x;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int32_t* st = a.steps + row * kQsaStepCount;
+    const int n_kv = st[kQsaStepNKv], n_bid = st[kQsaStepNBid], width = st[kQsaStepWidth];
+    if (n_bid < 0 || n_kv <= 0 || width <= 0 || width > a.cap || n_kv <= width) return;   // no score decides such a row
+    const int blocks = static_cast<int>(min(static_cast<int64_t>(n_bid), a.max_blocks)), size = static_cast<int>(a.idx_block);
+    float* sc = scores + row * a.max_blocks;
+    const int32_t* took = a.ids + row * a.cap;
+    float q[kCoreHeads][kCoreDim / 32];
+    lane_query(a, row, lane, q);
+
+    // The lengths of the query heads and their largest value, a warp a head; the lowest score taken.
+    float least = INFINITY;
+    for (int j = tid; j < width; j += kBandThreads) least = fminf(least, sc[took[j] / size]);
+    float square = 0.0f, most = 0.0f;
+#pragma unroll
+    for (int u = 0; u < kCoreDim / 32; ++u) {
+        const float v = q[warp % kCoreHeads][u];
+        square = fmaf(v, v, square);
+        most = fmaxf(most, fabsf(v));   // a NaN shows in the square
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        least = fminf(least, __shfl_xor_sync(0xFFFFFFFFu, least, off));
+        square += __shfl_xor_sync(0xFFFFFFFFu, square, off);
+        most = fmaxf(most, __shfl_xor_sync(0xFFFFFFFFu, most, off));
+    }
+    if (lane == 0) {
+        s_least[warp] = least;
+        if (warp < kCoreHeads) s_square[warp] = square, s_most[warp] = most;
+    }
+    if (tid == 0) s_listed = 0u;
+    __syncthreads();
+    double length = 0.0, cut = INFINITY;
+    bool held = true;   // FP16 holds every value of the query
+#pragma unroll
+    for (int h = 0; h < kCoreHeads; ++h) length += sqrt(static_cast<double>(s_square[h])), held = held && s_most[h] <= cuda::cores::kMost;
+#pragma unroll
+    for (int w = 0; w < kBandThreads / 32; ++w) cut = fmin(cut, static_cast<double>(s_least[w]));
+    const double K = static_cast<double>(key_norm);
+    const double bound = held ? ((0x1p-10 + 0x1p-14) * K * length + 0x1p-25 * 11.32 * (length + 4.0 * K)) * (1.0 + 0x1p-10) : INFINITY;
+    const double below = cut - 2.0 * bound, above = cut + 2.0 * bound;
+
+    for (int base = 0; base < blocks; base += kBandThreads * kBandLook) {
+#pragma unroll
+        for (int k = 0; k < kBandLook; ++k) {
+            const int b = base + k * kBandThreads + tid;
+            if (b >= blocks) continue;
+            const double s = static_cast<double>(sc[b]);
+            if (!(s < below || s > above)) list[atomicAdd(&s_listed, 1u)] = static_cast<uint32_t>(b);   // a NaN on either side lists it
+        }
+        __syncthreads();
+        const int listed = static_cast<int>(s_listed);
+        for (int i = warp; i < listed; i += kBandThreads / 32) {
+            const uint32_t b = list[i];
+            const float score = warp_score(a.pooled + static_cast<int64_t>(b) * a.pooled_stride, q, lane);
+            if (lane == 0) sc[b] = score;
+        }
+        __syncthreads();
+        if (tid == 0) s_listed = 0u;
+        __syncthreads();
+    }
 }
 
 constexpr int kTopkThreads = 256;
@@ -869,33 +980,41 @@ Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelec
                            args.cap};
     cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
     const unsigned tiles = static_cast<unsigned>((args.max_blocks + kScoreTile - 1) / kScoreTile);
-    if (plan.cores && plan.shape.idx_dim == kCoreDim && plan.shape.idx_n_head == kCoreHeads && args.pooled_stride % 4 == 0 &&
+    // Both launches choose the same cells, so the host's count picks one and a wrong count costs time only: what the deep
+    // one keeps (a bit a group, a list of the groups it reads, a list of the blocks that get cells) is sized by max_blocks
+    // and cap.  Rows beyond that, and rows without room for the maxima, take the other one.
+    const auto choose = [&] {
+        const int64_t groups = (args.max_blocks + kQsaSelectGroup - 1) / kQsaSelectGroup, need = args.cap / plan.shape.idx_block + 2;
+        const uint64_t scores_bytes = (static_cast<uint64_t>(args.rows) * static_cast<uint64_t>(args.max_blocks) * 4ull + 255ull) & ~255ull;
+        const bool room = args.scratch.data != nullptr && args.scratch.bytes >= qsa_select_scratch_bytes(args.rows, args.max_blocks);
+        if (room && groups <= 32 * kGroupWords && 2 * need <= kLiveGroups && need <= kTopkHeld && args.cells >= deep_from(args.rows)) {
+            uint32_t* maxima = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(args.scratch.data) + scores_bytes);
+            const dim3 across(static_cast<unsigned>((groups + 255) / 256), static_cast<unsigned>(args.rows));
+            qsa_select_maxima_kernel<<<across, 256, 0, stream>>>(ka, scores, maxima);
+            qsa_select_deep_kernel<<<static_cast<unsigned>(args.rows), kDeepThreads, 0, stream>>>(ka, scores, maxima);
+        } else {
+            qsa_select_topk_kernel<<<static_cast<unsigned>(args.rows), kTopkThreads, 0, stream>>>(ka, scores);
+        }
+    };
+    const bool twice = plan.key_norm > 0.0f && plan.key_norm <= cuda::cores::kMost && args.rows > 1 && args.cells >= kBandFrom;
+    if ((plan.cores || twice) && plan.shape.idx_dim == kCoreDim && plan.shape.idx_n_head == kCoreHeads && args.pooled_stride % 4 == 0 &&
         reinterpret_cast<uintptr_t>(args.pooled) % 16 == 0 && reinterpret_cast<uintptr_t>(args.q_idx) % 8 == 0 && core::device_tensor_cores()) {
         const dim3 grid(static_cast<unsigned>((args.max_blocks + kCoreKeys * kCoreWalk - 1) / (kCoreKeys * kCoreWalk)), static_cast<unsigned>((args.rows + kCoreQueries - 1) / kCoreQueries));
         qsa_select_cores_kernel<<<grid, 256, 0, stream>>>(ka, scores);
         qsa_select_tail_kernel<<<static_cast<unsigned>((args.rows + 7) / 8), 256, 0, stream>>>(ka, scores);
+        if (twice) {
+            choose();
+            qsa_select_band_kernel<<<static_cast<unsigned>(args.rows), kBandThreads, 0, stream>>>(ka, scores, plan.key_norm);
+        }
     } else if (args.rows == 1) qsa_select_scores_kernel<1><<<tiles, 256, 0, stream>>>(ka, scores);
     else qsa_select_scores_kernel<kScoreRows><<<dim3(tiles, static_cast<unsigned>((args.rows + kScoreRows - 1) / kScoreRows)), 256, 0, stream>>>(ka, scores);
     if (Result r = launch_check("qsa_select scores"); !r.ok()) return r;
-    // Both launches choose the same cells, so the host's count picks one and a wrong count costs time only: what the deep
-    // one keeps (a bit a group, a list of the groups it reads, a list of the blocks that get cells) is sized by max_blocks
-    // and cap.  Rows beyond that, and rows without room for the maxima, take the other one.
-    const int64_t groups = (args.max_blocks + kQsaSelectGroup - 1) / kQsaSelectGroup, need = args.cap / plan.shape.idx_block + 2;
-    const uint64_t scores_bytes = (static_cast<uint64_t>(args.rows) * static_cast<uint64_t>(args.max_blocks) * 4ull + 255ull) & ~255ull;
-    const bool room = args.scratch.data != nullptr && args.scratch.bytes >= qsa_select_scratch_bytes(args.rows, args.max_blocks);
-    if (room && groups <= 32 * kGroupWords && 2 * need <= kLiveGroups && need <= kTopkHeld && args.cells >= deep_from(args.rows)) {
-        uint32_t* maxima = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(args.scratch.data) + scores_bytes);
-        const dim3 across(static_cast<unsigned>((groups + 255) / 256), static_cast<unsigned>(args.rows));
-        qsa_select_maxima_kernel<<<across, 256, 0, stream>>>(ka, scores, maxima);
-        qsa_select_deep_kernel<<<static_cast<unsigned>(args.rows), kDeepThreads, 0, stream>>>(ka, scores, maxima);
-    } else {
-        qsa_select_topk_kernel<<<static_cast<unsigned>(args.rows), kTopkThreads, 0, stream>>>(ka, scores);
-    }
+    choose();
     return launch_check("qsa_select topk");
 }
 
 void load_qsa_select_kernels() {
-    oldgpu::load_kernels(qsa_index_append_kernel, qsa_index_pool_blocks_kernel, qsa_index_tail_kernel, qsa_select_scores_kernel<1>, qsa_select_scores_kernel<kScoreRows>, qsa_select_cores_kernel, qsa_select_tail_kernel, qsa_select_topk_kernel,
+    oldgpu::load_kernels(qsa_index_append_kernel, qsa_index_pool_blocks_kernel, qsa_index_tail_kernel, qsa_select_scores_kernel<1>, qsa_select_scores_kernel<kScoreRows>, qsa_select_cores_kernel, qsa_select_tail_kernel, qsa_select_band_kernel, qsa_select_topk_kernel,
                          qsa_select_maxima_kernel, qsa_select_deep_kernel);
 }
 
