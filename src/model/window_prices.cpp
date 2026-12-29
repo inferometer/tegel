@@ -34,8 +34,8 @@ bool time_windows(Conversation& c, int widest, WindowPrices& out) {
     std::vector<int32_t> tokens(static_cast<size_t>(std::max(behind, widest)));
     for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<int32_t>((1000 + i * 7919) % static_cast<size_t>(c.vocab()));
     int32_t token = 0;
-    // the first window pays for more than itself
-    c.reading(behind, false);
+    // read as a long prompt is, whose kernels are the fast ones; the first window pays for more than itself
+    c.reading(behind, true);
     if (!c.reset() || !c.feed(tokens.data(), behind, true) || !c.settle() || !c.feed(tokens.data(), 1, false) || !c.likeliest(0, token) || !c.settle()) return false;
     std::vector<double> timed(widths.size(), 0.0);
     for (int pass = 0; pass < 2; ++pass)
