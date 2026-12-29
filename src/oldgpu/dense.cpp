@@ -182,6 +182,11 @@ bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out
         if (row_product_scales(type)) by = 1.0f;
         return row_product(s, type, m.w, m.n_out, m.n_in, x, out, ld_out, rows, err, scale);
     }
+    if (!cores && m.type == kMxfp8 && rows > 1) {   // as Q8_0 above
+        const cudaError_t e = mxfp8_window(s, m.w, m.n_out, m.n_in, x, out, ld, rows);
+        if (e != cudaSuccess) err = std::string("a window's product: ") + cudaGetErrorString(e);
+        return e == cudaSuccess;
+    }
     if (!cores) return m.type == kBf16 ? mx::bf16_rows(s, bf16(m), x, out, rows, err, ld) : mx::mxfp8_rows(s, mxfp8(m), x, out, rows, err, ld);
     const int layout = on_half(m.type) ? -1 : 2 * mmq::activation_layout(m.type) + (on_wide(m.type) ? 1 : 0);
     const bool held = layout >= 0 && coded_ == x && coded_as_ == layout;
