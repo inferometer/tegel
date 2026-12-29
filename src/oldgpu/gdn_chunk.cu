@@ -13,8 +13,8 @@
 // the arithmetic of the kernels it replaces here, so the bits are theirs.
 #include "oldgpu/gdn_chunk.hpp"
 
-#include "models/qwen4exp/backend_ext_math.cuh"   // the functions of Qwen4's row kernels, whose bits the convolution here keeps
 #include "oldgpu/load_kernels.hpp"
+#include "oldgpu/row_math.cuh"   // the row kernels' functions, whose bits the convolution here keeps
 
 #include <cstddef>
 
@@ -22,8 +22,6 @@
 
 namespace basalt::oldgpu {
 namespace {
-namespace math = models::qwen4exp::backend_ext::math;
-
 constexpr int S = 128;      ///< the state size
 constexpr int CK = kGdnChunk;
 constexpr int DV = 32;      ///< value columns of a block
