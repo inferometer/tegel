@@ -10,9 +10,10 @@ experts or a lookup table from the SSD, however often, costs practically nothing
 | Downloading a model | once | the size of the file |
 | Converting it to a pack | once | about the size of the file again |
 | Saved chats on disk | only with `--conversation-cache-disk-mib`, **off by default** | the next table |
+| Session dates, one small file | Muse Glimmer only: at the first answer of a session that has a name | at most about 50 KB (calculated) |
 | Swap | when RAM runs out | set by the system, not by Tegel; can be the largest of all |
 
-Decoding and reading prompts write nothing. Chats parked in RAM write nothing either, unless RAM runs short and the system moves them to
+Apart from that file, decoding and reading prompts write nothing. Chats parked in RAM write nothing either, unless RAM runs short and the system moves them to
 swap. A higher locked-memory limit keeps them in RAM (`memlock` in /etc/security/limits.conf, `LimitMEMLOCK=infinity` for a service).
 
 ## Saved chats
