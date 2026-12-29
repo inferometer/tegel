@@ -151,4 +151,8 @@ MLPs in host memory (not timed). With 131,072 none starts, and the error says ho
 
 ## Not there yet
 
-One conversation at a time, no images, no `--kv` but fp16, no `--kv-resident`, no rope scaling, and at most two cards.
+One conversation at a time, no images, `--kv` fp16 (the default) or int8, no `--kv-resident`, no rope scaling, and at most two cards.
+
+`--kv int8` came with the attention this runtime shares with Qwen3.6-35B-A3B (codes of 8 bits with a scale for each 32 values, 272 bytes a
+cell instead of 512). For this model it has not run: neither its price in accuracy nor its gain is measured, the setup does not offer it
+(it takes each model's default, fp16), and nobody should use it here before it is measured.

@@ -4,9 +4,9 @@ An old-GPU build runs [Qwen3.6-35B-A3B](../models/qwen36-35b-a3b.md) (`qwen35moe
 `src/models/qwen35/oldgpu`, with the routed experts in the shared expert tier of `src/oldgpu`. The upstream runtime needs FP4 tensor cores and
 a 24 GB card.
 
-**Status: not yet run on the real model.** No file of it was on the machines when this was written, so there is no speed figure and no
-comparison with llama.cpp on this page. What was run is a synthetic model of the same kinds of layers at small sizes ([Checked](#checked)).
-Every number below that is not from that test is calculated from tensor sizes, and says so.
+**Status: the real model answers and matches llama.cpp; no speed figure yet.** Unsloth's UD-IQ2_M file was converted, verified and run on
+an RTX 3060 ([On the real model](#on-the-real-model)). Speed, two cards, the drafter, the other file sizes and GTX 10 cards have not run.
+Numbers on this page that are not from that run or from the synthetic test are calculated from tensor sizes, and say so.
 
 ## Pack
 
@@ -89,6 +89,37 @@ With the drafter in the pack, `--spec N` checks windows of up to 8 tokens; witho
 choice, until this model's own is measured. `--spec 0` turns drafting off. A draft never changes the text. The drafter's layer routes through
 its own experts, which take places in the tier by their use like the others.
 
+## On the real model
+
+Unsloth's `Qwen3.6-35B-A3B-UD-IQ2_M.gguf` (11.52 GB, revision `a483e9e6cbd5`; experts IQ2_XXS with IQ3_XXS or IQ4_XS, the other matrices
+Q5_K and Q6_K), converted to a pack of the same size whose every section verified. RTX 3060 12 GB, `--kv fp16 --spec 0`, commit `441ff1d87`,
+29 December. At a context of 8,192 all 10,240 experts were on the card (9.10 GiB) with about 0.7 GiB left.
+
+- Five plain questions, answered greedily and read: four answers are llama.cpp b13759's text token for token (96, 24, 96 and 13 tokens). The
+  fifth, why the sky is blue, is the same for 19 tokens and goes on with another correct sentence.
+- Per-token log probabilities on the same token ids, ten conversations of 255 to 6,111 tokens, the last 128 written tokens of each (1,280
+  rows, the 256 likeliest tokens a row):
+
+| compared | first choice equal | mean KLD | NLL difference |
+|---|---|---|---|
+| llama.cpp with itself, batches of 8 against its default | 97.58 % | 0.00622 | +0.0017 |
+| llama.cpp and this runtime, all but 64 prompt tokens decoded (FP32) | 97.73 % | 0.00607 | +0.0020 |
+| llama.cpp and this runtime, the prompt read as a long prompt | 97.42 % | 0.00620 | +0.0012 |
+| this runtime, decoded against long prompt | 98.36 % | 0.00245 | -0.0007 |
+
+  A file of this size is that sensitive to rounding: llama.cpp differs from itself as much as this runtime differs from llama.cpp.
+- With room for 4,717 of the 10,240 experts on the card, the rest in RAM, all 1,280 rows had the same bytes as with every expert on the
+  card, decoded and with the long prompt. Tokens decoded in windows of 1 and of 16 from the first token on had the bytes of the decoded
+  rows (three conversations).
+- With the conversation cache on (the default), a long prompt's rows differ a little from the same prompt with `--prompt-cache 0`: mean KLD
+  0.00133, first choice equal in 98.83 % of the rows. The server then reads the prompt up to a kept state and the rest in a second pass,
+  and a long piece's rounding depends on the rows it holds. That cause is read from the log and the code; the run that separates it from
+  the other candidates has not come back.
+- The kernel tests passed on that card: `oldgpu_kernels_test` 176 checks, `oldgpu_dense_parity` 532, `oldgpu_hybrid_parity` 60,
+  `oldgpu_experts_test` 120, `qwen35_oldgpu_moe_test` 25, `oldgpu_routing_parity`.
+
+The speeds in that run's log come from prompts of a few dozen tokens and are not benchmarks.
+
 ## Checked
 
 `qwen35_oldgpu_moe_test` runs the runtime on three synthetic packs (`tools/convert/make_tiny_qwen35moe_packs.py`: a GDN layer and an attention
@@ -117,13 +148,16 @@ this runtime (the shared tier's code for it is tested with Nemotron Cascade 3 an
 `oldgpu_hybrid_parity` that K/V heads reserved apart give the bits of heads end to end; both passed on an RTX 3070 and an RTX 2070 SUPER.
 The converter's test (`tools/convert/test_convert_qwen35moe.py`) compares every byte of a pack with its synthetic GGUF.
 
-Not checked: the real model in any way; long chunks' buffers in borrowed places (above); an RTX 20 card since that change; a GTX 10 card (the sm_61 build compiles, no test of this page ran on one); two cards in either mode;
+Not checked: the real model beyond [the run above](#on-the-real-model); an RTX 20 card since that change; a GTX 10 card (the sm_61 build compiles, no test of this page ran on one); two cards in either mode;
 expert types other than Q8_0 in this model's layers (the tier's own tests cover the types); conversations longer than 6,200 tokens; the server.
 
-**Owed before any speed figure:** the same output hashes on a GTX 1080, an RTX 2070 SUPER and an RTX 3070 for a short prompt and written
-tokens; KL divergence against llama.cpp on the same GGUF, FP32 path and long-prompt path; the same text with `--spec 0` and `--spec 8`.
+**Still owed:** the same output hashes on a GTX 1080, an RTX 2070 SUPER and an RTX 3070 for a short prompt and written tokens; the same
+text with `--spec 0` and `--spec 8`; the rows above again since the gated delta net reads long prompts in chunks (a later commit).
 
 ## Flags
 
 All exist for other models: `--max-context`, `--spec` (0 to 8), `--expert-profile`, `--prefill-cpu-share`, `--vram-reserve-mib` (512 MiB
-unless given, the other expert runtimes' figure; 700 on Windows and WSL2, whose drivers page device memory), `--gpu`, `--gpu-mode`, `--gpu-share` (a split's cut). `--kv` takes `fp16` only.
+unless given, the other expert runtimes' figure; 700 on Windows and WSL2, whose drivers page device memory), `--gpu`, `--gpu-mode`, `--gpu-share` (a split's cut). `--kv` takes `fp16`, the default and the model's own precision, or `int8`: the attention's cells as codes of 8
+bits with a scale for each 32 values, 272 bytes a cell instead of 512, which leaves more of a card to the experts at long contexts. `int8`
+rounds what the model computed; its price in accuracy and its gain have not been measured and it has not run on a card, so it is off unless
+asked for.
