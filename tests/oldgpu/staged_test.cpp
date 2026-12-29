@@ -6,6 +6,7 @@
 #include "oldgpu/lay.hpp"
 #include "oldgpu/staged.hpp"
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdio>
 #include <memory>
@@ -269,9 +270,68 @@ void shared_lines() {
     expect(!hold_kv(stages, 101, false, settle, refused, err) && refused, "past the context: refused, with the reason");
 }
 
+/// A model whose stages have two ways for decoded rows: what the driver asks of it.
+class Trying final : public StagedOn<FakeStage, FakeSecond> {
+public:
+    bool open(int window, int64_t kv_room) {
+        FakeStage::Setup a;
+        a.first = 0, a.last = 5, a.context = 8192, a.kv_room = kv_room;
+        context_ = 8192, chunk_ = 512, window_ = window;
+        if (!open_stages(a, nullptr, static_cast<size_t>(512) * kWidth, err_)) return false;
+        try_side_ways(true, true);
+        return true;
+    }
+    int64_t vocab() const override { return kWidth; }
+    bool write(int rows, bool ask) {
+        const std::vector<int32_t> t = tokens(rows);
+        std::vector<float> out;
+        return feed(t.data(), rows, false) && (!ask || logits(rows - 1, out));
+    }
+    std::vector<int> ways[2];   ///< the ways asked for: single rows, windows
+    int decided[2] = {0, 0};
+    int kept[2] = {-1, -1};
+
+private:
+    void side_way(bool window, int way) override { ways[window ? 1 : 0].push_back(way); }
+    void side_decided(bool window, const basalt::oldgpu::SideTrial& t) override { ++decided[window ? 1 : 0], kept[window ? 1 : 0] = t.way(); }
+};
+
+void trial() {
+    const auto turns = [](const std::vector<int>& w, size_t from) { return w.size() >= from + 8 && w[from] == 0 && w[from + 1] == 1 && w[from + 2] == 1 && w[from + 3] == 0 && w[from + 4] == 0 && w[from + 5] == 1; };
+    Trying a;
+    const std::vector<int32_t> prompt = tokens(40);
+    expect(a.open(4, 8192) && a.feed(prompt.data(), 40, true) && a.settle() && a.ways[0].empty() && a.ways[1].empty(), "the trial: a prompt asks for no way");
+    bool ok = true;
+    for (int i = 0; i < 6 && ok; ++i) ok = a.write(1, false);
+    expect(ok && a.ways[0] == std::vector<int>(6, 0), "the trial: a step whose logits nobody asked for is not counted, and the turn stays");
+    a.ways[0].clear();
+    for (int i = 0; i < 255 && ok; ++i) ok = a.write(1, true);
+    expect(ok && turns(a.ways[0], 0) && a.decided[0] == 0, "the trial: the ways take turns over the written rows, and 255 of them decide nothing");
+    int steps = 255;
+    for (; steps < 512 && ok && a.decided[0] == 0; ++steps) ok = a.write(1, true);
+    expect(ok && a.decided[0] == 1 && steps % 256 == 0, "the trial: decided at a check, 128 steps a way or a doubling of that");
+    const size_t at = a.ways[0].size();
+    for (int i = 0; i < 40 && ok; ++i) ok = a.write(1, true);
+    expect(ok && a.decided[0] == 1 && std::all_of(a.ways[0].begin() + static_cast<std::ptrdiff_t>(at), a.ways[0].end(), [&](int w) { return w == a.kept[0]; }),
+           "the trial: the way that was kept is asked for from then on, and the decision is told once");
+    for (int i = 0; i < 20 && ok; ++i) ok = a.write(2, true);
+    expect(ok && a.ways[1] == std::vector<int>(20, 0) && a.decided[1] == 0, "the trial: a window narrower than the full width runs the plain way and counts for nothing");
+    a.ways[1].clear();
+    for (int i = 0; i < 8 && ok; ++i) ok = a.write(4, true);
+    expect(ok && turns(a.ways[1], 0) && a.decided[0] == 1, "the trial: full windows take turns, apart from the single rows");
+    expect(a.reset() && a.write(4, true) && a.ways[1].back() == 0 && a.write(4, true) && a.ways[1].back() == 1, "the trial: its counts last over a new conversation");
+
+    // every step backs K/V here: none is clean, so nothing is decided, and the turns go on
+    Trying b;
+    ok = b.open(4, 0) && b.feed(prompt.data(), 40, true) && b.settle();
+    for (int i = 0; i < 600 && ok; ++i) ok = b.write(1, true);
+    expect(ok && b.decided[0] == 0 && turns(b.ways[0], 0) && turns(b.ways[0], 592), "the trial: steps in which the K/V grew count for neither way");
+}
+
 }  // namespace
 
 int main() {
+    trial();
     conversation(false);
     conversation(true);
     laying();
