@@ -1097,7 +1097,8 @@ void test_routed_experts() {
             check(bits(one) && bits(many), name + " card experts have the CPU's bits in " + std::to_string(shared.size()) + " items, alone and in runs");
             // each length in a queue of its own
             static oldgpu::SideQueues side;
-            static_assert(oldgpu::side_use("auto", 8, true).shared && oldgpu::side_use("auto", 6, false).runs && !oldgpu::side_use("auto", 6, false).shared);
+            static_assert(oldgpu::side_use("auto", 7, true).shared && !oldgpu::side_use("auto", 7, true).shared_few && !oldgpu::side_use("auto", 7, true).runs);
+            static_assert(oldgpu::side_use("auto", 8, true).shared_few && oldgpu::side_use("auto", 6, false).runs && !oldgpu::side_use("auto", 6, false).shared);
             static_assert(!oldgpu::side_use("auto", 7, false).runs && oldgpu::side_use("on", 7, false).shared && !oldgpu::side_use("off", 8, true).runs);
             if (!side.is_open()) cu(side.open(), "side queues");
             const size_t from = static_cast<size_t>(4 * (runs.n4 - 2));

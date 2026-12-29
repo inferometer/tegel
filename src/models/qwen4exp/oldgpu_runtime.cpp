@@ -3810,7 +3810,7 @@ bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
     const backend_ext::RowProduct shared_down = product(L.shared.down, act, d_shared_out_, rows);
     // beside the experts, but not beside a single token's of IQ1 to IQ3
     const ExpertLayoutRow& types = own ? mtp_->experts : expert_layers_[static_cast<size_t>(li)];
-    const bool beside = side_use_.shared && (rows > 1 || !basalt::oldgpu::runs_share_launch(in_rows(types)));
+    const bool beside = rows > 1 ? side_use_.shared_few : side_use_.shared && !basalt::oldgpu::runs_share_launch(in_rows(types));
     const cudaStream_t shared_queue = beside ? side_[kSharedQueue] : stream_;
     // straight to the host: the scores, the activations for the experts the CPU may run, and what the next layer's router says
     // of this layer's input
