@@ -94,6 +94,8 @@ struct CommonOptions {
     /// inside inline code and fenced code.
     enum class ScriptFilter : uint8_t { off = 0, auto_mode = 1, ban_cjk = 2, ban_latin = 3 };
     ScriptFilter script_filter = ScriptFilter::off;
+    enum class ReadAhead : uint8_t { auto_mode, on, off };
+    ReadAhead read_ahead = ReadAhead::auto_mode;
     /// --more-samplers on|off: --serve takes a request's tfs, typ, top_a, xtc, dyna and sm keys.  Off (the default)
     /// a request that sets one of them to more than off is refused, naming the flag.
     bool more_samplers = false;

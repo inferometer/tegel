@@ -42,4 +42,8 @@ if(BUILD_TESTING)
   add_executable(oldgpu_types_bench EXCLUDE_FROM_ALL tests/oldgpu/types_bench.cu)
   target_link_libraries(oldgpu_types_bench PRIVATE tegel_rows mmq basalt_backend_common ${_gpu_runtime_target})
   set_target_properties(oldgpu_types_bench PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+  # matrices that share their activations read apart and as one; not a test
+  add_executable(oldgpu_rows_joined_bench EXCLUDE_FROM_ALL tests/oldgpu/rows_joined_bench.cu)
+  target_link_libraries(oldgpu_rows_joined_bench PRIVATE tegel_rows basalt_backend_common ${_gpu_runtime_target})
+  set_target_properties(oldgpu_rows_joined_bench PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 endif()

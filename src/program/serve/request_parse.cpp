@@ -75,6 +75,7 @@ Flow Request::parse() {
     req_score_prompt = 0;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
     req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
+    int64_t ahead = 0;   // ahead=K: no request, but how the next prompt will begin, the last K tokens uncertain (read_ahead.hpp); no answer
     auto req_script_filter = runtime_.o.script_filter;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
@@ -102,6 +103,7 @@ Flow Request::parse() {
             else if (key == "limit") req_limit.tokens = std::atoll(tok.c_str() + eq + 1);
             else if (key == "limit_end") req_limit.end = std::atoi(tok.c_str() + eq + 1);
             else if (key == "limit_start") req_limit.start = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "ahead") ahead = std::atoll(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
             else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
             else if (key == "temperature") req_temperature = fv;
@@ -252,6 +254,10 @@ Flow Request::parse() {
         return Flow::next;
     }
     n = (int64_t) ids.size();
+    if (ahead > 0) {
+        runtime_.ahead.next.assign(ids.begin(), ids.end() - (std::ptrdiff_t) std::min(ahead, n));
+        return Flow::next;
+    }
 
     if (!req_grammar_text.empty() && runtime_.grammar_vocab) {
         std::string gerr;

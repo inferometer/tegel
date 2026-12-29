@@ -86,7 +86,7 @@ Flow Request::read_prompt() {
     }
     const int64_t block = prompt_block_rows(), fixed = runtime_.o.prompt_cache > 0 ? runtime_.o.prompt_cache_root_at : 0;
     root_at = start_boundary(system_end, fixed, common, turn_at, runtime_.o.prompt_cache_root, block);
-    pieces = {system_end > 0 ? system_end - system_end % block : -1, turn_at, n - 1, read_from, fixed - fixed % block, prompt_exact_tokens()};
+    pieces = {system_end > 0 ? system_end - system_end % block : -1, turn_at, n - 1, runtime_.ahead.piece_from(read_from), fixed - fixed % block, prompt_exact_tokens()};
     // a read that goes on from a kept checkpoint has its root behind it, unless it parts from what is kept before that root
     if (!whole && (root_at <= read_from || root_at != common - common % block)) root_at = -1;
     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question

@@ -110,8 +110,8 @@ public:
     bool run(cudaStream_t s, const Sum& m, const float* x, int64_t next, int64_t ld, float* each, float* out, int rows, bool cores, std::string& err);
 
 private:
-    /// run() without the matrix's scales.
-    bool multiply(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out);
+    /// run() without the matrix's scales, but for `by`, which a product that applies it itself sets to 1.
+    bool multiply(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out, float& by);
     bool half_cores_ = false;
     int rows_ = 0;                                   ///< that the codes hold
     uint16_t* half_ = nullptr;

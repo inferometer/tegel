@@ -437,6 +437,31 @@ public:
         return {};
     }
 
+    bool gains_ahead() const override { return c_.gains_ahead(); }
+    bool sets_cells_aside() const override { return streams_cells(); }
+    Result put_cells_aside(int64_t from, int64_t positions) override {
+        drop_aside();
+        std::vector<ConversationCells> layers;
+        if (Result r = settled_cells(positions, layers); !r.ok()) return r;
+        for (size_t i = 0; i < layers.size(); ++i)
+            for (size_t j = 0; j < layers[i].parts.size(); ++j) {
+                const ConversationCells::Part& part = layers[i].parts[j];
+                const size_t at = unchanged_bytes(layers[i], j, from);
+                if (part.bytes <= at) continue;
+                cells_.emplace_back(part.bytes - at);
+                put_aside_.push_back({layers[i].device, part.at + at, cells_.back().data(), part.bytes - at});
+            }
+        if (c_.move_cells(put_aside_, true)) return {};
+        drop_aside();
+        return no_copy();
+    }
+    Result cells_from_aside() override {
+        const bool back = c_.settle() && c_.move_cells(put_aside_, false);
+        drop_aside();
+        return back ? Result{} : no_copy();
+    }
+    void drop_aside() override { put_aside_.clear(), cells_.clear(); }
+
     ExpertCounts expert_counts() const override { return c_.expert_counts(); }
     std::vector<CardExperts> experts_by_card() const override { return c_.card_experts(); }
     double off_card_expert_share() const override { return c_.off_card_expert_share(); }
@@ -647,6 +672,8 @@ private:
     static constexpr const char* kLost = "the state was lost when a read was stopped, and no checkpoint has been restored";
     bool lost_ = false;                      // a read was stopped inside a chunk: its position says nothing about the state
     int64_t as_kept_ = 0;                    // the cells below it are those of the last restore, or of the start made since
+    std::vector<std::vector<uint8_t>> cells_;   // put aside
+    std::vector<CellPiece> put_aside_;          // and where they belong
     std::vector<int32_t> history_;           // of every row of the window
     int history_len_ = 0;
     int32_t anchor_ = -1;                    // what draft_end() drafts from
