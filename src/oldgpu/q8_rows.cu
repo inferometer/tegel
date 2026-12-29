@@ -48,10 +48,13 @@ struct Call {
     int64_t ld_out;
     int device;
     bool tile;   ///< windows of kTileFrom rows and more on the int8 tensor cores
-    bool few;    ///< windows of kFewFrom rows and more by q8_few_kernel
+    bool few;    ///< windows of kFewFrom<F> rows and more by q8_few_kernel
 };
 
-constexpr int kTileFrom = 7, kFewFrom = 3;
+constexpr int kTileFrom = 7;
+/// The window from which q8_few_kernel is the faster way for a type: Q8_0's chains decode nothing, so they hold out to 4 rows.
+template <QuantFormat F>
+constexpr int kFewFrom = F == QuantFormat::Q8_0 ? 5 : 3;
 
 /// A type's table on a card, made at its first product there and kept; the types that read their grids in place have none.
 template <QuantFormat F>
@@ -91,7 +94,7 @@ bool pick(const Call& c) {
     for (int at = 0; at < c.rows;) {
         const int n = std::min(c.rows - at, row::kQ8TileRows);
         const Q8Codes x{c.x.codes + static_cast<int64_t>(at) * c.n_in, c.x.d + static_cast<int64_t>(at) * (c.n_in / kGroup), c.x.quarters + static_cast<int64_t>(at) * c.n_in};
-        if (c.few && n >= kFewFrom) {
+        if (c.few && n >= kFewFrom<F>) {
             const dim3 blocks(static_cast<unsigned>((c.n_out + 15) / 16));
             if (n > 8) row::q8_few_kernel<F, 2><<<blocks, 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
             else row::q8_few_kernel<F, 1><<<blocks, 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
