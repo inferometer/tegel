@@ -644,7 +644,25 @@ class LocalClients(ImageServer):
         self.assertIn("not a regular file", self.chat(str(self.tmp))[1])
         with Web() as web:
             self.assertIn("HTTP 404", self.chat(web.url("/nothing"))[1])
-        self.assertIn("could not be read", self.chat("http://127.0.0.1:1/a.png")[1])
+        # a host that hangs up on every connection: a closed port is not refused at once on every system (WSL2 lets it time out)
+        with socket.socket() as gone:
+            gone.bind(("127.0.0.1", 0))
+            gone.listen()
+            gone.settimeout(0.1)
+            stop = threading.Event()
+
+            def hang_up():
+                while not stop.is_set():
+                    with contextlib.suppress(OSError):      # the time-out of accept too
+                        gone.accept()[0].close()
+
+            host = threading.Thread(target=hang_up)
+            host.start()
+            try:
+                self.assertIn("could not be read", self.chat(f"http://127.0.0.1:{gone.getsockname()[1]}/a.png")[1])
+            finally:
+                stop.set()
+                host.join()
         self.assertIn("an image must be", self.chat("ftp://127.0.0.1/a.png")[1])
         self.assertIn("an image must be", self.chat("gopher://127.0.0.1/a.png")[1])
         self.assertIn("an image must be", self.chat("")[1])
