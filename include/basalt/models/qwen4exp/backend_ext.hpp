@@ -474,6 +474,12 @@ struct QsaIndexArgs {
 ///   n_bid+1 for every active row, pooled_stride >= idx_dim.
 struct QsaSelectPlan {
     QsaShape shape;
+    bool cores = false;   ///< the scores against finished blocks take the query and the pooled key rounded once to FP16, on a
+                          ///< card with FP16 tensor cores: other bits than the exact scores, the same on those cards and for
+                          ///< any division of the rows
+    float key_norm = 0.0f;   ///< no finished block's pooled key is longer than this, the keys being finite (0: not known).  With it
+                             ///< the rows of a chunk on such a card are scored in FP16 first and exactly near the cut alone: the
+                             ///< ids are those of the exact scores, which goes before `cores`
 };
 
 struct QsaSelectArgs {

@@ -46,18 +46,25 @@ public:
     // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return !own() && o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
     bool before_sm80() const override { return own(); }
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id == model::Flag::row_inputs) {
+            o.row_inputs = value.text != nullptr ? value.text : "";
+            return true;
+        }
+        if (row.id != model::Flag::side_queues) return false;
+        o.side_queues = value.text != nullptr ? value.text : "auto";
+        return true;
+    }
     std::vector<model::Flag> unread_flags() const override {   // one conversation at a time; the dense model has no experts
         if (own() && moe_) return {model::Flag::max_running, model::Flag::resident_budget_gib};
-        if (!own()) return {model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::expert_profile, model::Flag::row_inputs};
-        return {model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::expert_profile};
-    }
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
-        if (row.id != model::Flag::row_inputs) return false;
-        o.row_inputs = value.text != nullptr ? value.text : "";
-        return true;
+        std::vector<model::Flag> unread{model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::expert_profile};
+        if (moe_) unread.push_back(model::Flag::side_queues);   // the queues are this card's runtime's
+        if (!own()) unread.push_back(model::Flag::row_inputs);  // the rows' inputs are the old-GPU runtime's
+        return unread;
     }
     // peer: one prompt stage (on this card's runtime with routed experts: a helper card for experts); split: up to 8 cards
     // (this card's runtime: two)
+    bool shares_prompt_experts() const override { return own() && moe_; }   // the expert tier of this card's runtime
     program::GpuModes gpu_modes() const override { return own() ? oldgpu_modes() : program::GpuModes{2, 8, 0}; }
 
 
