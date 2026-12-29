@@ -951,7 +951,8 @@ has the same bits beside any others, in any block and on any card of a run.
   are whole numbers of 16 bits. Byte dot products (tensor cores for the wider windows on RTX 30) then add a group's weights
   times inputs up exactly, and one float step follows per group. A product moves by about 5e-5 of its size; the 8 bits of 40 move one by 5e-3.
 - **Which products:** the layers' matrices with 2,048 outputs or more and up to 8,192 inputs, the output matrix, and the routed experts, in 15 types from
-  IQ1 to Q8_0. The hyper-connections, the router, the shared expert and the prompt's arithmetic stay as they are.
+  IQ1 to Q8_0. The hyper-connections, the router, the shared expert, the smaller matrices of a layer (attention's K, V and index, the GDN's alpha and
+  beta), the n-gram embedding's and the prompt's arithmetic stay as they are.
 - **One arithmetic for a run:** the CPU's experts have the same products (AVX2, `cpu_int16_rows.hpp`), so a token's bits do not go by where an expert
   lies, by the card, or by the rows of a window. The kernel tests compare every type on the card with the CPU's rows. In the model, 63 tokens read and
   200 written gave the same logits on a GTX 1080, an RTX 2070 and an RTX 3070, plain and in windows, with 70 to 92 % of the experts found on the card. A CPU
