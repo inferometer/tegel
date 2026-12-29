@@ -836,10 +836,19 @@ has the same bits beside any others, in any block and on any card of a run.
   the distance to the FP32 rows does not (5.348e-3 of a row before and after on the A4000, 5.356e-3 before and after on the
   GTX 1080: the bench's random weights and random inputs, not a model's). The reason holds for any weights: every product of
   a byte and an activation code is the same integer, and only the float scale moves, from once per 16 values to once per 32.
-  The 27B's gate with this, 30 and the more types of 40 together: [figures](QWEN38_27B.md). On the cards without tensor
-  cores the bits of a prompt with Q3_K matrices changed with this layout, to the RTX cards' in the kernel test (GTX 1080 and
-  RTX 2070: 0edaac58 for the bench's chunk). GTX 16 keeps its bits (a GTX 1660 Ti gave the same as before), and so differs
-  from GTX 10 for a pack with Q3_K matrices.
+  Against the exact product (activations that their 8-bit codes hold exactly, the 72 launch shapes of
+  `prefill_mmq_tiles_test`, 768 inputs a row, RTX 2070 SUPER) the byte tile lies 9.01e-8 of a row away and the type's own
+  layout 9.05e-8.
+  The 27B's gate with this, 30 and the more types of 40 together: [figures](QWEN38_27B.md). Byte tile against own layout,
+  both against BF16, bounds one-sided at 95 %: Qwen4 GSQ-RCO-Q3_K on 136 conversations (17,408 rows) KLD 0.11307 against
+  0.11332, difference -0.00025, at most +0.00094, first choice 91.95 against 91.88 %, at least -0.09 points; its five
+  conversations of 16,000 tokens and more alone (640 rows) could not decide (+0.0026, at most +0.0053). Muse Glimmer 1.5
+  GSQ-RCO-IQ3_S on 72 conversations +0.00003, at most +0.00038, first choice +0.16 points, at least +0.02; every reply row
+  from 16,000 tokens on of its five long ones (5,656 rows) -0.00043, at most +0.00008, first choice +0.16 points, at least
+  +0.02.
+  On the cards without tensor cores the bits of a prompt with Q3_K matrices changed with this layout, to the RTX cards' in
+  the kernel test (GTX 1080 and RTX 2070: 0edaac58 for the bench's chunk). GTX 16 keeps its bits (a GTX 1660 Ti gave the
+  same as before), and so differs from GTX 10 for a pack with Q3_K matrices.
 - **Q2_K, IQ2_XS and IQ2_S as bytes, `--prompt-weights bytes` (off unless asked for):** llama.cpp has the same step for these
   three (f863e4313, 18e1bd7e5, 9a618ae3f; ggml-cuda `mmq-load-tiles.cuh`, MIT), and there it is not exact. Q2_K: every 32
   values get a scale that is a power of two, under which the largest lands in 64 to 127, and each of the four values a group
