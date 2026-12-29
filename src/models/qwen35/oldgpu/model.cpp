@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <exception>
 #include <functional>
+#include <iterator>
 #include <utility>
 
 namespace basalt::models::qwen35::oldgpu {
@@ -56,6 +57,11 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         free.push_back(static_cast<int64_t>(f) - static_cast<int64_t>(reserve + kKernels));
     }
     half_cores_ = core::devices_tensor_cores({setups.front().device, setups.back().device});
+    few_rows_ = half_cores_;
+    for (const Stage::Setup& s : setups) {   // q8_few_kernel's copies to shared memory: sm_80 and newer
+        int major = 0;
+        few_rows_ = few_rows_ && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, s.device) == cudaSuccess && major >= 8;
+    }
     for (Stage::Setup& s : setups) s.half_cores = s.few_codes = half_cores_;   // few_codes: unless an MLP goes to host memory, below
     if (block_.present) {   // beside the last stage
         uint64_t bytes = 0;
@@ -106,8 +112,10 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         s.hosted = lo;
     }
     // the CPU's rows are FP32, and an MLP's arithmetic must not hang on where it lies
-    if (std::any_of(setups.begin(), setups.end(), [](const Stage::Setup& s) { return s.hosted > 0; }))
+    if (std::any_of(setups.begin(), setups.end(), [](const Stage::Setup& s) { return s.hosted > 0; })) {
         for (Stage::Setup& s : setups) s.few_codes = false;
+        few_rows_ = false;
+    }
     return true;
 }
 
@@ -231,6 +239,17 @@ basalt::oldgpu::Dflash2::Setup Model::drafter(const Stage* last) {
     d.device = last->device(), d.stream = last->stream(), d.head = &last->head_matrix();
     for (const int layer : block_.target_layers) d.crossing += layer < last->first();
     return d;
+}
+
+// A step's price by the rows it checks, with every MLP on cards that have q8_few_kernel: one row and two take the chains, and
+// from the few-row kernel on a further row costs about a fortieth of the first. Measured on an RTX A4000 with the UD-IQ3_XXS file at a
+// depth of 8,192 (docs/oldgpu/QWEN38_27B.md); the server's own times replace them as rounds are timed.
+int Model::window_shape(double* check, double* rest, int n) const {
+    if (!few_rows_ || mtp_) return 0;   // the layer drafter's steps are not in the table
+    static constexpr double kCheck[] = {40.0, 47.0, 56.0, 59.0, 62.0, 63.0, 64.0, 65.0};
+    const int rows = std::min({n, window_, static_cast<int>(std::size(kCheck))});
+    for (int t = 0; t < rows; ++t) check[t] = kCheck[t], rest[t] = !drafter_ ? 0.0 : t == 0 ? 8.0 : 10.5;   // the drafter's pass, head and taps
+    return rows;
 }
 
 Stage::Tap Model::taps(const Stage& s, Stage::Rows how, int slot) {

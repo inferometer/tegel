@@ -41,6 +41,7 @@ private:
     bool logits(int row, std::vector<float>& out) override;
     bool likeliest(int row, int32_t& token) override;
     int window_rows() const override { return window_; }
+    int window_shape(double* check, double* rest, int n) const override;
     bool keep(int64_t position) override;
     bool drafts() const override { return window_ > 1; }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
@@ -88,6 +89,7 @@ private:
     int block_ff_ = 0;                   ///< its MLPs' width
     std::vector<std::unique_ptr<Stage>> stages_;
     std::unique_ptr<basalt::oldgpu::Dflash2> drafter_;
+    bool few_rows_ = false;   ///< every card checks a window by q8_few_kernel: window_shape() is that kernel's
     basalt::oldgpu::Behind behind_;      ///< the last stage on a prompt's chunks, of a split
     const float* crossing_ = nullptr;    ///< the first of its buffers
     float* rows_h_ = nullptr;            ///< page-locked: a chunk's embeddings
