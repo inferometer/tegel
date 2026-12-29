@@ -44,4 +44,8 @@ cudaError_t q8_product(cudaStream_t s, backend::QuantFormat f, const uint8_t* w,
 /// them from 3 rows on (RTX 30), -1 as q8_product.
 cudaError_t q8_product_by(cudaStream_t s, backend::QuantFormat f, const uint8_t* w, int n_out, int n_in, const Q8Codes& x, int rows, float* out, int64_t ld_out, int tile);
 
+/// What the kernels of a type read beside the weights on a card (IQ1_S, IQ1_M), made at its first use there; the other types get a
+/// place never read.  nullptr: no memory.
+const uint16_t* q8_table(backend::QuantFormat f, int device);
+
 }  // namespace basalt::oldgpu
