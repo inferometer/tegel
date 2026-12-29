@@ -284,8 +284,10 @@ the order threads finish in, so that a chat gives the same logits after a restor
   after: down product RTX 3070 8.09 to 4.73 ms, RTX 2070 SUPER 10.46 to 4.96 ms, GTX 1080 27.39 to 10.83 ms; up product RTX 3070 4.59
   to 3.23 ms, GTX 1080 12.77 to 7.13 ms; one row, three controllers, both products: level (down 0.008 to 0.008 ms on the RTX 3070, 0.012
   to 0.008 on the RTX 2070 SUPER, 0.020 to 0.018 on the GTX 1080; up 0.007 to 0.007 and 0.019 to 0.020). The router's product (128
-  experts, 8,192 rows, the same bits): RTX 3070 2.11 to 1.09 ms, GTX 1080 6.07 to 3.33 ms. In the engine it is not timed yet; from the
-  kernels' shares of a traced read about 3 to 4 % of a prompt on an RTX 3070 (calculated).
+  experts, 8,192 rows, the same bits): RTX 3070 2.11 to 1.09 ms, GTX 1080 6.07 to 3.33 ms. In the engine, an RTX 3070 alone read a
+  cold prompt of 8,191 tokens in 3,530 and 3,517 ms against 3,696 and 3,704 ms before (2,325 against 2,214 tok/s, 4.8 %; `--max-context
+  36864`, 1,089 of 3,072 experts in VRAM, c294610a7 against 8eb54821f, A B B A). The 128 tokens written after it are no comparison: with
+  other bits the two wrote different texts, which fetch other experts from RAM.
 - That FP32 attention computes a cache cell's address by sums and stages the relative table's rows, since commit 855325e68, with the same
   bits over FP16 and over int8 cells. A 64-bit product for an address costs a GTX 10 ten instructions, and the bias read the table from the
   card's memory for every row and key. The kernel alone, 512 rows, before and after: a window layer 8.6-10.0 to 4.6 ms on a GTX 1080 and
