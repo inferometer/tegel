@@ -82,8 +82,8 @@ private:
     /// A prompt's rows at a time; the longer where MLPs stream to the card, once a chunk, and where a layer's experts do.
     static constexpr int kChunk = 512, kLongChunk = 2048;
     static constexpr int kLookup = 16;   ///< a window of copies where the few-row kernel runs: the rows it takes in one pass, exact rows as every window
-    /// --row-inputs auto. int8 passed on chats and failed at depth (first choice -0.34 points after 16,000 tokens); int16 has no gate yet.
-    static constexpr basalt::oldgpu::RowInputs kRowInputs = basalt::oldgpu::RowInputs::Fp32;
+    // --row-inputs auto is oldgpu::own_row_inputs(): int16 passed this model's accuracy run (docs/oldgpu/TECHNIQUES.md, 46); int8 passed
+    // on chats and failed at depth (first choice -0.34 points after 16,000 tokens).
     static_assert(kLookup >= Stage::kWindow);
 
     bool split() const { return stages_.size() > 1; }
@@ -122,6 +122,8 @@ private:
     int64_t context_ = 0;
     int window_ = 1, lookup_ = 1, chunk_ = kChunk;   ///< a drafted window's rows, a copied one's, a prompt chunk's
     bool half_cores_ = false;            ///< every card has FP16 tensor cores
+    basalt::oldgpu::RowCards cards_;     ///< what the run's cards give rounded rows (--row-inputs)
+    const char* rows_why_ = "";          ///< why the written rows have their form, for the start's line
     bool mtp_ = false;                   ///< the one-layer drafter drafts
     dense::BlockDrafter block_;          ///< the block drafter's shape, when that one drafts
     int block_ff_ = 0;                   ///< its MLPs' width
