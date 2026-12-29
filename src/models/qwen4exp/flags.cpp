@@ -193,6 +193,8 @@ std::optional<int> finish_flags(Options& o) {
         std::snprintf(effect, sizeof effect, "--head-shortlist %g scores only the tokens an estimate names and may miss one", (double) o.head_shortlist);
         o.lossy.push_back({"--head-shortlist", effect});
     }
+    // the default is the first word: auto, int16 where it was measured faster, changes the output there
+    if (!model::own_choice(model::Flag::row_inputs, {"fp32", "int16", "auto"}, o.row_inputs, "basalt generate")) return 2;
     if (o.row_inputs != "fp32") {
         std::snprintf(effect, sizeof effect, "--row-inputs %s rounds the inputs of written tokens' large products to 16 bits%s", o.row_inputs.c_str(),
                       o.row_inputs == "auto" ? " on RTX 30 cards" : "");
