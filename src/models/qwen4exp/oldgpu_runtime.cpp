@@ -1038,6 +1038,7 @@ private:
         return false;
     }
     bool resolve_hc_plan(const std::string& prefix, bool has_inject, HcPlan& out);
+    bool resolve_joined(const std::string& down, const std::string& inject, HcPlan& out, bool& joined);
     bool resolve_linear(const std::string& name, int64_t rows, int64_t cols, TensorRole role, LinearPlan& out,
                         int64_t first = 0, int64_t count = 0);
     QsaShape qsa_shape() const;
@@ -1977,6 +1978,50 @@ bool OldGpuQwen4Runtime::resolve_pack_weight(const std::string& name, int64_t ro
     return true;
 }
 
+/// The two matrices that read a hyper-connection's normed rows, one after the other in the card's memory: a prompt chunk's
+/// products then take them as one (hc_read). Not where the pack has them in different forms; tensor cores have a kernel for both.
+bool OldGpuQwen4Runtime::resolve_joined(const std::string& down, const std::string& inject, HcPlan& out, bool& joined) {
+    joined = false;
+    const auto native = [&](const std::string& name) -> const MetaTensor* {
+        const auto d = dense_rows_.find(name);
+        const auto m = meta_tensors_.find(name);
+        return (d == dense_rows_.end() || d->second.dst_bytes == 0 || out.as_bf16) && m != meta_tensors_.end() ? &m->second : nullptr;
+    };
+    const MetaTensor *a = native(down), *b = native(inject);
+    const int64_t hc = gm_.hc, D = hc * gm_.n_embd;
+    if (core::device_tensor_cores() || a == nullptr || b == nullptr || a->fmt != QuantFormat::Q8_0 || b->fmt != a->fmt || a->row_bytes != b->row_bytes ||
+        a->rows != gm_.hc_lr || b->rows != hc || a->cols != D || b->cols != D)
+        return true;
+    std::vector<uint8_t> made, both(static_cast<size_t>((a->rows + hc) * a->row_bytes));
+    std::memcpy(both.data(), stored(*a, 0, a->rows, made), static_cast<size_t>(a->rows * a->row_bytes));
+    std::memcpy(both.data() + a->rows * a->row_bytes, stored(*b, 0, hc, made), static_cast<size_t>(hc * a->row_bytes));
+    backend::FormRequest req;
+    req.source.fmt = a->fmt;
+    req.source.rows = a->rows + hc;
+    req.source.cols = D;
+    req.source.row_bytes = a->row_bytes;
+    req.source.bytes = both.size();
+    req.source.data = both.data();
+    req.role = TensorRole::Dense;
+    req.policy = backend::FormPolicy{/*allow_alternative=*/true, /*allow_decode=*/true, /*allow_repack=*/false};
+    backend::FormChoice choice;
+    const backend::Result r = backend::resolve_weight(device_, req, choice);
+    if (!r.ok() || choice.action == backend::FormAction::Refuse || choice.plan.data == nullptr) {
+        err_ = down + " with " + inject + ": resolve_weight failed: " + (choice.reason.empty() ? r.message : choice.reason);
+        return false;
+    }
+    out.down = out.inject = choice.plan;
+    out.down.rows = a->rows;
+    out.inject.rows = hc;
+    out.inject.data = static_cast<const uint8_t*>(choice.plan.data) + a->rows * a->row_bytes;
+    out.inject.repacked = nullptr;   // out.down has the memory
+    out.inject.repacked_bytes = 0;
+    resolved_plans_.push_back(&out.down);
+    resolved_plans_.push_back(&out.inject);
+    joined = true;
+    return true;
+}
+
 bool OldGpuQwen4Runtime::resolve_hc_plan(const std::string& prefix, bool has_inject, HcPlan& out) {
     out = HcPlan{};
     const int64_t hc = gm_.hc;
@@ -1989,9 +2034,13 @@ bool OldGpuQwen4Runtime::resolve_hc_plan(const std::string& prefix, bool has_inj
     if (!resolve_pack_weight(nm, 1, D, TensorRole::Dense, out.norm) || !needs_f32(out.norm, nm)) return false;
     const bool source = has_bf16_source(dm) && has_bf16_source(um) && (!has_inject || has_bf16_source(im));
     out.as_bf16 = source;
-    if (!resolve_pack_weight(dm, gm_.hc_lr, D, TensorRole::Dense, out.down, source)) return false;
+    bool joined = false;
+    if (has_inject && !resolve_joined(dm, im, out, joined)) return false;
+    if (!joined && !resolve_pack_weight(dm, gm_.hc_lr, D, TensorRole::Dense, out.down, source)) return false;
     if (!resolve_pack_weight(um, D, gm_.hc_lr, TensorRole::Dense, out.up, source)) return false;
-    if (has_inject) {
+    if (joined) {
+        // both are there
+    } else if (has_inject) {
         if (!resolve_pack_weight(im, hc, D, TensorRole::Dense, out.inject, source)) return false;
     } else {
         out.inject = WeightPlan{};

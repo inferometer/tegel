@@ -1216,6 +1216,12 @@ has the same bits beside any others, in any block and on any card of a run.
   (`hc_tall_tiles()`); RTX 30 keeps 128. Same bits. The norm and both products alone, 2,048 rows, us, before, with the injection along, and with tall
   tiles too: RTX 2070 SUPER 1,901 to 2,206, 1,816 to 1,825, 1,670 to 1,711; RTX 3070 1,253 to 1,344, 1,240 to 1,270, 1,324 to 1,423; RTX 3060 at 100 W
   2,004 to 2,015, 1,974, 1,937 (there only the first product's tile was tall).
+- **Without tensor cores** (GTX cards) the two matrices of few outputs lie one behind the other in VRAM, and one launch of 13's product reads
+  both (`resolve_joined()`, `prompt_hc_in_one()`). The injection's four outputs had a launch of their own: 131 us on a GTX 1080 however few the
+  rows, 80 times a chunk; the one launch takes 141 at 40 new tokens, the matrix before it alone 135. Same bits. GTX 1080 (PCIe 3.0 x8), UD-IQ4_XS,
+  chats of 5,400 to 8,300 tokens, 12 additions of real text a size, old old new new old without the first: 100 new tokens are read in 427.2 ms in
+  place of 439.9; 40 and 64, in builds that read them as chunks, in 261.3 and 332.0 in place of 272.9 and 342.9; prompts of 5,412 and 6,980 tokens
+  0.2 to 0.3 % faster.
 - **Tried:** asking for the normalized rows the mix reads before the product runs: no gain. The codes exact in FP16 with their scales on the
   FP32 sums: 553 us, error 4.2e-4. The card's fast exponential in the gate:
   no gain.
@@ -1944,6 +1950,7 @@ it. The CPU's experts in 3 use AVX2 at most.
 
 | What | Result | Why |
 |---|---|---|
+| Qwen4: experts read ahead (4) for chunks under 128 rows too: those off the card that the chat's use makes at least as likely as not to be needed, four at a time (64053c980, not merged) | GTX 1080 (PCIe 3.0 x8), UD-IQ4_XS, chats of 5,400 to 8,300 tokens, 12 additions of real text a size, two runs each: 40 / 64 / 100 new tokens read 12.7 / 15.7 / 58.4 ms later (of 276 / 347 / 446) | many were not needed (236 of 372 in a read of 40 tokens, 192 of 480 in one of 100) and held the link up: the use so far does not tell which experts a few rows take |
 | A shorter chunk borrows fewer of the upload ring's parts (5): none beside the side's own at 1,024 rows, one at 2,560, in place of five | Inkling 2 Mini, RTX 2070, the turns of (5), old new new old: whole turns 4,593 / 3,540 / 4,470 / 3,540 ms before, 4,612 / 3,532 / 4,545 / 3,548 with it; the replies found 1.4 to 2.5 points fewer experts on the card | the reads of the short turns were about 50 ms faster with fewer experts off the card, and the replies lost as much: fewer emptied places are fewer places for a reply's own experts |
 | When a chunk's loan ends, every place a loan can take given out anew, to the experts the reply misses first (972d2cf6e; replaced by the prompt's use at 0.3, see 7) | Inkling 2 Mini, RTX 2070, 5457efcff against it: a reply's first 32 tokens found 64 to 69 % of their experts on the card in place of 61 to 66, turns with 64 written 0.7 to 2.4 % shorter | a gain, but only for turns whose read is long enough to borrow, and the weight gives more: against it 1.3 % on the same turns and 6.6 % where the questions are short |
 | All uses so far scaled under one new use at the first written token after every read | same card, against 972d2cf6e: 74 to 84 % of a reply's experts on the card in place of 67 to 71; turns with 128 written 4.8 % shorter, with 64 level; the read of a short addition 90 to 110 ms later; after a question of 20 tokens the turn 6 to 8 % longer | the places change hands again after every read, and the next read wants the prompt's experts back |

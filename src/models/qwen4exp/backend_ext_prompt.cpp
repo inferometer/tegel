@@ -189,6 +189,14 @@ bool prompt_covers(const detail::MatView& w, int64_t rows) {
            w.row_bytes == math::row_bytes(w.fmt, w.cols) && mmq::fits(static_cast<int>(w.fmt), w.rows);
 }
 
+bool prompt_hc_in_one(const detail::MatView& down, const detail::MatView& inject, int64_t rows) {
+    detail::MatView both = down;
+    both.rows = down.rows + inject.rows;
+    return inject.fmt == down.fmt && inject.cols == down.cols && inject.row_bytes == down.row_bytes &&
+           static_cast<const uint8_t*>(inject.data) == static_cast<const uint8_t*>(down.data) + down.rows * down.row_bytes &&
+           both.rows <= down.cols && prompt_covers(both, rows);   // hc_read keeps the outputs of both in rows of down.cols
+}
+
 Result prompt_product(cudaStream_t stream, const detail::MatView& w, const float* x, float* out, int64_t rows,
                       const detail::MatView* before) {
     Products& p = *products_here();

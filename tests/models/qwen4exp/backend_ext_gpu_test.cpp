@@ -1502,6 +1502,22 @@ void test_prompt_hc(bool coarse, bool cores = false) {
         // the worst value too: 1.4e-3 measured, on `mixed`, where the errors of two products meet
         compare(what, got[i], want[i], 2e-3);
     }
+    if (!cores) {   // the inject matrix right behind the down matrix: one launch for both, the same bits
+        std::vector<uint8_t> both = down->raw;
+        both.insert(both.end(), inj->raw.begin(), inj->raw.end());
+        const uint8_t* w = dev(both);
+        ext::detail::MatView d, j;
+        std::string why;
+        check(ext::detail::make_plan_view(p.down, d, why, "down") && ext::detail::make_plan_view(p.inject, j, why, "inject"), "views of the matrices");
+        check(!ext::cuda::prompt_hc_in_one(d, j, rows), "matrices apart take two launches");
+        p.down.data = w, p.inject.data = w + down->raw.size();
+        d.data = w, j.data = w + down->raw.size();
+        check(ext::cuda::prompt_hc_in_one(d, j, rows), "matrices side by side take one launch");
+        for (const int step : {rows, 35, 3}) {
+            const auto one = read(step);
+            for (size_t i = 0; i < 3; ++i) same("prompt hc_read in one launch, " + std::to_string(step) + " rows, " + names[i], one[i], got[i]);
+        }
+    }
     free_all();
 }
 
