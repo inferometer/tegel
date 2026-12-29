@@ -125,6 +125,9 @@ struct Server {
         started.sessions.push_back(basalt::model::make_conversation_session(model, "none"));
         rt = std::make_unique<SessionRuntime>(opts, file, err, started);
         rt->conversations.emplace((size_t) 64 << 20, 8);
+        // as SessionRuntime::init_before_input() makes them: a decoded window is observed by the policy
+        rt->policy.emplace(rt->session().policy_window(), 0.03, false, 0.0, rt->session().draft_gain());
+        rt->bpolicy.emplace(rt->session().policy_window(), 0.03, false, 0.0, rt->session().draft_gain());
     }
     static std::string line(const std::string& head, const Tokens& prompt) {
         std::string l = head;
