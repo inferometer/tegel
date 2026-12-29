@@ -2,6 +2,8 @@
 // card idle until the next begins; from several queues the card works on several at once.
 #pragma once
 
+#include "oldgpu/side_ways.hpp"
+
 #include <cuda_runtime.h>
 
 #include <string_view>
@@ -15,7 +17,8 @@ struct SideUse {
     bool shared_few = false;   ///< a window's
 };
 
-/// `setting`: on, off or auto. auto is by what was measured (docs/oldgpu/TECHNIQUES.md, 44). RTX 30 gains by all.
+/// `setting`: on, off or auto. For a model that does not time the ways itself (side_ways.hpp), auto is by what was measured
+/// (docs/oldgpu/TECHNIQUES.md, 44). RTX 30 gains by all.
 /// An RTX 20 gains at a single token and nothing at a draft window. On a GTX 10 a launch into a second queue costs more than the shared
 /// expert saves there, and only the runs of a draft window gain. GTX 16 was not measured: nothing goes aside.
 constexpr SideUse side_use(std::string_view setting, int cc_major, bool tensor_cores) {
