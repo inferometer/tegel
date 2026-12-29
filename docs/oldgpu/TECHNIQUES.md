@@ -946,8 +946,9 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
     one alone. The token behind the copy is drawn from that row, with the draw the window gave it; a window that held to its end ends the same
     way unless the copy goes on with the token its last row chose. Log probabilities and a guard's second draw read the rows before it as the
     window computed them.
-  - **Measured,** Qwen4 UD-IQ4_XS, a file written again with small changes, greedy, the server, one timed run, tokens a second, first ask /
-    second ask (7f505a359 with the runtime's change; single card a9d777965040, pair 212cca9897ae):
+  - **Measured, the earlier form** (windows only, no single rows after a break; not what the flag does now), Qwen4 UD-IQ4_XS, a file written
+    again with small changes, greedy, the server, one timed run, tokens a second, first ask / second ask (7f505a359 with the runtime's
+    change; single card a9d777965040, pair 212cca9897ae):
 
     | Cards | Text | Lookup | Lookup + drafter | 64 rows | 128 rows | 256 rows |
     |---|---|---|---|---|---|---|

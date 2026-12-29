@@ -23,6 +23,8 @@ public:
     std::vector<ModelSession::CardExperts> card_experts() const override { return c_.card_experts(); }
     double off_card_expert_share() const override { return c_.off_card_expert_share(); }
     double draft_gain() const override { return c_.draft_gain(); }
+    int every_window_to() const override { return c_.every_window_to(); }
+    int window_shape(double* check, double* rest, int n) const override { return c_.window_shape(check, rest, n); }
     WeightPlaces weight_places() const override { return c_.weight_places(); }
     const std::string& error() const override { return c_.error(); }
     /// Bytes between host memory and cells that cells() named: they are this slot's wherever the runtime works now.
