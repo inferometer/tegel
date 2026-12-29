@@ -33,6 +33,7 @@
 #include "models/qwen4exp/oldgpu_block_pack.hpp"
 #include "models/qwen4exp/host_routing.hpp"
 #include "models/qwen4exp/host_rows.hpp"
+#include "model/conversation_slots.hpp"
 #include "model/host_sampler.hpp"
 #include "models/qwen4exp/oldgpu_expert_flights.hpp"
 #include "models/qwen4exp/oldgpu_help_rule.hpp"
@@ -216,7 +217,7 @@ bool row_bytes_for_format(QuantFormat fmt, int64_t cols, int64_t& row_bytes, std
 }
 
 // The complete old-GPU Qwen4 runtime for one single-slot session.
-class OldGpuQwen4Runtime final : public model::Conversation {
+class OldGpuQwen4Runtime final : public model::Conversation, public model::ConversationSlots {
 public:
     OldGpuQwen4Runtime(Options& o, core::ModelFile& model_file, const core::ModelGeometry& gm, int64_t n_vocab,
                        float model_eps, const Card& card)
@@ -242,6 +243,9 @@ public:
     /// Runs the model on this card, or with `next` its first layers here and the rest there.
     int run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vram_context);
 
+    // ConversationSlots: the conversations take turns
+    bool select(int slot) override;
+
     // Conversation
     int64_t vocab() const override { return n_vocab_; }
     int64_t max_context() const override { return o_.max_context; }
@@ -254,6 +258,7 @@ public:
     void coming(std::span<const int32_t> tokens) override;
     bool hold(int64_t positions) override;
     bool refused() const override { return refused_; }
+    void trim(int64_t positions) override;
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
     void stop_when(std::function<bool()> stop) override {
@@ -767,8 +772,9 @@ private:
     int64_t read_to_ = 0;    // where the prompt being read ends, 0 for generated tokens
     int64_t written_ = 0;    // tokens generated since the last prompt
     int64_t places_ = 0;     // the tier's places that the K/V has not taken
+    int64_t kv_floor_ = 0;   // the tier's bytes that no K/V takes: with every conversation's K/V at one context's room together
     bool refused_ = false;   // the last growth failed with the pages back under the experts and the cells as they were
-    bool ready_cells(int64_t positions, bool give_back);
+    bool ready_cells(int64_t positions, bool give_back, bool left = false);
     int64_t places_in(int64_t mapped) const { return basalt::oldgpu::places_in(tier_, mapped); }
     bool drain();
     uint8_t* d_own_ = nullptr;
@@ -1042,6 +1048,35 @@ private:
     bool setup_global_plans();
     bool setup_layers();
     bool allocate_layer_states();
+    bool open_chat_state();
+    bool open_ple_history();
+    /// What a conversation owns on this card while another one is the current one: where it stands and what it reads, its
+    /// tokens, its K/V, its recurrent state with the copies set aside, and each QSA layer's open index block and K/V ranges.
+    struct Chat {
+        struct Layer {
+            QsaIndexerBuffers index;
+            QsaKvPools kv;
+        };
+        int64_t position = 0, reading = 0, read_from = 0, read_to = 0, written = 0;
+        bool rounded = false, long_read = false, aside_next = false, copied = false, cutting = false;
+        int window = 0, cut_rows = 0;
+        core::ChunkPlan plan;
+        std::vector<int32_t> tokens;
+        core::PooledKv kv;
+        float *ple = nullptr, *ple_before = nullptr, *gdn = nullptr, *gdn_before = nullptr, *index_before = nullptr;
+        std::vector<Layer> layers;   // by QSA layer
+    };
+    std::vector<Chat> chats_;   // by slot, with two or more conversations; the current one's entry holds nothing
+    int chat_ = 0;              // the current one
+    int fed_chat_ = 0;          // whose rows the last feed left on the card
+    void swap_chat(Chat& c);
+    /// The rows of the last feed are the current conversation's: another one's feed since has taken their place.
+    bool rows_here() {
+        if (fed_chat_ == chat_) return true;
+        err_ = "internal: the rows of this conversation's last feed are gone, another conversation was fed since";
+        return false;
+    }
+    bool open_chats();
     bool build_rope_tables();
 
     bool run_chunk(const std::vector<int32_t>& seq, int rows, int64_t pos0, bool prompt);
@@ -1744,9 +1779,12 @@ bool OldGpuQwen4Runtime::parse_pack() {
 }
 
 bool OldGpuQwen4Runtime::validate_request() {
-    if (o_.batch > 1) {
-        err_ = "the old-GPU Qwen4 v1 runtime serves one request at a time; use --max-running 1";
-        return false;
+    if (o_.batch > 1) {   // several conversations take turns: what only one can have yet is refused by name
+        const char* one = !o_.serve ? "a server (--serve)" : o_.vision ? "no --vision" : !o_.mtp.empty() ? "no --mtp" : o_.spec > 1 ? "no --spec" : nullptr;
+        if (one != nullptr) {
+            err_ = "--max-running " + std::to_string(o_.batch) + ": several conversations on this card need " + one + " for now";
+            return false;
+        }
     }
     if (!o_.images.empty() && !o_.vision_in_engine) {
         err_ = "--image needs --vision";
@@ -2282,6 +2320,31 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
         err_ = "invalid GDN state size";
         return false;
     }
+    if (windows_) {
+        if (n_gdn_ > 0) d_gdn_log_ = alloc_dev<float>(static_cast<size_t>(n_gdn_ * gdn_log_floats()), "GDN window log");
+        if (n_qsa_ > 0) d_index_raw_ = alloc_dev<float>(static_cast<size_t>(n_qsa_ * gm_.idx_key_dim) * kRowTokens, "QSA window keys");
+        if ((n_gdn_ > 0 && d_gdn_log_ == nullptr) || (n_qsa_ > 0 && d_index_raw_ == nullptr)) return false;
+    }
+    if (history_cells_ > 0) {
+        History::Shape h;
+        h.qsa = qsa_shape();
+        h.mode = o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16;
+        h.cells = o_.max_context;
+        h.cap = std::min<int64_t>(o_.max_context, gm_.idx_top_k + gm_.idx_block - 1);
+        h.places = history_cells_ / kQsaPageSize;
+        h.layers = n_qsa_;
+        if (!history_.open(h, d_page_table_, stream_, err_)) return false;
+        kv_bytes_ = history_.card_bytes();
+        basalt::log::info("basalt generate", "CUDA%d: attention history in RAM (%.2f GiB), %lld of %lld cells of %d layers on the card (%.2f GiB)",
+                          dev_index_, static_cast<double>(history_.ram_bytes()) / 1073741824.0, static_cast<long long>(history_cells_),
+                          static_cast<long long>(o_.max_context), n_qsa_, static_cast<double>(kv_bytes_) / 1073741824.0);
+    }
+    return open_chat_state() && sync_stream("layer states memset");
+}
+
+/// What one conversation owns of the layers on this card, into the members: the GDN states and the copies set aside, each
+/// QSA layer's open index block and its K/V, backed for its first positions. Each conversation has its own.
+bool OldGpuQwen4Runtime::open_chat_state() {
     if (n_gdn_ > 0) {
         d_gdn_state_all_ = alloc_dev_raw<float>(gdn_state_bytes_ * static_cast<uint64_t>(n_gdn_), "GDN states");
         if (d_gdn_state_all_ == nullptr) return false;
@@ -2297,11 +2360,6 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
         if (n_qsa_ > 0) d_index_before_ = alloc_dev<float>(index * static_cast<size_t>(gm_.idx_block), "QSA indexer state copy");
         if ((n_gdn_ > 0 && d_gdn_state_before_ == nullptr) || (n_qsa_ > 0 && d_index_before_ == nullptr)) return false;
     }
-    if (windows_) {
-        if (n_gdn_ > 0) d_gdn_log_ = alloc_dev<float>(static_cast<size_t>(n_gdn_ * gdn_log_floats()), "GDN window log");
-        if (n_qsa_ > 0) d_index_raw_ = alloc_dev<float>(index * kRowTokens, "QSA window keys");
-        if ((n_gdn_ > 0 && d_gdn_log_ == nullptr) || (n_qsa_ > 0 && d_index_raw_ == nullptr)) return false;
-    }
 
     const int64_t idx_block = gm_.idx_block;
     const int64_t idx_dim = gm_.idx_key_dim;
@@ -2310,22 +2368,9 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
     const uint64_t pooled_bytes = (static_cast<uint64_t>(idx_dim) * sizeof(float) + static_cast<uint64_t>(idx_block) - 1) / static_cast<uint64_t>(idx_block);   // a position's
     const size_t state_floats = static_cast<size_t>(tail_floats + idx_dim) + 1;   // the last is block_pos (int32)
     const size_t state_bytes = state_floats * sizeof(float);
-    if (history_cells_ > 0) {
-        History::Shape h;
-        h.qsa = qsa_shape();
-        h.mode = o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16;
-        h.cells = o_.max_context;
-        h.cap = std::min<int64_t>(o_.max_context, gm_.idx_top_k + gm_.idx_block - 1);
-        h.places = history_cells_ / kQsaPageSize;
-        h.layers = n_qsa_;
-        if (!history_.open(h, d_page_table_, stream_, err_)) return false;
-        kv_bytes_ = history_.card_bytes();
-        basalt::log::info("basalt generate", "CUDA%d: attention history in RAM (%.2f GiB), %lld of %lld cells of %d layers on the card (%.2f GiB)",
-                          dev_index_, static_cast<double>(history_.ram_bytes()) / 1073741824.0, static_cast<long long>(history_cells_),
-                          static_cast<long long>(o_.max_context), n_qsa_, static_cast<double>(kv_bytes_) / 1073741824.0);
-    }
     for (LayerRuntime& L : layers_) {
         if (!L.is_qsa) continue;
+        L.qsa_ib = QsaIndexerBuffers{};
         float* st = alloc_dev<float>(state_floats, "QSA indexer state");
         if (st == nullptr) return false;
         if (cudaMemsetAsync(st, 0, state_bytes, stream_) != cudaSuccess) {
@@ -2363,14 +2408,75 @@ bool OldGpuQwen4Runtime::allocate_layer_states() {
         }
     }
     if (!kv_.empty()) {
-        kv_pool_.pool.set_budget(UINT64_MAX);
-        kv_cells_ = o_.max_context + basalt::oldgpu::kKvPast;
-        std::string none;
         bool refused = false;
-        (void) kv_pool_.open_reservoir(none);   // without virtual memory the arrays are whole from the start
+        if (kv_cells_ == 0) {   // the pool is all the conversations'
+            kv_pool_.pool.set_budget(UINT64_MAX);
+            kv_cells_ = o_.max_context + basalt::oldgpu::kKvPast;
+            std::string none;
+            (void) kv_pool_.open_reservoir(none);   // without virtual memory the arrays are whole from the start
+        }
         if (!kv_.back(history_.on() ? kv_cells_ : std::min(basalt::oldgpu::kKvStep, kv_cells_), kv_pool_, stream_, refused, err_)) return false;
     }
-    if (!sync_stream("layer states memset")) return false;
+    return true;
+}
+
+/// A conversation's PLE history on this card, and its copy set aside.
+bool OldGpuQwen4Runtime::open_ple_history() {
+    const size_t floats = static_cast<size_t>(gm_.hc * gm_.n_embd) * static_cast<size_t>(ple_history_rows_);
+    ple_hist_dev_ = alloc_dev<float>(floats, "PLE history");
+    if (!ple_hist_dev_) return false;
+    if (keeps_before_) {
+        d_ple_before_ = alloc_dev<float>(floats, "PLE history copy");
+        if (!d_ple_before_) return false;
+    }
+    if (cudaMemsetAsync(ple_hist_dev_, 0, floats * sizeof(float), stream_) != cudaSuccess) {
+        err_ = std::string("cudaMemset PLE history failed: ") + cuda_text(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
+/// A conversation that is not the current one and the members change places.
+void OldGpuQwen4Runtime::swap_chat(Chat& c) {
+    c.layers.resize(static_cast<size_t>(n_qsa_));
+    std::swap(c.position, position_), std::swap(c.reading, reading_), std::swap(c.read_from, read_from_), std::swap(c.read_to, read_to_);
+    std::swap(c.written, written_), std::swap(c.rounded, rounded_), std::swap(c.long_read, long_), std::swap(c.plan, plan_);
+    std::swap(c.aside_next, aside_next_), std::swap(c.window, window_), std::swap(c.copied, copied_), std::swap(c.cut_rows, cut_rows_);
+    std::swap(c.cutting, cutting_), std::swap(c.tokens, history_tokens_), std::swap(c.kv, kv_);
+    std::swap(c.ple, ple_hist_dev_), std::swap(c.ple_before, d_ple_before_), std::swap(c.gdn, d_gdn_state_all_);
+    std::swap(c.gdn_before, d_gdn_state_before_), std::swap(c.index_before, d_index_before_);
+    for (LayerRuntime& L : layers_)
+        if (L.is_qsa) std::swap(c.layers[static_cast<size_t>(L.qsa_slot)].index, L.qsa_ib), std::swap(c.layers[static_cast<size_t>(L.qsa_slot)].kv, L.qsa_on_card);
+}
+
+/// The states of the conversations beside the first, each as open_chat_state() and open_ple_history() make one.
+bool OldGpuQwen4Runtime::open_chats() {
+    const int n = std::max(1, o_.batch);
+    if (n == 1) return true;
+    chats_.resize(static_cast<size_t>(n));
+    for (int k = 1; k < n; ++k) {
+        Chat first;
+        swap_chat(first);
+        const bool ok = open_chat_state() && (!has_ple_ || open_ple_history());
+        swap_chat(first);   // `first` is conversation k now
+        chats_[static_cast<size_t>(k)] = std::move(first);
+        if (!ok) return false;
+    }
+    return sync_stream("the conversations' states");
+}
+
+bool OldGpuQwen4Runtime::select(int slot) {
+    if (slot == chat_) return true;
+    if (slot < 0 || slot >= static_cast<int>(chats_.size())) {
+        err_ = "no such conversation";
+        return false;
+    }
+    if (!settle()) return false;   // a second card runs a chunk behind
+    for (OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) {
+        r->swap_chat(r->chats_[static_cast<size_t>(r->chat_)]);
+        r->swap_chat(r->chats_[static_cast<size_t>(slot)]);
+        r->chat_ = slot;
+    }
     return true;
 }
 
@@ -2492,13 +2598,14 @@ bool OldGpuQwen4Runtime::end_loan() {
 }
 
 /// Room in the K/V for the first `positions` positions.  The tier's last places give way for it; `give_back`: they return
-/// where a conversation before was far longer.
-bool OldGpuQwen4Runtime::ready_cells(int64_t positions, bool give_back) {
+/// where a conversation before was far longer; `left`: and all of them past its step, for the conversation has left the card
+/// and they are another one's room.
+bool OldGpuQwen4Runtime::ready_cells(int64_t positions, bool give_back, bool left) {
     end_region();
     basalt::oldgpu::KvMove m;
     m.want = basalt::oldgpu::kv_step(positions, kv_cells_);
     refused_ = false;
-    if (!basalt::oldgpu::kv_moves(kv_, tier_, m.want, give_back)) return true;
+    if (!basalt::oldgpu::kv_moves(kv_, tier_, m.want, give_back) && !(left && tier_.segmented() && kv_.backed() > m.want)) return true;
     if (!end_loan() || !drain() || (tier_.valid() && !uploads_.collect(true, err_))) return false;
     m.lend = [&](int64_t places) { heat_.lend(places); };
     m.stream = stream_, m.log = "basalt generate";
@@ -2524,7 +2631,8 @@ int64_t OldGpuQwen4Runtime::loan_from(int64_t places, int64_t rows) const {
 /// The tier's first places that neither the K/V of the full context nor a chunk's buffers ever take.
 int64_t OldGpuQwen4Runtime::steady_places() const {
     if (!tier_.valid()) return 0;
-    const int64_t stay = places_in(tier_.mapped_bytes() - static_cast<int64_t>(kv_.growth(kv_cells_)));
+    // with several conversations the tier has given what all of them took: its floor is the one fill_expert_tier() left
+    const int64_t stay = places_in(chats_.empty() ? tier_.mapped_bytes() - static_cast<int64_t>(kv_.growth(kv_cells_)) : kv_floor_);
     return chunk_rows_ <= piece_rows_ ? stay : std::max<int64_t>(0, loan_from(stay, chunk_rows_));
 }
 
@@ -2560,7 +2668,6 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     own_.piece = piece_rows_;
     const size_t C = std::min<size_t>(R, kCpuRows);
     const size_t N = static_cast<size_t>(gm_.n_embd);
-    const size_t D = static_cast<size_t>(gm_.hc) * N;
     if (!build_rope_tables()) return false;
     if (o_.vision_in_engine && lo_ == 0 && !open_pictures()) return false;
 
@@ -2610,17 +2717,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     if (has_ple_) {
         own_.ple_emb = alloc_dev<float>(P * N, "PLE emb");
         if (!own_.ple_emb) return false;
-        ple_hist_dev_ = alloc_dev<float>(D * static_cast<size_t>(ple_history_rows_), "PLE history");
-        if (!ple_hist_dev_) return false;
-        if (keeps_before_) {
-            d_ple_before_ = alloc_dev<float>(D * static_cast<size_t>(ple_history_rows_), "PLE history copy");
-            if (!d_ple_before_) return false;
-        }
-        if (cudaMemsetAsync(ple_hist_dev_, 0, D * static_cast<size_t>(ple_history_rows_) * sizeof(float), stream_) !=
-            cudaSuccess) {
-            err_ = std::string("cudaMemset PLE history failed: ") + cuda_text(cudaGetLastError());
-            return false;
-        }
+        if (!open_ple_history()) return false;
     }
     own_.hc_lo = alloc_dev<float>(P * static_cast<size_t>(gm_.hc_lr), "hc lo");
     own_.hc_rs = alloc_dev<float>(P * static_cast<size_t>(gm_.hc), "hc rs");
@@ -2920,7 +3017,7 @@ bool OldGpuQwen4Runtime::load_plans() {
     if (!setup_global_plans()) return false;
     if (!setup_layers()) return false;
     if (!allocate_layer_states()) return false;
-    if (!allocate_runtime()) return false;
+    if (!allocate_runtime() || !open_chats()) return false;
     if (mtp_ != nullptr && !load_mtp()) return false;
     if (block_ != nullptr && !load_block()) return false;
     return fill_expert_tier();
@@ -2934,7 +3031,9 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
     if (o_.serve && o_.prompt_cache > 0) running_state(state);
     // what a later pin of the experts off the card takes here
     const uint64_t pin = ram_whole_ ? 0 : core::pin_mapping_bytes(model_file_.range("experts").bytes);
-    const uint64_t reserve = (static_cast<uint64_t>(std::max(0, o_.vram_reserve_mib)) << 20) + pin + core::ExpertCache::kReadPast + state.regions_bytes();
+    // a conversation's copy each
+    const uint64_t reserve = (static_cast<uint64_t>(std::max(0, o_.vram_reserve_mib)) << 20) + pin + core::ExpertCache::kReadPast +
+                             state.regions_bytes() * static_cast<uint64_t>(std::max<size_t>(1, chats_.size()));
     std::vector<int64_t> slot_bytes;
     uint64_t used = 0, later = kv_.growth(kv_cells_);   // of the K/V, at the full context
     for (;;) {
@@ -2953,10 +3052,12 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
         }
         if (later > 0 && later < used && used + later > budget) break;
         // or nothing is left to map, the K/V has room beside every expert, or it needs more than the experts have: all of it now
-        bool refused = false;
-        if (!kv_.back(kv_cells_, kv_pool_, stream_, refused, err_)) {
+        bool refused = false, whole = kv_.back(kv_cells_, kv_pool_, stream_, refused, err_);
+        for (size_t k = 1; whole && k < chats_.size(); ++k) whole = chats_[k].kv.back(kv_cells_, kv_pool_, stream_, refused, err_);   // each conversation's
+        if (!whole) {
             err_ = "the K/V of " + std::to_string(o_.max_context) + " tokens takes " + model::gib(later + kv_.backing()) +
-                   " of VRAM, more than the weights leave: a lower --max-context or --kv int8 takes less";
+                   " of VRAM" + (chats_.empty() ? "" : " for each of the " + std::to_string(chats_.size()) + " conversations") +
+                   ", more than the weights leave: a lower --max-context or --kv int8 takes less";
             return false;
         }
         if (later == 0) break;
@@ -3029,6 +3130,10 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
         basalt::log::info("basalt generate", "CUDA%d: the K/V grows with the chat, %.2f GiB now, %.2f GiB at %lld tokens, where %lld experts stay", dev_index_,
                           static_cast<double>(kv_.backing()) / 1073741824.0, static_cast<double>(later + kv_.backing()) / 1073741824.0,
                           static_cast<long long>(o_.max_context), static_cast<long long>(places_in(tier_.mapped_bytes() - static_cast<int64_t>(later))));
+    kv_floor_ = tier_.valid() ? tier_.mapped_bytes() - static_cast<int64_t>(later) : 0;
+    if (!chats_.empty())
+        basalt::log::info("basalt generate", "CUDA%d: %zu conversations, a recurrent state of %.0f MiB each%s", dev_index_, chats_.size(), static_cast<double>(state.regions_bytes()) / 1048576.0,
+                          later > 0 ? "; their K/V together grows into one context's room" : ", and each one's K/V whole");
     return true;
 }
 
@@ -3368,6 +3473,7 @@ bool OldGpuQwen4Runtime::settle() {
 }
 
 bool OldGpuQwen4Runtime::logits(int row, std::vector<float>& out) {
+    if (!rows_here()) return false;
     if (next_ != nullptr) {
         if (!settle()) return false;
         next_->stage_t0_ = std::chrono::steady_clock::now();
@@ -3397,6 +3503,7 @@ bool OldGpuQwen4Runtime::logits(int row, std::vector<float>& out) {
 }
 
 bool OldGpuQwen4Runtime::likeliest(int row, int32_t& token) {
+    if (!rows_here()) return false;
     if (next_ != nullptr) {
         if (!settle()) return false;
         next_->stage_t0_ = std::chrono::steady_clock::now();
@@ -3412,6 +3519,7 @@ bool OldGpuQwen4Runtime::likeliest(int row, int32_t& token) {
 }
 
 bool OldGpuQwen4Runtime::shortlist(int row, int n, float temperature, model::ShortList& out) {
+    if (!rows_here()) return false;
     if (next_ != nullptr) {
         if (!settle()) return false;
         next_->stage_t0_ = std::chrono::steady_clock::now();
@@ -6116,6 +6224,16 @@ bool OldGpuQwen4Runtime::hold(int64_t positions) {
     return true;
 }
 
+/// One conversation keeps its room until a shorter one has written kLongAnswer tokens (ready_buffers): nobody else wants
+/// it. With several, what this one has past `positions` is another's room at once.
+void OldGpuQwen4Runtime::trim(int64_t positions) {
+    if (chats_.empty() || !settle()) return;
+    for (OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) {
+        const core::OnDevice on(r->dev_index_);
+        (void) r->ready_cells(std::max<int64_t>(positions, 1), true, true);
+    }
+}
+
 void OldGpuQwen4Runtime::restored(int64_t position) {
     position_ = position;
     drop_pictures(position);
@@ -6263,6 +6381,7 @@ bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
             return false;
         }
     }
+    for (OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) r->fed_chat_ = chat_;
     if (static_cast<int64_t>(history_tokens_.size()) < position_) {
         err_ = "internal: the conversation's tokens end before its position";
         return false;
@@ -6364,6 +6483,8 @@ double OldGpuQwen4Runtime::off_card_expert_share() const {
 
 std::vector<model::ModelSession::CardKv> OldGpuQwen4Runtime::card_kv() const {
     std::vector<model::ModelSession::CardKv> all = {{dev_index_, kv_bytes_ + kv_.backing()}};
+    for (size_t k = 0; k < chats_.size(); ++k)
+        if (static_cast<int>(k) != chat_) all[0].bytes += chats_[k].kv.backing();
     if (next_ != nullptr) all.push_back(next_->card_kv().front());
     return all;
 }
@@ -6490,7 +6611,8 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     const int shape = shape_of(gm_);
     lookup_measured_ = shape == kA3bShape || (shape == kFlashShape && next != nullptr);
     if (!validate_request()) return fail(2, err_);
-    if (o_.spec_oracle.empty() && o_.spec == 0 && (!o_.mtp.empty() || (lookup_drafts() && !o_.spec_given))) o_.spec = kRowTokens;
+    // several conversations write a token at a time: a window's rows are one conversation's until it has kept them
+    if (o_.batch <= 1 && o_.spec_oracle.empty() && o_.spec == 0 && (!o_.mtp.empty() || (lookup_drafts() && !o_.spec_given))) o_.spec = kRowTokens;
     windows_ = o_.spec > 1;
     keeps_before_ = windows_ || (o_.serve && o_.prompt_cache > 0 && o_.prompt_cache_every > 0);
     if (next != nullptr) next->windows_ = windows_, next->keeps_before_ = keeps_before_;
@@ -6538,6 +6660,9 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
         basalt::log::info("basalt generate", "--row-inputs auto: this run keeps FP32 inputs, for 16 bits were measured faster only with RTX 30 cards alone");
     }
     if (!place_history(next.get(), vram_context)) return fail(2, err_);
+    if (o_.batch > 1 && (history_cells_ > 0 || (next != nullptr && next->history_cells_ > 0)))
+        return fail(2, "--max-running " + std::to_string(o_.batch) + ": the K/V of " + std::to_string(o_.max_context) +
+                           " tokens does not fit the cards, and only one conversation can keep it in RAM: a lower --max-context or --kv int8 takes less");
     // a K/V in RAM is locked by now, so what is free from here on is the experts' and the conversations'
     const uint64_t all = experts_bytes() + (next != nullptr ? next->experts_bytes() : 0);
     // with --vision the tower's weights are page-locked after the experts (open_pictures): counted here as the start's plan counts them
@@ -6578,7 +6703,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     basalt::log::info("basalt generate", "prompt chunks of %lld rows%s", static_cast<long long>(usual_rows_), longer.c_str());
     if (next != nullptr && gm_.n_expert >= kHelpedExperts) settle_help(*next);
     next_ = std::move(next);
-    if (o_.serve) return serve(o_, model_file_, gm_, *this);
+    if (o_.serve) return serve(o_, model_file_, gm_, *this, *this, static_cast<int>(chats_.size()));
     return generate();
 }
 

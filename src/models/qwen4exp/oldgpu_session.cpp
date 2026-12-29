@@ -41,7 +41,7 @@ private:
 
 }  // namespace
 
-int serve(Options& o, core::ModelFile& file, const core::ModelGeometry& gm, model::Conversation& c) {
+int serve(Options& o, core::ModelFile& file, const core::ModelGeometry& gm, model::Conversation& c, model::ConversationSlots& slots, int chats) {
     const model::ModelAdapter* adapter = model::find_adapter("qwen4exp");
     if (adapter == nullptr) {
         basalt::log::error("basalt serve", "the qwen4exp adapter is not registered");
@@ -49,7 +49,13 @@ int serve(Options& o, core::ModelFile& file, const core::ModelGeometry& gm, mode
     }
     model::Started started;
     started.model = std::make_unique<ServedModel>(gm, c.vocab());
-    started.sessions.push_back(model::make_conversation_session(c, o.kv.empty() ? "fp16" : o.kv));
+    const std::string kv = o.kv.empty() ? "fp16" : o.kv;
+    std::vector<std::unique_ptr<model::Conversation>> views;   // a slot's view of the runtime, with two or more conversations
+    for (int i = 0; i < chats; ++i) {
+        views.push_back(model::conversation_slot(c, slots, i));
+        started.sessions.push_back(model::make_slot_session(*views.back(), slots, i, kv));
+    }
+    if (chats == 0) started.sessions.push_back(model::make_conversation_session(c, kv));
     return program::serve::run_session(o, file, *adapter, started);
 }
 
