@@ -36,9 +36,9 @@ The last two are dense: they have no experts.
 | [14 Prompt attention on tensor cores](#14-prompt-attention-on-tensor-cores) (RTX) | yes | yes | yes | yes | yes | yes | yes |
 | [15 One read of the weights for a few rows](#15-one-read-of-the-weights-for-a-few-rows) | yes | yes | yes | yes | yes | yes | yes |
 | [16 Recurrence beside the next products](#16-recurrence-beside-the-next-products) | **COULD** | **COULD** | yes | **COULD** | - | **COULD** | - |
-| [30 Recurrence in chunks on tensor cores](#30-recurrence-in-chunks-on-tensor-cores) (RTX) | yes | **COULD** | **COULD** | - | - | **COULD** | - |
-| [31 Hyper-connection products on tensor cores](#31-hyper-connection-products-on-tensor-cores) (RTX) | yes | **COULD** | - | - | - | - | - |
-| [32 BF16 products on tensor cores](#32-bf16-products-on-tensor-cores) (RTX) | yes | **COULD** | - | - | - | - | - |
+| [30 Recurrence in chunks on tensor cores](#30-recurrence-in-chunks-on-tensor-cores) (RTX) | yes | tried | **COULD** | - | - | **COULD** | - |
+| [31 Hyper-connection products on tensor cores](#31-hyper-connection-products-on-tensor-cores) (RTX) | yes | yes (s) | - | - | - | - | - |
+| [32 BF16 products on tensor cores](#32-bf16-products-on-tensor-cores) (RTX) | yes | yes (s) | - | - | - | - | - |
 | [17 Short list of logits from the card](#17-short-list-of-logits-from-the-card) | yes | yes | yes | yes | **COULD** | **COULD** (e) | **COULD** (e) |
 | [34 An estimate before the output matrix](#34-an-estimate-before-the-output-matrix) (option) | yes | COULD | - | - | - | COULD | - |
 | [18 Routes written straight to host memory](#18-routes-written-straight-to-host-memory) | yes | yes | **COULD** | **COULD** | yes | - | - |
@@ -73,7 +73,7 @@ The last two are dense: they have no experts.
 - (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
 - (b) Windows of up to 64 rows. From 8 or 9 rows the CPU was too slow on the two machines measured, and the window crosses the link whole.
 - (c) `--gpu-mode peer` is refused. The second card helps only inside a split, see 10.
-- (d) Not the hyper-connections, which stay in FP32: see "Tried, no gain".
+- (d) Not the hyper-connections, which stay in FP32 without (s): see "Tried, no gain".
 - (e) A greedy token is found on the card already. A sampled one copies every logit.
 - (f) Never timed with this model.
 - (g) On by default with two cards. One card was not measured, so there it is off by default.
@@ -88,6 +88,7 @@ The last two are dense: they have no experts.
 - (p) `--kv zha`, off by default. It is 1.5 to 2.7 times as far from FP16 as INT8 up to 38,000 tokens, and 3 (a coding agent) to 15 times (a dialogue) from 92,000 on, with a loss of likelihood; on an RTX A4000 it wrote 11 to 20 % faster than INT8 after 100,000 tokens and 2 to 13 % slower after 8,000, on an RTX 2070 SUPER 4 to 6 % faster and level.
 - (q) The same runtime and the same flag. Never run with this model.
 - (r) Written rows only, behind `--written-attention cores`, off until its accuracy gate has run. Gemma 4, which has no column here, takes both forms by default.
+- (s) `--prompt-products fast`, off by default: 20 to 27% faster reads, and not shown to keep the output at 60,000 tokens. [Speed and price](../precision/qwen38-flash-next.md#old-gpu-prompts).
 
 ## Experts and the link
 
@@ -379,9 +380,9 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 ### 13 Integer products for prompts
 - **What:** above 64 new tokens activations are rounded to 8 bits (16 against Q8_0 weights). RTX cards multiply on tensor cores, GTX 10 and GTX 16
   with byte dot products (dp4a). Up to 64 tokens and all written ones stay exact FP32. Qwen4's runtime rounded to 16 bits for every dense product,
-  which is two passes; the 35B-A3B now takes 8 bits for all of them, the hyper-connections and the n-gram embedding included. One product of
+  which is two passes; the 35B-A3B now takes 8 bits for all of them, the hyper-connections and the n-gram embedding included. Flash-Next keeps
+  16 bits, and takes 8 with `--prompt-products fast` ([measured](../precision/qwen38-flash-next.md#old-gpu-prompts)). One product of
   8192 x 2048 Q5_K values with 512 rows, RTX 2070 SUPER: 1,140 us with 16 bits, 740 us with 8; a read of the hyper-connections 848 and 717 us.
-  Flash-Next keeps 16 bits until its own outputs are measured with 8 (`shape::dense_rows_8bit`).
   RTX 20 turns a block's integer sum into a float by a subtraction in place of a conversion, whose units are few there. Same bits. 4096 x 4096 values
   with 512 rows in 8 bits, RTX 2070 SUPER: Q3_K 0.744 to 0.584 ms, IQ4_XS 0.506 to 0.433, IQ3_S 0.588 to 0.538, Q4_K 0.542 to 0.517. RTX 30
   gains nothing by it and keeps the conversion.
@@ -1194,8 +1195,9 @@ has the same bits beside any others, in any block and on any card of a run.
   gates in one row, which the kernel's arguments name), on runs whose cards all have FP16 tensor cores. Kernels alone, its layer
   of 512 rows on an RTX A4000 at 140 W: 224.9 us in chunks against 185.7 (inputs) + 585.5 (scan) of the row form. In the engine
   and its gate it was measured together with 42 and the 27B's more types of 40: [figures](QWEN38_27B.md).
-- **Gap:** Flash-Next has the kernels (3 value heads a key head are tested) and keeps the row form until its outputs are measured.
-  NemoChonk's recurrence has another form.
+- **Not for Flash-Next:** it has the kernels (3 value heads a key head are tested) and keeps the row form: together with 31, 32 and
+  8-bit rows the chunks moved two conversations away from FP32, see [qwen38-flash-next.md](../precision/qwen38-flash-next.md#old-gpu-prompts).
+- **Gap:** NemoChonk's recurrence has another form.
 
 ### 31 Hyper-connection products on tensor cores
 - **What:** a read of Qwen4's hyper-connections multiplies the normalized residual (8,192 wide) by two matrices of few outputs
@@ -1203,7 +1205,7 @@ has the same bits beside any others, in any block and on any card of a run.
   the products to the FP16 tensor cores with FP32 sums. The matrix of few outputs has its inputs divided among blocks, which leave
   their sums to be added in order; the second product applies the gate and mixes the streams where its sums are.
 - **When:** RTX cards, feeds in the prompt arithmetic. Not with a GTX card in the run. Changes the output, as 13 does.
-- **Where:** `src/models/qwen4exp/backend_ext_hc_chunk.*`, chosen by `shape::hc_on_cores`.
+- **Where:** `src/models/qwen4exp/backend_ext_hc_chunk.*`, with Q8_0 and Q6_K matrices (the 35B-A3B) or BF16 ones (Flash-Next).
 - **Measured:** a read of 512 rows, kernels alone, RTX 2070 SUPER: 722 us with 8-bit rows, 475 us; against FP32 the error is 5.7e-4
   of the rms, 1.3e-2 with 8-bit rows. Outputs: [qwen4-35b-a3b.md](../precision/qwen4-35b-a3b.md).
 - **The norm before them:** the kernel that takes the pending write, norms the streams and rounds them had a block for each
@@ -1219,7 +1221,9 @@ has the same bits beside any others, in any block and on any card of a run.
 - **Tried:** asking for the normalized rows the mix reads before the product runs: no gain. The codes exact in FP16 with their scales on the
   FP32 sums: 553 us, error 4.2e-4. The card's fast exponential in the gate:
   no gain.
-- **Gap:** Flash-Next keeps the integer products until its outputs are measured.
+- **Flash-Next:** its matrices are BF16 and run in FP32, on the cores with `--prompt-products fast`. A read of 512 rows of 2,560, kernels alone: RTX 3070 1,444 to
+  398 us, RTX 2070 SUPER 2,048 to 544 us. The BF16 form keeps tiles of 128
+  rows; taller ones were not tried with it.
 
 ### 32 BF16 products on tensor cores
 - **What:** the matrices a pack keeps in BF16 (router, the recurrence's gates, the n-gram embedding's keys, and others of
@@ -1229,11 +1233,10 @@ has the same bits beside any others, in any block and on any card of a run.
   unused.
 - **When:** RTX cards, feeds in the prompt arithmetic, matrices whose inputs are a multiple of 256. Not with a GTX card in
   the run. Changes the output.
-- **Where:** `src/models/qwen4exp/backend_ext_bf16_cores.*`, chosen by `shape::bf16_on_cores`.
+- **Where:** `src/models/qwen4exp/backend_ext_bf16_cores.*`.
 - **Measured:** 512 rows, kernels alone, RTX 2070 SUPER, us in FP32 and on the cores: 32x2048 32 and 19, 256x2048 130
   and 54, 500x2048 220 and 90, 2048x2048 977 and 303; error 2.1e-4 of the rms.
   Outputs: [qwen4-35b-a3b.md](../precision/qwen4-35b-a3b.md).
-- **Gap:** Flash-Next keeps FP32 until its outputs are measured.
 
 ### 17 Short list of logits from the card
 - **What:** the card finds the highest logits. The host copies and searches these, not the whole vocabulary.

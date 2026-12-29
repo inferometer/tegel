@@ -616,6 +616,8 @@ private:
     size_t max_spans_ = 0;
     backend::mx::Part *h_parts_ = nullptr, *d_parts_ = nullptr;   // of MXFP8 experts: gate/up, then down from max_parts_ on
     size_t max_parts_ = 0;
+    /// --prompt-products fast in force: the three roundings were measured on runs whose cards all have FP16 tensor cores.
+    bool products_fast() const { return o_.products_fast && half_cores_; }
     bool half_cores_ = false;   // every card of the run has FP16 tensor cores, which such experts' long chunks take
     bool prompt_covers(int64_t layer) const {
         const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(layer)];
@@ -1855,6 +1857,10 @@ bool OldGpuQwen4Runtime::validate_request() {
         err_ = "--prompt-attention fast is for Qwen4-35B-A3B: this model's best token did not hold with it at 32,000 tokens";
         return false;
     }
+    if (o_.products_fast && !shape::products_fast_offered(gm_.ssm_v_heads)) {
+        err_ = "--prompt-products fast is for Qwen3.8-Flash-Next: Qwen4-35B-A3B computes its prompts this way without it";
+        return false;
+    }
     return true;
 }
 
@@ -2595,10 +2601,8 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         pa.kv_mode = o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16;
         pa.fp32 = fp32_attention_;
         pa.one_rounding = o_.attention_once;
-        pa.dense8 = shape::dense_rows_8bit(gm_.ssm_v_heads);
+        pa.dense8 = pa.hc_cores = pa.bf16_cores = shape::rounded_products(gm_.ssm_v_heads, products_fast());
         pa.gdn_chunks = shape::gdn_in_chunks(gm_.ssm_v_heads);
-        pa.hc_cores = shape::hc_on_cores(gm_.ssm_v_heads);
-        pa.bf16_cores = shape::bf16_on_cores(gm_.ssm_v_heads);
         const backend::Result r = ext_.prompt_products(device_, pa);
         if (!r.ok() && r.status != backend::Status::Refused) return check_result(r, "prompt products");
         prompt_products_ = r.ok();
@@ -5315,11 +5319,9 @@ double OldGpuQwen4Runtime::product_speed() {
     backend_ext::PromptProductsArgs pa;
     pa.rows = pa.items = kPieceRows;
     pa.cols = w.cols;
-    pa.dense8 = shape::dense_rows_8bit(gm_.ssm_v_heads);
+    pa.dense8 = pa.hc_cores = pa.bf16_cores = shape::rounded_products(gm_.ssm_v_heads, products_fast());
     pa.one_rounding = o_.attention_once;
     pa.gdn_chunks = shape::gdn_in_chunks(gm_.ssm_v_heads);
-    pa.hc_cores = shape::hc_on_cores(gm_.ssm_v_heads);
-    pa.bf16_cores = shape::bf16_on_cores(gm_.ssm_v_heads);
     backend_ext::LinearPlan plan;
     plan.weight.source_fmt = plan.weight.device_fmt = w.fmt;
     plan.weight.rows = plan.out_rows = static_cast<int>(w.rows);
@@ -6162,6 +6164,7 @@ std::string OldGpuQwen4Runtime::state_form() const {
     std::string form = last.block_ != nullptr ? "drafter " + std::to_string(core::conversation_store_hash_file(o_.mtp, 1)) : std::string();
     if (pictures_head() != 0) form += form.empty() ? "pictures" : " pictures";   // its head names the conversation's pictures
     if (o_.attention_once) form += form.empty() ? "attention-once" : " attention-once";   // its prompt rows are other bits
+    if (products_fast()) form += form.empty() ? "products-fast" : " products-fast";
     if (rows_int16_) form += form.empty() ? "rows-int16" : " rows-int16";
     return form;
 }
@@ -6532,6 +6535,8 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     if (o_.attention_once && !half_cores_)
         basalt::log::info("basalt generate", "--prompt-attention fast changes nothing in this run: a GTX card computes the prompt's attention in FP32, and so does an RTX card beside one");
     if (o_.attention_once && half_cores_) rounding_ = "prompt-attention";
+    if (o_.products_fast && !half_cores_) basalt::log::info("basalt generate", "--prompt-products fast changes nothing in this run: it is for runs whose cards are all RTX");
+    if (products_fast()) rounding_ = "prompt-products";
     // one arithmetic for the run: every card and the CPU have the same bits
     rows_int16_ = basalt::oldgpu::rows_in_int16(o_.row_inputs, next != nullptr ? std::min(device_.caps().cc_major, next->device_.caps().cc_major) : device_.caps().cc_major);
     if (next != nullptr) next->rows_int16_ = rows_int16_;
