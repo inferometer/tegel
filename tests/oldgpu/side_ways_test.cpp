@@ -114,8 +114,9 @@ int main() {
     check(r.time(1, 1, 0.01, t) && t.best == 0 && t.ms.empty() && r.order.empty(), "too few steps: nothing runs");
     const std::string_view one[] = {"one queue"};
     check(basalt::oldgpu::side_line("a single row", one, t) == "--side-queues auto: a single row: not timed", "and the line says so");
-    check(basalt::oldgpu::side_line_untimed("5 of 9 experts are off the cards") == "--side-queues auto: one queue, not timed: 5 of 9 experts are off the cards; --side-queues on tries the other way",
-          "the line of a start that does not time");
+    check(basalt::oldgpu::side_line_untimed("a single row", "beside", "5 of 9 experts are off the cards, by texts measured on such cards") ==
+              "--side-queues auto: a single row: beside, not timed: 5 of 9 experts are off the cards, by texts measured on such cards; --side-queues on or off tries the other way",
+          "the line of a choice that was not timed");
     std::printf(failed ? "%d failed\n" : "side ways: all passed\n", failed);
     return failed ? 1 : 0;
 }

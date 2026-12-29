@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 namespace basalt::models::gemma4::oldgpu {
 
@@ -31,6 +32,7 @@ constexpr int kQueueRows = 24, kQueueWarm = 4, kQueueWindow = 4;
 constexpr int32_t kQueueTokens[kQueueRows] = {5461,   16384,  27306,  38229,  49152,  60074,  70997,  81920,  92842,  103765, 114688, 125610,
                                               136533, 147456, 158378, 169301, 180224, 191146, 202069, 212992, 223914, 234837, 245760, 251000};
 constexpr double kQueueGain = 0.01, kQueueClear = 0.03;
+constexpr int kQueueLeastCc = 75;   ///< with experts in RAM: the cards from which the side queue gained in written texts (RTX 20)
 constexpr uint64_t kDriverRounding = 16 * backend::WeightMemory::kPage;   // what the driver rounds each of the tier's allocations up to, which the count leaves out
 
 std::string gib(uint64_t b) {
@@ -53,11 +55,17 @@ bool Model::choose_queues(const std::string& setting, std::vector<std::string>& 
     };
     const int window = std::min(window_, kQueueWindow);
     // Timed only where every expert is on a card: there a step is the same work whatever its tokens. With experts in RAM the
-    // list's tokens use far more of those than a text does (docs/oldgpu/GEMMA4.md), so their answer is not a text's.
+    // list's tokens use far more of those than a text does, so their answer is not a text's: there the choice is by
+    // measured texts (docs/oldgpu/GEMMA4.md), which exist for single rows on RTX 20 and RTX 30 cards.
     int64_t off = 0, all = 0;
-    for (const Stage* s : stages_) off += s->experts().total() - s->experts().slots(), all += s->experts().total();
+    int least = std::numeric_limits<int>::max();
+    for (const Stage* s : stages_) off += s->experts().total() - s->experts().slots(), all += s->experts().total(), least = std::min(least, capability(s->device()));
     if (setting == "auto" && pack_.geo.moe() && off > 0) {
-        told.push_back(basalt::oldgpu::side_line_untimed(std::to_string(off) + " of " + std::to_string(all) + " experts are off the cards, where a start cannot time a text's tokens"));
+        const std::string in_ram = std::to_string(off) + " of " + std::to_string(all) + " experts are off the cards";
+        one = least >= kQueueLeastCc;
+        told.push_back(basalt::oldgpu::side_line_untimed("a single row", one ? "the MLP beside" : "one queue",
+                                                         in_ram + (one ? ", by texts measured on RTX 20 and RTX 30 cards" : ", and no text was measured on GTX 10 and GTX 16 cards")));
+        if (window > 1) told.push_back(basalt::oldgpu::side_line_untimed("windows", "one queue", in_ram + ", and no text was measured in windows"));
     } else if (setting == "auto" && pack_.geo.moe() && context_ >= int64_t{kQueueWarm + kQueueRows} * window) {
         static constexpr std::string_view names[] = {"one queue", "the MLP beside"};
         // The whole model at once: a token crosses both cards of a split. Step i writes the list's tokens from i * rows on at
