@@ -46,6 +46,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         s.last = layers;
         s.context = context_, s.chunk = static_cast<int>(std::min<int64_t>(chunk_, context_)), s.window = window_;
         s.threads = req.pool_workers;
+        s.int8_kv = int8_kv_;
         setups.push_back(s);
         const core::OnDevice on(s.device);
         size_t f = 0, all = 0;
@@ -126,6 +127,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (req.draft && req.spec > 1 && pack_.find("mtp.fc.weight") != nullptr && (!moe || pack_.drafter_experts()))
         window_ = std::min(req.spec, moe ? Stage::kWindow : Stage::kDenseWindow);
 
+    int8_kv_ = req.kv == "int8";
+
     std::vector<Stage::Setup> setups;
     if (moe) {
         if (!lay_experts(req, setups)) return fail(err_);
@@ -144,10 +147,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         if (!stages_.back()->open(s, err_)) return fail(err_);
         if (moe) {
             const Stage& t = *stages_.back();
-            basalt::log::info("basalt qwen35", "card %d: layers %d to %d, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, fp16 KV %s at the full context, %lld of the experts' places lent to prompt chunks over %d tokens%s%s",
+            basalt::log::info("basalt qwen35", "card %d: layers %d to %d, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, %s KV %s at the full context, %lld of the experts' places lent to prompt chunks over %d tokens%s%s",
                               s.device, s.first, s.last - 1, static_cast<long long>(t.experts().slots()), static_cast<long long>(t.experts().total()),
                               static_cast<double>(t.experts().bytes()) / kGiB, static_cast<double>(t.experts().held_bytes()) / kGiB, static_cast<long long>(context_),
-                              gib(t.kv_bytes()).c_str(), static_cast<long long>(t.lends() ? t.experts().lendable() : 0), Dense::kPiece,
+                              kv_name(), gib(t.kv_bytes()).c_str(), static_cast<long long>(t.lends() ? t.experts().lendable() : 0), Dense::kPiece,
                               s.helper >= 0 ? ", a helper card for experts" : "", s.window > 1 && s.last == pack_.geo.n_layers ? ", the drafter" : "");
             // the plan's promise against what the card gave: the free memory it was calculated from may have moved since
             if (auto_split_ && t.experts().slots() < t.experts().total())
@@ -155,8 +158,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                                   s.device, static_cast<long long>(t.experts().slots()), static_cast<long long>(t.experts().total()));
             continue;
         }
-        basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, fp16 KV %s%s", s.device, s.first, s.last - 1, s.hosted,
-                          static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.window > 1 && s.last == pack_.geo.n_layers ? ", the drafter" : "");
+        basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, %s KV %s%s", s.device, s.first, s.last - 1, s.hosted,
+                          static_cast<long long>(context_), kv_name(), gib(stages_.back()->kv_bytes()).c_str(), s.window > 1 && s.last == pack_.geo.n_layers ? ", the drafter" : "");
     }
     if (split() && !behind_.open(static_cast<size_t>(chunk_) * row * (window_ > 1 ? 2 : 1), [this](const float* in, int rows, int64_t pos, std::string& err) { return read(in, rows, pos, err); }, err_))
         return fail(err_);
@@ -167,7 +170,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
 
 model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (stages_.empty()) return {model::Status::Error, "qwen35: the model is not planned"};
-    sessions.push_back(model::make_conversation_session(*this, "fp16"));
+    sessions.push_back(model::make_conversation_session(*this, kv_name()));
     return {};
 }
 
@@ -318,10 +321,11 @@ void Model::running_state(core::RunningState& s) const {
 
 std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
     std::vector<model::ConversationCells> all;
-    constexpr size_t kRow = basalt::oldgpu::attention::kDim * sizeof(uint16_t);
     for (const auto& s : stages_)
-        for (const basalt::oldgpu::attention::Cache& c : s->caches())
-            all.push_back(basalt::oldgpu::cells_of(s->device(), positions, 1, basalt::oldgpu::attention::kDim, {{c.k, kRow}, {c.v, kRow}}));
+        for (const basalt::oldgpu::attention::Cache& c : s->caches()) {
+            const size_t row = static_cast<size_t>(basalt::oldgpu::attention::cell_words(c.form)) * sizeof(uint16_t);
+            all.push_back(basalt::oldgpu::cells_of(s->device(), positions, 1, basalt::oldgpu::attention::kDim, {{c.k, row}, {c.v, row}}, int8_kv_ ? 1 : 0));
+        }
     return all;
 }
 

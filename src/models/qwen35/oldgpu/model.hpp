@@ -103,6 +103,8 @@ private:
     int64_t read_to_ = 0;                ///< where the prompt read under way ends: its K/V room is asked for once
     int64_t written_ = 0;                ///< tokens decoded since the last prompt
     bool refused_ = false;               ///< the last hold_kv() lacked only room
+    bool int8_kv_ = false;               ///< --kv int8
+    const char* kv_name() const { return int8_kv_ ? "int8" : "fp16"; }
     bool auto_split_ = false;            ///< --gpu-mode auto divided the layers because the plan gave every expert a place
     Stage::Rows how_ = Stage::Rows::prompt;   ///< the prompt being read, by its length alone
     int64_t fed_pos_ = 0;                ///< of the last feed()

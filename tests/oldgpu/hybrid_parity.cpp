@@ -201,8 +201,16 @@ void recurrent() {
     expect(same, "gated delta net: a share of the heads alone has the bits it has among all");
 }
 
-void attend(int rows, int64_t pos0) {
+/// Value d of cell `cell` of a cache read back from the card, in its form.
+double held_value(const std::vector<uint16_t>& cache, size_t cell, int d, attention::Cells form) {
+    const uint16_t* at = cache.data() + cell * static_cast<size_t>(attention::cell_words(form));
+    if (form == attention::Cells::fp16) return __half2float(__ushort_as_half(at[d]));
+    return static_cast<double>(reinterpret_cast<const int8_t*>(at)[d]) * __half2float(__ushort_as_half(at[attention::kDim / 2 + d / attention::kGroup]));
+}
+
+void attend(int rows, int64_t pos0, attention::Cells form = attention::Cells::fp16) {
     constexpr int D = attention::kDim, heads = 6, kv = 2, per = heads / kv;
+    const bool int8 = form == attention::Cells::int8;
     const int64_t cells = pos0 + rows + 5;
     const auto n = [](int64_t v) { return static_cast<size_t>(v); };
     std::vector<float> turn(n(cells) * 64);
@@ -225,27 +233,38 @@ void attend(int rows, int64_t pos0) {
         return y;
     };
     Dev<float> d_turn(turn), d_k(k), d_v(v), d_qg(qg), d_qn(qn), d_kn(kn);
-    Dev<uint16_t> ck(attention::Cache::values(kv, cells)), cv(attention::Cache::values(kv, cells));
+    Dev<uint16_t> ck(attention::Cache::values(kv, cells, form)), cv(attention::Cache::values(kv, cells, form));
     attention::Shape s;
     s.heads = heads, s.kv_heads = kv, s.eps = 1e-6f, s.turn = d_turn.p, s.rot = 64;
-    const attention::Cache c{ck.p, cv.p, cells};
+    const attention::Cache c{ck.p, cv.p, cells, 0, 0, form};
     attention::store(s, c, d_k.p, d_v.p, d_kn.p, 0, static_cast<int>(all), nullptr);
-    const std::string name = "attention, " + std::to_string(rows) + " rows from position " + std::to_string(pos0);
-    // The scores are checked against the keys the card holds: a key may round to the FP16 value beside the reference's.
-    const std::vector<uint16_t> held = ck.host();
+    const std::string name = "attention, " + std::to_string(rows) + " rows from position " + std::to_string(pos0) + (int8 ? ", int8 cells" : "");
+    // The scores are checked against the keys the card holds: a key may round to the FP16 value beside the reference's, and
+    // an int8 cell's is a code times its group's scale, half a scale from the reference at most, the scale no more than the
+    // FP16 value above the group's largest / 127.
+    const std::vector<uint16_t> held = ck.host(), held_v = cv.host();
     std::vector<Doubles> keys;
     double off = 0;
     for (int64_t i = 0; i < all * kv; ++i) {
         keys.push_back(turned(&k[n(i * D)], kn, i / kv));
         for (int d = 0; d < D; ++d) {
             double& x = keys.back()[n(d)];
-            const double h = __half2float(__ushort_as_half(held[n((i % kv * cells + i / kv) * D + d)]));
-            off = std::max(off, std::fabs(h - x) - 0x1p-11 * std::max(std::fabs(x), 0x1p-14));   // past half a step
+            const size_t cell = n(i % kv * cells + i / kv);
+            const double h = held_value(held, cell, d, form);
+            if (int8) {
+                const double scale = __half2float(__ushort_as_half(held[cell * n(attention::cell_words(form)) + n(D / 2 + d / attention::kGroup)]));
+                double top = 0;
+                for (int j = d / attention::kGroup * attention::kGroup; j < (d / attention::kGroup + 1) * attention::kGroup; ++j) top = std::max(top, std::fabs(keys.back()[n(j)]));
+                // d's own value may be the card's already, which is within the group's largest all the same
+                off = std::max({off, std::fabs(h - x) - 0.5 * scale * (1 + 1e-6), scale - top / 127 * (1 + 0x1p-9) - 1e-7});
+            } else {
+                off = std::max(off, std::fabs(h - x) - 0x1p-11 * std::max(std::fabs(x), 0x1p-14));   // past half a step
+            }
             x = h;
         }
     }
     char line[64];
-    std::snprintf(line, sizeof line, ": the keys are the FP32 values' nearest FP16, off by %.1g", off);
+    std::snprintf(line, sizeof line, int8 ? ": the keys are codes within half a scale, off by %.1g" : ": the keys are the FP32 values' nearest FP16, off by %.1g", off);
     expect(off <= 1e-6, name + line);
     Doubles want(n(static_cast<int64_t>(rows) * heads * D));
     for (int r = 0; r < rows; ++r)
@@ -260,7 +279,7 @@ void attend(int rows, int64_t pos0) {
             }
             for (double& x : score) sum += x = std::exp(x - top);
             for (size_t c = 0; c < score.size(); ++c)
-                for (int d = 0; d < D; ++d) want[n(i * D + d)] += score[c] / sum * __half2float(__float2half_rn(v[(c * kv + n(h / per)) * D + n(d)]));
+                for (int d = 0; d < D; ++d) want[n(i * D + d)] += score[c] / sum * held_value(held_v, n(h / per) * n(cells) + c, d, form);
             for (int d = 0; d < D; ++d) want[n(i * D + d)] *= sigmoid(qg[n((2 * i + 1) * D + d)]);
         }
     Dev<float> q(want.size()), out(want.size());
@@ -291,12 +310,12 @@ void attend(int rows, int64_t pos0) {
             attention::Shape part = s;
             part.heads = per, part.kv_heads = 1;
             Dev<float> p_k(of(k, kv, D, h, 1)), p_v(of(v, kv, D, h, 1)), p_qg(of(qg, heads, 2 * D, h * per, per)), p_q(n(static_cast<int64_t>(rows) * per * D)), p_out(p_q.n);
-            Dev<uint16_t> p_ck(attention::Cache::values(1, cells)), p_cv(attention::Cache::values(1, cells));
-            const attention::Cache pc{p_ck.p, p_cv.p, cells};
+            Dev<uint16_t> p_ck(attention::Cache::values(1, cells, form)), p_cv(attention::Cache::values(1, cells, form));
+            const attention::Cache pc{p_ck.p, p_cv.p, cells, 0, 0, form};
             attention::store(part, pc, p_k.p, p_v.p, d_kn.p, 0, static_cast<int>(all), nullptr);
             attention::queries(part, p_qg.p, d_qn.p, pos0, rows, p_q.p, nullptr);
             attention::attend(part, pc, p_q.p, p_qg.p, pos0, rows, cores, scratch.p, p_out.p, nullptr);
-            const size_t head = attention::Cache::values(1, cells);
+            const size_t head = attention::Cache::values(1, cells, form);
             same = same && p_out.host() == of(whole, heads, D, h * per, per) && std::memcmp(p_ck.host().data(), all_k.data() + n(h) * head, head * 2) == 0 &&
                    std::memcmp(p_cv.host().data(), all_v.data() + n(h) * head, head * 2) == 0;
         }
@@ -305,9 +324,9 @@ void attend(int rows, int64_t pos0) {
     expect(shares(false, few), name + ": a share of the heads alone has the bits it has among all");
     /// Heads reserved apart, as a K/V that grows a head at a time has them (Cache::k_next, v_next): the second head's cells
     /// begin past the first's, by another way for the keys than for the values.
-    const size_t head = attention::Cache::values(1, cells), gap_k = 3 * n(D), gap_v = 7 * n(D);   // whole cells
+    const size_t head = attention::Cache::values(1, cells, form), gap_k = 3 * n(D), gap_v = 7 * n(D);   // multiples of 16 bytes
     Dev<uint16_t> a_ck(n(kv) * (head + gap_k)), a_cv(n(kv) * (head + gap_v));
-    attention::Cache apart{a_ck.p, a_cv.p, cells};
+    attention::Cache apart{a_ck.p, a_cv.p, cells, 0, 0, form};
     apart.k_next = static_cast<int64_t>(head + gap_k), apart.v_next = static_cast<int64_t>(head + gap_v);
     attention::store(s, apart, d_k.p, d_v.p, d_kn.p, 0, static_cast<int>(all), nullptr);
     const auto with_apart = [&](bool cores) {
@@ -481,6 +500,8 @@ int main(int argc, char** argv) try {
         attend(3, 700);
         attend(70, 0);
         attend(131, 317);
+        attend(5, 300, attention::Cells::int8);
+        attend(131, 317, attention::Cells::int8);
     }
     if (failures) std::printf("%d failed\n", failures);
     return failures ? 1 : 0;

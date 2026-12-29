@@ -72,6 +72,7 @@ public:
         int hosted = 0;                      ///< of its layers, spread over them, keep their MLP in host memory
         int threads = 0;                     ///< for those (0: as many as the CPU has cores)
         bool half_cores = false;             ///< every card of the run has FP16 tensor cores, for a long prompt
+        bool int8_kv = false;                ///< --kv int8: the attention's cells as codes of 8 bits (attention::Cells::int8), off unless asked for
         bool few_codes = false;              ///< the other rows meet weights of the types IQ1 to IQ3 in 8 bits (Dense::Room::few), on every card
         // the routed experts' (RoutedExperts::Setup)
         int helper = -1;                     ///< a card that holds and computes experts beside this one
@@ -255,6 +256,7 @@ private:
     // the conversation
     float *gdn_state_[2] = {nullptr, nullptr}, *gdn_history_[2] = {nullptr, nullptr};   ///< the second pair with windows only
     int now_ = 0;                            ///< which pair holds the state
+    basalt::oldgpu::attention::Cells cells_form() const { return s_.int8_kv ? basalt::oldgpu::attention::Cells::int8 : basalt::oldgpu::attention::Cells::fp16; }
     uint16_t *kv_k_ = nullptr, *kv_v_ = nullptr;
     uint64_t kv_bytes_ = 0;
     // the routed-expert variant's K/V: a range a head, backed as the conversation grows

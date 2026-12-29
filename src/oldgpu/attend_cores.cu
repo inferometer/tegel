@@ -1,5 +1,6 @@
 // src/oldgpu/attend_cores.cu - a prompt's attention on FP16 tensor cores: a block takes 64 queries of a key/value head
-// over all their cells, 64 at a time, and keeps the softmax running. Queries and weights are rounded to FP16.
+// over all their cells, 64 at a time, and keeps the softmax running. Queries and weights are rounded to FP16, and so are
+// the values of int8 cells (a code times its scale).
 #include "oldgpu/attend_cores.hpp"
 
 #include "basalt/core/device.hpp"
@@ -61,10 +62,22 @@ struct Smem {   // 60 KB of the 64 a block can have on sm_75
     float fade[kCoreQueries], sum[kCoreQueries];
 };
 
+/// Eight codes of an int8 cell as FP16 values, each code times the scale `by` of their group.
+__device__ __forceinline__ uint4 widened(uint2 codes, float by) {
+    const uint32_t w[2] = {codes.x, codes.y};
+    uint32_t r[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        r[j] = pack(static_cast<float>(static_cast<int8_t>(w[j / 2] >> (16 * (j % 2)))) * by, static_cast<float>(static_cast<int8_t>(w[j / 2] >> (16 * (j % 2) + 8))) * by);
+    return make_uint4(r[0], r[1], r[2], r[3]);
+}
+
+template <bool I8>
 __global__ void __launch_bounds__(kThreads) cores_kernel(Shape s, Cache c, const float* __restrict__ q, const float* __restrict__ qg, int64_t pos0, int rows,
                                                          float* __restrict__ out) {
     extern __shared__ __align__(16) unsigned char room[];
     Smem& m = *reinterpret_cast<Smem*>(room);
+    constexpr int kWords = cell_words(I8 ? Cells::int8 : Cells::fp16);
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31, gid = lane >> 2, lid = lane & 3;
     const int g = blockIdx.x, per = s.heads / s.kv_heads, all = rows * per, first = blockIdx.y * kCoreQueries;
     /// Query i's place among [rows][heads].
@@ -87,7 +100,13 @@ __global__ void __launch_bounds__(kThreads) cores_kernel(Shape s, Cache c, const
         float acc[2][4] = {};  // [16 cells][8 queries]
         const int cell = t >> 3, eighth = t & 7;
         const auto load_key = [&](int step) {
-            return reinterpret_cast<const uint4*>(ck + (k0 + min(cell, n - 1)) * kDim + step * kKeySlice)[eighth];
+            const uint16_t* at = ck + (k0 + min(cell, n - 1)) * kWords;
+            if constexpr (I8) {
+                const int first = step * kKeySlice + eighth * 8;
+                return widened(reinterpret_cast<const uint2*>(at)[first / 8], __half2float(__ushort_as_half(at[kDim / 2 + first / kGroup])));
+            } else {
+                return reinterpret_cast<const uint4*>(at + step * kKeySlice)[eighth];
+            }
         };
         uint4 key = load_key(0);
 #pragma unroll 1
@@ -144,8 +163,15 @@ __global__ void __launch_bounds__(kThreads) cores_kernel(Shape s, Cache c, const
         const int row = t >> 4, col = (t & 15) * 16, steps = (n + kCellSlice - 1) / kCellSlice;
         uint4 mine[2];
         const auto load_values = [&](int step) {
-            const uint4* from = reinterpret_cast<const uint4*>(cv + (k0 + min(step * kCellSlice + row, n - 1)) * kDim + col);
-            mine[0] = from[0], mine[1] = from[1];
+            const uint16_t* at = cv + (k0 + min(step * kCellSlice + row, n - 1)) * kWords;
+            if constexpr (I8) {
+                const uint4 codes = reinterpret_cast<const uint4*>(at)[col / 16];
+                const float by = __half2float(__ushort_as_half(at[kDim / 2 + col / kGroup]));
+                mine[0] = widened(make_uint2(codes.x, codes.y), by), mine[1] = widened(make_uint2(codes.z, codes.w), by);
+            } else {
+                const uint4* from = reinterpret_cast<const uint4*>(at + col);
+                mine[0] = from[0], mine[1] = from[1];
+            }
         };
         load_values(0);
         __syncthreads();
@@ -206,8 +232,15 @@ bool has_cores() { return core::device_tensor_cores(); }
 
 void attend_cores(const Shape& s, const Cache& c, const float* q, const float* qg, int64_t pos0, int rows, float* out, cudaStream_t st) {
     const int all = rows * (s.heads / s.kv_heads);
-    cudaFuncSetAttribute(cores_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem));   // more than the 48 KB of a static one
-    cores_kernel<<<dim3(static_cast<unsigned>(s.kv_heads), static_cast<unsigned>((all + kCoreQueries - 1) / kCoreQueries)), kThreads, sizeof(Smem), st>>>(s, c, q, qg, pos0, rows, out);
+    const dim3 grid(static_cast<unsigned>(s.kv_heads), static_cast<unsigned>((all + kCoreQueries - 1) / kCoreQueries));
+    // more than the 48 KB of a static one
+    if (c.form == Cells::int8) {
+        cudaFuncSetAttribute(cores_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem));
+        cores_kernel<true><<<grid, kThreads, sizeof(Smem), st>>>(s, c, q, qg, pos0, rows, out);
+    } else {
+        cudaFuncSetAttribute(cores_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem));
+        cores_kernel<false><<<grid, kThreads, sizeof(Smem), st>>>(s, c, q, qg, pos0, rows, out);
+    }
 }
 
 }  // namespace basalt::oldgpu::attention

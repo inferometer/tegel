@@ -62,7 +62,7 @@ public:
     }
 
     model::KvFormats kv_formats() const override {
-        if (own()) return {{"fp16"}};
+        if (own()) return {{"fp16"}, {"int8"}};
         return {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v5", true}};
     }
 

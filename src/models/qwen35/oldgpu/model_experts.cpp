@@ -97,6 +97,7 @@ bool Model::lay_experts(const model::LoadRequest& req, std::vector<Stage::Setup>
     first.context = context_, first.window = window_;
     first.threads = req.pool_workers;
     first.cpu_share = req.prefill_cpu_share;
+    first.int8_kv = int8_kv_;
     // the routed variant's entry of the one table of reserves, raised where the driver pages device memory (Windows, WSL2)
     const int reserve_mib = req.vram_reserve_given ? req.vram_reserve_mib : models::old_gpu_reserve_mib(models::kQwen35MoeReserve.mib, platform::gpu_memory_pages());
     const uint64_t reserve = static_cast<uint64_t>(std::max(0, reserve_mib)) << 20;

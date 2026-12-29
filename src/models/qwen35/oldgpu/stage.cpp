@@ -173,7 +173,7 @@ bool Stage::buffers(std::string& err) {
     for (int i = 0; i < (windows() ? 2 : 1); ++i)
         if (!room(gdn_state_[i], N * gdn_.state_floats(), "the recurrent state", err) || !room(gdn_history_[i], N * gdn_.history_floats(), "the recurrent state", err)) return false;
     (moe() ? later_ : beside_) += N * (gdn_.state_floats() + gdn_.history_floats()) * 4 + backend::WeightMemory::kPage;   // the server's copy, which a checkpoint leaves by
-    const size_t cells = static_cast<size_t>(n_attention_) * attention_ops::Cache::values(g.n_kv, s_.context);
+    const size_t cells = static_cast<size_t>(n_attention_) * attention_ops::Cache::values(g.n_kv, s_.context, cells_form());
     kv_bytes_ = 4 * cells;
     if (moe() ? !caches_room(err) || !routed_buffers(err) : !room(kv_k_, cells, "the KV cache", err) || !room(kv_v_, cells, "the KV cache", err)) return false;
     const char* what = "the rows' buffers";
@@ -290,22 +290,23 @@ void Stage::running_state(std::vector<core::DeviceRegion>& r) const {
 
 std::vector<attention_ops::Cache> Stage::caches() const {
     std::vector<attention_ops::Cache> all;
-    const int64_t head = static_cast<int64_t>(attention_ops::Cache::values(1, s_.context));
+    const int64_t head = static_cast<int64_t>(attention_ops::Cache::values(1, s_.context, cells_form()));
     for (int i = 0; i < n_attention_; ++i) {
         const attention_ops::Cache c = cache(i);
-        for (int64_t h = 0; h < attn_.kv_heads; ++h) all.push_back({c.k + h * (c.k_next != 0 ? c.k_next : head), c.v + h * (c.v_next != 0 ? c.v_next : head), s_.context});
+        for (int64_t h = 0; h < attn_.kv_heads; ++h)
+            all.push_back({c.k + h * (c.k_next != 0 ? c.k_next : head), c.v + h * (c.v_next != 0 ? c.v_next : head), s_.context, 0, 0, c.form});
     }
     return all;
 }
 
 attention_ops::Cache Stage::cache(int i) const {
     if (!grows_) {
-        const size_t at = static_cast<size_t>(i) * attention_ops::Cache::values(attn_.kv_heads, s_.context);
-        return {kv_k_ + at, kv_v_ + at, s_.context};
+        const size_t at = static_cast<size_t>(i) * attention_ops::Cache::values(attn_.kv_heads, s_.context, cells_form());
+        return {kv_k_ + at, kv_v_ + at, s_.context, 0, 0, cells_form()};
     }
-    // the heads were reserved one by one: the way from the first to the second, in values
+    // the heads were reserved one by one: the way from the first to the second, in words of 16 bits
     const size_t h = static_cast<size_t>(i) * static_cast<size_t>(attn_.kv_heads);
-    attention_ops::Cache c{head_k_[h], head_v_[h], s_.context};
+    attention_ops::Cache c{head_k_[h], head_v_[h], s_.context, 0, 0, cells_form()};
     const auto apart = [](const uint16_t* a, const uint16_t* b) { return (reinterpret_cast<intptr_t>(b) - reinterpret_cast<intptr_t>(a)) / static_cast<intptr_t>(sizeof(uint16_t)); };
     if (attn_.kv_heads > 1) c.k_next = apart(head_k_[h], head_k_[h + 1]), c.v_next = apart(head_v_[h], head_v_[h + 1]);
     return c;

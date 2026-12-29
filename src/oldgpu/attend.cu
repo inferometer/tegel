@@ -1,4 +1,4 @@
-// src/oldgpu/attend.cu - see attend.hpp: the cache, the queries, and the attention in FP32.
+// src/oldgpu/attend.cu - see attend.hpp: the cache in its two forms, the queries, and the attention in FP32.
 #include "oldgpu/attend_cores.hpp"
 
 #include <cuda_fp16.h>
@@ -60,14 +60,30 @@ __device__ __forceinline__ float norm_turn(const float* x, const float* norm, fl
     return t < half ? fmaf(first[t], a.x, -(first[t + half] * a.y)) : fmaf(first[t - half], a.y, first[t] * a.x);
 }
 
+/// Value t of an int8 cell: a warp is a group, its scale the smallest FP16 value that keeps the largest code within 127.
+__device__ __forceinline__ void put_code(uint16_t* cell, float x) {
+    static_assert(kGroup == 32, "a group is a warp");
+    const int t = threadIdx.x;
+    const __half scale = __float2half_ru(fminf(warp_max(fabsf(x)) / 127.0f, 65504.0f));
+    const float by = __half2float(scale);
+    reinterpret_cast<int8_t*>(cell)[t] = static_cast<int8_t>(by > 0.0f ? fminf(fmaxf(rintf(x / by), -127.0f), 127.0f) : 0.0f);
+    if ((t & 31) == 0) cell[kDim / 2 + (t >> 5)] = __half_as_ushort(scale);
+}
+
 /// A block a head of a row.
+template <bool I8>
 __global__ void store_kernel(Shape s, Cache c, const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ k_norm, int64_t pos0) {
     const int t = threadIdx.x, g = blockIdx.x;
     const size_t r = blockIdx.y, from = (r * s.kv_heads + g) * kDim;
-    const int64_t to = (pos0 + static_cast<int64_t>(r)) * kDim + t;
+    const int64_t cell = (pos0 + static_cast<int64_t>(r)) * cell_words(I8 ? Cells::int8 : Cells::fp16);
     const float x = norm_turn(k + from, k_norm, s.eps, reinterpret_cast<const float2*>(s.turn) + (pos0 + r) * (s.rot / 2), s.rot / 2);
-    head_keys(c, g)[to] = __half_as_ushort(__float2half_rn(x));
-    head_values(c, g)[to] = __half_as_ushort(__float2half_rn(v[from + t]));
+    if constexpr (I8) {
+        put_code(head_keys(c, g) + cell, x);
+        put_code(head_values(c, g) + cell, v[from + t]);
+    } else {
+        head_keys(c, g)[cell + t] = __half_as_ushort(__float2half_rn(x));
+        head_values(c, g)[cell + t] = __half_as_ushort(__float2half_rn(v[from + t]));
+    }
 }
 __global__ void queries_kernel(Shape s, const float* __restrict__ qg, const float* __restrict__ q_norm, int64_t pos0, float* __restrict__ q) {
     const size_t r = blockIdx.y, i = r * s.heads + blockIdx.x;
@@ -116,11 +132,13 @@ __device__ __forceinline__ void scores(const float4 (&q)[S][2][32], const float 
 }
 
 /// A lane's eight values of four cells, fetched and then widened: the next cells' reads are under way while these are used.
-struct Cells {
+/// `from`: the first of the cells counted from.
+template <bool I8>
+struct Fetched {
     uint4 raw[4];
-    __device__ __forceinline__ void fetch(const uint4* from, int lane, int first, int end) {
+    __device__ __forceinline__ void fetch(const uint16_t* from, int lane, int first, int end) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) raw[i] = from[static_cast<size_t>(min(first + i, end - 1)) * (kDim / 8) + lane];
+        for (int i = 0; i < 4; ++i) raw[i] = reinterpret_cast<const uint4*>(from)[static_cast<size_t>(min(first + i, end - 1)) * (kDim / 8) + lane];
     }
     __device__ __forceinline__ void widen(float (&v)[4][8]) const {
 #pragma unroll
@@ -134,10 +152,33 @@ struct Cells {
         }
     }
 };
+/// The same of int8 cells: a lane's eight codes and the scale of their group.
+template <>
+struct Fetched<true> {
+    uint2 raw[4];
+    float by[4];
+    __device__ __forceinline__ void fetch(const uint16_t* from, int lane, int first, int end) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint16_t* cell = from + static_cast<size_t>(min(first + i, end - 1)) * cell_words(Cells::int8);
+            raw[i] = reinterpret_cast<const uint2*>(cell)[lane];
+            by[i] = __half2float(__ushort_as_half(cell[kDim / 2 + lane * 8 / kGroup]));
+        }
+    }
+    __device__ __forceinline__ void widen(float (&v)[4][8]) const {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t w[2] = {raw[i].x, raw[i].y};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) v[i][j] = static_cast<float>(static_cast<int8_t>(w[j / 4] >> (8 * (j % 4)))) * by[i];
+        }
+    }
+};
+
 
 /// A block kPartKeys cells of a key/value head against J rows of the at most K heads it serves, which share the reads. A row has
 /// two warps of its own, whatever J is, and cells past its own weigh exactly zero, so its bits do not depend on the others.
-template <int J, int K>
+template <int J, int K, bool I8>
 __global__ void attend_kernel(Shape s, Cache c, const float* __restrict__ q, int64_t pos0, int rows, int parts, Part* __restrict__ out) {
     constexpr int S = J * K, kWarps = 2 * J;
     __shared__ float4 sq[S][2][32];   // the queries, and at the end the second warps' sums
@@ -155,12 +196,12 @@ __global__ void attend_kernel(Shape s, Cache c, const float* __restrict__ q, int
                                                         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
     __syncthreads();
-    const uint4* keys = reinterpret_cast<const uint4*>(head_keys(c, g) + k0 * kDim);
-    const uint4* values = reinterpret_cast<const uint4*>(head_values(c, g) + k0 * kDim);
+    const uint16_t* keys = head_keys(c, g) + k0 * cell_words(I8 ? Cells::int8 : Cells::fp16);
+    const uint16_t* values = head_values(c, g) + k0 * cell_words(I8 ? Cells::int8 : Cells::fp16);
     float o[K][8] = {}, top[K / 2], sum[K / 2] = {};
 #pragma unroll
     for (int i = 0; i < K / 2; ++i) top[i] = -FLT_MAX;
-    Cells next;
+    Fetched<I8> next;
     for (int from = 0; from < n; from += kStep) {
         const int now = min(n - from, kStep), end = from + now;
         next.fetch(keys, lane, from + 4 * warp, end);
@@ -254,11 +295,30 @@ __global__ void merge_kernel(const Part* __restrict__ in, const float* __restric
 
 int parts_of(int64_t end) { return static_cast<int>((end + kPartKeys - 1) / kPartKeys); }
 
+/// attend_kernel for J rows a block, by the cache's form.
+struct Launch {
+    const Shape& s;
+    const Cache& c;
+    const float* q;
+    int64_t pos0;
+    int now, n;
+    Part* parts;
+    cudaStream_t st;
+    template <int J, int K>
+    void run() const {
+        const dim3 grid(static_cast<unsigned>(n), static_cast<unsigned>(s.kv_heads), static_cast<unsigned>((now + J - 1) / J));
+        if (c.form == Cells::int8) attend_kernel<J, K, true><<<grid, static_cast<unsigned>(64 * J), 0, st>>>(s, c, q, pos0, now, n, parts);
+        else attend_kernel<J, K, false><<<grid, static_cast<unsigned>(64 * J), 0, st>>>(s, c, q, pos0, now, n, parts);
+    }
+};
+
 }  // namespace
 
 void store(const Shape& s, const Cache& c, const float* k, const float* v, const float* k_norm, int64_t pos0, int rows, cudaStream_t st) {
     if (rows <= 0) return;
-    store_kernel<<<dim3(static_cast<unsigned>(s.kv_heads), static_cast<unsigned>(rows)), kThreads, 0, st>>>(s, c, k, v, k_norm, pos0);
+    const dim3 grid(static_cast<unsigned>(s.kv_heads), static_cast<unsigned>(rows));
+    if (c.form == Cells::int8) store_kernel<true><<<grid, kThreads, 0, st>>>(s, c, k, v, k_norm, pos0);
+    else store_kernel<false><<<grid, kThreads, 0, st>>>(s, c, k, v, k_norm, pos0);
     check("store");
 }
 
@@ -280,13 +340,11 @@ void attend(const Shape& s, const Cache& c, const float* q, const float* qg, int
     const size_t width = static_cast<size_t>(s.heads) * kDim;
     for (int r = 0; r < rows; r += kAtOnce, pos0 += kAtOnce, q += kAtOnce * width, qg += 2 * kAtOnce * width, out += kAtOnce * width) {
         const int now = std::min(kAtOnce, rows - r), n = parts_of(pos0 + now);
-        const auto run = [&](auto kernel, int j) {
-            kernel<<<dim3(static_cast<unsigned>(n), static_cast<unsigned>(s.kv_heads), static_cast<unsigned>((now + j - 1) / j)), static_cast<unsigned>(64 * j), 0, st>>>(s, c, q, pos0, now, n, parts);
-        };
+        const Launch to{s, c, q, pos0, now, n, parts, st};
         const int per = s.heads / s.kv_heads;
-        if (per <= 4) now == 1 ? run(attend_kernel<1, 4>, 1) : now == 2 ? run(attend_kernel<2, 4>, 2) : run(attend_kernel<4, 4>, 4);
-        else if (per <= 6) now == 1 ? run(attend_kernel<1, 6>, 1) : now == 2 ? run(attend_kernel<2, 6>, 2) : run(attend_kernel<4, 6>, 4);
-        else now == 1 ? run(attend_kernel<1, 8>, 1) : run(attend_kernel<2, 8>, 2);
+        if (per <= 4) now == 1 ? to.run<1, 4>() : now == 2 ? to.run<2, 4>() : to.run<4, 4>();
+        else if (per <= 6) now == 1 ? to.run<1, 6>() : now == 2 ? to.run<2, 6>() : to.run<4, 6>();
+        else now == 1 ? to.run<1, 8>() : to.run<2, 8>();
         merge_kernel<<<dim3(static_cast<unsigned>(s.heads), static_cast<unsigned>(now)), kThreads, 0, st>>>(parts, qg, s.heads, n, pos0, out);
     }
     check("attend");

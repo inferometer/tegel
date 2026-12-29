@@ -105,9 +105,11 @@ bool Stage::routed_weights(const std::string& p, Layer& l, std::string& err) {
 
 /// The attention layers' caches, the drafter's among them: a range of the whole context for each key/value head's keys and
 /// for its values, backed for the first positions now and further as the conversation grows (RoutedExperts::hold_kv), out
-/// of the experts' last places. FP16, the precision the model's authors give no other for.
+/// of the experts' last places. FP16, the precision the model's authors give no other for, unless --kv int8 asks for codes
+/// of 8 bits (Setup::int8_kv).
 bool Stage::caches_room(std::string& err) {
-    constexpr uint64_t kPage = backend::WeightMemory::kPage, kRow = attention_ops::kDim * sizeof(uint16_t);
+    constexpr uint64_t kPage = backend::WeightMemory::kPage;
+    const uint64_t kRow = static_cast<uint64_t>(attention_ops::cell_words(cells_form())) * sizeof(uint16_t);
     const uint64_t heads = static_cast<uint64_t>(n_attention_) * static_cast<uint64_t>(attn_.kv_heads);
     grows_ = heads > 0;
     kv_pages_ = 2 * heads * ((static_cast<uint64_t>(s_.context) * kRow + kPage - 1) / kPage * kPage);   // each range ends on a page of its own
@@ -116,8 +118,8 @@ bool Stage::caches_room(std::string& err) {
         for (std::vector<uint16_t*>* of : {&head_k_, &head_v_}) {
             void* at = kv_.add(kRow, s_.context, err);
             if (at == nullptr) return false;
-            // the kernels step from a head to the next in whole cells (attention::Cache)
-            if (reinterpret_cast<uintptr_t>(at) % kRow != 0) return err = "the K/V's ranges do not begin on a cell's boundary", false;
+            // the kernels read a cell in words of 16 bytes (attention::Cache)
+            if (reinterpret_cast<uintptr_t>(at) % 16 != 0) return err = "the K/V's ranges do not begin on a 16-byte boundary", false;
             of->push_back(static_cast<uint16_t*>(at));
         }
     kv_pool_.pool.set_budget(UINT64_MAX);
