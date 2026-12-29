@@ -32,7 +32,7 @@ constexpr uint64_t kKernels = 192ull << 20;
 /// a queue of its own must save to be taken (Gemma 4's figures, oldgpu/side_ways.hpp).
 constexpr int kQueueRows = 24, kQueueWarm = 4, kQueueWindow = 4;
 constexpr int64_t kQueueToken = 1000;
-constexpr double kQueueGain = 0.01;
+constexpr double kQueueGain = 0.01, kQueueClear = 0.03;
 
 std::string gib(uint64_t b) {
     char t[32];
@@ -244,9 +244,9 @@ bool Model::choose_queues(const std::string& setting, std::vector<std::string>& 
                 return true;
             };
             basalt::oldgpu::SideTimes t;
-            if (!reset() || !basalt::oldgpu::time_side_ways(2, kQueueWarm, kQueueRows, kQueueGain, step, t)) return false;
+            if (!reset() || !basalt::oldgpu::time_side_ways(2, kQueueWarm, kQueueRows, kQueueGain, kQueueClear, step, t)) return false;
             beside = t.best == 1;
-            told.push_back(basalt::oldgpu::side_line(what, names, t, kQueueRows));
+            told.push_back(basalt::oldgpu::side_line(what, names, t));
             return true;
         };
         if (!time(1, "a single row", one) || (window > 1 && !time(window, "a window of " + std::to_string(window) + " rows", few)) || !reset()) return false;
