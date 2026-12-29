@@ -21,7 +21,7 @@ The last two are dense: they have no experts.
 | [3 CPU and link share a token's misses](#3-cpu-and-link-share-a-tokens-misses) | yes | yes | yes | yes | yes | - | - |
 | [4 Read ahead over the link](#4-read-ahead-over-the-link) | yes | yes | yes | yes | yes | yes | yes |
 | [5 Lend expert places to long chunks](#5-lend-expert-places-to-long-chunks) | yes | yes | yes | yes | yes | - | - |
-| [6 Longer chunks where the link is the limit](#6-longer-chunks-where-the-link-is-the-limit) | yes | yes | yes | **COULD** | **COULD** | yes | yes |
+| [6 Longer chunks where the link is the limit](#6-longer-chunks-where-the-link-is-the-limit) | yes | yes | yes | **COULD** | yes | yes | yes |
 | [7 Adaptive expert swaps](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | yes | yes | - | - |
 | [7 A recorded start profile](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | **COULD** | yes | - | - |
 | [8 Hosted MLP divided, one row](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | yes |
@@ -197,6 +197,11 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   Keeping the pieces of 512 for chunks of up to 2,048 rows mends that case and loses more elsewhere (see "Tried, no gain").
 - **Cost:** a chunk over 512 rows empties the lent places, and their experts come back over the link while it is read. Where the card is
   the limit of a read this is hidden; Inkling's read above pays 0.1 s for it.
+- **By the chunk's rows (Inkling):** `ready(rows, bytes)` takes the bytes this chunk's buffers need, and only so many places are emptied,
+  the least used last. The buffers end where the longest chunk's end, so a longer chunk grows downwards into more places. Without it
+  chunks of 8,192 rows cost every shorter chunk the places of 8,192: on a rented RTX A4000 a read of 2,047 tokens went from 1,158 to
+  1,203 ms and the 128 tokens after it came 40 ms later; with it 1,154 to 1,165 ms and the tokens as before (see 6). NemoChonk and
+  Nemotron pass their whole size, as before.
 - **Check the profile first:** without the recorded start profile the same change gave Inkling 1.8 % (the extra places took experts that are
   rarely used). A program copied out of its tree finds no profile: pass `--expert-profile`.
 
@@ -224,7 +229,10 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   stay at 8,192 rows at any length.
 
 - **Where:** `kChunk` and `kLongChunk` in each `model.hpp`. NemoChonk, Qwen4 and Flash-Next read up to 8,192 rows (on two cards from 2,048 on), 27B and Muse 512, or
-  2,048 with MLPs in RAM. Nemotron and Inkling stop at 4,096.
+  2,048 with MLPs in RAM. Inkling reads up to 8,192 too (4,096 beside a helper card, whose rows cross in page-locked RAM of the chunk's size); Nemotron stops at 4,096.
+- **Measured, Inkling 2 Mini IQ4_NL,** 8,191 tokens cold, context 36,864, 4,096 rows (63edd581e) against 8,192 with places lent by rows (5), A B B A, same
+  logits: RTX 2070 SUPER alone 6,689 / 6,590 ms against 5,217 / 5,224 ms (+27 %). A trace had put its link at the limit there (32 GB uploaded for
+  that read) and the break-even length at about 7,000 rows; on an RTX 3070 (PCIe 4.0 x8) at about 4,700.
 - **Output:** same bits by rule: the arithmetic follows the feed's length, never the chunk. Test it with two chunk sizes. A kernel that
   computes neighbouring rows together names their number in `Conversation::block_rows()`, and chunks are multiples of it.
 - **Not done:** the sizes are constants, but for Qwen4's and Flash-Next's. No flag sets them (`--prefill` has no effect here), and `tegel tune` does not try others.
