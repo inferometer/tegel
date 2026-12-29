@@ -107,7 +107,8 @@ b13708 with its draft model and `ngram-mod`, the same with `ngram-simple`, each 
 processor during part of the run): 63.8 tok/s with copies of 16 and 61.3 with 8, llama.cpp 64.3 and 60.7; without the lookup 59.4.
 By text, 16 against 8: the Go text 117.3 and 96.8, the CUDA text 108.9 and 92.8, the bash manual 95.9 and 87.4, the Python reference
 67.9 and 63.8, code_cpp 48.8 and 47.9, docs 66.9 and 66.2, the novel and the legal text unchanged (40.5, 39.2), chat_a 79.0 and 80.6:
-there long matches break at the first token of a wide window. All twelve replies are those of `--suffix-draft 0`, token for token.
+there long matches break at the first token of a wide window. All twelve replies are those of `--suffix-draft 0`, token for token. The
+run is from before the policy stopped timing a round of one row ahead of a copy window where the model states its prices.
 
 Where every MLP is on cards with the few-row kernel (RTX 30 and newer), the model hands the server's draft policy the price of a step
 by the rows it checks, so the first request already offers the widest window that pays. The prices are measured on one RTX A4000 at 140 W
