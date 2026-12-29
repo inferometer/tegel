@@ -6558,7 +6558,10 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     if (!load_plans()) return fail(1, err_);
     if (head_short_.is_open() || (next != nullptr && next->head_short_.is_open())) rounding_ += rounding_.empty() ? "head-shortlist" : ",head-shortlist";
     usual_rows_ = std::min(kChunkRows, chunk_rows_);
-    if (windows_ && o_.serve) copy_rows_ = static_cast<int>(std::min<int64_t>(o_.copy_window, usual_rows_));
+    // the copies come from the server's lookup in the conversation: without it nothing proposes one, and nothing rounds more
+    if (windows_ && o_.serve && o_.suffix_draft > 0) copy_rows_ = static_cast<int>(std::min<int64_t>(o_.copy_window, usual_rows_));
+    if (o_.copy_window > 0 && o_.serve && o_.suffix_draft <= 0)
+        basalt::log::info("basalt generate", "--copy-window does nothing here: the lookup in the conversation is off (--suffix-draft 0)");
     if (lookup_held()) rounding_ += rounding_.empty() ? "copy-window" : ",copy-window";
     if (next != nullptr) {
         chunk_rows_ = next->chunk_rows_ = std::min(chunk_rows_, next->chunk_rows_);

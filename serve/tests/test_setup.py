@@ -26,7 +26,7 @@ def card(index, name, arch, gib=8):
 
 def report(*cards, ram=64, free=50, usable=None):
     return {"gpus": list(cards), "usable_gpus": [c["index"] for c in cards] if usable is None else usable,
-            "models": ["qwen4exp", "qwen35", "inkling2", "mistral5", "museglimmer", "nemotronh"],
+            "models": ["qwen4exp", "qwen35", "qwen35moe", "inkling2", "mistral5", "museglimmer", "nemotronh"],
             "expert_types": [["Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS",
                               "IQ4_NL", "Q2_0", "MXFP4"], ["NVFP4"]],
             "ram": {"total_mib": ram * 1024, "available_mib": int(free * 1024)}, "checks": [{"id": "driver", "status": "ok", "message": ""}]}
@@ -136,6 +136,27 @@ def test_a_model_that_runs_only_with_short_chats_is_offered_and_not_recommended(
     advice = words.against("Qwen3.8-27B", f, table.whole(big, pc))
     assert f"only with chats of up to {f['context'] >> 10}K tokens" in advice and "GB of it run from RAM, and it writes very slowly." in advice
     assert table.fit(by_id("qwen38-27b/UD-Q3_K_XL"), report(G1660))["fit"] == table.NO                     # not even a short one
+
+
+def test_qwen36_stands_behind_the_other_models_that_run_while_its_long_chats_are_untested(tmp_path):
+    def rows(*cards, **more):
+        s = guided.Setup("no-engine", tmp_path / "models", tmp_path / "c.json")
+        s.report, s.state, s._disk_free = report(*cards, **more), "choose", lambda: 10**12
+        return s.view()["models"]
+    model = by_id("qwen36/UD-IQ3_XXS")
+    assert model["unproven"] and model["pack"] == "Qwen3.6-35B-A3B-UD-IQ3_XXS.basalt" and table.download_bytes(model) == 13211155424
+    assert table.runs(model, report(R3070)) and not table.runs(model, {**report(R3070), "models": ["qwen4exp", "qwen35"]})
+    for cards, ram, free, fit, hosted in (((6,), 16, 13, table.SLOW, 10.1), ((8,), 16, 13, table.GOOD, 8.1), ((12,), 16, 13, table.GOOD, 4.1),
+                                          ((16,), 16, 13, table.GOOD, 0.1), ((8, 8), 16, 13, table.GOOD, 1.9), ((24,), 16, 13, table.GOOD, 0)):
+        f = table.fit(model, report(*(card(i, "RTX", "8.6", g) for i, g in enumerate(cards)), ram=ram, free=free))
+        assert (f["fit"], f["context"], round(f["hosted"] / table.GIB, 1)) == (fit, table.CONTEXT, hosted), cards
+    for cards, fit in (((R3070,), table.GOOD), ((G1080,), table.GOOD), ((R3070, R2070), table.GOOD), ((G1660,), table.SLOW)):
+        shown = rows(*cards)
+        at = [r["id"] for r in shown].index("qwen36")
+        assert shown[at]["fit"] == fit and shown[at]["sizes"][0]["verdict"].endswith(". " + model["note"]) and not shown[at]["sizes"][0]["recommended"]
+        assert all(r["fit"] != table.NO for r in shown[:at]) and all(r["fit"] == table.NO for r in shown[at + 1:])
+    assert any(r["fit"] in (table.SLOW, table.POOR) for r in rows(R3070)[:-1])       # it fits, and they stand before it all the same
+    assert [r["fit"] for r in rows(G1660, ram=8, free=5)][-2:] == [table.NO, table.NO]                      # one that does not run is last as ever
 
 
 def test_a_model_that_would_crawl_is_advised_against_with_one_that_fits(tmp_path):

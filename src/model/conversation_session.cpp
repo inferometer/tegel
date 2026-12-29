@@ -81,6 +81,7 @@ public:
             while (here && keep != r.keep.end() && *keep <= end) ++keep;
             if (here && c_.sets_aside()) c_.aside(copy);
             as_kept_ = std::min(as_kept_, r.pos + at);
+            if (!(r.row_logits && at + n > r.logits_from)) c_.no_logits();
             if (!c_.feed(r.tokens + at, n, true)) return {Status::Error, c_.error()};
             if (!hand_aside()) return {Status::Error, kNotTaken};
             if (here && c_.sets_aside()) {
