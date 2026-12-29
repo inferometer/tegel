@@ -63,7 +63,10 @@ the two is faster than both, so the automatic pick need not land on the fastest 
 quantization;
 there it can pay to try a few values of `--pool-workers` with `basalt-bench`.
 
-On cards before RTX 40 the experts are computed by one thread on each physical core, or by as many as a container's CPU quota allows.
+On cards before RTX 40 the experts are computed by one thread on each physical core. Under a CPU quota, as Docker's
+`--cpus` or a rented machine sets it, they are fewer: the threads and the one that waits for them fill at most 85 % of
+the quota, because a group that spends its quota stands still until the next 100 ms. The start log then names the
+number and the quota.
 Nothing is measured there: `tegel tune` tries [other counts](../setup.md#tune) on a CPU whose cores are not alike.
 
 ## Server
