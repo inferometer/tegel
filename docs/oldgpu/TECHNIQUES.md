@@ -1099,7 +1099,9 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   as many as the last window had rows, so a window grew a row a step). Step logs of a dense 27B on an RTX A4000 with the policy before
   (db6c921d9767, 128 tokens written after 2,048 read): 7 of 41 steps were the timed plain rounds; in 15 of 33 steps of the run without them every
   offered draft was kept, so the offer was the limit. Replayed on the host through the new policy: no plain round, and of the windows offered
-  68 to 72 of 73 to 78 keep their width. What the full offer gives in steps is not measured yet. A model that hands in nothing keeps its
+  68 to 72 of 73 to 78 keep their width. With the prices arriving (fcfe85dea, the same card and file,
+  the 27B's new kernels on both sides): 31 steps for 128 tokens after 2,048 read where there were 40, 56.8 tokens a second against 49.2; after
+  8,192 read 38 steps against 39 and 45.9 against 46.2, no gain. A model that hands in nothing keeps its
   windows; only its start changes: a plain round's price is the median of single rounds (a reply's first round counts, less its drafter's
   time), two drafted rounds apart until three are known, so a start has no block of plain rounds. It
   does no harm where a plain round is cheap and is meant for models whose plain round is dear (40 ms on the 27B): Qwen4 UD-IQ4_XS with its
