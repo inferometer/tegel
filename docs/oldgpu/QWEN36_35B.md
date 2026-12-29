@@ -112,8 +112,8 @@ Q5_K and Q6_K), converted to a pack of the same size whose every section verifie
 | this runtime, decoded against long prompt | 98.36 % | 0.00245 | -0.0007 |
 
   This runtime is as near to llama.cpp on the card as llama.cpp on the card is to itself at another batch size, and llama.cpp's CPU and
-  card backends are twice as far from each other as either is from this runtime on the card's side. A file of this size is that sensitive
-  to rounding.
+  card backends differ from each other by twice as much (0.00668) as this runtime differs from llama.cpp on the card. A file of this size
+  is that sensitive to rounding.
 - With room for 4,717 of the 10,240 experts on the card, the rest in RAM, all 1,280 rows had the same bytes as with every expert on the
   card, decoded and with the long prompt. Tokens decoded in windows of 1 and of 16 from the first token on had the bytes of the decoded
   rows (three conversations).
