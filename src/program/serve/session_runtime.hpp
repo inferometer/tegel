@@ -148,6 +148,10 @@ public:
                         const std::function<bool()>& stop = {});
     bool park_current(size_t held, int64_t kept) override;
     bool shares_starts();
+    bool reads_ahead() const;
+    void read_ahead() override;
+    void put_back() override;
+    void settle_ahead(const std::vector<int64_t>& ids, bool other) override;
     const ConvCheckpoint* start_root();
     void thin_checks(int64_t kept, uint64_t cells);
     bool park_untiered(bool handoff);
@@ -289,7 +293,10 @@ public:
         drafter_after_ = false;
         if (max_window() < 2 || ppl != nullptr) return true;
         if (!will_draft && !(seed_slot && rt_.session().draft_on_admission())) return true;
-        if (!rt_.policy->draft_next()) return true;   // drafting does not pay now: a plain round
+        if (!rt_.policy->draft_next()) {   // drafting does not pay now: a plain round
+            if (draft_log_ != nullptr) std::fprintf(draft_log_, "D %c\n", rt_.policy->plain_why());
+            return true;
+        }
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
         // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)

@@ -38,6 +38,7 @@ struct Products {
     PromptProductsArgs size;
     bool gdn_chunks = false;       ///< size.gdn_chunks on a card with FP16 tensor cores, when no card of the run lacks them
     bool hc_cores = false;         ///< size.hc_cores likewise
+    bool hc_tall = false;          ///< hc_tall_tiles() of the card
     /// size.bf16_cores likewise, where `low` holds a BF16 product's partial sums: 8-bit rows leave it to them
     bool bf16_cores = false;
 
@@ -86,6 +87,7 @@ void load_prompt(const Products& p) {
         // the activations' rounding, by one row of what the buffer holds
         const float* x = reinterpret_cast<const float*>(static_cast<const char*>(p.low) + p.activation_bytes / 2);
         mmq::quantize(x, nullptr, p.activations, type, 256, 256, 1, nullptr, wide ? p.low : nullptr);
+        if (experts) mmq::gather_q8(p.activations, 1, p.identity, p.low, 1, 256, nullptr);
         if (experts) mmq::swiglu_clamped_quantize(x, x, p.activations, type, 1, 256, 0.0f, nullptr, nullptr, true);
     };
     for (const auto& [f, rows] : a.matrices) {
@@ -100,7 +102,6 @@ void load_prompt(const Products& p) {
     }
     load_block_kernels();
     if (p.gdn_chunks) basalt::oldgpu::load_gdn_chunk();
-    if (p.hc_cores) load_hc_chunk();
     if (p.bf16_cores) load_bf16_cores();
     load_qsa_kernels(a.kv_mode);
     load_prompt_qsa(a.kv_mode, core::device_tensor_cores() && !a.fp32, a.one_rounding);
@@ -139,6 +140,7 @@ Result prompt_products_op(backend::Device&, const PromptProductsArgs& args) {
     if (e == cudaSuccess) e = cudaMemcpy(p->spans, spans.data(), spans.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     if (e == cudaSuccess) e = cudaMemcpy(p->identity, identity.data(), identity.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     if (e != cudaSuccess) return failed(e, "prompt products");
+    if (p->hc_cores && (e = load_hc_chunk(p->hc_tall = hc_tall_tiles(major))) != cudaSuccess) return failed(e, "prompt products");
     p->context = std::make_unique<mmq::Context>();
     if (!args.matrices.empty()) load_prompt(*p);
     here = std::move(p);
@@ -162,6 +164,11 @@ bool prompt_gdn_chunks() {
 bool prompt_hc_cores() {
     const Products* p = prompt_arithmetic() ? products_here() : nullptr;
     return p != nullptr && p->hc_cores;
+}
+
+bool prompt_hc_tall() {
+    const Products* p = products_here();
+    return p != nullptr && p->hc_tall;
 }
 
 bool prompt_bf16_cores(const detail::MatView& w, const float* x, int64_t rows) {
@@ -227,7 +234,8 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
     if (args.n_items < 0 || args.n_items > p->size.items || std::max(N, F) > p->size.cols || args.n_experts <= 0 ||
         args.max_rows <= 0)
         return backend::error("qwen4exp extension: prompt_experts: invalid sizes");
-    if (args.x == nullptr || args.rows == nullptr || args.bounds == nullptr || args.gate_up == nullptr ||
+    const bool alike = !plan.mixed() || mmq::activation_layout(static_cast<int>(plan.gate())) == mmq::activation_layout(static_cast<int>(plan.gate_up_fmt));
+    if ((args.x == nullptr && (args.rounded == nullptr || !alike)) || args.rows == nullptr || args.bounds == nullptr || args.gate_up == nullptr ||
         args.down == nullptr || args.out == nullptr || args.scratch.data == nullptr || (plan.mixed() && args.up == nullptr) || (gu_half && args.gate_up_parts == nullptr) || (down_half && args.down_parts == nullptr) ||
         args.scratch.bytes < static_cast<uint64_t>(args.n_items * 2 * F) * sizeof(float))
         return backend::error("qwen4exp extension: prompt_experts: null argument or scratch too small");
@@ -263,10 +271,11 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
             p->context->run(m, stream);
         };
         const int gate_type = static_cast<int>(plan.gate());
-        mmq::quantize(args.x, args.rows, p->activations, gate_type, N, N, args.n_items, stream);
+        if (args.rounded != nullptr) mmq::gather_q8(args.rounded, args.x_rows, args.rows, p->activations, args.n_items, N, stream);
+        else mmq::quantize(args.x, args.rows, p->activations, gate_type, N, N, args.n_items, stream);
         product(gate_type, args.gate_up, gu);
         if (plan.mixed()) {
-            if (mmq::activation_layout(gate_type) != mmq::activation_layout(gu_type)) mmq::quantize(args.x, args.rows, p->activations, gu_type, N, N, args.n_items, stream);
+            if (!alike) mmq::quantize(args.x, args.rows, p->activations, gu_type, N, N, args.n_items, stream);
             product(gu_type, args.up, gu + F);
         }
     }
