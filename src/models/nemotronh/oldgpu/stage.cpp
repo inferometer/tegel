@@ -217,9 +217,11 @@ void Stage::use_rows(const ChunkRows& c) {
 }
 
 bool Stage::ready(int rows, std::string& err) {
-    if (!lends_ || (rows > kPiece) == (rows_ > kPiece)) return true;
-    if (!drain(err) || !experts_.ready(rows, chunk_rows(nullptr, s_.chunk).bytes, err)) return false;
-    use_rows(rows > kPiece ? chunk_rows(experts_.lent(), s_.chunk) : chunk_rows(own_rows_, kPiece));
+    // a chunk borrows the places its own rows need, in whole pieces: a turn of a chat takes few experts off the card
+    const int held = rows > kPiece ? std::min(s_.chunk, (rows + kPiece - 1) / kPiece * kPiece) : kPiece;
+    if (!lends_ || held == rows_) return true;
+    if (!drain(err) || !experts_.ready(held, chunk_rows(nullptr, held).bytes, err)) return false;
+    use_rows(chunk_rows(held > kPiece ? experts_.lent() : own_rows_, held));
     return true;
 }
 

@@ -1,9 +1,13 @@
 // src/models/museglimmer/oldgpu/model.cpp - see model.hpp.
 #include "models/museglimmer/oldgpu/model.hpp"
 
+#include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/vision/preprocess.hpp"
+#include "basalt/vision/video.hpp"
 #include "models/museglimmer/meta.hpp"
 #include "oldgpu/cells.hpp"
 #include "oldgpu/pack_form.hpp"
@@ -14,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <thread>
 #include <utility>
 
 namespace basalt::models::museglimmer::oldgpu {
@@ -23,6 +28,8 @@ namespace {
 constexpr int64_t kContext = 32768;   // without --max-context
 constexpr int kReserveMib = 256;      // a card leaves free without --vram-reserve-mib
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+constexpr int kUsualPatches = 4096;   // a picture of 1,024 cells (896 x 896 pixels): what a start with --vision keeps room for
+constexpr uint64_t kTowerSpare = 64ull << 20;   // free beside the tower's region while it works
 
 std::string gib(uint64_t b) {
     char t[32];
@@ -48,6 +55,7 @@ bool free_bytes(int device, uint64_t& bytes, std::string& err) {
 }  // namespace
 
 Model::~Model() {
+    end_region();
     for (const auto& s : stages_) cudaStreamSynchronize(s->stream());
     for (Crossing& c : crossing_) {
         if (c.rows) cudaFreeHost(c.rows);
@@ -64,9 +72,9 @@ std::vector<Stage::Setup> Model::stages_of(const Cut& cut, const model::LoadRequ
     s.threads = req.pool_workers;
     s.half_cores = half_cores_;
     s.few_cores = half_cores_ && req.written_attention_cores;
-    // --row-inputs; the CPU's rows are FP32, and an MLP's arithmetic must not hang on where it lies
-    const std::string_view inputs = req.row_inputs.empty() || req.row_inputs == "auto" ? kRowInputs : std::string_view(req.row_inputs);
-    s.few_codes = half_cores_ && cut.hosted == 0 && inputs != "fp32", s.few_fine = inputs == "int16";
+    using basalt::oldgpu::RowInputs;   // --row-inputs
+    const RowInputs inputs = basalt::oldgpu::choose_row_inputs(req.row_inputs, cards_, cut.hosted).form;
+    s.few_codes = inputs != RowInputs::Fp32, s.few_fine = inputs == RowInputs::Int16;
     s.window = cut.draft && req.spec > 1 ? std::max(std::min(req.spec, kRows), static_cast<int>(std::min<int64_t>(kLookup, s.chunk))) : 1;
     std::vector<Stage::Setup> v;
     for (int first = 0; first < pack_.geo.n_layers; first = s.last) {
@@ -102,7 +110,7 @@ bool Model::choose(const model::LoadRequest& req, Cut& cut) {
     uint64_t room[2] = {}, need[2] = {};
     for (size_t i = 0; i < std::clamp<size_t>(cards.size(), 1, 2); ++i) {
         if (!free_bytes(cards.empty() ? 0 : cards[i].device, room[i], err_)) return false;
-        room[i] -= std::min(room[i], keep);
+        room[i] -= std::min(room[i], keep + (i == 0 ? tower_room_ : 0));
     }
     const auto fits = [&](const Cut& c, bool& yes) {
         const auto stages = stages_of(c, req);
@@ -149,7 +157,6 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "museglimmer: " + e}; };
     if (req.paths.empty()) return fail("no model path");
     if (req.sessions > 1) return {model::Status::Refused, "museglimmer: one slot only on this card"};
-    if (req.vision) return {model::Status::NotImplemented, "museglimmer: this card's runtime reads no images"};
     if (!open_pack(req.paths.front(), pack_, err_)) return fail(err_);
     const Geometry& g = pack_.geo;
     desc_.arch = kArch;
@@ -168,17 +175,19 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (!req.gpus.cards.empty()) devices.clear();
     for (const model::GpuCards::Card& c : req.gpus.cards) devices.push_back(c.device);
     half_cores_ = core::devices_tensor_cores(devices);
+    cards_ = {half_cores_, core::devices_least_cc(devices)};
+    if (req.vision && !open_pictures(req, devices.front())) return fail(err_);
     Cut cut;
     if (!choose(req, cut)) return fail(err_);
-    const char* inputs = "fp32";
+    const basalt::oldgpu::RowChoice rows = basalt::oldgpu::choose_row_inputs(req.row_inputs, cards_, cut.hosted);
+    const char* inputs = name(rows.form);
     for (const Stage::Setup& s : stages_of(cut, req)) {
-        inputs = !s.few_codes ? "fp32" : s.few_fine ? "int16" : "int8";
         chunk_ = s.chunk, lookup_ = s.window, window_ = std::clamp(req.spec, 1, std::min(kRows, lookup_));
         stages_.push_back(std::make_unique<Stage>());
         if (!stages_.back()->open(s, err_)) return fail(err_);
         const std::string hosted = s.hosted > 0 ? ", " + std::to_string(s.hosted) + " of their MLPs in host memory" : "";
-        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s, written attention %s, row inputs %s", s.device, s.first, s.last - 1, hosted.c_str(),
-                          s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.few_cores ? "cores" : "fp32", inputs);
+        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s, written attention %s, row inputs %s (%s)", s.device, s.first, s.last - 1, hosted.c_str(),
+                          s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.few_cores ? "cores" : "fp32", inputs, rows.why);
     }
     if (stages_.size() > 1) two_cards_ = "split:" + std::to_string(cut.first) + "/" + std::to_string(g.n_layers);
     if (half_cores_ && req.written_attention_cores) { rounding_ = "written-attention"; }   // as the stages take it (stages_of)
@@ -197,6 +206,13 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         works_ahead_ = stages_.size() > 1 && cut.hosted == 0;   // the CPU's part of a forward would hold up the window
         basalt::log::info("basalt museglimmer", "drafter: DFlash 2 on card %d, %d layers, blocks of %d, %s", stages_.back()->device(), g.draft.layers, g.draft.block, gib(drafter_->bytes()).c_str());
     }
+    // What a window costs depends on the file's types, the cards, where they divide the layers and the form of a row's inputs:
+    // it is timed, not written down.
+    if (drafter_ && window_ > 1 && !req.reproducible) {
+        if (!model::time_windows(*this, window_, prices_)) return fail(err_);
+        basalt::log::info("basalt museglimmer", "window prices: a step with 1 to %d rows and the drafter's pass timed in %.2f s, two times of a width at most %.1f %% apart",
+                          window_, prices_.seconds, prices_.apart * 100.0);
+    }
     return {};
 }
 
@@ -207,6 +223,7 @@ model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_p
 }
 
 bool Model::reset() {
+    end_region();
     if (!settle()) return false;
     restored(0);
     return true;
@@ -239,13 +256,13 @@ Stage::Tap Model::taps(const Stage& s, bool cores, int slot) {
     };
 }
 
-bool Model::first_part(const int32_t* tokens, int n, int64_t pos, bool cores, int slot, bool timed) {
+bool Model::first_part(const int32_t* tokens, int n, int64_t pos, bool cores, int slot, bool timed, bool pictures) {
     Stage& a = *stages_.front();
     Crossing& c = crossing_[slot];
-    if (!a.embed(tokens, n, err_) || !good(cudaEventSynchronize(c.taken), "the second card's work", err_)) return false;
+    if (!a.embed(tokens, n, err_, pictures ? Stage::PictureRow([this, pos](int row) { return picture_row(pos + row); }) : Stage::PictureRow()) || !good(cudaEventSynchronize(c.taken), "the second card's work", err_)) return false;
     const core::OnDevice on(a.device());
     if (timed && !good(clocks_[0].begin(a.stream()), "a window's time", err_)) return false;
-    if (!a.forward(n, pos, cores, taps(a, cores, slot), err_)) return false;
+    if (!a.forward(n, pos, cores, taps(a, cores, slot), false, err_)) return false;
     return (!timed || good(clocks_[0].end(a.stream(), 0, n), "a window's time", err_)) && a.give(c.rows, n, c.given, err_);
 }
 
@@ -254,26 +271,31 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_ || (!prompt && n > lookup_)) return err_ = "a feed outside the chunk or the context", false;
     Stage &a = *stages_.front(), &b = *stages_.back();
     const bool cores = prompt && long_, window = works_ahead_ && !prompt && n <= basalt::oldgpu::WorkAhead::kRows;
+    end_region();   // a request's pictures are read: the tower's memory is the model's again
+    const bool seen = prompt && !spans_.empty();
+    // the drafter's taps end before the last layer, or its rows are read
+    const bool unread = std::exchange(no_logits_, false) && prompt &&
+                        (!drafter_ || std::find(std::begin(kTapLayers), std::end(kTapLayers), pack_.geo.n_layers - 1) == std::end(kTapLayers));
     if (window) judge(tokens[0]);
     const Ahead ready = std::exchange(ahead_, {});
     const bool done = window && ready.pos == pos_ && static_cast<size_t>(n) <= ready.tokens.size() && std::equal(tokens, tokens + n, ready.tokens.begin());
     const int slot = done ? ready.slot : static_cast<int>(crossed_++ % 2);   // of the rows on their way between the cards
     if (&a != &b) {
         Crossing& c = crossing_[slot];
-        if (!done && !first_part(tokens, n, pos_, cores, slot, window)) return false;
+        if (!done && !first_part(tokens, n, pos_, cores, slot, window, seen)) return false;
         const core::OnDevice on(b.device());
         if (!good(cudaStreamWaitEvent(b.stream(), c.given, 0), "the residual", err_) || (window && !good(clocks_[1].begin(b.stream()), "a window's time", err_)) ||
             (drafter_ && !drafter_->begin(n, cores, c.given, b.spare_rows(), slot, err_)) ||
             !b.take(c.rows, n, done ? static_cast<int>(ready.tokens.size()) : n, c.given, err_) || !good(cudaEventRecord(c.taken, b.stream()), "the second card's work", err_))
             return false;
-    } else if (!a.embed(tokens, n, err_) || (drafter_ && !drafter_->begin(n, cores, nullptr, nullptr, slot, err_))) {
+    } else if (!a.embed(tokens, n, err_, seen ? Stage::PictureRow([&](int row) { return picture_row(pos_ + row); }) : Stage::PictureRow()) || (drafter_ && !drafter_->begin(n, cores, nullptr, nullptr, slot, err_))) {
         return false;
     }
-    if (!b.forward(n, pos_, cores, taps(b, cores, slot), err_) || (drafter_ && !drafter_->commit(n, pos_, cores, err_))) return false;
+    if (!b.forward(n, pos_, cores, taps(b, cores, slot), unread, err_) || (drafter_ && !drafter_->commit(n, pos_, cores, err_))) return false;
     const bool from_block = window && block_.has(tokens, n, pos_);
     if (!from_block) block_ = {};
     pos_ += n;
-    last_rows_ = n;
+    last_rows_ = n, unread_ = unread;
     head_row_ = head_rows_ = 0;
     if (prompt) return true;
     head_rows_ = n;
@@ -310,6 +332,7 @@ void Model::judge(int32_t token) {
 
 bool Model::have_head(int row) {
     if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
+    if (unread_) return err_ = "logits of a prompt's rows that were read without them", false;
     if (row >= head_row_ && row < head_row_ + head_rows_) return true;
     head_row_ = row, head_rows_ = 1;
     return stages_.back()->head(row, 1, err_);
@@ -384,6 +407,131 @@ model::WeightPlaces Model::weight_places() const {
     for (const auto& s : stages_) w.trunk_host += s->hosted_bytes();
     if (const TensorRef* t = pack_.find("token_embd.weight")) w.trunk_host += t->bytes;
     return w;
+}
+
+// ---- pictures and video ----------------------------------------------------------------------------------------------------
+
+bool Model::open_pictures(const model::LoadRequest& req, int device) {
+    const std::string& path = req.paths.front();
+    const std::string how = "; attach one with tools/convert/convert.py --mmproj FILE --into PACK";
+    core::ModelFile file;
+    std::string why;
+    if (!file.open(path, why)) return err_ = "--vision: " + path + " is no pack with a vision tower (" + why + ")" + how, false;
+    const core::FileRange range = file.range("vision/mmproj");
+    if (range.empty() || range.bytes == 0) return err_ = "--vision: the pack has no vision tower" + how, false;
+    try {
+        tower_file_ = std::make_unique<GgufFile>(range.path, range.offset, range.bytes);
+    } catch (const std::exception& e) {
+        return err_ = std::string("--vision: the pack's vision tower: ") + e.what(), false;
+    }
+    const GgufFile& f = *tower_file_;
+    const MetaValue* kind = f.get("clip.vision.projector_type");
+    if (kind == nullptr) kind = f.get("clip.projector_type");
+    if (kind == nullptr || kind->s.rfind("muse-glimmer", 0) != 0)
+        return err_ = "--vision: the pack's projector is " + (kind ? "'" + kind->s + "'" : std::string("of no named type")) + ", not Muse Glimmer's", false;
+    const basalt::oldgpu::Tensors tensors = [&f](const std::string& name, basalt::oldgpu::PackTensor& out) {
+        const TensorInfo* t = f.find(name);
+        if (t == nullptr) return false;
+        out.type = static_cast<int>(t->type), out.at = f.tensor_data(*t), out.bytes = tensor_payload_bytes(*t);
+        return out.bytes != 0;
+    };
+    const auto number = [&f](const std::string& key) {
+        const MetaValue* v = f.get(key);
+        return v != nullptr && v->is_num() ? v->num() : 0.0;
+    };
+    Tower::Geometry g;
+    if (!Tower::geometry(tensors, number, pack_.geo.n_embd, pack_.geo.rms_eps, g, why)) return err_ = "--vision: " + why, false;
+    const core::OnDevice on(device);
+    const unsigned cores = std::thread::hardware_concurrency();
+    if (!tower_.open(g, tensors, true, true, half_cores_, static_cast<int>(std::max(1u, cores / 2)), why)) return err_ = "--vision: " + why, false;
+    // The plan leaves a usual picture's region free, unless the start names what to leave free itself. A larger picture takes
+    // what is free when it comes, and the CPU otherwise.
+    const uint64_t usual = tower_.region_bytes(kUsualPatches) + tower_.beside_bytes() + kTowerSpare, most = tower_.region_bytes(g.max_patches()) + tower_.beside_bytes() + kTowerSpare;
+    tower_room_ = req.vram_reserve_given ? 0 : usual;
+    basalt::log::info("basalt museglimmer", "pictures: the vision tower waits in RAM (%s); a picture of %d cells takes %s of card %d while it is read, the largest %s%s",
+                      gib(tower_.host_bytes()).c_str(), kUsualPatches / 4, gib(usual).c_str(), device, gib(most).c_str(),
+                      req.vram_reserve_given ? "; --vram-reserve-mib says what stays free for it" : "; the plan keeps the first free");
+    return true;
+}
+
+uint8_t* Model::region(uint64_t bytes) {
+    end_region();
+    return region_.plain(bytes, tower_.beside_bytes() + kTowerSpare);
+}
+
+void Model::end_region() {
+    if (!region_.lent()) return;
+    const core::OnDevice on(stages_.empty() ? 0 : stages_.front()->device());
+    tower_.done();
+    std::string why;
+    (void) region_.give_back(nullptr, why);   // free memory: nothing of the conversation waited
+}
+
+const float* Model::picture_row(int64_t position) const {
+    for (const model::PrefillImageSpan& sp : spans_)
+        if (position >= sp.pos && position < sp.pos + sp.n_rows && sp.rows != nullptr) return sp.rows + (position - sp.pos) * pack_.geo.n_embd;
+    return nullptr;
+}
+
+// A picture as the release's image processor reads it: over white, resized with Lanczos to whole cells of 28 pixels, at most
+// max_image_tokens of them (the steps are Basalt's, models/museglimmer/vision).
+bool Model::encode_picture(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+    err_.clear();
+    if (!tower_.opened()) return err_ = "started without --vision", false;
+    basalt::vision::Image img;
+    std::vector<uint8_t> alpha;
+    if (!basalt::vision::decode_image(data, bytes, img, err_, basalt::vision::kMaxImagePixels, &alpha)) return false;
+    vision::Rgb src;
+    src.w = img.w, src.h = img.h, src.px = std::move(img.rgb);
+    vision::composite_white(src, alpha);
+    const vision::ImagePlan p = vision::plan_image(src.w, src.h, tower_.shape().max_image_tokens);
+    const vision::Rgb pic = vision::resize_lanczos(src, p.w(), p.h());
+    if (!settle()) return false;
+    const core::OnDevice on(stages_.front()->device());
+    if (!tower_.encode(pic, nullptr, 1, [this](uint64_t want) { return region(want); }, rows, err_)) return end_region(), false;
+    n_rows = p.cells();
+    grid = {};
+    return true;
+}
+
+// A video as the release's video processor reads it: frames sampled at `fps` (at most max_frames, an even count), each pair
+// resized to the video plan and encoded as one group whose time is its first frame's (Basalt's Session::encode_video).
+bool Model::encode_video(const std::string& path, double fps, int max_frames, const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+                         model::ImageGrid& grid, std::vector<double>& times) {
+    err_.clear();
+    if (!tower_.opened()) return err_ = "started without --vision", false;
+    const vision::Geometry& vg = tower_.shape();
+    basalt::vision::VideoOptions vo;
+    const int most = std::min(max_frames, vg.video_max_frames);
+    const double rate = vision::sample_rate(fps, vg);
+    vo.sample = [&](int64_t total, double src_fps) { return vision::sample_frames(total, src_fps, rate, most); };
+    vo.source_size = true;
+    vo.max_held_pixels = 1ll << 30;   // the frames at their own size, 3 GiB of RGB at most
+    basalt::vision::Video v;
+    if (!basalt::vision::read_video(path, vo, v, err_)) return false;
+    const int n = static_cast<int>(v.indices.size()), w = v.canvas.w, h = v.canvas.h;
+    const size_t frame_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 3;
+    if (n < 1 || v.frames.size() < frame_bytes * static_cast<size_t>(n)) return err_ = "a video of no frames", false;
+    const vision::ImagePlan p = vision::plan_video(w, h, vg);
+    const auto frame = [&](int i) {
+        vision::Rgb f;
+        f.w = w, f.h = h;
+        f.px.assign(v.frames.begin() + static_cast<ptrdiff_t>(frame_bytes * static_cast<size_t>(i)), v.frames.begin() + static_cast<ptrdiff_t>(frame_bytes * static_cast<size_t>(i + 1)));
+        return vision::resize_lanczos(f, p.w(vg.video_cell()), p.h(vg.video_cell()), vision::Lanczos::Pillow);
+    };
+    if (!settle()) return false;
+    const core::OnDevice on(stages_.front()->device());
+    std::vector<float> rows;
+    for (int i = 0; i < n; i += 2) {
+        const vision::Rgb a = frame(i), b = frame(std::min(i + 1, n - 1));
+        if (!tower_.encode(a, &b, vg.video_pool, [this](uint64_t want) { return region(want); }, rows, err_)) return end_region(), false;
+        if (!group(rows, p.cells())) return end_region(), err_ = "the video's rows could not be written", false;
+    }
+    groups = (n + 1) / 2;
+    grid = {p.cols, p.rows};
+    times.clear();
+    for (int g = 0; g < groups; ++g) times.push_back(static_cast<double>(v.indices[static_cast<size_t>(2 * g)]) / (v.fps > 0 ? v.fps : 24.0));
+    return true;
 }
 
 }  // namespace basalt::models::museglimmer::oldgpu

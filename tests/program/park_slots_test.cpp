@@ -139,8 +139,8 @@ void chats_in_turn(int slots, size_t state) {
 
 int main() {
     // what a server is given on a model that has no pool of cells for slots, and on one that has
-    CHECK(basalt::program::resolve_batch_slots(0, true, false) == 0 && basalt::program::resolve_batch_slots(1, true, false) == 0);
-    CHECK(basalt::program::resolve_batch_slots(1, true, true) == 1);
+    CHECK(basalt::program::resolve_batch_slots(0, true, false, 4) == 0 && basalt::program::resolve_batch_slots(1, true, false, 4) == 0);
+    CHECK(basalt::program::resolve_batch_slots(1, true, true, 4) == 1);
     for (const int slots : {0, 1, 2}) chats_in_turn(slots, 2 << 20);
     chats_in_turn(0, kSharedCells + (1 << 20));
     std::printf("park_slots_test: %s\n", g_fail == 0 ? "ok" : "FAILED");

@@ -87,6 +87,7 @@ set(TEGEL_KEPT_SOURCES
   src/models/mistral5/vision.cpp
   src/models/museglimmer/adapter.cpp
   src/models/museglimmer/pack.cpp
+  src/models/museglimmer/vision/preprocess.cpp
   src/models/qwen4exp/adapter.cpp
   src/models/qwen4exp/cli/options.cpp
   src/models/qwen4exp/cli/report.cpp

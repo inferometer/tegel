@@ -13,12 +13,14 @@ int main() {
     };
     for (bool serve : {false, true})
         for (bool pooled : {false, true})
-            check(resolve_batch_slots(1, serve, pooled) == resolve_batch_slots(0, serve, pooled),
+            check(resolve_batch_slots(1, serve, pooled, 64) == resolve_batch_slots(0, serve, pooled, 64),
                   "--max-running 1 resolves as unset");
-    check(resolve_batch_slots(0, true, true) == 1, "unset, served, pooled: one slot");
-    check(resolve_batch_slots(0, true, false) == 0, "unset, served, not pooled: the solo session");
-    check(resolve_batch_slots(0, false, true) == 0, "unset, not served: no slots");
-    check(resolve_batch_slots(2, true, false) == 2 && resolve_batch_slots(64, true, true) == 64, "2 or more are that many slots");
+    check(resolve_batch_slots(0, true, true, 64) == 1, "unset, served, pooled: one slot");
+    check(resolve_batch_slots(0, true, false, 64) == 0, "unset, served, not pooled: the solo session");
+    check(resolve_batch_slots(0, false, true, 64) == 0, "unset, not served: no slots");
+    check(resolve_batch_slots(2, true, false, 64) == 2 && resolve_batch_slots(64, true, true, 64) == 64, "2 or more are that many slots");
+    check(resolve_batch_slots(8, true, false, 4) == 4 && resolve_batch_slots(4, true, false, 4) == 4 && resolve_batch_slots(3, true, true, 4) == 3,
+          "more than the model's most are its most");
     // --vram-reserve-mib: one rule, a model's default and floor
     using How = VramReserve::How;
     {

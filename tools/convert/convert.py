@@ -908,6 +908,10 @@ def main():
     if a.into or a.roll_back or a.undo_dir:
         if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + bool(a.dmtp) + bool(a.mmproj) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
             ap.error("--into takes --undo-dir and one of --dspark, --dfly, --drafter, --dmtp, --mmproj or --roll-back, and nothing else")
+        if not a.roll_back and Path(a.undo_dir).exists():
+            die(f"--undo-dir {a.undo_dir} exists already: it holds what --roll-back needs for a section added earlier. Name a "
+                f"new folder, or remove this one if its pack is gone or keeps that section for good; to take that section out "
+                f"again, run --roll-back --into PACK --undo-dir {a.undo_dir} first.")
         if a.mmproj:
             from vision_attach import add_vision
             add_vision(a, source_record, die)

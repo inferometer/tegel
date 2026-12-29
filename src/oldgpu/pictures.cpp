@@ -4,6 +4,7 @@
 #include "oldgpu/picture_products.hpp"
 
 #include "basalt/core/long_work.hpp"
+#include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -21,7 +22,7 @@ bool PatchPictures::open(const core::FileRange& section, const char* projector, 
         err = "the vision tower's rows are " + std::to_string(mmproj_.hp().proj) + " wide, the model's " + std::to_string(width);
         return false;
     }
-    threads_ = threads;
+    threads_ = kernels::cpu::threads_in_quota(threads);   // no more than a CPU quota carries
     if (on_card) {   // the weights page-locked; the card gives nothing before the first picture
         use_picture_products();
         auto card = std::make_unique<vision::CudaEncoder>();
@@ -35,8 +36,9 @@ bool PatchPictures::open(const core::FileRange& section, const char* projector, 
 uint64_t PatchPictures::host_bytes() const { return card_ ? card_->weights_bytes() : 0; }
 
 namespace {
-// The CPU encoder's steps for someone who waits (core/long_work.hpp): a layer of a large picture takes seconds. Without a
-// listener the encoder gets no tap and runs as it always did.
+// The CPU encoder's steps for someone who waits (core/long_work.hpp): a layer of a large picture takes seconds, most of them
+// in its attention, which says for itself that it goes on (vision/encoder_cpu.cpp). Without a listener the encoder gets no
+// tap and runs as it always did.
 vision::TapFn cpu_steps() {
     if (!core::long_work_listener()) return {};
     return [](const std::string& name, const float*, size_t) {

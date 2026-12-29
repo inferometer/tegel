@@ -215,6 +215,7 @@ struct FfnEnd {
     const float* next_w = nullptr;
     void* act = nullptr;
     float* xn = nullptr;
+    int32_t* invalid = nullptr;   ///< set to 1 by a row whose x holds infinity or NaN (with next_w)
 };
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)

@@ -82,6 +82,8 @@ int plan_sms(int ordinal = -1);
 bool device_tensor_cores(int ordinal = -1);
 // The choice for a run on these cards (all_have_tensor_cores): whoever splits a model asks this once, for all of them.
 bool devices_tensor_cores(const std::vector<int>& ordinals);
+// The lowest compute capability among these cards, as 10 * major + minor (86: RTX 30); 0 when the runtime cannot say for one.
+int devices_least_cc(const std::vector<int>& ordinals);
 
 // Throws when there is no CUDA device.  The engine targets one architecture and must say so rather than
 // run slowly on something else: `CMakeLists.txt` refuses to COMPILE for another architecture, and

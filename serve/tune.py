@@ -264,6 +264,8 @@ def rounding(option: dict, model: dict, entry: dict, shared: dict, report: dict,
     known = {str(c["index"]): c for c in table.usable_cards(report)}
     if not all(i in known and float(known[i]["arch"]) >= option.get("arch-min", 0) for i in card_list(entry)):
         return option["cards"]
+    if "own" in option and all(float(known[i]["arch"]) >= option["own-arch-min"] for i in card_list(entry)):
+        return option["own"]            # the model's default rounds here already: no offer of a coarser form against "not rounded"
     if (needs := option.get("tensor")) and (has := tensor_type(folder / entry["model"], needs["name"])) != needs["type"]:
         return f"it takes {needs['name']} in {needs['type']}, and this file has it in {has or 'another type'}"
     return Choices(exact, [(rounded, entry | {key: option["value"]})])

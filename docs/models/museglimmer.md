@@ -194,11 +194,37 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
   of the positions than exact rows, limit 0.3; 0.18 % at 32,000). It is off unless asked for, `tegel tune` offers it with that
   price, and the server's status names it under `rounding` while it is on. With MLPs in host memory or a GeForce 10 or 16 card in
   the run it does nothing. `--row-inputs int16` rounds to 16 bits instead, about 5e-5 of a product, for every type the
-  rows have (IQ1 to IQ4, the K types, Q8_0); it has no accuracy test for this model yet, so it is not offered by tune.
+  rows have (IQ1 to IQ4, the K types, Q8_0), the MLPs' matrices among them. On an RTX A4000 it wrote 46.6 ms a token where exact rows
+  take 53.2 and `int8` 45.5 (20.0, 27.7 and 17.0 with the drafter), wrote the exact rows' text in every timed line, and lost nothing
+  that was found on 72 chats and on six texts after 16,000 and 32,000 tokens
+  ([techniques, 46](../oldgpu/TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). It is the default (`auto`) where every card of the
+  run is an RTX 30 and the whole model lies on the cards; on RTX 20 it is not timed, so `auto` stays exact there, and
+  `--row-inputs fp32` is the way back.
   Version 1.3 wrote the types IQ1 to IQ3 with 16-bit activations in another order of sums.
   A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
   which stays FP32 when one of the cards has no tensor cores.
-- **Limits.** One request at a time, FP16 keys and values, no images or video. 8-bit keys and values missed their limits at 60,000 tokens
+- **Pictures: tested; video: not tested** (`--vision`; built for GTX 10, RTX 20 and RTX 30 cards, a model has read pictures on
+  an RTX A4000 only). On an RTX A4000 with the whole model on the card the three drawn test pictures (counted shapes, a number and a word
+  to read, the tallest of four bars) were answered right in three placements each, and the text's logits kept their bits
+  with and without `--vision` at 4,000 and at 64 tokens. A picture of 308 to 391 cells took 259 to 335 ms there with 262 MiB
+  borrowed (commit d6f1786d7; 1.3 to 2.0 s before the attention ran on FP16 tensor cores and a layer's weights crossed the bus
+  ahead). The tower alone took 173 ms for 256 patches, 211 ms for 1,024 and 308 ms for 1,536 there, and 357 ms for 1,024 on an
+  RTX 2070 SUPER; a GTX 10 keeps FP32 attention and has not been timed. With the projector file itself the card's rows agree
+  with the CPU steps to a cosine of 0.9985 a row and better (256, 1,024 and 1,536 patches; RTX A4000), 0.99994 before the
+  attention was rounded to FP16. A picture that the CPU reads sends the server a line a layer, so a long one is waited for. The CPU steps agree
+  with llama.cpp's encoder on the release's projector with its matrices widened to FP32: a 448 x 448 picture's rows to a
+  median cosine of 1.0000 (lowest 0.992), a 672 x 448 picture's to 0.9996 (lowest 0.88), and to 1.0000 (lowest 0.97) when
+  the table's edge is read as llama.cpp reads it. The release weighs a tap outside the position table with 0, which the
+  tower does; llama.cpp repeats the edge. The pack needs the public projector file (`mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`
+  of the GGUF's repository, 2.06 GB): `tools/convert/convert.py --mmproj FILE --into PACK --undo-dir DIR`. Its weights wait
+  in RAM. While a request's pictures are read the tower takes free memory of the first card, a layer's matrices at a time,
+  and nothing between requests; the plan keeps a picture of 1,024 cells' room free (about 0.3 GiB, calculated) unless
+  `--vram-reserve-mib` is given, which then says what stays free. A picture that finds no room is read by the CPU in FP32,
+  which is slow. A picture's products round their activations as a long prompt's do; the attention and everything else of
+  the tower are FP32. The projector file holds a head's rotary pairs side by side (llama.cpp's converter moves them there)
+  and, as release 1.5 asks, a patch reads the position table at its own row and column; Basalt's encoder for its own packs
+  still reads the table as release 1.0 did.
+- **Limits.** One request at a time, FP16 keys and values. 8-bit keys and values missed their limits at 60,000 tokens
   and are not offered ([figures](../precision/museglimmer.md#old-gpu-build-8-bit-keys-and-values-measured-and-not-offered)).
 
 What has run with the whole model, a pack of 15.1 GB with the older drafter file, with 4,096 tokens of context:

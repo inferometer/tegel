@@ -43,7 +43,7 @@ public:
         /// When a chunk's loan ends, every place a loan can take is given out anew, not only those it took: to the experts the
         /// written tokens miss first, which are streamed to the card anyway. Elsewhere a miss needs 1.5 times a resident's use,
         /// and after a read every resident has the prompt's rows behind it, so a reply's own experts get on the card through
-        /// emptied places only. Inkling 2 Mini on an RTX 2070: 2 to 4.5 points more of a 64-token reply's experts on the card.
+        /// emptied places only. Measured on an RTX 2070: 2 to 4.5 points more of a 64-token reply's experts on the card.
         bool reply_places = false;
         uint64_t picture_bytes = 0;                          ///< what the owner's picture encoder may borrow of the main card at most (lend_pictures; the experts of those places keep a copy in RAM); 0: it has none
         bool full_chunks = false;                            ///< the context holds more than one chunk of max_rows
@@ -67,6 +67,8 @@ public:
 
     /// Device bytes on card `i`, the main card, then the helper: open()'s, and what long chunks borrow, which fill() finds room for.
     static uint64_t bytes(const Setup& s, size_t i);
+    /// What long chunks borrow of the experts' places on card `i`.
+    static uint64_t borrowed(const Setup& s, size_t i);
     /// How many experts of the ranking, from the `first` on, have places in `room` bytes of a card, and what those take.
     static void places(const Setup& s, int64_t first, int64_t room, int64_t& n, uint64_t& bytes);
     /// The staging buffers; the resident experts come after everything else has its memory (fill).
@@ -162,8 +164,6 @@ private:
     /// A side for each card.
     static std::vector<ExpertSide::Setup> sides_of(const Setup& s);
     using Group = ExpertSide::Group;
-    /// What long chunks borrow on card `i`.
-    static uint64_t borrowed(const Setup& s, size_t i);
     uint8_t* set_apart(int device, uint64_t bytes, std::string& err);
     /// The place after side i's last.
     int64_t end_of(size_t i) const { return i + 1 < sides_.size() ? sides_[i + 1]->first : slots_; }

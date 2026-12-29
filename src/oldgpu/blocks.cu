@@ -38,7 +38,8 @@ __device__ __forceinline__ float block_max(float x) {
 
 /// A block a row, a thread every 256th value. The loops have the widest row's length, so that a thread's values are
 /// registers and its reads are all under way at once: with the row's own length they went one after the other.
-__global__ void add_norm_kernel(float* __restrict__ x, const float* __restrict__ update, const float* __restrict__ weight, int n, float eps, float* __restrict__ out, int ld_out) {
+__global__ void add_norm_kernel(float* __restrict__ x, const float* __restrict__ update, const float* __restrict__ weight, int n, float eps, float* __restrict__ out, int ld_out,
+                              int32_t* invalid) {
     constexpr int kMost = kLimit / kThreads;
     const int t = threadIdx.x, k = n / kThreads;
     const size_t at = static_cast<size_t>(blockIdx.x) * n + t;
@@ -57,7 +58,8 @@ __global__ void add_norm_kernel(float* __restrict__ x, const float* __restrict__
 #pragma unroll
     for (int i = 0; i < kMost; ++i)
         if (i < k) sum = fmaf(v[i], v[i], sum);
-    const float inv = 1.0f / sqrtf(block_sum(sum) / static_cast<float>(n) + eps);
+    const float all = block_sum(sum), inv = 1.0f / sqrtf(all / static_cast<float>(n) + eps);
+    if (invalid != nullptr && t == 0 && !isfinite(all)) *invalid = 1;
     float* to = out + static_cast<size_t>(blockIdx.x) * ld_out + t;
 #pragma unroll
     for (int i = 0; i < kMost; ++i)
@@ -119,17 +121,18 @@ __global__ void likeliest_kernel(const float* __restrict__ logits, int n, int32_
     sum = block_sum(sum);
     // FP32 holds the places below 2^24
     const float place = -block_max(top == high ? -static_cast<float>(at) : -INFINITY);
-    if (threadIdx.x == 0) best[blockIdx.x] = static_cast<int32_t>(place), log_chance[blockIdx.x] = -logf(sum);
+    // infinity or NaN among the logits leaves no finite sum: no token then
+    if (threadIdx.x == 0) best[blockIdx.x] = isfinite(sum) ? static_cast<int32_t>(place) : -1, log_chance[blockIdx.x] = -logf(sum);
 }
 
 unsigned blocks(int64_t count) { return static_cast<unsigned>((count + kThreads - 1) / kThreads); }
 
 }  // namespace
 
-void add_norm(float* x, const float* update, const float* weight, int rows, int n, float eps, float* out, cudaStream_t st, int ld_out) {
+void add_norm(float* x, const float* update, const float* weight, int rows, int n, float eps, float* out, cudaStream_t st, int ld_out, int32_t* invalid) {
     if (rows <= 0) return;
     if (n % kThreads != 0 || n > kLimit) throw std::runtime_error("add_norm: unsupported width");
-    add_norm_kernel<<<static_cast<unsigned>(rows), kThreads, 0, st>>>(x, update, weight, n, eps, out, ld_out > 0 ? ld_out : n);
+    add_norm_kernel<<<static_cast<unsigned>(rows), kThreads, 0, st>>>(x, update, weight, n, eps, out, ld_out > 0 ? ld_out : n, invalid);
     check("add_norm");
 }
 

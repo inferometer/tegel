@@ -2,6 +2,7 @@
 #include "oldgpu/experts.hpp"
 
 #include "backend/common/cpu_expert_run.hpp"
+#include "basalt/core/invalid_number.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
@@ -162,9 +163,12 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
         int64_t every_kv = later;   // each conversation's K/V whole: only where all of them have room beside every expert
         for (const core::PooledKv* more : s_.more_kv) every_kv += static_cast<int64_t>(more->growth(s_.kv_positions));
         if (n + every_kv <= left || n < later + static_cast<int64_t>(borrowed(s_, 0)) + kTailSpare + sizes.back()) {
-            if (every_kv > left)
+            if (every_kv > left && !s_.more_kv.empty())
                 return err = "card " + std::to_string(s_.device) + " lacks " + std::to_string((every_kv - left + (1 << 20) - 1) >> 20) + " MiB for the whole K/V of " +
                              std::to_string(1 + s_.more_kv.size()) + " conversations, and its experts' places are too few to lend it: fewer conversations or a shorter context fit", false;
+            if (every_kv > left)   // one conversation starts as it always did: its K/V takes what is missing from the reserve
+                basalt::log::warn(s_.log, "card %d: the K/V of the whole context takes %lld MiB of the VRAM reserve, and no expert has a place there: a shorter context leaves the reserve whole",
+                                  s_.device, static_cast<long long>((every_kv - left + (1 << 20) - 1) >> 20));
             if (!whole_kv()) return false;
             later = 0;
         }
@@ -713,6 +717,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
     std::vector<int> group_of(static_cast<size_t>(n_expert_), -1);
     std::vector<Group> all;
     for (int p = 0; p < pairs; ++p) {
+        if (c.ids[p] < 0) return err = core::invalid_number("the router of expert layer " + std::to_string(c.layer) + ", row " + std::to_string(p / k_) + " of " + std::to_string(c.rows)), false;
         int& g = group_of[static_cast<size_t>(c.ids[p])];
         if (g < 0) g = static_cast<int>(all.size()), all.push_back({c.ids[p], {}});
         all[static_cast<size_t>(g)].pairs.push_back(p);

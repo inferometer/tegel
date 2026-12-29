@@ -4,6 +4,7 @@
 // matter through inv alone, a float, which a sum known to within a margin settles in all but a few rows of a million.
 #include "models/qwen4exp/host_routing.hpp"
 
+#include "basalt/core/invalid_number.hpp"
 #include "model/host_sampler.hpp"
 
 #include <algorithm>
@@ -86,7 +87,7 @@ bool router_topk_rows(const float* logits, int row0, int rows, int n_expert, int
         const float most = highest(l, n_expert);
         if (std::isnan(most)) {
             const auto odd = std::find_if(l, l + n_expert, [](float v) { return !std::isfinite(v); });
-            err = "router: non-finite logit at row " + std::to_string(r) + " expert " + std::to_string(odd - l);
+            err = core::invalid_number("the router's logits, row " + std::to_string(r) + ", expert " + std::to_string(odd - l));
             return false;
         }
         const double top = most, inv = softmax_scale(l, n_expert, top);

@@ -40,18 +40,41 @@ Details and the table of every depth: [precision](../precision/qwen4-35b-a3b.md)
 
 ## Gemma 4 26B A4B
 
-The accuracy runs that decide the default for Gemma 4 are not finished. Until they are, `accurate` is the default.
+`accurate` is the default. `fast` gains more here than on Qwen4, and it missed one of the two limits on long prompts, by
+the width of the measurement and not by a measured loss; so it is worth trying where prompts are long.
 
 | | `accurate` | `fast` |
 | --- | --- | --- |
 | Off the exact sums (kernel test, RTX 2070 SUPER and RTX A4000, largest error over 15 layer shapes) | 0.004 % of the largest value | 0.51 % |
 | A full layer's attention, 512 rows over 8,192 keys, RTX 3070 | 13.2 ms | 5.3 ms |
 | the same, RTX A4000 | 12.2 ms | 5.3 ms |
-| A window layer's attention, 512 rows, RTX 3070 | 0.59 ms | 0.39 ms |
+| the same, RTX 2070 | 22.6 ms | 12.3 ms |
+| A window layer's attention, 512 rows, RTX 3070 / RTX 2070 | 0.59 / 0.86 ms | 0.39 / 0.61 ms |
+| Reading 2,048 tokens, RTX 3070 8 GB at 220 W, UD-IQ2_XXS | 3,564 and 3,556 tok/s | 3,797 and 3,777 tok/s (+6 %) |
+| Reading 8,192 tokens, same card | 3,071 and 3,063 tok/s | 3,604 and 3,585 tok/s (+17 %) |
+| Reading 2,048 tokens, RTX 2070 8 GB at 175 W, UD-IQ2_XXS | 2,058 and 2,058 tok/s | 2,161 and 2,142 tok/s (+5 %) |
+| Reading 8,192 tokens, same card | 1,783 and 1,782 tok/s | 2,007 and 2,002 tok/s (+12 %) |
 | Reading 2,048 / 8,192 / 16,384 tokens, RTX A4000, UD-IQ2_XXS | not measured yet | 3,102 / 2,976 / 2,734 tok/s |
-| Accuracy against the FP32 attention | not measured yet | not decided: on 8 conversations of 8,000 tokens KLD +0.0013 with an error of 0.0013, too few to say |
+| Accuracy against the FP32 attention, 120 short conversations | KLD +0.0002, at most +0.0014; best token 0.00 points, at least -0.19: inside | KLD -0.0005, at most +0.0006; best token +0.12 points, at least -0.06: inside |
+| Accuracy against the FP32 attention, 39 conversations of 8,000 and 16,000 tokens | KLD -0.0003, at most +0.0006; best token +0.20 points, at least -0.14: inside | KLD -0.0002, at most +0.0008: inside; best token -0.04 points, at least -0.40: outside |
 
-For comparison, llama.cpp b13759 read the same prompts on the same card at 2,382 / 2,548 / 2,444 tok/s.
+The limits are a KLD of at most +0.002 and a best token of at least -0.3 points, each at the 95 % bound, against the same
+engine with FP32 attention everywhere. All three are scored on llama.cpp's output for the same text (b13708, and b13759 for 23
+of the 39 long conversations, both on CUDA). With 39 conversations the bound of the best token lies 0.36 points under the
+measured difference, so `fast` would have needed a gain of 0.06 points to pass; what it shows is no loss that could be measured,
+and no proof that there is none.
+
+The price of `accurate` sits in the model's five full layers, whose heads have 512 values, and it grows with the prompt: with
+two terms a value the kernel has twice the products, and on an RTX 30 card a block holds half as many queries. An RTX 20 card
+has less memory a block; there a block keeps its queries in the place of its output and holds 64 of them in either form, which
+brought `accurate` on the RTX 2070 from 1,893 to 2,058 tok/s at 2,048 tokens and from 1,383 to 1,783 at 8,192, with the same
+bits. Both cards' speeds are two starts a form, in the order `accurate`, `fast`, `fast`, `accurate`; 16-bit K/V, no drafts, each
+prompt read cold. Both PCs hold a little more than half of the experts on the card. The tokens written after a prompt cost the
+same with either form (11.3 and 12.0 ms on the RTX 3070, 12.5 and 13.4 ms on the RTX 2070), and they do not depend on the flag:
+written rows have a form of their own on the tensor cores, which stayed inside both limits on the short and on the long
+conversations (KLD at most +0.0002, best token at least -0.21 points).
+
+For comparison, llama.cpp b13759 read the same prompts on the RTX A4000 at 2,382 / 2,548 / 2,444 tok/s.
 
 ## Other models
 
