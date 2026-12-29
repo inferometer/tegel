@@ -139,7 +139,15 @@ bool DraftPolicy::dear_tile(int t) const {
 }
 
 int DraftPolicy::drafts(int n, int most) {
-    if (every_ >= kMaxT || most < every_) return n;
+    if (every_ >= kMaxT || most < every_) {
+        if (!shaped_) return n;
+        // every draft that a window can pay for at the model's prices if all of them hold, whatever the last window took
+        int widest = 1;
+        double best = 1.0 / cost_ms(1);
+        for (int t = 2; t <= std::min(most + 1, max_t_); ++t)
+            if (const double r = t / cost_ms(t); r > best * (1.0 + margin_)) best = r, widest = t;
+        return std::max(n, widest - 1);
+    }
     int tile = every_;
     while (2 * tile <= std::min(most + 1, max_t_)) tile *= 2;
     asked_next_ = n + 1 >= every_ && tile > every_ && whole_ >= kWholeRuns && !dear_tile(tile);
