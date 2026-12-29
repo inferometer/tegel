@@ -42,6 +42,10 @@ public:
     }
     void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "museglimmer: no dry run for this card's runtime"; }
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id == model::Flag::row_inputs) {
+            o.row_inputs = value.text != nullptr ? value.text : "";
+            return true;
+        }
         if (row.id != model::Flag::written_attention) return false;
         o.written_attention_cores = value.text != nullptr && std::string_view(value.text) == "cores";
         return true;
@@ -117,6 +121,9 @@ public:
             basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter", o.spec);
             o.spec = 0;
         }
+        if (!model::own_choice(model::Flag::row_inputs, {"auto", "fp32", "int16", "int8"}, o.row_inputs, "basalt museglimmer")) return 2;
+        if (o.row_inputs == "int16" || o.row_inputs == "int8")
+            o.lossy.push_back({"--row-inputs " + o.row_inputs, "--row-inputs " + o.row_inputs + " rounds the inputs of written tokens' large products"});
         return std::nullopt;
     }
     // <|eot|> ends a reply and <|end_of_text|> the text; <|eom|> only ends one message of a reply (its reasoning to

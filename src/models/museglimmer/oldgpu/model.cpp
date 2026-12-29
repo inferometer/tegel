@@ -64,7 +64,9 @@ std::vector<Stage::Setup> Model::stages_of(const Cut& cut, const model::LoadRequ
     s.threads = req.pool_workers;
     s.half_cores = half_cores_;
     s.few_cores = half_cores_ && req.written_attention_cores;
-    s.few_codes = half_cores_ && cut.hosted == 0;   // the CPU's rows are FP32, and an MLP's arithmetic must not hang on where it lies
+    // --row-inputs; the CPU's rows are FP32, and an MLP's arithmetic must not hang on where it lies
+    const std::string_view inputs = req.row_inputs.empty() || req.row_inputs == "auto" ? kRowInputs : std::string_view(req.row_inputs);
+    s.few_codes = half_cores_ && cut.hosted == 0 && inputs != "fp32", s.few_fine = inputs == "int16";
     s.window = cut.draft && req.spec > 1 ? std::max(std::min(req.spec, kRows), static_cast<int>(std::min<int64_t>(kLookup, s.chunk))) : 1;
     std::vector<Stage::Setup> v;
     for (int first = 0; first < pack_.geo.n_layers; first = s.last) {
@@ -168,15 +170,19 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     half_cores_ = core::devices_tensor_cores(devices);
     Cut cut;
     if (!choose(req, cut)) return fail(err_);
+    const char* inputs = "fp32";
     for (const Stage::Setup& s : stages_of(cut, req)) {
+        inputs = !s.few_codes ? "fp32" : s.few_fine ? "int16" : "int8";
         chunk_ = s.chunk, lookup_ = s.window, window_ = std::clamp(req.spec, 1, std::min(kRows, lookup_));
         stages_.push_back(std::make_unique<Stage>());
         if (!stages_.back()->open(s, err_)) return fail(err_);
         const std::string hosted = s.hosted > 0 ? ", " + std::to_string(s.hosted) + " of their MLPs in host memory" : "";
-        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s, written attention %s", s.device, s.first, s.last - 1, hosted.c_str(),
-                          s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.few_cores ? "cores" : "fp32");
+        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s, written attention %s, row inputs %s", s.device, s.first, s.last - 1, hosted.c_str(),
+                          s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.few_cores ? "cores" : "fp32", inputs);
     }
     if (stages_.size() > 1) two_cards_ = "split:" + std::to_string(cut.first) + "/" + std::to_string(g.n_layers);
+    if (half_cores_ && req.written_attention_cores) { rounding_ = "written-attention"; }   // as the stages take it (stages_of)
+    if (inputs != std::string_view("fp32")) { rounding_ += rounding_.empty() ? "row-inputs" : ",row-inputs"; }
     if (stages_.size() > 1)
         for (Crossing& c : crossing_) {
             if (!good(cudaHostAlloc(reinterpret_cast<void**>(&c.rows), static_cast<size_t>(chunk_) * static_cast<size_t>(g.n_embd) * 8, cudaHostAllocPortable), "the cards' exchange", err_)) return fail(err_);

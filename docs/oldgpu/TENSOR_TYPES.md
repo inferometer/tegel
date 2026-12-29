@@ -53,7 +53,7 @@ FP32 attention, and says so in the log ("CUDA0 has no tensor cores"). Measured o
 |---|---|---|
 | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 | yes, any width in blocks | yes |
 | Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, Q2_0 | yes | yes |
-| Q2_K | yes | RTX 20, RTX 30 and GTX 16, with 8-bit activations only |
+| Q2_K | yes | yes, with 8-bit activations only |
 | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S | yes, through shared memory (`row_block.cuh`, `row_grid.cuh`) | yes |
 | NVFP4, MXFP4 | yes, through shared memory (`row_fp4.cuh`) | yes |
 | MXFP8 | yes | on the FP16 tensor cores of RTX 20 and RTX 30, in NemoChonk's dense layers and in routed experts; else FP32 rows |
@@ -132,7 +132,7 @@ decoder.
 | Q5_K | fast | fast | fast | yes |
 | Q6_K, Q8_0 | fast | fast | fast | dense only |
 | Q3_K | fast | fast | fast | experts, one question of 36 tokens |
-| Q2_K | fast; prompts over 64 tokens on GTX 10 in FP32 rows, which is slow | fast | refused | yes, one question of 36 tokens |
+| Q2_K | fast | fast | refused | yes, one question of 36 tokens |
 | Q4_0, Q4_1, Q5_0, Q5_1 | fast | fast | fast | not run |
 | MXFP4 | fast | fast | refused | not run |
 | F32, F16, BF16 | FP32 rows: slow in prompts over 64 tokens (the 35B-A3B's BF16 matrices: FP16 on the tensor cores of RTX cards) | one value at a time: slow | fast | BF16, dense only |
@@ -228,9 +228,15 @@ the texts are was not measured. In a split of such a card and an RTX both cards 
 the output does not depend on which card has which layer.
 
 GTX 10 and GTX 16 agree with each other: with the Qwen4 pack of the README's steps a GTX 1660 SUPER and a GTX 1080 Ti give the same
-logits after 4,000 prompt tokens (measured on 25 December 2026, not since). To check a GTX 16, compare it with a GTX 10, not with an RTX card. A pack with Q2_K matrices is
-the exception: those round their activations on a GTX 16 and stay in FP32 on a GTX 10, whose blocks have too little shared
-memory for that tile (read from the code, not run).
+logits after 4,000 prompt tokens (measured on 25 December 2026, not since). To check a GTX 16, compare it with a GTX 10, not with an RTX card. Q2_K matrices round their
+activations to 8 bits on every card: the kernel test's chunks of Q2_K have the same bits on a GTX 1080, an RTX 2070 and an RTX 3070.
+Up to v0.10.0-tegel.3 a GTX 10 or a Tesla P100, whose blocks have 48 KiB of shared memory, read them in FP32 rows, so its older
+logits of a pack with Q2_K matrices after a prompt of more than 64 tokens are void. The prompt arithmetic of these matrices is now
+the one RTX cards have had in every release. Muse Glimmer 1.5 GSQ-RCO-IQ3_S on a GTX 1080 (K/V FP16, context 16,896, no drafting,
+32 tokens written, 26 MLPs in host memory): 64 tokens 4a72fefb6a786b34 (unchanged), 2,048 tokens 5e49feaa8dbcc23b (was
+b8147fc252128cfc), both the Tesla V100's; the same pack at context 4,096 after another 2,048 tokens 58e2238f181b05b8 (was
+1f33b8a07c14ed3b). With Qwen4-35B-A3B UD-IQ4_XS, which has no Q2_K, a Tesla V100, a Tesla P100 and a GTX 1080 give the same logits
+after 64, 4,000 and 8,192 prompt tokens.
 
 ## NVFP4 and FP8
 

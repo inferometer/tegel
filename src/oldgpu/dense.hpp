@@ -1,8 +1,8 @@
 // src/oldgpu/dense.hpp - the dense matrices of a pack, each in the type the pack stores it in, and their products.
 //
 // Two arithmetics. `cores` false: FP32 on every card, for a decoded window or a short chunk; a row's bits are its own, in any
-// call (row_product.hpp). With Room::few the types IQ1_S to IQ3_S meet 8-bit activations there instead (q8_rows.hpp), a row's
-// bits again its own. `cores` true: a long prompt chunk on the card's tensor cores or byte dot products, the activations rounded to 8 bits
+// call (row_product.hpp). With Room::few the types IQ1_S to IQ3_S meet 8-bit activations there instead (q8_rows.hpp), or any
+// type 16-bit ones (q16_rows.hpp), a row's bits again its own. `cores` true: a long prompt chunk on the card's tensor cores or byte dot products, the activations rounded to 8 bits
 // (16 against Q8_0, FP16 against BF16 and MXFP8).
 //
 // A stage keeps one Dense per card: need() every matrix, open(), then load() and run() each.
@@ -63,6 +63,9 @@ inline constexpr uint64_t kFewLow = few_types({backend::QuantFormat::IQ1_S, back
 inline constexpr uint64_t kFewMore = few_types({backend::QuantFormat::IQ4_XS, backend::QuantFormat::IQ4_NL, backend::QuantFormat::Q2_K, backend::QuantFormat::Q3_K,
                                                 backend::QuantFormat::Q4_K, backend::QuantFormat::Q5_K, backend::QuantFormat::Q6_K});
 
+/// Every type with such rows, for Dense::Room::few_fine.
+inline constexpr uint64_t kFewAll = kFewLow | kFewMore | few_types({backend::QuantFormat::Q8_0});
+
 /// One card's products.
 class Dense {
 public:
@@ -79,6 +82,7 @@ public:
         int columns_out = 0;  ///< the most outputs of a matrix by columns
         int few = 0;          ///< above 0: rows without `cores` go through q8_rows.hpp, so many at a time, for the types of few_types
         uint64_t few_types = kFewLow;   ///< a bit a type
+        bool few_fine = false;   ///< their activations in 16 bits (q16_rows.hpp) instead of 8; a matrix the CPU may compute keeps FP32
         void need(int type, int width);
         uint64_t bytes() const;   ///< on the card
     };
@@ -122,11 +126,12 @@ private:
     int coded_as_ = -1;                              ///< in which layout
     int32_t *part_ids_ = nullptr, *part_bounds_ = nullptr;   ///< run(Sum)'s tables of rows
     std::unique_ptr<prefill::mmq::Context> int8_;
-    /// The rows in 16 bits.
+    /// run() by q8_rows.hpp or q16_rows.hpp.
     bool few_codes(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, std::string& err, bool same_x, int64_t ld_out);
     void* few_ = nullptr;
     int few_rows_ = 0;
     uint64_t few_types_ = 0;
+    bool few_fine_ = false;
     const float* few_of_ = nullptr;                  ///< the rows few_ holds
 };
 

@@ -408,6 +408,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.prefill_cpu_share = o.prefill_cpu_share_given ? o.prefill_cpu_share : -1.0;
     lreq.prompt_attention_fast = o.prompt_attention_fast;
     lreq.written_attention_cores = o.written_attention_cores;
+    lreq.row_inputs = o.row_inputs;
     lreq.side_queues = o.side_queues;
     lreq.prompt_chunk = o.prompt_chunk;
     lreq.pool_workers = o.pool_workers;
