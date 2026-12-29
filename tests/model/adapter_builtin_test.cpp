@@ -266,8 +266,10 @@ int main(int argc, char** argv) {
     constexpr bool old_cards = false;
 #endif
     check(model::no_effect_here(model::Flag::prefill, "qwen4exp") == old_cards && model::no_effect_here(model::Flag::kv_pool, "nemotronh") == old_cards &&
-              model::no_effect_here(model::Flag::max_running, "mistral5") == old_cards,
+              model::no_effect_here(model::Flag::max_running, "nemotronh") == old_cards,
           "flags that the runtimes for cards before RTX 40 do not read are named");
+    check(!model::no_effect_here(model::Flag::max_running, "mistral5") && !model::no_effect_here(model::Flag::max_running, "inkling2"),
+          "NemoChonk and Inkling 2 read --max-running on every card");
     check(!model::no_effect_here(model::Flag::max_running, "qwen4exp") && !model::no_effect_here(model::Flag::ple_io, "qwen4exp") &&
               !model::no_effect_here(model::Flag::kv_pool, "ernie55") && !model::no_effect_here(model::Flag::kv_pool, nullptr),
           "and none that they read, or that another model takes");

@@ -429,7 +429,8 @@ class EngineControl:
 
     def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:
         """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
-        `OK <n> <nx> <ny> <ms>` line per image. Caller holds the service FIFO; with batch slots the control lines are
+        `OK <n> <nx> <ny> <ms>` line per image. The timeout is for the engine's silence: each `ENC BUSY` line of a long
+        encode starts it anew. Caller holds the service FIFO; with batch slots the control lines are
         taken here too (a decoding slot pauses for the encode). ValueError carries the engine's refusal."""
         fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in jobs)
         return self._encode(("ENCM " if register else "ENC ") + fields, len(jobs), "image", timeout)
@@ -482,6 +483,9 @@ class EngineControl:
                 line = line.strip()
                 if line.startswith("ENC ERR"):
                     raise ValueError(f"the {what} could not be read: " + (line[8:].strip() or "the engine refused it"))
+                if line.startswith("ENC BUSY"):               # the encoder works on: a large picture on the CPU takes minutes
+                    deadline = time.monotonic() + timeout
+                    continue
                 if line.startswith("ENC OK "):
                     got.append(line[4:])
                 elif time.monotonic() > deadline:
