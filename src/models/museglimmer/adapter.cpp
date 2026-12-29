@@ -39,6 +39,11 @@ public:
         return {model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::expert_profile};
     }
     void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "museglimmer: no dry run for this card's runtime"; }
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
+        if (row.id != model::Flag::written_attention) return false;
+        oldgpu::Model::written_on_cores() = value.text == "cores";
+        return true;
+    }
 #else
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<MuseGlimmerModel>(); }
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { museglimmer::plan_memory(ask, out); }

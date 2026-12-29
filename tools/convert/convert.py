@@ -1067,6 +1067,10 @@ def main():
         import inkling2_gguf as IG
         IG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
         return
+    if src_arch == "gemma4":   # weights as stored, for Tegel's old-card runtime
+        import gemma4_gguf as GG
+        GG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
+        return
     arch = A.for_architecture(src_arch)
     from gguf_reader import GGUFFile
     a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata, bool(a.sections_from))
