@@ -42,6 +42,11 @@ public:
     std::vector<model::Flag> unread_flags() const override {   // one conversation at a time
         return {model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::draft_vocab};
     }
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
+        if (row.id != model::Flag::side_queues) return false;
+        oldgpu::Model::side_queues() = value.text;
+        return true;
+    }
 #else
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Gemma4Model>(); }
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { gemma4::plan_memory(ask, out); }

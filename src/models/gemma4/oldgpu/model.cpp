@@ -13,6 +13,7 @@
 #include "oldgpu/lay.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 
@@ -23,6 +24,10 @@ namespace {
 constexpr int64_t kContext = 32768;   // without --max-context
 constexpr int kReserveMib = 512;      // a card leaves free without --vram-reserve-mib (Inkling's figure for these cards, not measured for Gemma 4)
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+// --side-queues auto: rows written each way in turn (kept short: the start waits for it), in the order one queue, beside,
+// beside, one queue; and the share of the time the side queue has to save to be taken
+constexpr int kQueueRows = 24, kQueueWarm = 4, kQueueWindow = 4;
+constexpr double kQueueGain = 0.01;
 constexpr uint64_t kDriverRounding = 16 * backend::WeightMemory::kPage;   // what the driver rounds each of the tier's allocations up to, which the count leaves out
 
 std::string gib(uint64_t b) {
@@ -37,6 +42,55 @@ int capability(int device) {
 }
 
 }  // namespace
+
+std::string& Model::side_queues() {
+    static std::string setting = "auto";
+    return setting;
+}
+
+bool Model::choose_queues(std::vector<std::string>& told) {
+    const std::string& setting = side_queues();
+    bool one = setting == "on", few = setting == "on";
+    const auto use = [&](bool a, bool b) {
+        for (Stage* s : stages_) s->beside(a, b);
+    };
+    const int window = std::min(window_, kQueueWindow);
+    const int64_t positions = 2 * kQueueWarm + 2 * kQueueRows;   // of the longer of the two timings, the windows'
+    if (setting == "auto" && pack_.geo.moe() && context_ >= positions * std::max(1, window)) {
+        int64_t fed = 0;
+        // `n` rows, `rows` at a time, of ordinary tokens; the seconds until the cards have computed them
+        const auto write = [&](int n, int rows, bool beside, double& seconds) {
+            use(beside, beside);
+            const auto from = std::chrono::steady_clock::now();
+            for (int i = 0; i < n; i += rows) {
+                int32_t ids[kQueueWindow];
+                for (int r = 0; r < rows; ++r) ids[r] = static_cast<int32_t>(1000 + (fed++ * 7919) % std::max<int64_t>(1, pack_.geo.n_vocab - 2000));
+                if (!feed(ids, rows, false)) return false;
+                for (Stage* s : stages_)
+                    if (!s->drain(err_)) return false;
+            }
+            seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+            return true;
+        };
+        const auto time = [&](int rows, const char* what, bool& beside) {
+            double warm = 0.0, plain = 0.0, aside = 0.0;
+            const int half = kQueueRows / 2 * rows;
+            if (!reset() || !write(kQueueWarm * rows, rows, false, warm) || !write(kQueueWarm * rows, rows, true, warm) || !write(half, rows, false, plain) ||
+                !write(half, rows, true, aside) || !write(half, rows, true, aside) || !write(half, rows, false, plain))
+                return false;
+            beside = aside < plain * (1.0 - kQueueGain);
+            char line[200];
+            std::snprintf(line, sizeof line, "--side-queues auto: %s %s, %.2f ms with the MLP in a queue beside the experts against %.2f in one queue (%d each)",
+                          what, beside ? "on" : "off", aside * 1000.0 / kQueueRows, plain * 1000.0 / kQueueRows, kQueueRows);
+            told.push_back(line);
+            return true;
+        };
+        const std::string windows = "a window of " + std::to_string(window) + " rows";
+        if (!time(1, "a single row", one) || (window > 1 && !time(window, windows.c_str(), few)) || !reset()) return false;
+    }
+    use(one, few);
+    return true;
+}
 
 int64_t Model::default_context(const Geometry& g) { return g.context_length > 0 ? std::min(kContext, g.context_length) : kContext; }
 
@@ -60,6 +114,7 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
     first.least_cc = capability(devices.front());
     for (const int d : devices) first.least_cc = std::min(first.least_cc, capability(d));
     first.half_cores = core::devices_tensor_cores({devices.front(), devices.back()});
+    first.side_queues = side_queues() != "off";
     if (g.moe() && !basalt::oldgpu::rank_experts(req.expert_profile, g.n_layers, g.n_expert, first.ranked, err)) return false;
 
     basalt::oldgpu::LayAsk ask;
@@ -204,6 +259,9 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (split) two_cards_ = "split:" + std::to_string(first.last) + "/" + std::to_string(g.n_layers);
     if (const TensorRef* t = pack_.find("token_embd.weight")) trunk_host_ = t->bytes;
     if (!open_stages(first, split ? &later : nullptr, static_cast<size_t>(chunk_) * static_cast<size_t>(g.n_embd), err_)) return fail(err_);
+    std::vector<std::string> queues;
+    if (!choose_queues(queues)) return fail(err_);
+    for (const std::string& line : queues) basalt::log::info("basalt gemma4", "%s", line.c_str());
     for (const Stage* t : stages_)
         basalt::log::info("basalt gemma4", "card %d: %d layers, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, fp16 KV %.2f GiB now, %d tokens of a prompt at a time, attention %s",
                           t->device(), t->layers(), static_cast<long long>(t->experts().slots()), static_cast<long long>(t->experts().total()),

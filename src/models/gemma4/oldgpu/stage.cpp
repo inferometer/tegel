@@ -84,6 +84,7 @@ Stage::~Stage() {
     if (stream_ == nullptr) return;
     const core::OnDevice on(s_.device);
     cudaStreamSynchronize(stream_);
+    side_.close();
     if (routed_ev_ != nullptr) cudaEventDestroy(routed_ev_);
     cudaStreamDestroy(stream_);
 }
@@ -315,7 +316,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     g_ = s.pack->geo, pack_ = tensors(*s.pack, s.file);
     mem_.device = s.device, mem_.room.half_cores = s.half_cores;
     const core::OnDevice on(s.device);
-    if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
+    if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) || (s.side_queues && !good(side_.open(), "the side queues", err)) ||
         !good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) || !load(err) || !buffers(err))
         return false;
     mem_.room.codes = mem_.room.codes && s.least_cc >= prefill::mmq::kLeastCc;   // the weakest card decides for all
@@ -450,18 +451,18 @@ bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::s
     return true;
 }
 
-bool Stage::mlp(const Layer& l, int rows, bool cores, std::string& err) {
+bool Stage::mlp(const Layer& l, int rows, bool cores, cudaStream_t s, std::string& err) {
     const size_t E = static_cast<size_t>(g_.n_embd);
     for (int r0 = 0; r0 < rows; r0 += kPiece) {
         const int n = std::min(kPiece, rows - r0);
         const float* x = in_ + static_cast<size_t>(r0) * E;
         const bool one = rows == 1 && !cores && l.gate_up.w != nullptr;   // as q, k and v of the attention
         float *gate = one ? one_ : gate_, *up = one ? one_ + g_.n_ff : up_;
-        if (one ? !dense_.run(stream_, l.gate_up, x, one_, 1, false, err)
-                : !dense_.run(stream_, l.gate, x, gate_, n, cores, err) || !dense_.run(stream_, l.up, x, up_, n, cores, err, true))
+        if (one ? !dense_.run(s, l.gate_up, x, one_, 1, false, err)
+                : !dense_.run(s, l.gate, x, gate_, n, cores, err) || !dense_.run(s, l.up, x, up_, n, cores, err, true))
             return false;
-        gelu_mul(gate, up, static_cast<int64_t>(n) * g_.n_ff, gate, stream_);
-        if (!dense_.run(stream_, l.down, gate, y_ + static_cast<size_t>(r0) * E, n, cores, err)) return false;
+        gelu_mul(gate, up, static_cast<int64_t>(n) * g_.n_ff, gate, s);
+        if (!dense_.run(s, l.down, gate, y_ + static_cast<size_t>(r0) * E, n, cores, err)) return false;
     }
     return true;
 }
@@ -515,10 +516,14 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
         after_attention(a, rows, g_.n_embd, stream_);
         // The router and the dense MLP read the same x. The routes go to the host first, and the MLP's three products are
         // queued behind them: the card computes them while the host divides the experts and the CPU and the link start on
-        // those the card lacks.
+        // those the card lacks. With beside() they are in a queue of their own, and the card computes them while it routes
+        // and runs its experts too: a few rows' launches are short of blocks, and one queue has them wait for each other.
+        const bool beside = l.moe >= 0 && !cores && (rows == 1 ? beside_one_ : beside_few_);
+        if (beside && !good(side_.fork(stream_, 1), "the side queue", err)) return false;
         if (l.moe >= 0 && !route(l, rows, cores, err)) return false;
-        if (!mlp(l, rows, cores, err)) return false;
+        if (!mlp(l, rows, cores, beside ? side_[0] : stream_, err)) return false;
         if (l.moe >= 0 && !run_experts(l, rows, how, err)) return false;
+        if (beside && !good(side_.join(stream_, 0), "the side queue", err)) return false;
         FfnEnd f;
         f.x = x_, f.mlp = y_, f.n_post = l.post_ffw, f.scalar = l.scalar, f.eps = g_.rms_eps;
         if (l.moe >= 0) f.routed = routed_, f.n1 = l.post_ffw1, f.n2 = l.post_ffw2;

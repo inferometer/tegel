@@ -27,6 +27,9 @@ public:
     /// The dry run: what plan() would take on each card and in RAM, from the pack's header and index alone.
     static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out);
 
+    /// --side-queues: auto, on or off (Stage::beside). auto is timed on the run's cards when the model has opened.
+    static std::string& side_queues();
+
     static constexpr int kChunk = 4096;   ///< a prompt's rows at a time, where the cards have the room
     static constexpr int kWindow = 16;    ///< rows a decoded feed has at most (Stage::kRingPast holds more)
 
@@ -42,6 +45,10 @@ private:
     static bool lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* file, int64_t context, const std::vector<uint64_t>& free, Lay& out, std::string& err);
     /// The context without --max-context.
     static int64_t default_context(const Geometry& g);
+    /// Sets every stage's beside() by side_queues(). auto: a few rows are written both ways on the open model, a single row
+    /// at a time and, where windows are decoded, a window at a time; what is faster by kQueueGain stays. The conversation
+    /// is empty again afterwards. The lines it tells are logged by plan().
+    bool choose_queues(std::vector<std::string>& told);
 
     int64_t vocab() const override { return pack_.geo.n_vocab; }
     std::vector<model::ConversationCells> cells(int64_t positions) const override;

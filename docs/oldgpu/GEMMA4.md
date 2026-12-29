@@ -63,6 +63,14 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
 - **Cards.** One card; a second as the experts' helper (`--gpu 0,1 --gpu-mode peer`); or the layers divided over two
   (`--gpu-mode split`); `--gpu-mode auto` chooses by what fits. A dense Gemma 4 has no experts for a helper: its second card
   takes layers.
+- **A written token's launches.** A single row's q, k and v are one launch and its gate and up another (the matrices lie one
+  behind the other; each output is the sum its own matrix gives). With `--side-queues` the dense MLP of a layer runs in a
+  queue of its own beside that layer's router and experts, which need nothing of it; the sums and their order stay, so the
+  text does. `auto` (the default) does not go by the kind of card: when the model has opened it writes 24 single rows each
+  way (after 4 warm ones, in the order one queue, beside, beside, one queue) and takes the side queue where it saves 1 % or
+  more; with `--spec` above 1 the same for windows of 4 rows, decided on their own. Both times are in a start line
+  (`--side-queues auto: a single row on, 9.50 ms with the MLP in a queue beside the experts against 9.99 in one queue`).
+  `on` and `off` skip the timing. Long prompts are not touched.
 - **Windows of drafted tokens** are taken (up to 16 rows, verified in one forward) from the chat's own text
   (`--suffix-draft`); the model's own drafter is not written, so `--spec` is 0 unless given.
 - **Without `--max-context`** the context is 32,768 tokens; the reserve a card keeps free is 512 MiB (a figure borrowed
@@ -149,6 +157,30 @@ router and sum 793 against 433, all 16,026 against 11,256.
 | Norms after attention and MLP | 18 and 15 us a launch against 3 | Fewer barriers a row | Up to -0.6 ms |
 | Routes copied to the host in a written token | The card idles 14 us a layer between the router and the MLP (two small copies in the same stream) | The MLP in a second stream, or the routes written by a launch into page-locked memory | -0.4 ms |
 | Router of a long prompt | 40 us a token against 2 | A real matrix product (other sums: behind the gate). A kernel with the same sums a row at a time gained nothing (measured) | Up to -35 us a token |
+
+**A written token's launches** (above). UD-IQ2_XXS, every expert in VRAM, `--spec 0 --max-context 16896`, prompts read cold,
+128 tokens written, tok/s of the two runs of an arm; the arms of a job in turn, there and back; every arm wrote the same
+text at each length. `base` is the program before both changes (63669eb6ed65), the other three are a922f5c48492 with
+`--side-queues off` (the one launch for q, k, v alone), `on` and `auto`. Reading did not change.
+
+| | prompt | base | one launch | + side queue (`on`) | `auto` | llama.cpp b13759 |
+|---|---|---|---|---|---|---|
+| RTX A4000, 140 W | 2,048 | 76.7 76.9 | 78.0 78.2 | 80.9 80.8 | 80.8 80.9 | 93.8 |
+| | 8,192 | 73.5 73.6 | 74.7 74.8 | 77.3 77.2 | 77.2 77.3 | 90.8 |
+| | 16,384 | 69.8 69.9 | 70.8 70.9 | 73.2 73.1 | 73.1 73.2 | 87.3 |
+| RTX 3060, 100 W | 2,048 | 65.2 | 68.0 67.8 | 70.7 70.4 | 70.6 70.4 | 77.4 77.1 |
+| | 8,192 | 61.9 | 64.1 63.8 | 66.3 66.1 | 66.2 66.1 | 75.1 75.0 |
+| | 16,384 | 58.4 | 60.2 59.9 | 62.3 62.2 | 62.1 62.1 | 72.4 72.2 |
+
+`auto` took the side queue in every start: 9.50 against 9.99 and 9.49 against 9.97 ms on the A4000, 10.73 against 11.35
+and 10.75 against 11.38 on the RTX 3060. The base ran once on the RTX 3060 in this job (its other start found the card
+still held by a run before it); an earlier job there gave 65.7 / 62.1 / 58.6. llama.cpp's column is from other jobs on the
+same cards (the A4000's as means of two). Both reference texts (64 and 2,119 tokens after one prompt) came out the same
+with `off`, `on` and `auto`, with `--spec 0` and with `--spec 4`. In windows, one run each on the A4000: the 2,119 tokens
+took 24.98 s with `off`, 24.04 s with `on` and 24.01 s with `auto` (which timed a window of 4 rows at 16.13 against
+17.16 ms); the windows' widths are timed too, so the three runs did not draft alike (232 of 523, 242 of 576, 243 of 572
+drafts kept). Not measured: RTX 20 and GTX cards, two cards, experts in RAM. llama.cpp still writes 9 to 19 % faster on
+these two cards, more the longer the context.
 
 ## Owed before it is called working
 

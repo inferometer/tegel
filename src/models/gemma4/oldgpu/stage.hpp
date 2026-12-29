@@ -25,6 +25,7 @@
 #include "oldgpu/memory.hpp"
 #include "oldgpu/read_stop.hpp"
 #include "oldgpu/row_experts.hpp"
+#include "oldgpu/side_queues.hpp"
 #include "oldgpu/staged_model.hpp"
 #include "oldgpu/token_rows.hpp"
 #include "oldgpu/top_logits.hpp"
@@ -68,6 +69,7 @@ public:
         int ring = 0;                      ///< RoutedExperts::Setup::ring
         double cpu_share = -1.0;           ///< RoutedExperts::Setup::cpu_share
         bool half_cores = false;           ///< every card of the run has FP16 tensor cores
+        bool side_queues = true;           ///< a queue beside the main one may be used (--side-queues other than off): beside()
         int least_cc = 0;                  ///< the lowest compute capability of the run's cards: it decides a long prompt's products
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (layer, expert), most used first
     };
@@ -107,6 +109,9 @@ public:
     bool give_rows(float* host, int rows, std::string& err);
     bool forward(int rows, int64_t pos0, Rows how, std::string& err);
     bool drain(std::string& err);
+    /// The dense MLP of a layer with experts goes into a queue of its own, beside the router and the experts, which need nothing
+    /// of it: for a single row (`one`), for the other rows computed one by one (`few`). The sums and their order stay.
+    void beside(bool one, bool few) { beside_one_ = one && side_.is_open(), beside_few_ = few && side_.is_open(); }
     bool keep(int kept, std::string& err);
     /// `rest` is not used: the output matrix is whole on the last stage's card (see docs/oldgpu/GEMMA4.md, not written).
     bool logits(int row, HeadPart* rest, float* host, std::string& err);
@@ -167,7 +172,8 @@ private:
     bool count(const Setup& s, std::string& err);
 
     bool attention(const Layer& l, int rows, int64_t pos0, bool cores, std::string& err);
-    bool mlp(const Layer& l, int rows, bool cores, std::string& err);
+    /// In queue `s`: the caller ties it to the main one.
+    bool mlp(const Layer& l, int rows, bool cores, cudaStream_t s, std::string& err);
     /// The router's choices on their way to the host; then, behind them, whatever the caller queues while the host waits.
     bool route(const Layer& l, int rows, bool cores, std::string& err);
     bool run_experts(const Layer& l, int rows, Rows how, std::string& err);
@@ -180,6 +186,8 @@ private:
     basalt::oldgpu::ReadStop stop_;
     cudaStream_t stream_ = nullptr;
     cudaEvent_t routed_ev_ = nullptr;
+    basalt::oldgpu::SideQueues side_;
+    bool beside_one_ = false, beside_few_ = false;   ///< beside()
     std::vector<Layer> layers_;
     int n_moe_ = 0;
     basalt::oldgpu::TokenRows table_;
