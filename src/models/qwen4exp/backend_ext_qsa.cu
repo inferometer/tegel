@@ -1,6 +1,7 @@
 // src/models/qwen4exp/backend_ext_qsa.cu - portable CUDA kernels for the attention of the Qwen4 old-GPU QSA extension ops
-// (norm_rope, qsa_decode_attn, qsa_prompt_attn; the choice of cells is in backend_ext_qsa_select.cu).  Plain sm_60+ compatible CUDA (no tensor-core
-// intrinsics, no cp.async/TMA/clusters, no allocations or host synchronization); correctness-first scalar kernels.
+// (norm_rope, qsa_decode_attn, qsa_prompt_attn; the choice of cells is in backend_ext_qsa_select.cu, its pooled keys in
+// backend_ext_qsa_index.cu).  Plain sm_60+ compatible CUDA (no tensor-core intrinsics, no cp.async/TMA/clusters, no
+// allocations or host synchronization); correctness-first scalar kernels.
 // Exact semantics and layouts are documented in include/basalt/models/qwen4exp/backend_ext.hpp.
 #include "models/qwen4exp/backend_ext_qsa.cuh"
 
@@ -659,7 +660,7 @@ Result qsa_prompt_attn_op(backend::Device& d, const QsaAttnPlan& plan, const Qsa
 }
 
 void load_qsa_kernels(QsaKvMode mode) {
-    load_qsa_select_kernels();
+    load_qsa_select_kernels(), load_qsa_index_kernels();
     oldgpu::load_kernels(norm_rope_kernel);
     mode == QsaKvMode::INT8 ? oldgpu::load_kernels(qsa_append_int8_kernel) : oldgpu::load_kernels(qsa_append_f16_kernel);
 }

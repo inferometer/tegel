@@ -199,6 +199,8 @@ Q5_K and Q6_K), converted to a pack of the same size whose every section verifie
   The rows since that commit are the reference; the first build's read rows are not comparable any more.
 - Between RTX cards nothing changes a bit: an RTX 3070 with 8 GB (5,940 of the 10,240 experts on the card, PCIe 4.0 x8, `b3ce540ed`)
   read and wrote the first three conversations with the bytes of the RTX 3060 that holds every expert (3 of 3 each).
+  The same card with an RTX 2070 SUPER in `--gpu-mode split` (20 layers each, every expert on its card, `b3ce540ed`): the same bytes,
+  written and read (3 of 3 each).
   An RTX 2070 with 8 GB (sm_75, 5,524 of 10,240 on the card) did the same with `b3ce540ed`, with `--prefill-cpu-share` 0, 1 and
   not set (`9e56b6f0b`, all ten conversations read), with `--side-queues on` (`2e4268d8c`) and with `auto` taking the queue (`2f1be369a`).
 - The kernel tests passed on that card: `oldgpu_kernels_test` 176 checks, `oldgpu_dense_parity` 532, `oldgpu_hybrid_parity` 60,
@@ -306,7 +308,8 @@ and whole loads differ by up to 6 % there, so pairs in the order off, auto, auto
 
 **RTX 3070** with 8 GB (Ampere; PCIe 4.0 x8, 220 W, Ryzen 5 3600XT; `b3ce540ed`, before the side queue's rule, one load, no
 drafter; 5,933 of 10,240 experts on the card): read 4,170 / 3,884 / 3,479 tok/s at 2,048 / 8,192 / 16,384 and wrote 95.3 / 96.2 /
-94.4. Its rows are the RTX 3060's too.
+94.4; with `--spec 4`, one load, 180.0 / 180.0 / 151.1 (84 of 104, 85 of 105 and 75 of 109 drafts accepted). Its rows are the
+RTX 3060's too.
 
 ## Checked
 
@@ -336,12 +339,11 @@ this runtime (the shared tier's code for it is tested with Nemotron Cascade 3 an
 `oldgpu_hybrid_parity` that K/V heads reserved apart give the bits of heads end to end; both passed on an RTX 3070 and an RTX 2070 SUPER.
 The converter's test (`tools/convert/test_convert_qwen35moe.py`) compares every byte of a pack with its synthetic GGUF.
 
-Not checked: the real model beyond [the runs above](#on-the-real-model); two cards in either mode;
+Not checked: the real model beyond [the runs above](#on-the-real-model); two cards with a helper card (`--gpu-mode peer`) or as `auto` lays them out;
 expert types other than Q8_0 in this model's layers (the tier's own tests cover the types); conversations longer than 6,200 tokens; the server.
 
-**Still owed:** the rows of two cards (split, peer and what `auto` lays out) against one card's; an RTX 3070's and two cards' speeds
-with drafts and with the side queue; a start in which the trial of the two ways decides, on an RTX 20 and on an RTX 30
-card; the same text with `--spec 0` and `--spec 8`.
+**Still owed:** the rows of two cards with a helper card and as `auto` lays them out; two cards' speeds; an RTX 3070's speeds
+with the side queue; a trial of the two ways on an RTX 30 card, and one with drafts that decides; the same text with `--spec 0` and `--spec 8`.
 
 ## Flags
 
@@ -369,8 +371,8 @@ where a drafter is there (half of them where the answer is plain), and takes the
 start line gives the times (`--side-queues auto: a single row: one queue; ms a step, ...`). With experts in RAM it does not time at the start,
 because the start's tokens use far more experts off the card than a text does ([GEMMA4.md](GEMMA4.md)): there the two ways take
 turns on the first written tokens of the replies (128 or 256 steps a way, single rows and full windows apart; half of them run the
-slower way, once a start, 256 tokens at most), and a line then names the way kept. Only a step in which the K/V grows is left
-out; a step that brings an expert onto the card counts, because three written steps in four do (535 of 700 on an RTX 2070). Unless the steps show the other way by a margin, that is the way
+slower way, once a start, 256 tokens at most), and a line then names the way kept. A window narrower than the full
+one is not timed and runs the way kept so far. Only a step in which the K/V grows is left out; a step that brings an expert onto the card counts, because three written steps in four do (535 of 700 on an RTX 2070). Unless the steps show the other way by a margin, that is the way
 texts measured for the placement: the side queue on one RTX 20 card, one queue everywhere else. Until the line a run's speed is
 a mix of both, so a timed comparison sets `on` or `off`. On the RTX 3060, which holds every
 expert, `auto` took the queue in every start and wrote 3 to 5 % faster without drafts (83.5 / 82.5 / 78.8 to 87.8 / 86.7 / 82.8 tok/s
@@ -380,5 +382,7 @@ after two that do not count, the same tokens in all) wrote a token in 10.97 and 
 (5.6 %), and with windows of up to 4 in 7.19 and 7.61 against 7.01 and 7.30 (3.3 %), so on one RTX 20 card the queue is the way kept; on the GTX 1080
 `on` and `off` are within 1 %, so there it is one queue
 ([technique 44](TECHNIQUES.md#44-experts-of-a-few-tokens-in-several-queues)), and so it is on RTX 30 and GTX 16 cards and on two
-cards with experts in RAM, which have not been measured. The trial itself has not been seen to decide on a card with this
-model yet. The rows written for the timing leave nothing in the experts' counts.
+cards with experts in RAM, which have not been measured. The trial on that RTX 2070 (`e9b7f0dd4`): five starts
+without drafts each decided at the first check, after 128 steps a way, for the shared expert beside, with gains of +4.2 % +- 0.9,
++4.8 +- 0.8, +5.1 +- 0.8, +4.9 +- 0.8 and +6.0 +- 0.8 (standard errors). A drafted start of 706 written tokens held too few single
+rows and full windows to decide; no trial has ended by its bound on a card, and no other card has run one. The rows written for the timing leave nothing in the experts' counts.

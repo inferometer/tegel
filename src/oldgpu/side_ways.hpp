@@ -163,6 +163,8 @@ public:
     /// The way of the next step.
     int way() const { return decided_ ? kept_ : (turn_ % 4 == 1 || turn_ % 4 == 2 ? 1 : 0); }
     bool decided() const { return decided_; }
+    /// The way kept when nothing is shown (Rule::prior).
+    int prior() const { return rule_.prior; }
     const Found& found() const { return found_; }
     /// The step that way() was asked for has run in `way` and took `ms`. Returns true when this step decided.
     bool took(int way, double ms, bool clean = true) {
@@ -249,14 +251,14 @@ public:
     }
     bool on() const { return tries_[0] || tries_[1]; }
     /// The way of a written feed of `n` rows: 0 the plain one, -1 when rows of that count are not tried and keep the way they
-    /// have. A window counts at the full width `full`; a narrower one runs the plain way until the windows are decided and
-    /// their way after.
+    /// have. A window counts at the full width `full`; a narrower one runs the windows' prior way until they are decided
+    /// and their way after.
     int begin(int n, int full) {
         const int kind = n == 1 ? 0 : 1;
         if (!tries_[kind]) return -1;
         const SideTrial& t = trial_[kind];
         const bool timed = !t.decided() && (kind == 0 || n == full);
-        const int way = timed || t.decided() ? t.way() : 0;
+        const int way = timed || t.decided() ? t.way() : t.prior();
         if (timed) step_ = kind, step_way_ = way, step_from_ = std::chrono::steady_clock::now();
         return way;
     }

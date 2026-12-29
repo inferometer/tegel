@@ -200,6 +200,17 @@ int main() {
         n = run(m, 0.99, 0, 5000, nullptr, 3);
         check(m.decided() && m.way() == 1 && n == 512 && m.found().open && !m.found().few && m.found().steps >= 128 && m.found().steps < 256, "an end with enough clean steps checks them and leaves nothing open");
         check(SideTrial().line("a single row", names) == "--side-queues auto: a single row: not decided", "no line before a decision");
+        // the steps of a model: single rows are not tried here, windows are, with the second way as their prior
+        basalt::oldgpu::SideSteps steps;
+        check(!steps.on() && steps.begin(1, 4) == -1 && !steps.timed(), "steps: nothing is tried before set()");
+        steps.set(false, true, 0, 1);
+        bool window = false;
+        check(steps.on() && steps.begin(1, 4) == -1 && !steps.timed() && steps.end(true, window) == nullptr, "steps: rows that are not tried keep their way and time nothing");
+        check(steps.begin(2, 4) == 1 && !steps.timed(), "steps: a window narrower than the full one runs the windows' prior way, untimed");
+        check(steps.begin(4, 4) == 0 && steps.timed() && steps.end(true, window) == nullptr && !steps.timed(), "steps: a full window is timed, in the trial's turn");
+        check(steps.begin(4, 4) == 1 && steps.timed(), "steps: the next full window takes the other way");
+        steps.drop();
+        check(!steps.timed() && steps.end(true, window) == nullptr && steps.begin(4, 4) == 1, "steps: a dropped step counts for nothing, and the turn stays");
     }
     std::printf(failed ? "%d failed\n" : "side ways: all passed\n", failed);
     return failed ? 1 : 0;

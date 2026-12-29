@@ -261,7 +261,7 @@ protected:
     /// For a model whose stages run decoded rows in two ways that give the same bits (a side queue): the faster one is found
     /// on the replies' own tokens (SideTrial, side_ways.hpp), for single rows and for windows apart. From plan(), once the
     /// stages are open. A step is a decoded feed up to the first logits or shortlist asked of it; a window counts at the full
-    /// width (window_rows()), a narrower one runs the plain way until the windows are decided and their way after. A step in
+    /// width (window_rows()), a narrower one runs the windows' prior way until they are decided and their way after. A step in
     /// which a K/V block was backed or an expert took a place on a card counts for neither way.
     /// `prior_single`, `prior_windows`: the way each keeps when its trial stays inside the margin (SideTrial::Rule::prior).
     void try_side_ways(bool single, bool windows, int prior_single = 0, int prior_windows = 0) {
