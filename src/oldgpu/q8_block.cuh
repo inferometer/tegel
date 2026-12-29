@@ -1,12 +1,14 @@
 // src/oldgpu/q8_block.cuh - the kernels of q8_rows.hpp and their readers of the packed types. For up to 8 rows nothing is
 // staged: weights and codes are read where they lie, a block of 128 threads on one weight row, as llama.cpp's mul_mat_vec_q does
 // (ggml-cuda/mmvq.cu and vecdotq.cuh, commit 237d04487; Copyright (c) 2023-2026 The ggml authors, MIT licence: see
-// THIRD_PARTY_LICENSES). From 7 rows on a tile stages a span in shared memory for the int8 tensor cores.
+// THIRD_PARTY_LICENSES). From 8 or 9 rows on a tile stages a span in shared memory for the int8 tensor cores.
 #pragma once
 
 #include "basalt/kernels/dp4a.hpp"
 #include "oldgpu/q8_rows.hpp"
 #include "oldgpu/row_grid.cuh"
+
+#include <type_traits>
 
 namespace basalt::oldgpu::row {
 
@@ -62,6 +64,31 @@ ROW_FN void mma_bytes(int (&c)[4], const int (&a)[4], const int (&b)[2]) {
 }
 
 
+/// N words from an even address on, by aligned loads, none of a word past the last that holds a value; by halves if not kWhole.
+template <bool kWhole, int N>
+ROW_FN void words(const uint8_t* p, uint32_t (&w)[N]) {
+    if constexpr (!kWhole) {
+#pragma unroll
+        for (int i = 0; i < N; ++i) w[i] = u32_2(p + 4 * i);
+        return;
+    }
+    const uint32_t late = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)) & 2u;
+    const uint32_t* a = reinterpret_cast<const uint32_t*>(p - late);
+    uint32_t v[N + 1];
+#pragma unroll
+    for (int i = 0; i < N; ++i) v[i] = a[i];
+    v[N] = a[late != 0 ? N : N - 1];
+#pragma unroll
+    for (int i = 0; i < N; ++i) w[i] = __funnelshift_rc(v[i], v[i + 1], 8 * late);
+}
+/// Eight words from an address of 16 bytes' alignment on, or by halves.
+template <bool kWhole>
+ROW_FN void words16(const uint8_t* p, uint32_t (&w)[8]) {
+    if constexpr (!kWhole) return words<false>(p, w);
+    const uint4 a = reinterpret_cast<const uint4*>(p)[0], b = reinterpret_cast<const uint4*>(p)[1];
+    w[0] = a.x, w[1] = a.y, w[2] = a.z, w[3] = a.w, w[4] = b.x, w[5] = b.y, w[6] = b.z, w[7] = b.w;
+}
+
 /// group(b, table, g, w, f): the values 32 g to 32 g + 31 of the span at b, an even address in device memory, are the signed
 /// bytes of w's eight words times f[0], or the first 16 times f[0] and the others times f[1] (kHalves), in steps of unit(b).
 /// The types IQ2_XXS to IQ3_S read their grids as llama.cpp's vec_dot_*_q8_1 do (ggml-cuda/vecdotq.cuh, MIT): a word of four
@@ -92,8 +119,11 @@ struct Q8Span<QuantFormat::IQ3_S> {
     static constexpr bool kHalves = false, kTable = false;
     static constexpr int kBytes = 110;
     ROW_FN static float unit(const uint8_t* b) { return half(u16(b)); }
+    template <bool kWhole>
     ROW_FN static void group(const uint8_t* b, const uint16_t*, int g, uint32_t (&w)[8], int (&f)[2]) {
-        const uint32_t q[2] = {u32_2(b + 2 + 8 * g), u32_2(b + 6 + 8 * g)}, signs = u32_2(b + 74 + 4 * g), high = b[66 + g];
+        uint32_t q[2];
+        words<kWhole>(b + 2 + 8 * g, q);
+        const uint32_t signs = u32_2(b + 74 + 4 * g), high = b[66 + g];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const uint32_t s = (signs >> (8 * (i >> 1))) & 255u;
@@ -116,8 +146,11 @@ struct Q8Span<QuantFormat::IQ3_XXS> {
     static constexpr bool kHalves = false, kTable = false;
     static constexpr int kBytes = 98;
     ROW_FN static float unit(const uint8_t* b) { return half(u16(b)) * 0.25f; }
+    template <bool kWhole>
     ROW_FN static void group(const uint8_t* b, const uint16_t*, int g, uint32_t (&w)[8], int (&f)[2]) {
-        const uint32_t q[2] = {u32_2(b + 2 + 8 * g), u32_2(b + 6 + 8 * g)}, aux = u32_2(b + 66 + 4 * g);
+        uint32_t q[2];
+        words<kWhole>(b + 2 + 8 * g, q);
+        const uint32_t aux = u32_2(b + 66 + 4 * g);
 #pragma unroll
         for (int i = 0; i < 8; ++i) w[i] = signed4(iq3xxs_grid[(q[i >> 2] >> (8 * (i & 3))) & 255u], signs4(signs_of7(aux >> (7 * (i >> 1))), i & 1));
         f[0] = odd(aux >> 28);
@@ -137,8 +170,11 @@ struct Q8Span<QuantFormat::IQ2_XXS> {
     static constexpr bool kHalves = false, kTable = false;
     static constexpr int kBytes = 66;
     ROW_FN static float unit(const uint8_t* b) { return half(u16(b)) * 0.125f; }
+    template <bool kWhole>
     ROW_FN static void group(const uint8_t* b, const uint16_t*, int g, uint32_t (&w)[8], int (&f)[2]) {
-        const uint32_t q = u32_2(b + 2 + 8 * g), aux = u32_2(b + 6 + 8 * g);
+        uint32_t both[2];
+        words<kWhole>(b + 2 + 8 * g, both);
+        const uint32_t q = both[0], aux = both[1];
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const uint2 grid = reinterpret_cast<const uint2*>(iq2xxs_grid)[(q >> (8 * l)) & 255u];
@@ -162,8 +198,11 @@ struct Q8Span<QuantFormat::IQ2_XS> {
     static constexpr bool kHalves = true, kTable = false;
     static constexpr int kBytes = 74;
     ROW_FN static float unit(const uint8_t* b) { return half(u16(b)) * 0.125f; }
+    template <bool kWhole>
     ROW_FN static void group(const uint8_t* b, const uint16_t*, int g, uint32_t (&w)[8], int (&f)[2]) {
-        const uint32_t q[2] = {u32_2(b + 2 + 8 * g), u32_2(b + 6 + 8 * g)}, scales = b[66 + g];
+        uint32_t q[2];
+        words<kWhole>(b + 2 + 8 * g, q);
+        const uint32_t scales = b[66 + g];
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const uint32_t one = (q[l >> 1] >> (16 * (l & 1))) & 0xffffu, s = signs_of7(one >> 9);
@@ -238,11 +277,12 @@ struct Q8Span<QuantFormat::Q3_K> {   // 32 bytes of third bits, 64 of two-bit co
     static constexpr bool kHalves = true, kTable = false;
     static constexpr int kBytes = 110;
     ROW_FN static float unit(const uint8_t* b) { return half(u16(b + 108)); }
+    template <bool kWhole>
     ROW_FN static void group(const uint8_t* b, const uint16_t*, int g, uint32_t (&w)[8], int (&f)[2]) {
-        const uint8_t* q = b + 32 + 32 * (g >> 2);   // value i of the group: bits 2 (g mod 4) of byte i of its half, and bit g of third-bit byte i
+        uint32_t low[8], third[8];   // value i of the group: bits 2 (g mod 4) of byte i of its half, and bit g of third-bit byte i
+        words<kWhole>(b + 32 + 32 * (g >> 2), low), words<kWhole>(b, third);
 #pragma unroll
-        for (int k = 0; k < 8; ++k)
-            w[k] = __vsub4(((u32_2(q + 4 * k) >> (2 * (g & 3))) & 0x03030303u) | (((u32_2(b + 4 * k) >> g) & 0x01010101u) << 2), 0x04040404u);
+        for (int k = 0; k < 8; ++k) w[k] = __vsub4(((low[k] >> (2 * (g & 3))) & 0x03030303u) | (((third[k] >> g) & 0x01010101u) << 2), 0x04040404u);
         factors(b, g, f);
     }
     ROW_FN static void pair(const uint8_t* b, const uint16_t*, int g, int l, uint32_t (&w)[2], int (&f)[2]) {
@@ -269,10 +309,11 @@ struct Q8Span<QuantFormat::Q2_K> {   // 16 bytes of a scale and a minimum, 64 of
     static constexpr int kBytes = 84;
     ROW_FN static float unit(const uint8_t* b) { return half(u16(b + 80)); }
     ROW_FN static float unit_min(const uint8_t* b) { return half(u16(b + 82)); }
+    template <bool kWhole>
     ROW_FN static void group(const uint8_t* b, const uint16_t*, int g, uint32_t (&w)[8], int (&f)[2]) {
-        const uint8_t* q = b + 16 + 32 * (g >> 2);   // value i of the group: bits 2 (g mod 4) of byte i of its half
+        words<kWhole>(b + 16 + 32 * (g >> 2), w);   // value i of the group: bits 2 (g mod 4) of byte i of its half
 #pragma unroll
-        for (int k = 0; k < 8; ++k) w[k] = (u32_2(q + 4 * k) >> (2 * (g & 3))) & 0x03030303u;
+        for (int k = 0; k < 8; ++k) w[k] = (w[k] >> (2 * (g & 3))) & 0x03030303u;
         f[0] = b[2 * g] & 15, f[1] = b[2 * g + 1] & 15;
     }
     ROW_FN static void pair(const uint8_t* b, const uint16_t*, int g, int l, uint32_t (&w)[2], int (&f)[2]) {
@@ -288,12 +329,15 @@ struct Q8SpanK45 {   // the two steps, 12 bytes of six-bit scales and minima, (Q
     static constexpr int kBytes = Five ? 176 : 144;
     ROW_FN static float unit(const uint8_t* b) { return half(u16(b)); }
     ROW_FN static float unit_min(const uint8_t* b) { return half(u16(b + 2)); }
+    template <bool kWhole>
     ROW_FN static void group(const uint8_t* b, const uint16_t*, int g, uint32_t (&w)[8], int (&f)[2]) {
-        const uint8_t* q = b + (Five ? 48 : 16) + 32 * (g >> 1);
+        uint32_t fifth[8];   // a span is whole 16 bytes, and so a row
+        words16<kWhole>(b + (Five ? 48 : 16) + 32 * (g >> 1), w);
+        if constexpr (Five) words16<kWhole>(b + 16, fifth);
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            w[k] = (u32_2(q + 4 * k) >> (4 * (g & 1))) & 0x0F0F0F0Fu;
-            if constexpr (Five) w[k] |= ((u32_2(b + 16 + 4 * k) >> g) & 0x01010101u) << 4;
+            w[k] = (w[k] >> (4 * (g & 1))) & 0x0F0F0F0Fu;
+            if constexpr (Five) w[k] |= ((fifth[k] >> g) & 0x01010101u) << 4;
         }
         int least;
         scale_min6(b + 4, g, f[0], least);
@@ -323,11 +367,16 @@ struct Q8Span<QuantFormat::Q6_K> {   // 128 bytes of low nibbles, 64 of upper tw
     static constexpr bool kHalves = true, kTable = false;
     static constexpr int kBytes = 210;
     ROW_FN static float unit(const uint8_t* b) { return half(u16(b + 208)); }
+    template <bool kWhole>
     ROW_FN static void group(const uint8_t* b, const uint16_t*, int g, uint32_t (&w)[8], int (&f)[2]) {
-        const uint8_t *low = b + 64 * (g >> 2) + 32 * (g & 1), *high = b + 128 + 32 * (g >> 2);
+        const uint8_t *at_low = b + 64 * (g >> 2) + 32 * (g & 1), *at_high = b + 128 + 32 * (g >> 2);
+        uint32_t low[8], high[8];
+        if constexpr (kWhole) words<true>(at_low, low), words<true>(at_high, high);
 #pragma unroll
-        for (int k = 0; k < 8; ++k)
-            w[k] = __vsub4(((u32_2(low + 4 * k) >> (4 * ((g >> 1) & 1))) & 0x0F0F0F0Fu) | (((u32_2(high + 4 * k) >> (2 * (g & 3))) & 0x03030303u) << 4), 0x20202020u);
+        for (int k = 0; k < 8; ++k) {
+            if constexpr (!kWhole) low[k] = u32_2(at_low + 4 * k), high[k] = u32_2(at_high + 4 * k);   // in turn: all of one first costs an RTX 3060 8 %
+            w[k] = __vsub4(((low[k] >> (4 * ((g >> 1) & 1))) & 0x0F0F0F0Fu) | (((high[k] >> (2 * (g & 3))) & 0x03030303u) << 4), 0x20202020u);
+        }
         f[0] = static_cast<int8_t>(b[192 + 2 * g]), f[1] = static_cast<int8_t>(b[193 + 2 * g]);
     }
     ROW_FN static void pair(const uint8_t* b, const uint16_t*, int g, int l, uint32_t (&w)[2], int (&f)[2]) {
@@ -345,10 +394,13 @@ struct Q8Span<QuantFormat::IQ4_XS> {   // the step, the scales' upper bits, thei
     static constexpr bool kHalves = false, kTable = false;
     static constexpr int kBytes = 136;
     ROW_FN static float unit(const uint8_t* b) { return half(u16(b)); }
+    template <bool kWhole>
     ROW_FN static void group(const uint8_t* b, const uint16_t*, int g, uint32_t (&w)[8], int (&f)[2]) {
+        uint32_t q[4];
+        words<kWhole>(b + 8 + 16 * g, q);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const uint2 v = table16(u32_2(b + 8 + 16 * g + 4 * j), kvalues_iq4nl);
+            const uint2 v = table16(q[j], kvalues_iq4nl);
             w[j] = v.x, w[4 + j] = v.y;
         }
         f[0] = static_cast<int>(((static_cast<uint32_t>(b[4 + (g >> 1)]) >> (4 * (g & 1))) & 15u) | (((u16(b + 2) >> (2 * g)) & 3u) << 4)) - 32;
@@ -364,10 +416,13 @@ struct Q8Span<QuantFormat::IQ4_NL> {   // blocks of 32 values: the step, 16 byte
     static constexpr bool kHalves = false, kTable = false;
     static constexpr int kBytes = 144;
     ROW_FN static float unit(const uint8_t* b, int g) { return half(u16(b + 18 * g)); }
+    template <bool kWhole>
     ROW_FN static void group(const uint8_t* b, const uint16_t*, int g, uint32_t (&w)[8], int (&f)[2]) {
+        uint32_t q[4];
+        words<kWhole>(b + 18 * g + 2, q);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const uint2 v = table16(u32_2(b + 18 * g + 2 + 4 * j), kvalues_iq4nl);
+            const uint2 v = table16(q[j], kvalues_iq4nl);
             w[j] = v.x, w[4 + j] = v.y;
         }
         f[0] = 1;
@@ -382,9 +437,9 @@ struct Q8Span<QuantFormat::Q8_0> {   // blocks of 32 values: the step, 32 bytes
     static constexpr bool kHalves = false, kTable = false;
     static constexpr int kBytes = 272;
     ROW_FN static float unit(const uint8_t* b, int g) { return half(u16(b + 34 * g)); }
+    template <bool kWhole>
     ROW_FN static void group(const uint8_t* b, const uint16_t*, int g, uint32_t (&w)[8], int (&f)[2]) {
-#pragma unroll
-        for (int k = 0; k < 8; ++k) w[k] = u32_2(b + 34 * g + 2 + 4 * k);
+        words<kWhole>(b + 34 * g + 2, w);
         f[0] = 1;
     }
     ROW_FN static void pair(const uint8_t* b, const uint16_t*, int g, int l, uint32_t (&w)[2], int (&f)[2]) {
@@ -392,13 +447,20 @@ struct Q8Span<QuantFormat::Q8_0> {   // blocks of 32 values: the step, 32 bytes
     }
 };
 
+/// A group; kWhole: read in whole words, where the type has the choice (not IQ1 and IQ2_S).
+template <QuantFormat F, bool kWhole>
+ROW_FN void q8_group(const uint8_t* b, const uint16_t* table, int g, uint32_t (&w)[8], int (&f)[2]) {
+    if constexpr (requires { Q8Span<F>::template group<kWhole>(b, table, g, w, f); }) Q8Span<F>::template group<kWhole>(b, table, g, w, f);
+    else Q8Span<F>::group(b, table, g, w, f);
+}
+
 /// The words l and 4 + l of a group and its factors: what a thread of the tile needs. A reader without pair() gives its group.
 template <QuantFormat F>
 ROW_FN void q8_pair(const uint8_t* b, const uint16_t* table, int g, int l, uint32_t (&w)[2], int (&f)[2]) {
     if constexpr (requires { Q8Span<F>::pair(b, table, g, l, w, f); }) Q8Span<F>::pair(b, table, g, l, w, f);
     else {
         uint32_t all[8];
-        Q8Span<F>::group(b, table, g, all, f);
+        q8_group<F, true>(b, table, g, all, f);
         w[0] = all[l], w[1] = all[4 + l];
     }
 }
@@ -428,25 +490,40 @@ ROW_FN int q8_sums(const int (&m)[2], const uint4& c0, const uint4& c1) {
     return m[0] * sum(c0.w, sum(c0.z, sum(c0.y, sum(c0.x, 0)))) + m[1] * sum(c1.w, sum(c1.z, sum(c1.y, sum(c1.x, 0))));
 }
 
-/// Block (o, r) of 128 threads: weight row o with the V rows of activations from V r on, of which the first n are there. The
-/// threads stride along the row, eight to a span and 16 spans at a time, so that a row's reads are under way at once, and a
-/// thread keeps its own sum over the passes (llama.cpp's mul_mat_vec_q, MIT): thread 8 j + g is the chain (j, g) of q8_rows.hpp.
-template <QuantFormat F, int V>
-__global__ void __launch_bounds__(128) q8_chain_kernel(const uint8_t* __restrict__ w, int64_t row_bytes, int n_in, Q8Codes x, const uint16_t* __restrict__ table,
+/// Block (o, r) of 128 threads: weight row o with the V rows of activations from V r on, of which the first n are there; of a
+/// matrix with at most 8 spans a row (kShort) the weight rows 2 o and 2 o + 1, two warps each, as only chains of the first two
+/// quarters have spans then. The threads stride along the row, eight to a span and 16 spans at a time, so that a row's reads are
+/// under way at once, and a thread keeps its own sum over the passes (llama.cpp's mul_mat_vec_q, MIT): thread 8 j + g is the chain
+/// (j, g) of q8_rows.hpp. Whole words are the faster read of every type in short rows, and on RTX 20 cards in all; in longer ones
+/// RTX 30 cards take up to 23 % longer with them, and have them where none of three such cards lost (kWordsUpTo).
+inline constexpr int kShortRow = 8 * kSpan;
+/// The longest row an RTX 30 card reads in whole words.
+template <QuantFormat F>
+inline constexpr int kWordsUpTo = F == QuantFormat::Q3_K ? 1 << 30 : F == QuantFormat::Q4_K || F == QuantFormat::Q5_K ? 32 * kSpan : kShortRow;
+/// kWhole: RTX 30 cards read in whole words; a kernel with both reads was 2 % slower than one with either.
+template <QuantFormat F, int V, bool kShort, bool kWhole>
+__global__ void __launch_bounds__(128) q8_chain_kernel(const uint8_t* __restrict__ w, int64_t row_bytes, int n_out, int n_in, Q8Codes x, const uint16_t* __restrict__ table,
                                                       float* __restrict__ out, int64_t ld_out, int n) {
     using Span = Q8Span<F>;
     __shared__ float last[V][4];
-    const int g = threadIdx.x & 7, spans = n_in / kSpan;
-    const uint8_t* row = w + blockIdx.x * row_bytes;
+    const unsigned o = kShort ? 2 * blockIdx.x + (threadIdx.x >> 6) : blockIdx.x;
+    const int g = threadIdx.x & 7, spans = !kShort || o < static_cast<unsigned>(n_out) ? n_in / kSpan : 0;
+    const uint8_t* row = w + o * row_bytes;
     const int64_t r0 = static_cast<int64_t>(blockIdx.y) * V;
     float acc[V] = {};
-    for (int sp = threadIdx.x >> 3; sp < spans; sp += 16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool kWords = kWhole;
+#else
+    constexpr bool kWords = true;
+#endif
+    for (int sp = kShort ? (threadIdx.x >> 3) & 7 : threadIdx.x >> 3; sp < spans; sp += 16) {
         const uint8_t* b = row + sp * kQ8Bytes<F>;
         uint32_t v[8];
-        int f[2], m[2] = {};
-        Span::group(b, table, g, v, f);
+        int f[2];
+        [[maybe_unused]] int m[2] = {};
+        q8_group<F, kWords>(b, table, g, v, f);
         const float unit = q8_unit<F>(b, g);
-        float unit_min = 0.0f;
+        [[maybe_unused]] float unit_min = 0.0f;
         if constexpr (kQ8Min<F>) Span::mins(b, g, m), unit_min = -Span::unit_min(b);
 #pragma unroll
         for (int k = 0; k < V; ++k) {
@@ -465,7 +542,23 @@ __global__ void __launch_bounds__(128) q8_chain_kernel(const uint8_t* __restrict
         if ((threadIdx.x & 31) == 0) last[k][threadIdx.x >> 5] = acc[k];
     }
     __syncthreads();
-    if (threadIdx.x < static_cast<unsigned>(min(V, n))) out[(r0 + threadIdx.x) * ld_out + blockIdx.x] = (last[threadIdx.x][0] + last[threadIdx.x][1]) + (last[threadIdx.x][2] + last[threadIdx.x][3]);
+    if constexpr (kShort) {
+        const int k = threadIdx.x >> 1, side = threadIdx.x & 1, to = 2 * blockIdx.x + side;
+        if (k < min(V, n) && to < n_out) out[(r0 + k) * ld_out + to] = (last[k][2 * side] + last[k][2 * side + 1]) + 0.0f;   // the two empty quarters
+    } else if (threadIdx.x < static_cast<unsigned>(min(V, n))) {
+        out[(r0 + threadIdx.x) * ld_out + blockIdx.x] = (last[threadIdx.x][0] + last[threadIdx.x][1]) + (last[threadIdx.x][2] + last[threadIdx.x][3]);
+    }
+}
+
+/// Rows of activations 0 to n - 1, at most V, through q8_chain_kernel with the read that n_in takes. rtx30: such a card; Q8_0, which has
+/// nothing to decode, took an RTX A4000 4 % longer there for one row with two weight rows a block.
+template <QuantFormat F, int V>
+void q8_chain_launch(cudaStream_t s, bool rtx30, const uint8_t* w, int64_t row_bytes, int n_out, int n_in, Q8Codes x, const uint16_t* table, float* out, int64_t ld_out, int n) {
+    const auto rows = [&](int of) { return dim3(static_cast<unsigned>((n_out + of - 1) / of)); };
+    if (n_in <= kShortRow && !(rtx30 && F == QuantFormat::Q8_0 && V == 1)) return q8_chain_kernel<F, V, true, true><<<rows(2), 128, 0, s>>>(w, row_bytes, n_out, n_in, x, table, out, ld_out, n);
+    if constexpr (kWordsUpTo<F> > kShortRow)
+        if (n_in <= kWordsUpTo<F>) return q8_chain_kernel<F, V, false, true><<<rows(1), 128, 0, s>>>(w, row_bytes, n_out, n_in, x, table, out, ld_out, n);
+    if constexpr (kWordsUpTo<F> != 1 << 30) q8_chain_kernel<F, V, false, false><<<rows(1), 128, 0, s>>>(w, row_bytes, n_out, n_in, x, table, out, ld_out, n);
 }
 
 inline constexpr int kQ8TileRows = 16;   ///< rows of activations the tile takes in one pass over the weights

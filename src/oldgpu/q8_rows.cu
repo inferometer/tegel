@@ -47,11 +47,14 @@ struct Call {
     float* out;
     int64_t ld_out;
     int device;
-    bool tile;   ///< windows of kTileFrom rows and more on the int8 tensor cores
+    bool tile;   ///< windows of kTileFrom<F> rows and more on the int8 tensor cores
     bool few;    ///< windows of few_from<F>() rows and more by q8_few_kernel
+    bool rtx30;  ///< such a card, whichever way was asked for
 };
 
-constexpr int kTileFrom = 7;
+/// The window from which the tile is the faster way on RTX 20 cards, measured on an RTX 2070 at 17,408 x 5,120 and 12,288 x 2,048 (docs/oldgpu/TECHNIQUES.md, 40).
+template <QuantFormat F>
+constexpr int kTileFrom = F == QuantFormat::Q4_K || F == QuantFormat::Q5_K ? 9 : 8;
 /// The window from which q8_few_kernel is the faster way for a type and a shape, measured on an RTX A4000 (docs/oldgpu/TECHNIQUES.md,
 /// 41). Q8_0's chains decode nothing and hold out to 4 rows; the kernel's IQ1 decoding costs three chains of one row, so those
 /// types take it only where two launches of chains would be needed anyway; the other grid types gain at 3 rows only where the
@@ -91,7 +94,7 @@ template <QuantFormat F, int V>
 int chains(const Call& c, const uint16_t* t, int at) {
     const int n = std::min(V, c.rows - at);
     const Q8Codes x{c.x.codes + static_cast<int64_t>(at) * c.n_in, c.x.d + static_cast<int64_t>(at) * (c.n_in / kGroup), nullptr};
-    row::q8_chain_kernel<F, V><<<dim3(static_cast<unsigned>(c.n_out)), 128, 0, c.s>>>(c.w, c.row_bytes, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
+    row::q8_chain_launch<F, V>(c.s, c.rtx30, c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
     return at + n;
 }
 
@@ -110,7 +113,7 @@ bool pick(const Call& c) {
             at += n;
             continue;
         }
-        if (c.tile && !c.few && n >= kTileFrom) {   // with the few-row kernel on the card, what it leaves is the chains'
+        if (c.tile && !c.few && n >= kTileFrom<F>) {   // with the few-row kernel on the card, what it leaves is the chains'
             row::q8_tile_kernel<F><<<dim3(static_cast<unsigned>((c.n_out + 31) / 32)), 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
             at += n;
             continue;
@@ -182,8 +185,9 @@ cudaError_t q8_product_by(cudaStream_t s, QuantFormat f, const uint8_t* w, int n
     if (const cudaError_t e = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device); e != cudaSuccess) return e;
     const bool cores = 10 * major + minor >= 75, copies = major >= 8;   // int8 tensor cores; copies to shared memory without a register
     if ((tile == 1 && !cores) || (tile == 2 && !copies)) return cudaErrorNotSupported;
+    if (reinterpret_cast<uintptr_t>(w) % q8_rows_align(f) != 0) return cudaErrorInvalidValue;
     const Call c{s, w, static_cast<int64_t>(n_in / backend::lowbit::block_elems(f)) * backend::lowbit::block_bytes(f), n_out, n_in, x, rows, out, ld_out, device,
-                 tile == 1 || (tile < 0 && cores), tile == 2 || (tile < 0 && copies)};
+                 tile == 1 || (tile < 0 && cores), tile == 2 || (tile < 0 && copies), copies};
     return dispatch(f, c) ? cudaGetLastError() : cudaErrorInvalidValue;
 }
 
