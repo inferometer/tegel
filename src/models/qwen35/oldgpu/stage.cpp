@@ -134,12 +134,32 @@ bool Stage::matrix(std::initializer_list<std::string> names, int64_t n_out, int6
            (out.tail == 0 || good(cudaMemset(d + part * names.size(), 0, out.tail), names.begin()->c_str(), err));
 }
 
+bool Stage::as_one(std::initializer_list<std::string> names, std::initializer_list<const Matrix*> parts, Matrix& out, std::string& err) {
+    const Matrix& first = **parts.begin();
+    for (const Matrix* m : parts)
+        if (m->type != static_cast<int>(backend::QuantFormat::NVFP4) || m->n_in != first.n_in || m->tail != 0 ||
+            matrix_bytes(m->type, m->n_out, m->n_in) % backend::WeightMemory::kAlign != 0)
+            return true;
+    std::vector<float> each;
+    float* d = nullptr;
+    if (!row_scales(names, each, err) || !room(d, each.size(), names.begin()->c_str(), err)) return false;
+    out = first;
+    out.n_out = static_cast<int>(each.size()), out.scale = 1.0f, out.scales = d, out.int8 = false, out.on_cpu = false;
+    if (counting_) return true;
+    const uint8_t* next = first.w;
+    for (const Matrix* m : parts) {
+        if (m->w != next) return err = *names.begin() + ": the matrices to read as one do not lie one after the other", false;
+        next += matrix_bytes(m->type, m->n_out, m->n_in);
+    }
+    return good(cudaMemcpy(d, each.data(), each.size() * 4, cudaMemcpyHostToDevice), names.begin()->c_str(), err);
+}
+
 bool Stage::attention_weights(const std::string& p, Layer& l, std::string& err) {
     const dense::Geometry& g = s_.pack->geo;
     const int64_t E = g.n_embd, D = g.head_dim, q = g.n_head * D, kv = g.n_kv * D;
     l.state = n_attention_++;
-    return matrix({p + "attn_q.weight"}, 2 * q, E, l.q, err) && matrix({p + "attn_k.weight"}, kv, E, l.k, err) && matrix({p + "attn_v.weight"}, kv, E, l.v, err) &&
-           matrix({p + "attn_output.weight"}, E, q, l.o, err) && floats(p + "attn_q_norm.weight", D, l.q_norm, err) && floats(p + "attn_k_norm.weight", D, l.k_norm, err);
+    return matrix({p + "attn_k.weight"}, kv, E, l.k, err) && matrix({p + "attn_v.weight"}, kv, E, l.v, err) && matrix({p + "attn_q.weight"}, 2 * q, E, l.q, err) &&
+           as_one({p + "attn_k.weight", p + "attn_v.weight", p + "attn_q.weight"}, {&l.k, &l.v, &l.q}, l.kvq, err) && matrix({p + "attn_output.weight"}, E, q, l.o, err) && floats(p + "attn_q_norm.weight", D, l.q_norm, err) && floats(p + "attn_k_norm.weight", D, l.k_norm, err);
 }
 
 bool Stage::mlp_weights(const std::string& p, Layer& l, bool card, std::string& err) {
@@ -170,6 +190,7 @@ bool Stage::load(std::string& err) {
         } else {
             l.state = n_recurrent_++;
             if (!matrix({p + "attn_qkv.weight"}, gdn_.channels(), E, l.qkv, err) || !matrix({p + "attn_gate.weight"}, gdn_.width(), E, l.z, err) ||
+                !as_one({p + "attn_qkv.weight", p + "attn_gate.weight"}, {&l.qkv, &l.z}, l.qkv_z, err) ||
                 !matrix({p + "ssm_alpha.weight", p + "ssm_beta.weight"}, 2 * HV, E, l.ab, err) || !matrix({p + "ssm_out.weight"}, E, gdn_.width(), l.out, err) ||
                 !floats(p + "ssm_conv1d.weight", static_cast<int64_t>(gdn_.channels()) * gdn::kTaps, l.gdn.taps, err) || !floats(p + "ssm_dt.bias", HV, l.gdn.dt, err) ||
                 !floats(p + "ssm_a", HV, l.gdn.ssm_a, err) || !floats(p + "ssm_norm.weight", gdn::kDim, l.gdn.norm, err))
@@ -325,12 +346,14 @@ bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_)
 bool Stage::recurrent(const Layer& l, float* out, int rows, bool window, bool cores, std::string& err) {
     const size_t n = static_cast<size_t>(rows), C = static_cast<size_t>(gdn_.channels()), V = static_cast<size_t>(gdn_.width()), HV = static_cast<size_t>(gdn_.v_heads);
     const size_t log = static_cast<size_t>(l.state) * static_cast<size_t>(s_.window);
-    float *z = work_, *o = z + n * V, *raw = o + n * V, *h = raw + n * C, *ab = h + n * C;
+    float *raw = work_, *z = raw + n * C, *o = z + n * V, *h = o + n * V, *ab = h + n * C;
+    const bool one = rows == 1 && !cores && !window && l.qkv_z.n_out != 0;   // raw and z are its row
     if (window) raw = raw_log_ + log * C, h = h_log_ + log * C, ab = ab_log_ + log * 2 * HV;
     const int before = now_, after = window ? now_ ^ 1 : now_;
-    if (!dense_.run(stream_, l.qkv, normed_, raw, rows, cores, err) || !dense_.run(stream_, l.z, normed_, z, rows, cores, err, true) ||
-        !dense_.run(stream_, l.ab, normed_, ab, rows, cores, err, true))
+    if (one ? !dense_.run(stream_, l.qkv_z, normed_, raw, 1, false, err)
+            : !dense_.run(stream_, l.qkv, normed_, raw, rows, cores, err) || !dense_.run(stream_, l.z, normed_, z, rows, cores, err, true))
         return false;
+    if (!dense_.run(stream_, l.ab, normed_, ab, rows, cores, err, true)) return false;
     if (cores && !window && gdn_chunks_ != nullptr) {   // a prompt's rows, in place: the convolution, the norm of q and k and the history inside
         basalt::oldgpu::gdn_chunk_solve(stream_, {raw, reinterpret_cast<const uint8_t*>(l.gdn.taps), backend::QuantFormat::F32, gdn::kTaps * 4, history(l, now_), gdn_.eps, ab,
                                                   ab + HV, l.gdn.dt, l.gdn.ssm_a, state(l, now_), o, gdn_chunks_, rows, gdn_.k_heads, gdn_.v_heads, static_cast<int>(2 * HV), true});
@@ -348,10 +371,13 @@ bool Stage::attention(const Layer& l, float* out, int rows, int64_t pos0, bool c
     float *k = work_, *v = k + n * kv, *qg = v + n * kv, *q = qg + n * 2 * width, *o = q + n * width;
     const size_t at = static_cast<size_t>(l.state) * attention_ops::Cache::values(attn_.kv_heads, s_.context);
     const attention_ops::Cache cache{kv_k_ + at, kv_v_ + at, s_.context};
-    if (!dense_.run(stream_, l.k, normed_, k, rows, cores, err) || !dense_.run(stream_, l.v, normed_, v, rows, cores, err, true)) return false;
+    const bool one = rows == 1 && !cores && out != nullptr && l.kvq.n_out != 0;   // k, v and qg are its row
+    if (one ? !dense_.run(stream_, l.kvq, normed_, k, 1, false, err)
+            : !dense_.run(stream_, l.k, normed_, k, rows, cores, err) || !dense_.run(stream_, l.v, normed_, v, rows, cores, err, true))
+        return false;
     attention_ops::store(attn_, cache, k, v, l.k_norm, pos0, rows, stream_);
     if (out == nullptr) return true;
-    if (!dense_.run(stream_, l.q, normed_, qg, rows, cores, err, true)) return false;
+    if (!one && !dense_.run(stream_, l.q, normed_, qg, rows, cores, err, true)) return false;
     attention_ops::queries(attn_, qg, l.q_norm, pos0, rows, q, stream_);
     attention_ops::attend(attn_, cache, q, qg, pos0, rows, cores && s_.half_cores, attend_scratch_, o, stream_);
     return dense_.run(stream_, l.o, o, out, rows, cores, err);

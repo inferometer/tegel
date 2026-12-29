@@ -425,6 +425,16 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   Compiled in for NVFP4 only: of the 248 row kernels of a build for sm_75 and sm_86, the code of 236 is byte for byte what it was, the 12 others
   are NVFP4's and keep their registers. NVFP4 at 1 to 8 rows on the 27B's five shapes, medians, the same tree without and with it: -1.6 to +1.0 %
   with the card's own drift of 1 to 13 % between the two runs without it (RTX A4000, 98d56a6ac).
+- **Matrices that share their input read as one** (Qwen3.8-27B's NVFP4 pack, `Stage::as_one()` in `src/models/qwen35/oldgpu/stage.cpp`). A matrix of
+  few rows leaves most of the card idle: k and v are 32 blocks each on an RTX A4000's 48 SMs, and qkv is one wave of blocks and a small second one.
+  NVFP4 rows of 5,120 values lie back to back in the stage's memory, so k, v and q, and qkv and the gate of a recurrent layer, are also one matrix
+  with a scale a row, without a copy. A single written row takes it; its outputs are the same row of the work buffer the three launches wrote.
+  Prompts and draft windows keep the launches. Same bits. The kernel alone, RTX A4000, us, apart to as one (medians): q + k + v 182 to 153, qkv
+  and gate 193 to 173; gate and up of the MLP only 359 to 350, so they stay apart. Basalt's pack on two RTX A4000 as a split, no drafter, 128
+  tokens after 2,048 / 8,192 / 16,384, bundle (08c9365a6), with the scale above, with both, two runs each in A S J J S A: 60.39 / 61.56 / 63.08 ms
+  a token, 60.24 / 61.31 / 62.79, 58.79 / 59.87 / 61.35, that is 16.56 to 17.01, 16.25 to 16.70 and 15.85 to 16.30 tok/s; the same tokens in all
+  six runs. With the pack's drafter 29.6 and 29.7 tok/s, one run each: nothing that shows. For the GGUF types the exact rows gain 0 to 2 % on qkv
+  and gate at one row and a third to a half on k and v, but RTX cards write those types with other kernels: not built.
 - **One launch for runs of several lengths** (IQ1, IQ2 and IQ3 experts, `launch_together()` in `row_steps.cuh`). A window's experts ran in up to three
   launches for each product, for those that 4, 2 and 1 tokens share, and a few runs of a length leave most of the card idle. Runs of 4 go as two of
   2, together with the rest: a kernel for all three lengths needs 240 registers a thread, so that only two blocks find room on an SM, this one 128.
