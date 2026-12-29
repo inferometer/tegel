@@ -2,6 +2,7 @@
 #include "oldgpu/side_ways.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -114,9 +115,92 @@ int main() {
     check(r.time(1, 1, 0.01, t) && t.best == 0 && t.ms.empty() && r.order.empty(), "too few steps: nothing runs");
     const std::string_view one[] = {"one queue"};
     check(basalt::oldgpu::side_line("a single row", one, t) == "--side-queues auto: a single row: not timed", "and the line says so");
-    check(basalt::oldgpu::side_line_untimed("a single row", "beside", "5 of 9 experts are off the cards, by texts measured on such cards") ==
-              "--side-queues auto: a single row: beside, not timed: 5 of 9 experts are off the cards, by texts measured on such cards; --side-queues on or off tries the other way",
-          "the line of a choice that was not timed");
+    // the trial on a model's own steps: ways by turns, noise that falls on either way by chance
+    {
+        using basalt::oldgpu::SideTrial;
+        uint32_t seed = 7;
+        const auto noise = [&] { seed = seed * 1664525u + 1013904223u; return static_cast<double>(seed >> 8) / 16777216.0; };   // 0 to 1
+        // a step of way 0 takes 10 ms, of way 1 `one` times that; each +- 4 %, and one in `far` steps three times as long
+        const auto run = [&](SideTrial& t, double one, int far, int most, std::vector<int>* order = nullptr, int unclean = 0) {
+            int steps = 0;
+            for (; steps < most && !t.decided(); ++steps) {
+                const int w = t.way();
+                if (order != nullptr) order->push_back(w);
+                double ms = 10.0 * (w == 1 ? one : 1.0) * (0.96 + 0.08 * noise());
+                if (far > 0 && steps % far == far - 1) ms *= 3.0;
+                const bool clean = unclean == 0 || (unclean > 0 ? steps % unclean != 0 : steps % -unclean == 0);   // one in `unclean` is not; of -unclean, one is
+                t.took(w, clean ? ms : ms * 20.0, clean);
+            }
+            return steps;
+        };
+        SideTrial a;
+        std::vector<int> order;
+        int n = run(a, 0.97, 0, 5000, &order);
+        check(order[0] == 0 && order[1] == 1 && order[2] == 1 && order[3] == 0 && order[4] == 0 && order[5] == 1, "the trial's ways take turns: one, beside, beside, one");
+        check(a.decided() && a.way() == 1 && n == 256 && a.found().steps == 128, "3 % faster is taken at the first check, 128 steps a way");
+        check(a.found().gain > 0.025 && a.found().gain < 0.035 && a.found().error > 0.001 && a.found().error < 0.006, "the gain and its standard error");
+        const std::string_view names[] = {"one queue", "beside"};
+        check(a.line("a single row", names).rfind("--side-queues auto: a single row: beside after 128 steps a way of the replies: one queue ", 0) == 0 &&
+                  a.line("a single row", names).find("(standard error)") != std::string::npos,
+              "the line of a decision");
+        for (int i = 0; i < 50; ++i) a.took(a.way(), 15.0);
+        check(a.decided() && a.way() == 1, "a decision stays for the run");
+        SideTrial b;
+        seed = 7;
+        n = run(b, 1.0, 0, 5000);
+        check(b.decided() && b.way() == 0 && n <= 512, "equal ways: one queue");
+        // a gain on the line itself: nothing is shown either way, and the prior stays
+        SideTrial b1(SideTrial::Rule{.prior = 1});
+        seed = 7;
+        n = run(b1, 0.99, 0, 5000);
+        check(b1.decided() && b1.way() == 1 && n == 512 && b1.found().open &&
+                  b1.line("a single row", names).rfind("--side-queues auto: a single row: beside, as measured on cards of its kind, the trial staying inside the margin after 256 steps a way", 0) == 0,
+              "a gain on the line and a prior for the second way: it is kept, and the line says why");
+        SideTrial b2(SideTrial::Rule{.prior = 1});
+        n = run(b2, 1.03, 0, 5000);
+        check(b2.decided() && b2.way() == 0 && n == 256 && !b2.found().open, "a prior is overturned by 3 % the other way");
+        SideTrial c;
+        n = run(c, 1.03, 0, 5000);
+        check(c.decided() && c.way() == 0 && n == 256, "a slower way is not taken");
+        SideTrial d;
+        seed = 7;
+        n = run(d, 0.997, 0, 5000);
+        check(d.decided() && d.way() == 0 && n == 512, "0.3 % stays inside the margin: the prior after the most steps");
+        SideTrial d2(SideTrial::Rule{.prior = 1});
+        seed = 7;
+        n = run(d2, 0.985, 0, 5000);
+        check(d2.decided() && d2.way() == 1 && n == 512 && d2.found().gain > 0.012 && d2.found().open, "1.5 % is less than a margin over the line: the prior stays");
+        SideTrial e;
+        n = run(e, 0.97, 0, 5000, nullptr, 3);
+        check(e.decided() && e.way() == 1 && n > 256 && e.found().ms[0] < 11.0, "steps that are not clean count for neither way");
+        SideTrial f;
+        n = run(f, 0.97, 7, 5000);
+        check(f.decided() && f.way() == 1, "a slow step in seven of both ways does not turn it");
+        // way 1 is 3 % faster in the median, and one step in eight of it takes 30 % longer: its 90th percentile forbids it
+        SideTrial g(SideTrial::Rule{.prior = 1});
+        for (int i = 0; i < 5000 && !g.decided(); ++i) {
+            const int w = g.way();
+            g.took(w, 10.0 * (w == 1 ? (i % 16 < 2 ? 1.3 : 0.97) : 1.0) * (0.99 + 0.02 * noise()));
+        }
+        check(g.decided() && g.way() == 0 && g.found().gain > 0.02, "a way that is now and then much slower is not taken");
+        SideTrial h(SideTrial::Rule{.first = 8, .most = 16});
+        seed = 11;
+        n = run(h, 1.0, 0, 5000);
+        check(h.decided() && h.way() == 0 && n == 32, "the most steps of a rule end an open trial with one queue");
+        // nine steps in ten are not clean: the end comes after 2 * most steps with about 25 clean ones a way
+        SideTrial k(SideTrial::Rule{.prior = 1});
+        n = run(k, 0.9, 0, 5000, nullptr, -10);
+        check(k.decided() && k.way() == 1 && n == 512 && k.found().few && k.found().steps < 128 &&
+                  k.line("a single row", names).rfind("--side-queues auto: a single row: beside, as measured on cards of its kind: of 512 written steps only ", 0) == 0 &&
+                  k.line("a single row", names).find("too few to tell") != std::string::npos,
+              "too few clean steps: the trial ends with the prior after twice the most steps, and the line says why");
+        // one step in three is not clean and the first check finds nothing: the end closes on the clean steps there are
+        SideTrial m(SideTrial::Rule{.prior = 1});
+        seed = 7;
+        n = run(m, 0.99, 0, 5000, nullptr, 3);
+        check(m.decided() && m.way() == 1 && n == 512 && m.found().open && !m.found().few && m.found().steps >= 128 && m.found().steps < 256, "an end with enough clean steps checks them and leaves nothing open");
+        check(SideTrial().line("a single row", names) == "--side-queues auto: a single row: not decided", "no line before a decision");
+    }
     std::printf(failed ? "%d failed\n" : "side ways: all passed\n", failed);
     return failed ? 1 : 0;
 }

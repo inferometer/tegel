@@ -6454,7 +6454,8 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     if (!place_history(next.get(), vram_context)) return fail(2, err_);
     // a K/V in RAM is locked by now, so what is free from here on is the experts' and the conversations'
     const uint64_t all = experts_bytes() + (next != nullptr ? next->experts_bytes() : 0);
-    const RamRoom ram = ram_for_experts(o_, gm_, all);
+    // with --vision the tower's weights are page-locked after the experts (open_pictures): counted here as the start's plan counts them
+    const RamRoom ram = ram_for_experts(o_, gm_, all, o_.vision_in_engine ? model_file_.range("vision/mmproj").bytes : 0);
     ram_whole_ = ram.experts >= all;
     ram_held_ = ram.experts > 0;
     if (ram.known && (ram_whole_ || !ram_held_))   // else hold_rest() says what the shortage comes to

@@ -340,8 +340,8 @@ Not checked: the real model beyond [the runs above](#on-the-real-model); two car
 expert types other than Q8_0 in this model's layers (the tier's own tests cover the types); conversations longer than 6,200 tokens; the server.
 
 **Still owed:** the rows of two cards (split, peer and what `auto` lays out) against one card's; an RTX 3070's and two cards' speeds
-with drafts and with the side queue; the side queue on an RTX 30 card with experts in RAM (off, on, on, off after two loads that
-do not count), which decides whether `auto` takes it there; the same text with `--spec 0` and `--spec 8`.
+with drafts and with the side queue; a start in which the trial of the two ways decides, on an RTX 20 and on an RTX 30
+card; the same text with `--spec 0` and `--spec 8`.
 
 ## Flags
 
@@ -366,14 +366,19 @@ called faster. The dense Qwen3.8-27B has no experts and refuses the flag.
 when a token is written, and the text does not change by it (the scored rows are the same bytes with `auto`, `on` and before). `auto`
 times only where every expert is on a card: there it writes 24 different tokens in both ways at the start, and as many windows of 4
 where a drafter is there (half of them where the answer is plain), and takes the queue where it saves 1 % or more step by step; a
-start line gives the times (`--side-queues auto: a single row: one queue; ms a step, ...`). With experts in RAM it does not time,
-because the start's tokens use far more experts off the card than a text does ([GEMMA4.md](GEMMA4.md)): there it goes by the kind
-of card, from measured texts, and a start line says so; `on` or `off` tries the other way. On the RTX 3060, which holds every
+start line gives the times (`--side-queues auto: a single row: one queue; ms a step, ...`). With experts in RAM it does not time at the start,
+because the start's tokens use far more experts off the card than a text does ([GEMMA4.md](GEMMA4.md)): there the two ways take
+turns on the first written tokens of the replies (128 or 256 steps a way, single rows and full windows apart; half of them run the
+slower way, once a start, 256 tokens at most), and a line then names the way kept. Only a step in which the K/V grows is left
+out; a step that brings an expert onto the card counts, because three written steps in four do (535 of 700 on an RTX 2070). Unless the steps show the other way by a margin, that is the way
+texts measured for the placement: the side queue on one RTX 20 card, one queue everywhere else. Until the line a run's speed is
+a mix of both, so a timed comparison sets `on` or `off`. On the RTX 3060, which holds every
 expert, `auto` took the queue in every start and wrote 3 to 5 % faster without drafts (83.5 / 82.5 / 78.8 to 87.8 / 86.7 / 82.8 tok/s
 after 2,048 / 8,192 / 16,384 in its second load) and 1 to 4 % faster with windows of up to 4 (the timing of `ebe2b05dd`). With experts
 in RAM: an RTX 2070 (8 GB, 175 W, 47 % of the experts in RAM, `2e4268d8c`, 600 tokens written behind 2,048, loads off, on, on, off
 after two that do not count, the same tokens in all) wrote a token in 10.97 and 10.97 ms with `off` and 10.35 and 10.36 with `on`
-(5.6 %), and with windows of up to 4 in 7.19 and 7.61 against 7.01 and 7.30 (3.3 %), so one RTX 20 card takes the queue; on the GTX 1080
-`on` and `off` are within 1 %, so GTX cards keep one queue
-([technique 44](TECHNIQUES.md#44-experts-of-a-few-tokens-in-several-queues)). RTX 30 and GTX 16 cards and two cards with experts in RAM
-have not been measured and keep one queue until they are. The rows written for the timing leave nothing in the experts' counts.
+(5.6 %), and with windows of up to 4 in 7.19 and 7.61 against 7.01 and 7.30 (3.3 %), so on one RTX 20 card the queue is the way kept; on the GTX 1080
+`on` and `off` are within 1 %, so there it is one queue
+([technique 44](TECHNIQUES.md#44-experts-of-a-few-tokens-in-several-queues)), and so it is on RTX 30 and GTX 16 cards and on two
+cards with experts in RAM, which have not been measured. The trial itself has not been seen to decide on a card with this
+model yet. The rows written for the timing leave nothing in the experts' counts.
