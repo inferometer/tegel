@@ -1,5 +1,6 @@
 // src/models/inkling2/oldgpu/stage.cpp - see stage.hpp.
 #include "models/inkling2/oldgpu/stage.hpp"
+#include "models/inkling2/oldgpu/zha_notice.hpp"
 #include "models/inkling2/oldgpu/zha_refs.hpp"
 
 #include "backend/common/weight_memory.hpp"
@@ -398,7 +399,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     }
     // Beside the K/V of the whole context the stage needs rows of its own for a piece, a long chunk's in places the experts
     // lend, and the upload ring. The count leaves out what the driver rounds each of the tier's allocations up to.
-    constexpr uint64_t kRounding = 16 * backend::WeightMemory::kPage;
+    constexpr uint64_t kRounding = 16 * backend::WeightMemory::kPage, kMargin = backend::WeightMemory::kBlock + kRounding;
     size_t room = 0, all = 0;
     if (!good(cudaMemGetInfo(&room, &all), "free memory", err)) return false;
     const int own = std::min(kPiece, s_.chunk);
@@ -406,14 +407,26 @@ bool Stage::open(const Setup& s, std::string& err) {
     uint64_t staged = index_.on() ? zha::Index::staged_bytes(index_.shape()) : 0;   // the chunks a long read brings from RAM
     const auto needs = [&](int rows, int parts, uint64_t grown) {
         e.ring = parts, e.max_rows = rows, e.own_rows = own, e.lent_bytes = rows > own ? chunk_rows(nullptr, rows).bytes + staged : 0, e.full_chunks = s.context > rows;
-        return chunk_rows(nullptr, own).bytes + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0) + e.later_bytes + grown + kRounding + s.keep_free;
+        return chunk_rows(nullptr, own).bytes + RoutedExperts::bytes(e, 0) + e.later_bytes + grown + kMargin + s.keep_free;
     };
     constexpr int kLeast = RoutedExperts::kRing / 2;
     if (index_.on()) {
-        const uint64_t mine = zha::Index::card_bytes(index_.shape()) + index_slots_.size() * zha::Index::ring_bytes(index_.shape()), kept = std::exchange(staged, 0);
-        if (needs(s_.chunk, RoutedExperts::kRing, 2 * index_slots_.size() * kv_array_bytes(g_, Kv::Int8, s.context)) <= room + mine)
-            basalt::log::warn("basalt inkling2", "--kv zha is for chats too long for the card: --kv int8 also fits %lld tokens on it and changes answers less", static_cast<long long>(s.context));
-        staged = kept;
+        // the same start with int8, which has neither the index nor its staged chunks and keeps the windows in 8 bits
+        const uint64_t kept = std::exchange(staged, 0), later = e.later_bytes, other = 2 * index_slots_.size() * kv_array_bytes(g_, Kv::Int8, s.context);
+        const uint64_t windows = rings_bytes_ - index_slots_.size() * zha::Index::ring_bytes(index_.shape());
+        const uint64_t state = rings_bytes_ - windows / cell_bytes() * kv_cell_bytes(Kv::Int8, g_.n_head_kv);   // what its state, and the copy of it, takes less
+        const uint64_t free = room + zha::Index::card_bytes(index_.shape()) + state;
+        e.later_bytes -= state;
+        const auto int8 = basalt::oldgpu::chunk_to_fit(s_.chunk, kPiece, {RoutedExperts::kLongRing, RoutedExperts::kRing, kLeast}, [&](int rows, int parts) { return needs(rows, parts, other) <= free; });
+        if (int8.rows > 0) {
+            int64_t experts = 0;
+            uint64_t taken = 0;
+            // the experts take the margin, and a long chunk's buffers lie in their places
+            const uint64_t beside = needs(int8.rows, int8.parts, other) - RoutedExperts::borrowed(e, 0) - kMargin;
+            RoutedExperts::places(e, 0, static_cast<int64_t>(free - beside), experts, taken);
+            basalt::log::warn("basalt inkling2", "%s", zha_notice({s.context, int8.rows, s_.chunk, experts, static_cast<int64_t>(e.ranked.size())}).c_str());
+        }
+        staged = kept, e.later_bytes = later;
     }
     const basalt::oldgpu::ChunkFit fit =
         basalt::oldgpu::chunk_to_fit(s_.chunk, kPiece, {RoutedExperts::kLongRing, RoutedExperts::kRing, kLeast}, [&](int rows, int parts) { return needs(rows, parts, whole) <= room; });
