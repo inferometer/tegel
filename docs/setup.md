@@ -181,6 +181,7 @@ runs, and the turn may not get longer by more than its runs differ. Tune never s
 - Where one is clearly faster, tune shows the turn with reading and writing apart, says in a sentence what the model's accuracy test found,
   and asks. Enter alone keeps the exact form; `?` shows the figures below.
 - Without a terminal, as in a script, it only reports. `--allow-rounding` is the yes in advance. The answer stands in `basalt_config.tune.json`.
+- The server says which of them are in force (`rounding` in `/v1/status`). If it does not name the one that is tried, that one is dropped.
 - A model has such a setting only with an accuracy test that passed on chats (`rounding` in `data/setup-models.toml`). With a file of
   another size or maker the speed is still measured on your file, and tune says that the accuracy was measured with another.
 
@@ -197,8 +198,7 @@ So at 60,000 tokens a small loss is not ruled out ([how it was measured](precisi
 17,408 positions of 136 conversations none of the 20 likeliest tokens was missed with the margin of 4. A miss in fewer than one
 position of 5,800 would not have shown; KLD was not measured ([more](oldgpu/TECHNIQUES.md#34-an-estimate-before-the-output-matrix)).
 
-Choices inside the kernels that keep every bit (how a card queues its work, which cores multiply, how the weights are read) are not
-tune's: the engine makes them itself, and nothing about them is asked.
+Choices inside the kernels that keep every bit (how a card queues its work, which cores multiply) are not tune's: the engine makes them itself.
 
 An example: Qwen4-35B-A3B UD-IQ4_XS with its drafter on a GTX 1080, `max-context` 131072, K/V in fp16. The turn is the one for coding, 4,000 new
 tokens in a chat of 16,000 and 256 written. One PC, two runs, lookup alone one run, 28 December 2026:

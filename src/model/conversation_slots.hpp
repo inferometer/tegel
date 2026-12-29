@@ -26,6 +26,8 @@ public:
     virtual bool select(int slot) = 0;
     /// The rows a feed_slots() call takes in all; 0: the runtime decodes one conversation at a time.
     virtual int slots_rows() const { return 0; }
+    /// The most rows one conversation brings to a feed_slots(); a longer window runs as its own feed().
+    virtual int chat_rows() const { return 1; }
     /// Written tokens of distinct conversations in one pass through the weights, at most slots_rows() rows in all. Each
     /// conversation ends as after its own feed(tokens, n, false), with the same bits, and its slot's logits() are those of
     /// its rows until any of them is fed again. False with the Conversation's error().
