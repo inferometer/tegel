@@ -5,6 +5,8 @@
 #include "models/mistral5/oldgpu/pictures.hpp"
 
 #include "backend/common/mx_gemm.hpp"
+#include "basalt/core/long_work.hpp"
+#include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/vision/mmproj.hpp"
@@ -267,7 +269,7 @@ bool Pictures::open(const core::FileRange& section, int width, int threads, std:
     const vision::Hparams& hp = mp.hp();
     auto m = std::make_unique<Impl>();
     m->W = hp.embd, m->F = hp.ffn, m->E = hp.proj, m->heads = hp.heads, m->hd = hp.embd / hp.heads;
-    m->patch = hp.patch, m->image = hp.image_size, m->layers = hp.layers, m->threads = std::max(1, threads);
+    m->patch = hp.patch, m->image = hp.image_size, m->layers = hp.layers, m->threads = kernels::cpu::threads_in_quota(threads);
     m->eps = hp.eps;
     if (hp.rope_theta > 0.f) m->theta = hp.rope_theta;
     if (hp.proj != width) {
@@ -572,6 +574,7 @@ void Pictures::Impl::on_host(const std::vector<float>& planar, const ImagePlan& 
         for (size_t i = 0; i < gate.size(); ++i) gate[i] = gate[i] / (1.f + std::exp(-gate[i])) * up[i];
         ops.product(mat(L, slice.down), W, F, gate.data(), t.data(), n);
         for (size_t i = 0; i < row; ++i) x[i] += t[i];
+        if (!plain) core::long_work();   // a large picture takes minutes here: whoever waits hears that it goes on
     }
     HostOps::rms(x.data(), vec(host, g_norm), n, W, eps, h.data());
     std::vector<float> merged(static_cast<size_t>(nm) * 4 * W), a(static_cast<size_t>(nm) * E);

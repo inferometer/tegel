@@ -50,6 +50,7 @@ private:
     void stop_when(std::function<bool()> stop) override {
         for (const auto& s : stages_) s->stop_when(stop);
     }
+    void no_logits() override { no_logits_ = true; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return !split() || behind_.settle(err_); }
     bool logits(int row, std::vector<float>& out) override;
@@ -136,11 +137,14 @@ private:
     int64_t read_to_ = 0;                ///< where the prompt read under way ends: its K/V room is asked for once
     int64_t written_ = 0;                ///< tokens decoded since the last prompt
     bool refused_ = false;               ///< the last hold_kv() lacked only room
+    bool draft_told_ = false;            ///< an invalid number in the drafter has been logged
     bool int8_kv_ = false;               ///< --kv int8
     const char* kv_name() const { return int8_kv_ ? "int8" : "fp16"; }
     bool auto_split_ = false;            ///< --gpu-mode auto divided the layers because the plan gave every expert a place
     Stage::Rows how_ = Stage::Rows::prompt;   ///< the prompt being read, by its length alone
     int64_t fed_pos_ = 0;                ///< of the last feed()
+    bool no_logits_ = false;             ///< of the next prompt feed()
+    bool unread_[2] = {};                ///< by slot(): logits() is asked of none of the rows that crossed there
     int fed_rows_ = 0;
     bool fed_prompt_ = false;
     int32_t window_tokens_[kLookup] = {}, best_[kLookup] = {};

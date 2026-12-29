@@ -1,6 +1,7 @@
 // src/oldgpu/q16_rows.cu - see q16_rows.hpp.
 #include "oldgpu/q16_rows.hpp"
 
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "oldgpu/q8_block.cuh"
 
 #include <algorithm>
@@ -19,10 +20,11 @@ __global__ void q16_codes_kernel(const float* __restrict__ x, int n_in, Q16Codes
     if (s >= n_in) return;
     const float4 a = reinterpret_cast<const float4*>(x + row + s)[2 * lane], b = reinterpret_cast<const float4*>(x + row + s)[2 * lane + 1];
     const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-    float most = 0.0f;
+    uint32_t bits = 0;   // infinity and NaN are the largest, and the group's scale is then no number either
 #pragma unroll
-    for (int i = 0; i < 8; ++i) most = fmaxf(most, fabsf(v[i]));
-    most = fmaxf(most, __shfl_xor_sync(0xFFFFFFFFu, most, 1)), most = fmaxf(most, __shfl_xor_sync(0xFFFFFFFFu, most, 2));
+    for (int i = 0; i < 8; ++i) bits = max(bits, basalt::kernels::magnitude_bits(v[i]));
+    bits = max(bits, __shfl_xor_sync(0xFFFFFFFFu, bits, 1)), bits = max(bits, __shfl_xor_sync(0xFFFFFFFFu, bits, 2));
+    const float most = __uint_as_float(bits);
     const float to_code = most > 0.0f ? static_cast<float>(kMost) / most : 0.0f;
     uint32_t h[2] = {}, l[2] = {};
     int sum = 0;

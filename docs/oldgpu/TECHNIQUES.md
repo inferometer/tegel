@@ -66,6 +66,8 @@ The last two are dense: they have no experts.
 | [43 A chunk's rows rounded once for its experts](#43-a-chunks-rows-rounded-once-for-its-experts) | yes | yes | **COULD** | **COULD** | **COULD** | - | - |
 | [44 Experts of a few tokens in several queues](#44-experts-of-a-few-tokens-in-several-queues) | yes | yes (f) | **COULD** | **COULD** | **COULD** | - | - |
 | [46 Written tokens with inputs in 16 bits](#46-written-tokens-with-inputs-in-16-bits) (option) | yes | **COULD** | **COULD** | **COULD** | **COULD** | - | - |
+| [47 A prompt's last layer stops at the keys and values](#47-a-prompts-last-layer-stops-at-the-keys-and-values) | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** | yes | yes |
+| [48 An invalid number ends the run](#48-an-invalid-number-ends-the-run) | yes | yes | yes | yes | yes | yes | yes |
 | [44 One attention kernel on tensor cores for wide heads, written rows in two terms](#44-one-attention-kernel-on-tensor-cores-for-wide-heads-written-rows-in-two-terms) (RTX) | (n) | (n) | (n) | (n) | (n) | (n) | (r) |
 
 - (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
@@ -377,7 +379,7 @@ Code: `src/oldgpu/attend_cores.*` (27B), `src/oldgpu/gqa_cores.*` (Gemma 4, see 
 Qwen4's index of block keys is appended for a whole chunk at once: one block of threads pools each block of cells that
 ends in the chunk, with the sums in the order of the appends one by one, so the bits are the same. An 8,192-token read
 on an RTX 3070 spends 0.055 ms a token in attention where it spent 0.065. The idea is Basalt's (its prompt path appends a
-chunk in three launches, `native_qsa_indexer_append_batch`); the kernels are written new. Code: `backend_ext_qsa_select.cu`.
+chunk in three launches, `native_qsa_indexer_append_batch`); the kernels are written new. Code: `backend_ext_qsa_index.cu`.
 
 The blocks a chunk's rows attend to are chosen in two passes. Every row scores every finished block, and the exact
 scores (FP32 products of 128 values and four heads) were the larger part of the choice. Now the scores come from the
@@ -393,7 +395,9 @@ SUPER; from 256 cells on the two passes were never later than the exact scores b
 chunk takes them. Whole reads on an RTX 2070 (UD-IQ4_XS, 16-bit K/V, no drafts, base, new, new, base, the same logits
 in both): 8,192 tokens 2,286 to 2,329 tok/s (+1.9 %), 16,384 tokens 2,320 to 2,377 (+2.4 %), 32,000 tokens 2,057 to
 2,132 (+3.7 %). The idea of a cheap first pass with an exact one at the cut is Basalt's (`qsa_two_pass.hpp`,
-`qsa_select_two_pass.cuh`); the bound and the kernels are written new. GTX cards keep the exact scores.
+`qsa_select_two_pass.cuh`, Basalt-Ampere 4aaccf2ab, MIT); the bound and the kernels are written new. The cheap scores' kernel
+(`qsa_select_cores_kernel`) takes the idea of Basalt-Ampere's `block_scores_bf16_kernel`, itself adapted from ninfer's
+`indexer_score_tile` (Apache-2.0), and is written new too; both are in `THIRD_PARTY_LICENSES`. GTX cards keep the exact scores.
 
 The long-chunk attention keeps queries and softmax weights as the sum of two FP16 halves, which matches the FP32
 attention to 2e-5 at four products a key. Basalt's rounds them once, and the kernel has that form too
@@ -906,8 +910,9 @@ has the same bits beside any others, in any block and on any card of a run.
   experts' tier). With experts in RAM it does not time: such tokens used 37 % of their experts off the card where texts used 5 to 9 % (RTX
   2070), and the timing said -3 % where 500 to 624 written tokens were 2.8 and 3.2 % faster with the queue; there the two
   ways take turns on the replies' own tokens and the medians of 128 or 256 steps a way decide, against the way measured on cards of that kind, which stays unless overturned by a margin (`SideTrial` and `SideSteps` in
-  `src/oldgpu/side_ways.hpp`, run by the shared driver; [GEMMA4.md](GEMMA4.md)). A trial ends after 512 written steps at the latest, whatever
-  share of them was clean, so no more than 256 run the slower way. 26B A4B UD-IQ2_XXS, 128
+  `src/oldgpu/side_ways.hpp`, run by the shared driver; [GEMMA4.md](GEMMA4.md)). A trial ends after 512 steps of its own kind at the latest, whatever
+  share of them was clean, so no more than 256 of them run the slower way. Its kind is single written rows, or for Qwen3.6 windows of the full
+  width, which have a trial of their own; a narrower window counts for neither, so in a drafted chat the windows' trial can stay open for long. 26B A4B UD-IQ2_XXS, 128
   tokens written after 2,048 / 8,192 / 16,384, same texts: RTX A4000 78.1 / 74.7 / 70.9 to 80.9 / 77.3 / 73.2 tok/s, RTX 3060 67.9 / 64.0 / 60.0
   to 70.5 / 66.2 / 62.2 (means of two; [GEMMA4.md](GEMMA4.md)). A bench of the kernels alone had the MLP beside the experts slower at one row on
   the RTX 3060 (187 against 165 us); in the engine, beside the router too, it gains there.
@@ -947,7 +952,8 @@ has the same bits beside any others, in any block and on any card of a run.
   are whole numbers of 16 bits. Byte dot products (tensor cores for the wider windows on RTX 30) then add a group's weights
   times inputs up exactly, and one float step follows per group. A product moves by about 5e-5 of its size; the 8 bits of 40 move one by 5e-3.
 - **Which products:** the layers' matrices with 2,048 outputs or more and up to 8,192 inputs, the output matrix, and the routed experts, in 15 types from
-  IQ1 to Q8_0. The hyper-connections, the router, the shared expert and the prompt's arithmetic stay as they are.
+  IQ1 to Q8_0. The hyper-connections, the router, the shared expert, the smaller matrices of a layer (attention's K, V and index, the GDN's alpha and
+  beta), the n-gram embedding's and the prompt's arithmetic stay as they are.
 - **One arithmetic for a run:** the CPU's experts have the same products (AVX2, `cpu_int16_rows.hpp`), so a token's bits do not go by where an expert
   lies, by the card, or by the rows of a window. The kernel tests compare every type on the card with the CPU's rows. In the model, 63 tokens read and
   200 written gave the same logits on a GTX 1080, an RTX 2070 and an RTX 3070, plain and in windows, with 70 to 92 % of the experts found on the card. A CPU
@@ -1202,6 +1208,39 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   are the multiply-adds. Kernel alone, 512 rows, GTX 1080: a window layer 8.6-10.0 to 4.6 ms, a full layer over 8,000 keys 40.0 to 29.5 ms, over
   32,000 keys 145 to 113 ms; RTX 3070 3.3-3.7 to 2.0, 16.8-18.9 to 13.3 and 61.4 to 50.8 ms. Same bits over FP16 and int8 cells, both frozen
   in `inkling2_oldgpu_parity`.
+
+### 47 A prompt's last layer stops at the keys and values
+- **What:** the last layer's output has one reader, the logits. A prompt's rows have none asked, except the last token, which is a decode
+  window of its own. So a prompt chunk's last layer computes what later tokens read, its keys and values, and nothing else: no query, no
+  attention, no output projection, no MLP. llama.cpp does the same by keeping only the output rows before the last layer's attention
+  (`inp_out_ids` in its model graphs; an empty node is skipped); the idea is taken from there.
+- **When:** a prompt chunk of which nobody asks logits. `Session::read_chunk` says so with `Conversation::no_logits()` before the feed; a
+  scored read (`row_logits`) does not say it for the chunks it reads. A runtime may ignore the call. A drafter or a recurrent layer that
+  reads the last layer keeps it whole: Muse leaves the rule out if a tap is the last layer; the 27B's last layer is attention, a recurrent
+  one would run in full, and a stage with MTP or routes is left alone.
+- **Where:** `no_logits()` in `src/model/conversation_session.hpp`; `Stage::forward(…, unread, …)` in `src/models/museglimmer/oldgpu/stage.cpp`
+  and `src/models/qwen35/oldgpu/stage.cpp`. `logits()` of such a chunk's rows is an error, not a wrong answer.
+- **Same bits:** an RTX A4000, base 388dac922b40 against the rule 3230b8dc21cf (tr20 69afe601b with and without it), both models, plain
+  and with the drafter, 13 lines each (cold prompts that end on a chunk's border, one row past it and one short of it, inside the first
+  chunk, of 65 and of 2 tokens, and of 16,384 tokens, each with 32 written; a scored read of 1,999 rows; with the prompt cache a long
+  read, the same chat going on and a chat that shares its start: 9,031, 9,731 and 8,999 tokens reused): the written tokens are equal in all 52 lines; in the plain
+  lines every row's logits hash is equal and the scored read's file is equal byte for byte; with the drafter the accepted row's hash is
+  equal at every position both arms wrote (the draft policy times its widths at run time, so five lines tried a draft in one arm only).
+- **Measured,** one RTX A4000 at 140 W, base, rule, rule, base, each a load of its own after a 300-token warm-up, cold prompts, no drafter,
+  128 tokens written with equal texts in every arm (the same two programs):
+
+  | prompt | Muse Glimmer 1.5 30B GSQ-RCO-IQ3_S | Qwen3.8-27B UD-IQ3_XXS |
+  |---|---|---|
+  | 2,048 | 2,668 and 2,676 to 2,626 and 2,629 ms (1.7 %) | 2,633 and 2,631 to 2,600 and 2,597 ms (1.3 %) |
+  | 8,192 | 10,963 and 10,982 to 10,772 and 10,775 ms (1.8 %) | 10,890 and 10,884 to 10,726 and 10,722 ms (1.5 %) |
+  | 16,384 | 22,466 and 22,497 to 22,023 and 22,035 ms (2.0 %) | 22,792 and 22,782 to 22,384 and 22,372 ms (1.8 %) |
+
+  Writing is unchanged (Muse 45.4 to 47.2 ms a token in all four arms, the 27B 40.4 to 42.9). The gain is one layer's share less its keys
+  and values: 1 of 52 and 1 of 64 layers.
+- **Not yet in the other models.** All of them read prompts through the same session, so the call reaches them. What each needs: with
+  experts the last layer's MLP is skipped too, which changes the layer's heat counts and so the expert placement, to be measured on the
+  first written tokens; Qwen4 and Flash-Next need the indexer's rows and cannot with MTP; Nemotron's last block keeps its scan state;
+  Inkling keeps the tail rows of two conv states.
 
 ### 35 Small tables on the card, not in host memory
 - **What:** the tables a product's kernels index with (row numbers, bounds, expert pointers, flags) are written by the host for every launch.
@@ -1678,6 +1717,22 @@ it. The CPU's experts in 3 use AVX2 at most.
 - **Cost:** the experts that stay cannot make room for others.
 - **Output:** same bits.
 
+### 48 An invalid number ends the run
+- **What:** a damaged file, or a page of it that the system read wrongly, can put infinity or NaN into a calculation. The run then ends with an
+  error that says so, instead of a text that looks right.
+- **Why it needs care:** a rounding takes the largest value of a group. `fmaxf` skips NaN, and a limit of 65,504 turns infinity into an ordinary
+  scale, so both came out as plausible numbers.
+- **Roundings:** compare magnitudes by their bits (`kernels::magnitude_bits`), where infinity lies above every finite value and NaN above that. The
+  group's scale is then no number, and neither are the row's products. `kernels::half_held` holds finite values only.
+- **Routers:** a row with such a logit gets the expert -1, and `RoutedExperts::run` ends the run. So each expert layer checks every row.
+- **Dense models:** the norm before each sublayer sums a row's squares anyway. `add_norm` sets an `InvalidFlag` when that sum is not finite, and the
+  stage reads it at the next chunk and before any result leaves the card.
+- **Draws:** the host's sampler, the short list (17) and the picks on the card refuse such a row. In a drafter it costs only the draft; one with
+  routed experts of its own (Qwen3.6) ends the run at its router.
+- **N-gram table:** a start reads little of it, so each row is checked when it is read, by its scales alone (`oldgpu_table_check.hpp`). The error names
+  the file, the row and the byte.
+- **Output:** same bits for finite values.
+
 ## For a new model
 
 1. **Start with the shared parts:** `Dense`, `RoutedExperts` with `RowExperts`, `HostMlps`, `SecondStage`, `top_logits`, `cells.hpp`. They bring 2, 3,
@@ -1715,6 +1770,7 @@ it. The CPU's experts in 3 use AVX2 at most.
 | Qwen4's residual rows and expert outputs of a prompt in FP16, not FP32, in the card's memory | pair at 16,384 tokens +3.8 to +5.9 %, at 8,192 +3.2 %. Conversations within the limits, but at a depth of 16,000 tokens the KL bound against the exact arm was +0.0055 (limit +0.002; mean +0.0024, 8,955 rows) | 43 is what of it keeps the bits |
 | Flash-Next's hyper-connections in INT8 | reading 8 to 10.5 % faster, not merged | mean KL rose by 0.0016, over the limit of 0.0008 |
 | A long prompt leaves the expert tier alone | first 25 tokens 3 to 22 % slower | likely: the answer needs the prompt's experts |
+| Qwen4: the experts' heat halves every 40 or 60 tokens in place of 25 | UD-IQ4_XS, a chat of 8,192 tokens and nine turns of 300 to 2,000 read, 128 or 256 written each, no drafts, same text: 60 writes 0.8 % faster on an RTX 2070 and 1.0 % on an RTX 3070 (its two runs 0.2 and 1.9 %, those with 25 0.7 % apart), 40 0.6 % on the RTX 2070; reads equal and 0.9 % faster | a replay of recorded choices has the same hits within 0.5 points and a third to half fewer uploads, likely those mostly fit beside the work; the limit set before the runs was 1 %, which the RTX 2070 misses and one of two runs on the RTX 3070 |
 | First card runs the next window ahead (Qwen4 split) | code +4.6 %, chat +0.4 %, prose -1.0 to -1.5 % | a wrong guess is lost work |
 | Each reply's plain rounds after a failed drafter probe start at 16 again, not at the length the replies before it reached (up to 256) | nine texts after a chat switch, 200 tokens, two runs each: GTX 1080 +0.1 % (chat +11 %, story, essay and short chat -3 to -4 %), RTX 3070 with RTX 2070 SUPER +0.7 % (f8db32965 against 6a5ee62a9, not merged) | texts that draft badly pay for the probes |
 | A trial of three ways for each length of Muse's draft windows | 128 tokens took 26 to 29 % longer, RTX 3070 | 16 lengths, each timed by trial walks (1f94cf8b6); the rule in 8 needs none |

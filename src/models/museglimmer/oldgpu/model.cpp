@@ -245,7 +245,7 @@ bool Model::first_part(const int32_t* tokens, int n, int64_t pos, bool cores, in
     if (!a.embed(tokens, n, err_) || !good(cudaEventSynchronize(c.taken), "the second card's work", err_)) return false;
     const core::OnDevice on(a.device());
     if (timed && !good(clocks_[0].begin(a.stream()), "a window's time", err_)) return false;
-    if (!a.forward(n, pos, cores, taps(a, cores, slot), err_)) return false;
+    if (!a.forward(n, pos, cores, taps(a, cores, slot), false, err_)) return false;
     return (!timed || good(clocks_[0].end(a.stream(), 0, n), "a window's time", err_)) && a.give(c.rows, n, c.given, err_);
 }
 
@@ -254,6 +254,9 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_ || (!prompt && n > lookup_)) return err_ = "a feed outside the chunk or the context", false;
     Stage &a = *stages_.front(), &b = *stages_.back();
     const bool cores = prompt && long_, window = works_ahead_ && !prompt && n <= basalt::oldgpu::WorkAhead::kRows;
+    // the drafter's taps end before the last layer, or its rows are read
+    const bool unread = std::exchange(no_logits_, false) && prompt &&
+                        (!drafter_ || std::find(std::begin(kTapLayers), std::end(kTapLayers), pack_.geo.n_layers - 1) == std::end(kTapLayers));
     if (window) judge(tokens[0]);
     const Ahead ready = std::exchange(ahead_, {});
     const bool done = window && ready.pos == pos_ && static_cast<size_t>(n) <= ready.tokens.size() && std::equal(tokens, tokens + n, ready.tokens.begin());
@@ -269,11 +272,11 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     } else if (!a.embed(tokens, n, err_) || (drafter_ && !drafter_->begin(n, cores, nullptr, nullptr, slot, err_))) {
         return false;
     }
-    if (!b.forward(n, pos_, cores, taps(b, cores, slot), err_) || (drafter_ && !drafter_->commit(n, pos_, cores, err_))) return false;
+    if (!b.forward(n, pos_, cores, taps(b, cores, slot), unread, err_) || (drafter_ && !drafter_->commit(n, pos_, cores, err_))) return false;
     const bool from_block = window && block_.has(tokens, n, pos_);
     if (!from_block) block_ = {};
     pos_ += n;
-    last_rows_ = n;
+    last_rows_ = n, unread_ = unread;
     head_row_ = head_rows_ = 0;
     if (prompt) return true;
     head_rows_ = n;
@@ -310,6 +313,7 @@ void Model::judge(int32_t token) {
 
 bool Model::have_head(int row) {
     if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
+    if (unread_) return err_ = "logits of a prompt's rows that were read without them", false;
     if (row >= head_row_ && row < head_row_ + head_rows_) return true;
     head_row_ = row, head_rows_ = 1;
     return stages_.back()->head(row, 1, err_);

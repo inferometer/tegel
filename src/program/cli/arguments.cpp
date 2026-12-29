@@ -403,15 +403,16 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
     // a served start runs --max-running slots; 1 given is the same as unset (flag_rules.hpp): a pooled start runs one slot
     // over the KV pool, any other its solo session; a model of one slot has no slot flags
-    if (adapter != nullptr && adapter->max_slots() > 1)
-        o.batch = resolve_batch_slots(o.max_running, o.serve, adapter->pooled_slots(o));
+    if (adapter != nullptr && adapter->max_slots() > 1) {
+        o.batch = resolve_batch_slots(o.max_running, o.serve, adapter->pooled_slots(o), adapter->max_slots());
+        // TEGEL-BEGIN: a count above the model's most is lowered, not refused: a start that ran with it before still runs.
+        // This stands in the place of upstream's refusal ("batches at most N slots", after finish_flags): keep it out at a pick
+        if (o.max_running > adapter->max_slots())
+            basalt::log::warn("basalt", "--max-running %d: %s runs at most %d conversations at a time, and runs %d", o.max_running, adapter->arch(), adapter->max_slots(), o.batch);
+        // TEGEL-END
+    }
     if (adapter != nullptr)
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
-    if (adapter != nullptr && o.batch > adapter->max_slots()) {
-        basalt::log::error("basalt", "%s", basalt::core::refuse_settings("--max-running " + std::to_string(o.batch) + ": " + adapter->arch() +
-                                                                       " batches at most " + std::to_string(adapter->max_slots()) + " slots").c_str());
-        return 2;
-    }
     if (o.stall_seconds < 0) {
         basalt::log::error("basalt", "--stall-seconds %d: a count of seconds, 0 = never", o.stall_seconds);
         return 2;

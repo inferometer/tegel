@@ -40,6 +40,7 @@ private:
     void stop_when(std::function<bool()> stop) override {
         if (stages_.size() == 1) stages_.front()->stop_when(stop);
     }
+    void no_logits() override { no_logits_ = true; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
     bool logits(int row, std::vector<float>& out) override;
@@ -108,6 +109,7 @@ private:
     int64_t crossed_ = 0;
     int64_t pos_ = 0;
     int last_rows_ = 0;
+    bool no_logits_ = false, unread_ = false;     ///< of the next prompt feed(); the last feed() left its last layer's rows out
     int head_row_ = 0, head_rows_ = 0;            ///< the rows of the last feed() whose logits are there
     basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
     // two cards and a drafter (work_ahead.hpp)

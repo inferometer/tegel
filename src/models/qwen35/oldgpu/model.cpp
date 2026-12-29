@@ -381,7 +381,7 @@ bool Model::last_part(const float* in, int rows, int64_t pos, Stage::Rows how, s
     const bool cores = how == Stage::Rows::long_prompt;
     // the taps of the first card's layers lie in host memory since its give()
     return s.take(in, rows, err) && (!drafter_ || drafter_->begin(rows, cores, nullptr, s.spare_rows(), slot(in), err)) &&
-           s.forward(rows, pos, how, taps(s, how, slot(in)), err) && (!drafter_ || drafter_->commit(rows, pos, cores, err));
+           s.forward(rows, pos, how, taps(s, how, slot(in)), unread_[slot(in)], err) && (!drafter_ || drafter_->commit(rows, pos, cores, err));
 }
 
 bool Model::read(const float* in, int rows, int64_t pos, std::string& err) {
@@ -428,11 +428,14 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     // a prompt's later chunks leave one cell open, which read() fills
     if (mtp_ && !(prompt && fed_prompt_) && (!settle() || !catch_up(tokens[0]))) return false;
     Stage& s = *stages_.front();
+    const bool unread = std::exchange(no_logits_, false) && prompt;
     if (!s.drain(err_) || !embed(tokens, n, rows_h_)) return false;   // the last chunk may still read rows_h_
+    if (!split()) unread_[slot(rows_h_)] = unread;
     if (split()) {
         // the buffer before the forward: until it is free the chunk two back may read the block drafter's slot that goes with it
         float* across = behind_.buffer(err_);
-        if (across == nullptr || !s.take(rows_h_, n, err_) || !s.forward(n, pos_, how, taps(s, how, slot(across)), err_) || !s.give(across, n, err_)) return false;
+        if (across == nullptr || !s.take(rows_h_, n, err_) || !s.forward(n, pos_, how, taps(s, how, slot(across)), false, err_) || !s.give(across, n, err_)) return false;
+        unread_[slot(across)] = unread;
         if (prompt) {
             if (mtp_) std::copy_n(rows_h_, values, across + values);
             behind_.queue(n, pos_);
@@ -496,6 +499,10 @@ bool Model::draft(int32_t anchor, int n, const std::function<bool(int, int)>& ne
     if (!catch_up(anchor)) return false;
     for (;;) {
         if (!s.drafted(ids[made], chance[made], err_)) return false;
+        if (ids[made] < 0) {   // it costs the draft alone
+            if (!std::exchange(draft_told_, true)) basalt::log::warn("basalt qwen35", "%s", "the drafter's logits held an invalid number: replies go on without such drafts");
+            return true;
+        }
         if (++made == n || !need(made, n)) return true;
         few_h_.resize(static_cast<size_t>(pack_.geo.n_embd));
         if (!embed(ids + made - 1, 1, few_h_.data()) || !s.chain(few_h_.data(), pos_ - 1 + made, err_)) return false;

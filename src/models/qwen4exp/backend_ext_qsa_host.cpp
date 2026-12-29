@@ -27,6 +27,7 @@ using math::finite_f32;
 using math::fp16_bits_to_f32;
 using math::max_f32;
 using math::order_key;
+using math::max_magnitude;
 using math::q8_group_code;
 using math::q8_group_quant;
 using math::rope_neox_pair;
@@ -323,8 +324,8 @@ struct AttnView {
                     for (int j = 0; j < 64; ++j) {
                         xk[j] = clamp_half_finite(a.new_k[src_base + j]);
                         xv[j] = clamp_half_finite(a.new_v[src_base + j]);
-                        amax_k = max_f32(amax_k, abs_f32(xk[j]));
-                        amax_v = max_f32(amax_v, abs_f32(xv[j]));
+                        amax_k = max_magnitude(amax_k, abs_f32(xk[j]));
+                        amax_v = max_magnitude(amax_v, abs_f32(xv[j]));
                     }
                     const auto qk = q8_group_quant(amax_k);
                     const auto qv = q8_group_quant(amax_v);

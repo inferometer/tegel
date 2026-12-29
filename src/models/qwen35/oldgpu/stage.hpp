@@ -16,6 +16,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
+#include "oldgpu/invalid_flag.hpp"
 #include "oldgpu/side_queues.hpp"
 #include "oldgpu/attend.hpp"
 #include "oldgpu/dense.hpp"
@@ -122,8 +123,9 @@ public:
     bool drain(std::string& err);
     /// How a prompt's rows are computed: as a window's, or, in a long prompt, rounded to 8 and 16 bits for the integer and tensor cores.
     enum class Rows { window, prompt, long_prompt };
-    /// The layers over `rows` rows from position pos0, moving the state past them. `tap` (may be empty): see Tap.
-    bool forward(int rows, int64_t pos0, Rows how, const Tap& tap, std::string& err);
+    /// The layers over `rows` rows from position pos0, moving the state past them. `tap` (may be empty): see Tap. `unread`:
+    /// logits() is asked of none of the rows; where no drafter reads them either, the model's last layer leaves its cells alone.
+    bool forward(int rows, int64_t pos0, Rows how, const Tap& tap, bool unread, std::string& err);
     /// Leaves the state as after the first `rows` rows of the last window.
     bool keep(int rows, std::string& err);
     /// The state was written over with that of another position.
@@ -258,6 +260,7 @@ private:
     uint64_t beside_ = 0;                    ///< device bytes the parts below take themselves
     uint64_t later_ = 0;                     ///< with routed experts: what the server takes afterwards, which they leave free
     basalt::oldgpu::ReadStop stop_;
+    basalt::oldgpu::InvalidFlag invalid_;   ///< raised by a row of the residual
     cudaStream_t stream_ = nullptr;
     std::vector<void*> owned_host_;
     std::vector<Layer> layers_;
