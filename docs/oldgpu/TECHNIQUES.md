@@ -617,28 +617,42 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   one before to end. Launches that need nothing of each other now go into queues of their own, and the card works on several at once: the shared
   expert beside the routed ones, and the experts that 4, 2 and 1 tokens share each with their two products in a queue. Events tie them to the
   main queue: the shared expert starts when the router is done, and the next launch of the main queue waits for all of them.
-- **When:** a queue for each length of run for types whose runs need a launch each (IQ4, K types, Q8_0, FP); IQ1 to IQ3 have one launch for all
-  lengths (15). The shared expert goes beside, except on RTX cards for a single token whose experts are IQ1 to IQ3.
+- **When** (`--side-queues auto`, the default): a queue for each length of run on RTX 20, RTX 30 and GTX 10 cards, for types whose runs need a
+  launch each (IQ4, K types, Q8_0, FP); IQ1 to IQ3 have one launch for all lengths (15). The shared expert beside on RTX cards only, and not
+  for a single token whose experts are IQ1 to IQ3. GTX 16 has not been measured and does neither. `on` and `off` set both by hand.
 - **Not** the big dense products or the hyper-connections: such a launch fills the card or its memory link alone.
-- **Where:** `src/oldgpu/side_queues.hpp`; `row_experts()` takes the queues as an argument; `run_row_moe()` in Qwen4's runtime.
-- **Kernels of one layer alone,** with a shared expert, us, one queue to several (0-0-8: no expert read by 4 or 2 tokens, 8 by one):
+- **Where:** `src/oldgpu/side_queues.hpp`, the choice in its `side_use()`; `row_experts()` takes the queues as an argument; `run_row_moe()` in
+  Qwen4's runtime.
+- **RTX 20 and 30,** Qwen4-35B-A3B-UD-IQ4_XS, 384 tokens written, order base new new base, equal texts, means in tok/s; windows with every draft
+  right after 2,000 tokens, the block drafter after 1,500. Base ab6fe2ca8:
 
-  | Experts, rows, runs of 4-2-1 | RTX A4000 | RTX 3070 | RTX 2070 SUPER | GTX 1080 |
+  | | RTX A4000, 140 W | RTX 3060, 100 W, 54 % of the experts in VRAM |
+  |---|---|---|
+  | plain | 79.8 to 82.5 | 66.5 to 68.0 |
+  | windows of 2 | 128.4 to 135.9 | 99.6 to 102.8 |
+  | windows of 4 | 178.7 to 188.4 | 135.5 to 140.2 |
+  | windows of 8 | 230.3 to 240.2 | 166.0 to 169.9 |
+  | drafter: code | 132.8 to 139.2 | 102.6 to 106.2 |
+  | drafter: chat | 91.4 to 95.6 | 72.9 to 75.2 |
+  | drafter: documentation | 169.8 to 177.9 | 127.9 to 132.0 |
+  | drafter: a novel | 85.5 to 89.4 | 69.0 to 71.0 |
+
+- **GTX 1080** (PCIe x8), the same file, 300 tokens, the arms of one program in turn, there and back, equal texts, tok/s:
+
+  | | all in one queue | queues for the runs | the shared expert beside too | the shared expert in its queue, the experts wait for it |
   |---|---|---|---|---|
-  | IQ4_XS and Q4_K, 1 row, 0-0-8 | 79 to 64 | 61 to 52 | 67 to 59 | 118 to 109 |
-  | the same, 2 rows, 0-2-12 | 128 to 101 | 100 to 77 | 118 to 98 | 241 to 207 |
-  | the same, 4 rows, 1-7-14 | 210 to 166 | 163 to 131 | 198 to 181 | 411 to 373 |
-  | the same, 8 rows, 5-8-14 | 271 to 233 | 216 to 181 | 278 to 255 | 578 to 525 |
-  | IQ3_XXS and IQ3_S, 1 row, shared expert beside | 77 to 75 | 61 to 70 | 81 to 82 | 153 to 137 |
-  | the same, 4 rows | 177 to 167 | 137 to 132 | 197 to 186 | 352 to 322 |
-  | the same, 8 rows | 236 to 235 | 189 to 177 | 277 to 259 | 493 to 460 |
+  | plain | 47.4, 47.4 | (no runs) | 45.2 | 44.6, 44.6 |
+  | drafter: prose | 59.9, 60.0 | 60.9, 61.1 | | 58.1 |
+  | drafter: code | 42.8, 42.9 | 43.3, 43.4 | | 41.5 |
 
-- **In the engine,** RTX A4000 at 140 W, Qwen4-35B-A3B-UD-IQ4_XS, 384 tokens written, order base new new base, equal texts, tok/s. After 2,000
-  tokens: plain 79.8 and 79.7 to 82.4 and 82.5; windows with every draft right, of 2 rows 128.5 and 128.2 to 135.8 and 135.9, of 4 178.9 and 178.5
-  to 188.3 and 188.4, of 8 230.5 and 230.1 to 240.0 and 240.4. After 1,500 tokens with the block drafter: chat 91.4 and 91.3 to 95.6 and 95.5, code
-  132.9 and 132.6 to 139.1 and 139.2, documentation 169.8 and 169.7 to 177.9 and 177.9, a novel 85.5 and 85.5 to 89.4 and 89.4. Measured on ab6fe2ca8.
+  Tying the queues with all work left in one cost nothing (45.88 and 45.85 against 45.92 and 45.86). So it is the launch into a second queue that
+  costs there, about 30 us a layer, and not two kernels at once. Why is not known. Leaving the shared expert in the main queue only where the CPU had
+  computed experts of that layer the last time still lost 1.7 %.
+  A bench of the kernels alone does not show this: with the queues always full the shared expert beside is faster there too (119.1 to 112.7 us a
+  layer at one row, IQ4_XS and Q4_K). `auto` against `off` in the order off auto auto off: plain 47.42 and 47.53 to 47.47 and 47.52, prose 59.96
+  and 60.19 to 61.00 and 61.14, code 42.89 and 43.02 to 43.34 and 43.40.
 - **Output:** same bits (97 tokens' logits, plain and in windows of 2, 4 and 8 rows).
-- **Gap:** where the card waits for the CPU's experts it saves nothing. Models on `RoutedExperts` could pass the queues to `row_experts()` too.
+- **Gap:** no figure for an RTX 3070, an RTX 2070 SUPER or two cards yet. Models on `RowExperts` could pass the queues to `row_experts()` too.
 
 ### 16 Recurrence beside the next products
 - **What:** a recurrence has few threads and long waits. On a second stream the next piece's products fill the card.

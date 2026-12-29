@@ -1069,6 +1069,7 @@ private:
     }
     /// In the runtime's queue, or in `in`.
     bool row_products(const backend_ext::RowProduct* p, int n, const char* what, cudaStream_t in = nullptr);
+    basalt::oldgpu::SideUse side_use_;
     basalt::oldgpu::SideQueues side_;   // two for the experts of a few tokens, the last for the shared expert
     static constexpr int kSharedQueue = basalt::oldgpu::SideQueues::kQueues - 1;
     /// Over `tokens` packed rows of x into packed rows of out.
@@ -3807,9 +3808,9 @@ bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
     const backend_ext::RowProduct shared_in[3] = {product(L.shared.gate, d_mixed_, gate, rows), product(L.shared.up, d_mixed_, up, rows),
                                                   product(L.shared.gate_vec, d_mixed_, shared_gate, rows)};
     const backend_ext::RowProduct shared_down = product(L.shared.down, act, d_shared_out_, rows);
-    // beside the experts, but on RTX cards not beside a single token's of IQ1 to IQ3: it gained nothing or lost there, a GTX 10 gained a tenth
+    // beside the experts, but not beside a single token's of IQ1 to IQ3
     const ExpertLayoutRow& types = own ? mtp_->experts : expert_layers_[static_cast<size_t>(li)];
-    const bool beside = rows > 1 || device_.caps().cc_major < 7 || !basalt::oldgpu::runs_share_launch(in_rows(types));
+    const bool beside = side_use_.shared && (rows > 1 || !basalt::oldgpu::runs_share_launch(in_rows(types)));
     const cudaStream_t shared_queue = beside ? side_[kSharedQueue] : stream_;
     // straight to the host: the scores, the activations for the experts the CPU may run, and what the next layer's router says
     // of this layer's input
@@ -3973,7 +3974,7 @@ bool OldGpuQwen4Runtime::launch_experts(int64_t li, const Launch& l, float* h) {
         }
         backend::mx::Runs runs;
         runs.n4 = count[0], runs.n2 = count[1], runs.n1 = count[2];
-        if (!basalt::oldgpu::row_experts(stream_, expert_shape_, in_rows(ex), {}, items, nullptr, runs, d_mixed_, h, d_card_slots_, err_, &side_)) return false;
+        if (!basalt::oldgpu::row_experts(stream_, expert_shape_, in_rows(ex), {}, items, nullptr, runs, d_mixed_, h, d_card_slots_, err_, side_use_.runs ? &side_ : nullptr)) return false;
         h += n * gm_.n_ff;
     } while (at[0] < l.runs[0].size() || at[1] < l.runs[1].size() || at[2] < l.runs[2].size());
     return true;
@@ -6325,6 +6326,7 @@ bool OldGpuQwen4Runtime::start() {
     if (const cudaError_t e = side_.open(); e != cudaSuccess) return err_ = std::string("cannot create the side queues: ") + cuda_text(e), false;
     timing_ = basalt::core::diagnostics().decode_timing;
     half_cores_ = core::device_tensor_cores();
+    side_use_ = basalt::oldgpu::side_use(o_.side_queues, device_.caps().cc_major, half_cores_);
     return parse_pack();
 }
 
