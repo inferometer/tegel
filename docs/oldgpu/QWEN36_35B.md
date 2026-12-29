@@ -115,8 +115,8 @@ Q5_K and Q6_K), converted to a pack of the same size whose every section verifie
   a long piece's rounding depends on the rows it holds. So a prompt read in one piece (`--prompt-cache 0`) and the same prompt cut by the
   cache differ in their last digits: mean KLD 0.00133 between them, first choice equal in 98.83 % of the rows, a fifth of what llama.cpp
   differs from itself. Against llama.cpp the two are level: 97.42 % and 0.00620 in one piece, 97.58 % and 0.00627 cut by the cache. That
-  the cache's cut is the cause was tested: with the cache on and nothing else changed, conversations had the bytes of the same
-  conversations sent in several requests (4 of 4), and not those of `--prompt-cache 0` (0 of 4).
+  the cache is the cause was tested on four conversations: with only the cache switched on they differ from `--prompt-cache 0` (0 of 4 the
+  same bytes) and repeat exactly in a second load (4 of 4), and the server's log shows one kept state inside each prompt.
 - Since the gated delta net reads long prompts in chunks (commit `903d91354`), a long prompt's rows have other last digits again (mean KLD
   0.00241 against before); against llama.cpp they are level with before, 97.34 % and 0.00657. Decoded rows kept their bytes (3 of 3).
 - The kernel tests passed on that card: `oldgpu_kernels_test` 176 checks, `oldgpu_dense_parity` 532, `oldgpu_hybrid_parity` 60,
