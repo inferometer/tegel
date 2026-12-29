@@ -83,7 +83,7 @@ int main() {
     std::vector<float> weights(16);
     for (const float odd : {NAN, INFINITY, -INFINITY}) {
         l[512 + 77] = odd;
-        check(!router_topk_rows(l.data(), 0, 2, 512, 8, true, ids, weights, err) && err.find("row 1 expert 77") != std::string::npos, "a score that is not finite", -1);
+        check(!router_topk_rows(l.data(), 0, 2, 512, 8, true, ids, weights, err) && err.find("row 1, expert 77") != std::string::npos, "a score that is not finite", -1);
     }
     std::printf("  a row of 512: %.2f us, by the definition %.2f us; the sum's worst error %.1e\n", took, plain, worst);
     std::printf("qwen4exp_host_routing_test: %s\n", failures == 0 ? "ok" : "FAILED");

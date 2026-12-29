@@ -13,6 +13,7 @@
 // the arithmetic of the kernels it replaces here, so the bits are theirs.
 #include "oldgpu/gdn_chunk.hpp"
 
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "oldgpu/load_kernels.hpp"
 #include "oldgpu/row_math.cuh"   // the row kernels' functions, whose bits the convolution here keeps
 
@@ -26,7 +27,6 @@ constexpr int S = 128;      ///< the state size
 constexpr int CK = kGdnChunk;
 constexpr int DV = 32;      ///< value columns of a block
 constexpr int NW = DV / 8;  ///< its warps: a warp has 8 value columns and all 128 keys of the state
-constexpr float kMost = 65504.0f;   ///< the largest FP16 value
 
 /// q and k of one key head and chunk, [token][key] with the columns of a token shifted so that eight neighbouring rows
 /// reach different banks.
@@ -48,7 +48,7 @@ __host__ __device__ constexpr int at(int row, int col) { return row * S + (col ^
 /// each half of the columns the pairs of rows row and row + 8.
 __host__ __device__ constexpr int frag(int row, int col) { return (((row % 8) * 4 + (col % 8) / 2) * 4 + (col / 8) * 2 + row / 8) * 2 + col % 2; }
 
-__device__ __forceinline__ uint16_t half_of(float v) { return __half_as_ushort(__float2half_rn(fminf(fmaxf(v, -kMost), kMost))); }
+__device__ __forceinline__ uint16_t half_of(float v) { return __half_as_ushort(__float2half_rn(basalt::kernels::half_held(v))); }
 __device__ __forceinline__ unsigned halves(float lo, float hi) { return half_of(lo) | (static_cast<unsigned>(half_of(hi)) << 16); }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750

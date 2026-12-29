@@ -7,6 +7,9 @@
 #include <cstdint>
 #include <type_traits>
 
+using basalt::kernels::kNoNumber;
+using basalt::kernels::magnitude_bits;
+
 static __device__ __forceinline__ signed char mmq_q8_clamp(const float v) {
     const float r = roundf(v);
     return (signed char) (r > 127.0f ? 127.0f : r < -127.0f ? -127.0f : isnan(r) ? 0.0f : r);
@@ -61,20 +64,20 @@ static __global__ void quantize_mmq_q8_1(
     const int64_t ib0 = blockIdx.z*((int64_t)gridDim.x*gridDim.y*blockDim.x/QK8_1); // first block of channel
     const int64_t ib  = ib0 + k_block*ne1 + blockIdx.x;
 
-    float amax = fabsf(xi.x);
-    amax = fmaxf(amax, fabsf(xi.y));
-    amax = fmaxf(amax, fabsf(xi.z));
-    amax = fmaxf(amax, fabsf(xi.w));
+    uint32_t most = max(max(magnitude_bits(xi.x), magnitude_bits(xi.y)), max(magnitude_bits(xi.z), magnitude_bits(xi.w)));
 
     // Exchange max. abs. value between vals_per_scale/4 threads.
 #pragma unroll
     for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        most = max(most, __shfl_xor_sync(0xFFFFFFFF, most, offset, WARP_SIZE));
     }
+    const float amax = __uint_as_float(most);
 
     float d = 0.0f;
     char4 q = make_char4(0, 0, 0, 0), low = make_char4(0, 0, 0, 0);
-    if (amax > 0.0f) {
+    if (most >= kNoNumber) {
+        d = __uint_as_float(0x7fc00000u);   // a group with an infinite value or a NaN: its products are NaN, not a number that looks right
+    } else if (amax > 0.0f) {
         float d_inv = 127.0f / amax;
         d = 1.0f / d_inv;
         if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
@@ -226,19 +229,19 @@ static __global__ void swiglu_clamped_quantize_mmq_q8_1(
         xi.w = clamped_swiglu_val(gv.w, uv.w, limit, sg, su, sd, kTails);
     }
 
-    float amax = fabsf(xi.x);
-    amax = fmaxf(amax, fabsf(xi.y));
-    amax = fmaxf(amax, fabsf(xi.z));
-    amax = fmaxf(amax, fabsf(xi.w));
+    uint32_t most = max(max(magnitude_bits(xi.x), magnitude_bits(xi.y)), max(magnitude_bits(xi.z), magnitude_bits(xi.w)));
 
 #pragma unroll
     for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        most = max(most, __shfl_xor_sync(0xFFFFFFFF, most, offset, WARP_SIZE));
     }
+    const float amax = __uint_as_float(most);
 
     float d = 0.0f;
     char4 q = make_char4(0, 0, 0, 0);
-    if (amax > 0.0f) {
+    if (most >= kNoNumber) {
+        d = __uint_as_float(0x7fc00000u);   // a group with an infinite value or a NaN: its products are NaN, not a number that looks right
+    } else if (amax > 0.0f) {
         float d_inv = 127.0f / amax;
         d = 1.0f / d_inv;
         if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {

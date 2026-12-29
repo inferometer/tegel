@@ -119,6 +119,7 @@ std::string community_row_text(const CommunityRow& r) {
         if (r.tests[k].draft_len > 0) t += std::string(",\n  \"accept_") + kCommunityTestNames[k] + "_pct\": " + num(r.tests[k].accept_pct, 1);
     for (int k = 0; k < 3; ++k)
         if (r.tests[k].draft_len > 0) t += std::string(",\n  \"draft_len_") + kCommunityTestNames[k] + "\": " + num(r.tests[k].draft_len, 1);
+    if (!r.rounding.empty()) t += ",\n  \"rounding\": " + json_quote(r.rounding);
     if (!r.engine_args.empty()) t += ",\n  \"engine_args\": " + json_quote(r.engine_args);
     if (!r.notes.empty()) t += ",\n  \"notes\": " + json_quote(r.notes);
     t += "\n}";

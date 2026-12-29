@@ -16,6 +16,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
+#include "oldgpu/invalid_flag.hpp"
 #include "oldgpu/side_queues.hpp"
 #include "oldgpu/attend.hpp"
 #include "oldgpu/dense.hpp"
@@ -80,6 +81,7 @@ public:
         bool half_cores = false;             ///< every card of the run has FP16 tensor cores, for a long prompt
         bool int8_kv = false;                ///< --kv int8: the attention's cells as codes of 8 bits (attention::Cells::int8), off unless asked for
         bool few_codes = false;              ///< the other rows meet weights of the types IQ1 to IQ3 in 8 bits (Dense::Room::few), on every card
+        bool few_fine = false;               ///< with few_codes: every type q16_rows.hpp has, in 16 bits instead (Dense::Room::few_fine)
         // the routed experts' (RoutedExperts::Setup)
         int helper = -1;                     ///< a card that holds and computes experts beside this one
         uint64_t keep_free = 0;              ///< device bytes the resident experts leave free
@@ -121,8 +123,9 @@ public:
     bool drain(std::string& err);
     /// How a prompt's rows are computed: as a window's, or, in a long prompt, rounded to 8 and 16 bits for the integer and tensor cores.
     enum class Rows { window, prompt, long_prompt };
-    /// The layers over `rows` rows from position pos0, moving the state past them. `tap` (may be empty): see Tap.
-    bool forward(int rows, int64_t pos0, Rows how, const Tap& tap, std::string& err);
+    /// The layers over `rows` rows from position pos0, moving the state past them. `tap` (may be empty): see Tap. `unread`:
+    /// logits() is asked of none of the rows; where no drafter reads them either, the model's last layer leaves its cells alone.
+    bool forward(int rows, int64_t pos0, Rows how, const Tap& tap, bool unread, std::string& err);
     /// Leaves the state as after the first `rows` rows of the last window.
     bool keep(int rows, std::string& err);
     /// The state was written over with that of another position.
@@ -257,6 +260,7 @@ private:
     uint64_t beside_ = 0;                    ///< device bytes the parts below take themselves
     uint64_t later_ = 0;                     ///< with routed experts: what the server takes afterwards, which they leave free
     basalt::oldgpu::ReadStop stop_;
+    basalt::oldgpu::InvalidFlag invalid_;   ///< raised by a row of the residual
     cudaStream_t stream_ = nullptr;
     std::vector<void*> owned_host_;
     std::vector<Layer> layers_;

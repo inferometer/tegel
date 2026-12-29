@@ -4,6 +4,8 @@
 // brought over the link once, and that a summary always comes from the 4-bit rows, so one made again later has the same bits.
 #include "oldgpu/zha.cuh"
 
+#include "basalt/kernels/q8_1_finite.hpp"
+
 namespace basalt::oldgpu::zha {
 namespace {
 
@@ -16,7 +18,8 @@ __global__ void store_kernel(const uint16_t* __restrict__ k, const uint16_t* __r
     const int64_t p = pos + i / per_row;
     const int at = static_cast<int>(i % per_row);
     const uint4* from = reinterpret_cast<const uint4*>((value ? v : k) + (static_cast<size_t>(p % cells) * per_row + at) * 32);
-    float x[32], most = 0.0f;
+    float x[32];
+    uint32_t bits = 0;   // infinity and NaN are the largest: such a group's scales are no numbers
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
         const uint4 h = from[u];
@@ -25,7 +28,8 @@ __global__ void store_kernel(const uint16_t* __restrict__ k, const uint16_t* __r
         for (int j = 0; j < 4; ++j) x[8 * u + 2 * j] = half_of(w[j] & 0xffff), x[8 * u + 2 * j + 1] = half_of(w[j] >> 16);
     }
 #pragma unroll
-    for (int j = 0; j < 32; ++j) most = fmaxf(most, fabsf(x[j]));
+    for (int j = 0; j < 32; ++j) bits = max(bits, basalt::kernels::magnitude_bits(x[j]));
+    const float most = __uint_as_float(bits);
     const float d4 = most / 7.0f, by4 = d4 > 0.0f ? 1.0f / d4 : 0.0f, d8 = most / 127.0f, by8 = d8 > 0.0f ? 1.0f / d8 : 0.0f;
     uint32_t c4[4] = {}, c8[8] = {};
 #pragma unroll

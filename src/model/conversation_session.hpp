@@ -84,6 +84,9 @@ public:
     /// Until the next call, which names none: a prompt's feed() may ask `stop` between its layers, from any of its threads. When
     /// that says yes, feed() or the settle() after it fails with the error kReadStopped, and the state is somewhere inside the chunk.
     virtual void stop_when(std::function<bool()> stop) { (void) stop; }
+    /// logits() will be asked of no row of the next prompt feed(), and of that one alone. A runtime may then leave out what
+    /// only logits() reads of its last layer; what a later token, a drafter or a saved state reads keeps its bits.
+    virtual void no_logits() {}
     /// Runs `n` tokens from position() on, which moves past them. `prompt`: they are read, not decoded.
     virtual bool feed(const int32_t* tokens, int n, bool prompt) = 0;
     /// Waits for prompt tokens still being read behind feed().

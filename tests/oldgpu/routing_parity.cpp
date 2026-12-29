@@ -13,6 +13,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace basalt::oldgpu;
@@ -205,6 +206,8 @@ void card_parity(int device) {
                 for (float& v : l) v = bell(rng);
                 if (variant % 3 == 1)
                     for (float& v : l) v = std::round(v * 2.0f) / 2.0f;   // many equal logits
+                const std::pair<size_t, float> odd[] = {{17, NAN}, {1500, INFINITY}, {2999, -INFINITY}};   // rows that no expert may take
+                for (const auto& [r, v] : odd) l[r * stride + static_cast<size_t>(n) - 1 - r % 16] = v;
                 for (int e = 0; e < n; ++e) bias[static_cast<size_t>(e)] = 0.01f * bell(rng), prior[static_cast<size_t>(e)] = 0.1f * bell(rng), es[static_cast<size_t>(e)] = 1.0f + 0.1f * bell(rng);
                 float *dl = nullptr, *db = nullptr, *dp = nullptr, *de = nullptr, *dw = nullptr;
                 int32_t* di = nullptr;
@@ -230,7 +233,22 @@ void card_parity(int device) {
                 cu(cudaMemcpyAsync(ci.data(), di, ci.size() * 4, cudaMemcpyDeviceToHost, stream), "ids");
                 cu(cudaMemcpyAsync(cw.data(), dw, cw.size() * 4, cudaMemcpyDeviceToHost, stream), "weights");
                 cu(cudaStreamSynchronize(stream), "sync");
-                const bool same = hi == ci && std::memcmp(hw.data(), cw.data(), hw.size() * 4) == 0;
+                bool same = hi == ci;
+                for (size_t i = 0; i < hw.size(); ++i) same = same && (std::memcmp(&hw[i], &cw[i], 4) == 0 || (std::isnan(hw[i]) && std::isnan(cw[i])));
+                const auto refused = [&] {
+                    size_t none = 0;
+                    for (const auto& [r, v] : odd)
+                        for (int j = 0; j < k; ++j) none += ci[r * static_cast<size_t>(k) + j] == -1 && std::isnan(cw[r * static_cast<size_t>(k) + j]);
+                    return none == 3 * static_cast<size_t>(k) && std::count(ci.begin(), ci.end(), -1) == 3 * k;
+                };
+                same = same && refused();
+                if (u.stride == 0) {   // the sigmoid router's own kernel
+                    route(dl, db, rows, n, k, 1.0f, di, dw, stream);
+                    cu(cudaMemcpyAsync(ci.data(), di, ci.size() * 4, cudaMemcpyDeviceToHost, stream), "ids");
+                    cu(cudaMemcpyAsync(cw.data(), dw, cw.size() * 4, cudaMemcpyDeviceToHost, stream), "weights");
+                    cu(cudaStreamSynchronize(stream), "sync");
+                    same = same && refused();
+                }
                 check(same, "card " + std::to_string(device) + ": " + std::to_string(n) + " experts, k " + std::to_string(k) + ", variant " + std::to_string(variant));
                 cudaFree(dl), cudaFree(db), cudaFree(dp), cudaFree(de), cudaFree(dw), cudaFree(di);
             }

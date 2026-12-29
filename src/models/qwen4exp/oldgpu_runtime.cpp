@@ -40,6 +40,7 @@
 #include "models/qwen4exp/oldgpu_host_experts.hpp"
 #include "models/qwen4exp/oldgpu_prompt_rows.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
+#include "models/qwen4exp/oldgpu_table_check.hpp"
 #include "oldgpu/card_clock.hpp"
 #include "oldgpu/card_rates.hpp"
 #include "oldgpu/cell_copies.hpp"
@@ -48,6 +49,8 @@
 #include "oldgpu/pictures.hpp"
 #include "oldgpu/host_share.hpp"
 #include "oldgpu/head_shortlist.hpp"
+#include "oldgpu/q16_rows.hpp"
+#include "oldgpu/row_experts_int16.hpp"
 #include "oldgpu/miss_share.hpp"
 #include "oldgpu/pack_form.hpp"
 #include "oldgpu/parts.hpp"
@@ -68,6 +71,7 @@
 #include "basalt/backend/stages/cpu.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/invalid_number.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device.hpp"
@@ -97,6 +101,7 @@
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/file.hpp"
@@ -428,7 +433,9 @@ private:
     } here_, landing_;
     basalt::oldgpu::ExpertShape expert_shape_;
     /// The launch's experts over d_mixed_ into d_card_slots_; `h` holds n_ff floats an item.
-    bool launch_experts(int64_t li, const Launch& l, float* h);
+    bool launch_experts(int64_t li, const Launch& l, int rows, float* h);
+    /// The layer's experts by rows, for the `rows` rows of d_mixed_: in FP32, or with --row-inputs int16 for a few rows in 16 bits, as on the CPU.
+    bool own_experts(int64_t li, const ExpertLayoutRow& ex, const backend::mx::Item* items, backend::mx::Item* on_card, const backend::mx::Runs& runs, int rows, float* h, float* out);
     double uploads_us(int64_t layer) const { return uploads_.under_way() * share_.link_us()[static_cast<size_t>(layer)]; }
     double link_busy_us(int64_t layer) const { return std::max(flights_.busy_us(), uploads_us(layer)); }   // the uploads went first
     bool send_expert(int64_t layer, int32_t expert);
@@ -672,6 +679,7 @@ private:
     int64_t ple_table_cols_ = 0;
     int64_t ple_table_row_bytes_ = 0;
     const uint8_t* ple_table_base_ = nullptr;
+    uint64_t ple_table_at_ = 0;   ///< in the model file
     core::RamTable ple_ram_;   // --ple-io ram: the table whole, else its rows come through the page cache
     int64_t ple_conv_kernel_ = 4;
     int64_t ple_dilation_ = 3;
@@ -1072,6 +1080,20 @@ private:
     basalt::oldgpu::SideUse side_use_;
     basalt::oldgpu::SideQueues side_;   // two for the experts of a few tokens, the last for the shared expert
     static constexpr int kSharedQueue = basalt::oldgpu::SideQueues::kQueues - 1;
+    /// --row-inputs int16: a product with this many outputs or more reads its inputs in 16 bits, for up to kRowTokens tokens; by its
+    /// shape and type alone, never by the number of tokens, so that a token's bits are the same in any window.
+    static constexpr int kFineFrom = 2048, kFineCols = 8192;
+    bool fine(const backend_ext::RowProduct& p) const {
+        return rows_int16_ && p.rows >= kFineFrom && p.cols <= kFineCols && basalt::oldgpu::q16_rows_take(p.fmt, p.cols);
+    }
+    /// p's product by q16_rows.hpp. `codes_there`: the product before had the same x.
+    bool fine_product(const backend_ext::RowProduct& p, const char* what, bool codes_there = false);
+    bool head_product(int rows);
+    bool rows_int16_ = false;
+    void* d_codes_ = nullptr;   // the inputs in 16 bits
+    void* d_expert_codes_ = nullptr;   // and the experts'
+    /// The layer's experts too, on the cards and on the CPU: by their types.
+    bool experts_int16(int64_t li) const;
     /// Over `tokens` packed rows of x into packed rows of out.
     static backend_ext::RowProduct product(const WeightPlan& w, const float* x, float* out, int tokens,
                                            backend_ext::RowPost post = backend_ext::RowPost::Plain);
@@ -1606,6 +1628,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
     if (!read_tensors(model_file_, map_) || !read_row_forms(model_file_, map_) || !read_dense_index(model_file_, map_, "dense") ||
         !read_expert_layout(model_file_, "experts", 0, expert_layers_))
         return false;
+    expert_shape_.n_in = static_cast<int>(gm_.n_embd), expert_shape_.n_ff = static_cast<int>(gm_.n_ff), expert_shape_.gated = true;
     mixed_ = std::any_of(expert_layers_.begin(), expert_layers_.end(), [](const ExpertLayoutRow& ex) { return ex.mixed(); });
 
     // token_embd and PLE table from meta.tensors
@@ -1659,6 +1682,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
         ple_table_cols_ = mt.cols;
         ple_table_row_bytes_ = mt.row_bytes;
         ple_table_base_ = mt.data;
+        ple_table_at_ = static_cast<uint64_t>(mt.data - map_.data());
         has_ple_ = true;
         if (!readable("PLE table", mt)) return false;
         const uint64_t table_bytes = static_cast<uint64_t>(ple_table_rows_ * ple_table_row_bytes_);
@@ -2065,7 +2089,6 @@ bool OldGpuQwen4Runtime::setup_layers() {
     const int64_t D = hc * N;
     const int64_t LR = gm_.hc_lr;
     const int64_t n_ff_exp = gm_.n_ff;
-    expert_shape_.n_in = static_cast<int>(N), expert_shape_.n_ff = static_cast<int>(n_ff_exp), expert_shape_.gated = true;
 
     // shared page table for the QSA pools (identity)
     kv_pages_ = (o_.max_context + kQsaPageSize - 1) / kQsaPageSize;
@@ -2103,6 +2126,7 @@ bool OldGpuQwen4Runtime::setup_layers() {
         L.cpu.blobs = blobs_.data() + expert_key(l, 0);
         L.cpu.gated = true;
         L.cpu.scale_tail = ex.scale_bytes != 0;
+        L.cpu.int16_inputs = experts_int16(l);
         L.cpu.flags = 0;  // ActivationKind::SwiGLU == 0
 
         const bool qsa = (l % gm_.qsa_interval) == (gm_.qsa_interval - 1);
@@ -2605,6 +2629,11 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
     own_.hc_lo = alloc_dev<float>(P * static_cast<size_t>(gm_.hc_lr), "hc lo");
     own_.hc_rs = alloc_dev<float>(P * static_cast<size_t>(gm_.hc), "hc rs");
     hc_turns_.card = alloc_dev<backend_ext::RowHcReadCounts>(2, "hc read counts");
+    if (rows_int16_) {
+        d_codes_ = alloc_dev<uint8_t>(basalt::oldgpu::q16_codes_bytes(kRowTokens, kFineCols), "inputs in 16 bits");
+        d_expert_codes_ = alloc_dev<uint8_t>(basalt::oldgpu::experts_int16_bytes(expert_shape_, static_cast<int>(C), std::max(static_cast<int>(C * K), basalt::oldgpu::kItemsInLaunch)), "experts' inputs in 16 bits");
+        if (d_codes_ == nullptr || d_expert_codes_ == nullptr) return false;
+    }
     if (hc_turns_.card == nullptr) return false;
     hc_turns_.alone = hc_alone_.take(dev_index_);
     if (const cudaError_t e = cudaMemsetAsync(hc_turns_.card, 0, 2 * sizeof(backend_ext::RowHcReadCounts), stream_); e != cudaSuccess) {
@@ -3029,6 +3058,10 @@ bool OldGpuQwen4Runtime::take_ple_rows(const uint32_t* ids, size_t n, uint8_t* t
             return false;
         }
         std::memcpy(to + i * bytes, ple_table_base_ + static_cast<uint64_t>(ids[i]) * bytes, bytes);
+        if (const auto odd = oldgpu::odd_table_scale(ple_table_fmt_, to + i * bytes, ple_table_row_bytes_)) {
+            err = oldgpu::table_row_error(model_file_.path(), ids[i], ple_table_at_ + static_cast<uint64_t>(ids[i]) * bytes, ple_table_fmt_, *odd);
+            return false;
+        }
     }
     return true;
 }
@@ -3584,11 +3617,11 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, in
             return false;
     }
     if (rows <= kRowTokens && !long_) {
-        if (!row_products({product(L.qsa_q_plan.weight, x, d_q_full_, rows), product(L.qsa_k_plan.weight, x, d_kcur_, rows),
-                           product(L.qsa_v_plan.weight, x, d_vcur_, rows), product(L.qsa_idx_k_plan.weight, x, idx_raw, rows),
-                           product(L.qsa_idx_q_plan.weight, x, d_q_idx_, rows)},
-                          "qsa inputs"))
-            return false;
+        const backend_ext::RowProduct p[] = {product(L.qsa_q_plan.weight, x, d_q_full_, rows), product(L.qsa_k_plan.weight, x, d_kcur_, rows),
+                                             product(L.qsa_v_plan.weight, x, d_vcur_, rows), product(L.qsa_idx_k_plan.weight, x, idx_raw, rows),
+                                             product(L.qsa_idx_q_plan.weight, x, d_q_idx_, rows)};
+        const int first = fine(p[0]);
+        if ((first != 0 && !fine_product(p[0], "qsa attn_q")) || !row_products(p + first, static_cast<int>(std::size(p)) - first, "qsa inputs")) return false;
     } else if (!linear(L.qsa_q_plan, x, d_q_full_, "qsa attn_q") || !linear(L.qsa_k_plan, x, d_kcur_, "qsa attn_k") ||
                !linear(L.qsa_v_plan, x, d_vcur_, "qsa attn_v") || !linear(L.qsa_idx_k_plan, x, d_idx_raw_, "qsa indexer.k_proj") ||
                !linear(L.qsa_idx_q_plan, x, d_q_idx_, "qsa indexer.q_proj")) {
@@ -3650,7 +3683,10 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, in
     }
     // output projection from the gated attention rows
     float* out = d_block_out_ + r0 * gm_.n_embd;
-    if (rows <= kRowTokens && !long_) return row_products({product(L.qsa_o_plan.weight, d_attn_gated_, out, rows)}, "qsa attn_output");
+    if (rows <= kRowTokens && !long_) {
+        const backend_ext::RowProduct p = product(L.qsa_o_plan.weight, d_attn_gated_, out, rows);
+        return fine(p) ? fine_product(p, "qsa attn_output") : row_products({p}, "qsa attn_output");
+    }
     return linear(L.qsa_o_plan, d_attn_gated_, out, "qsa attn_output");
 }
 
@@ -3670,6 +3706,20 @@ backend_ext::RowProduct OldGpuQwen4Runtime::product(const WeightPlan& w, const f
     p.out_stride = post == backend_ext::RowPost::HcMix ? p.rows / 4 : p.rows;
     p.aux_stride = p.rows;
     return p;
+}
+
+bool OldGpuQwen4Runtime::fine_product(const backend_ext::RowProduct& p, const char* what, bool codes_there) {
+    namespace og = basalt::oldgpu;
+    const og::Q16Codes codes = og::q16_codes_at(d_codes_, p.tokens, p.cols);
+    cudaError_t e = codes_there ? cudaSuccess : og::q16_codes(stream_, p.x, p.tokens, p.cols, codes);
+    if (e == cudaSuccess) e = og::q16_product(stream_, p.fmt, static_cast<const uint8_t*>(p.data), p.rows, p.cols, codes, p.tokens, p.out, p.out_stride);
+    if (e != cudaSuccess) err_ = std::string(what) + ", inputs in 16 bits: " + cuda_text(e);
+    return e == cudaSuccess;
+}
+
+bool OldGpuQwen4Runtime::head_product(int rows) {
+    const backend_ext::RowProduct p = product(head_plan_.weight, d_head_mixed_, d_logits_, rows);
+    return fine(p) ? fine_product(p, "head") : row_products({p}, "head");
 }
 
 bool OldGpuQwen4Runtime::row_products(const backend_ext::RowProduct* p, int n, const char* what, cudaStream_t in) {
@@ -3766,11 +3816,20 @@ bool OldGpuQwen4Runtime::run_row_layer(int li, int rows, bool prompt) {
         in.state = state + S * HV * S;
         in.state_out = state_out != nullptr ? state_out + S * HV * S : nullptr;
         in.raw = raw;
-        if (!row_products({in, product(g.gate, d_mixed_, z, rows), product(g.alpha, d_mixed_, alpha, rows),
-                           product(g.beta, d_mixed_, beta, rows)},
-                          "gdn inputs") ||
+        const bool in_too = fine(in);
+        if (in_too) {   // its sums first, then the convolution alone
+            backend_ext::RowProduct sums = in;
+            sums.out = raw != nullptr ? raw : h;
+            if (!fine_product(sums, "gdn inputs")) return false;
+            in.data = nullptr, in.x = sums.out, in.x_stride = in.out_stride;
+        }
+        const backend_ext::RowProduct last = product(g.out, y, d_block_out_, rows), gate = product(g.gate, d_mixed_, z, rows);
+        const bool gate_too = fine(gate);
+        if (gate_too && !fine_product(gate, "gdn gate", in_too)) return false;
+        backend_ext::RowProduct p[] = {in, product(g.alpha, d_mixed_, alpha, rows), product(g.beta, d_mixed_, beta, rows), gate};
+        if (!row_products(p, gate_too ? 3 : 4, "gdn inputs") ||
             !check_result(ext_.row_gdn(device_, g, {h, z, alpha, beta, state, y, stream, rows, state_out}), "row_gdn") ||
-            !row_products({product(g.out, y, d_block_out_, rows)}, "gdn output") || !mark(kStageGdn))
+            !(fine(last) ? fine_product(last, "gdn output") : row_products({last}, "gdn output")) || !mark(kStageGdn))
             return false;
     }
     for (int r = 0; r < rows; ++r) {
@@ -3899,12 +3958,12 @@ bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
     }
     bool ok = true;
     const std::function<void()> card_part = [&] {   // while the CPU computes, if it does
-        ok = launch_experts(li, here_, h);
+        ok = launch_experts(li, here_, rows, h);
         double holds = 0.0;
         for (const ExpertFlights::Flight& f : flown) holds = std::max(holds, flights_.rest_us(f));
         for (const ExpertFlights::Flight& f : flown)
             if (ok && landing_.items() > 0) ok = queued(flights_.before(stream_, f), "experts on their way");
-        ok = ok && launch_experts(li, landing_, h + here_.items() * F) && (!guess || send_ahead(li, h_router_logits_ + rows * E, rows, n_cpu, holds)) && keep_flights(li, flown);
+        ok = ok && launch_experts(li, landing_, rows, h + here_.items() * F) && (!guess || send_ahead(li, h_router_logits_ + rows * E, rows, n_cpu, holds)) && keep_flights(li, flown);
     };
     if (n_cpu == 0) {
         card_part();
@@ -3967,7 +4026,21 @@ std::vector<size_t> OldGpuQwen4Runtime::coldest_in_ram(size_t n) const {
     return v;
 }
 
-bool OldGpuQwen4Runtime::launch_experts(int64_t li, const Launch& l, float* h) {
+bool OldGpuQwen4Runtime::own_experts(int64_t li, const ExpertLayoutRow& ex, const backend::mx::Item* items, backend::mx::Item* on_card, const backend::mx::Runs& runs, int rows, float* h,
+                                     float* out) {
+    const basalt::oldgpu::ExpertLayer l = in_rows(ex);
+    if (li < gm_.n_layers && rows <= kCpuRows && layers_[static_cast<size_t>(li)].cpu.int16_inputs)
+        return basalt::oldgpu::row_experts_int16(stream_, expert_shape_, l, {}, items, on_card, runs, d_mixed_, rows, h, out, d_expert_codes_, err_);
+    return basalt::oldgpu::row_experts(stream_, expert_shape_, l, {}, items, on_card, runs, d_mixed_, h, out, err_,
+                                       on_card == nullptr && side_use_.runs ? &side_ : nullptr);
+}
+
+bool OldGpuQwen4Runtime::experts_int16(int64_t li) const {
+    const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(li)];
+    return rows_int16_ && ex.scale_bytes == 0 && basalt::oldgpu::experts_int16_take(expert_shape_, in_rows(ex));
+}
+
+bool OldGpuQwen4Runtime::launch_experts(int64_t li, const Launch& l, int rows, float* h) {
     constexpr int kMost = basalt::oldgpu::kItemsInLaunch;
     const ExpertLayoutRow& ex = li == gm_.n_layers ? mtp_->experts : expert_layers_[static_cast<size_t>(li)];
     // as many whole runs a launch as travel in its arguments
@@ -3982,7 +4055,7 @@ bool OldGpuQwen4Runtime::launch_experts(int64_t li, const Launch& l, float* h) {
         }
         backend::mx::Runs runs;
         runs.n4 = count[0], runs.n2 = count[1], runs.n1 = count[2];
-        if (!basalt::oldgpu::row_experts(stream_, expert_shape_, in_rows(ex), {}, items, nullptr, runs, d_mixed_, h, d_card_slots_, err_, side_use_.runs ? &side_ : nullptr)) return false;
+        if (!own_experts(li, ex, items, nullptr, runs, rows, h, d_card_slots_)) return false;
         h += n * gm_.n_ff;
     } while (at[0] < l.runs[0].size() || at[1] < l.runs[1].size() || at[2] < l.runs[2].size());
     return true;
@@ -4832,9 +4905,7 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems
             pa.stream = stream;
             if (!check_result(ext_.prompt_experts(device_, rp, pa), "prompt_experts")) return false;
         } else {
-            if (!basalt::oldgpu::row_experts(stream_, expert_shape_, in_rows(expert_layers_[static_cast<size_t>(li)]), {}, h_items_ + call.from, d_items_ + call.from, call.runs,
-                                             d_mixed_, reinterpret_cast<float*>(d_scratch_), out, err_))
-                return false;
+            if (!own_experts(li, expert_layers_[static_cast<size_t>(li)], h_items_ + call.from, d_items_ + call.from, call.runs, rows, reinterpret_cast<float*>(d_scratch_), out)) return false;
         }
         const bool summed = add && ci == c.sums[sum].last_call;
         if (timed && (summed || ci + 1 == c.calls.size() || c.calls[ci + 1].batch != call.batch) &&
@@ -5136,7 +5207,7 @@ bool OldGpuQwen4Runtime::compute_logits(int row) {
 bool OldGpuQwen4Runtime::run_head(int rows) {
     scores_all_ = !head_short_.is_open() || all_wanted_;
     if (scores_all_) {
-        if (!row_products({product(head_plan_.weight, d_head_mixed_, d_logits_, rows)}, "head")) return false;
+        if (!head_product(rows)) return false;
     } else {
         const WeightPlan& w = head_plan_.weight;
         constexpr int kMost = basalt::oldgpu::HeadShortlist::kMostRows;
@@ -5154,11 +5225,11 @@ bool OldGpuQwen4Runtime::score_all() {
     if (scores_all_) return true;
     if (head_peer_ != nullptr) {
         const core::OnDevice there(head_peer_->dev_index_);
-        if (!head_peer_->row_products({product(head_peer_->head_plan_.weight, head_peer_->d_head_mixed_, head_peer_->d_logits_, logits_rows_)}, "head"))
+        if (!head_peer_->head_product(logits_rows_))
             return err_ = head_peer_->err_, false;
         head_peer_->scores_all_ = true;
     }
-    if (!row_products({product(head_plan_.weight, d_head_mixed_, d_logits_, logits_rows_)}, "head")) return false;
+    if (!head_product(logits_rows_)) return false;
     return scores_all_ = true;
 }
 
@@ -5190,7 +5261,7 @@ bool OldGpuQwen4Runtime::best_found(int rows) {
     if (!sync_stream("likeliest tokens")) return false;
     for (int r = 0; r < rows; ++r)
         if (h_best_[r].index < 0) {
-            err_ = "non-finite logits in row " + std::to_string(r) + " of " + std::to_string(rows);
+            err_ = core::invalid_number("the logits, row " + std::to_string(r) + " of " + std::to_string(rows));
             return false;
         }
     return true;
@@ -6091,6 +6162,7 @@ std::string OldGpuQwen4Runtime::state_form() const {
     std::string form = last.block_ != nullptr ? "drafter " + std::to_string(core::conversation_store_hash_file(o_.mtp, 1)) : std::string();
     if (pictures_head() != 0) form += form.empty() ? "pictures" : " pictures";   // its head names the conversation's pictures
     if (o_.attention_once) form += form.empty() ? "attention-once" : " attention-once";   // its prompt rows are other bits
+    if (rows_int16_) form += form.empty() ? "rows-int16" : " rows-int16";
     return form;
 }
 
@@ -6460,6 +6532,19 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     if (o_.attention_once && !half_cores_)
         basalt::log::info("basalt generate", "--prompt-attention fast changes nothing in this run: a GTX card computes the prompt's attention in FP32, and so does an RTX card beside one");
     if (o_.attention_once && half_cores_) rounding_ = "prompt-attention";
+    // one arithmetic for the run: every card and the CPU have the same bits
+    rows_int16_ = basalt::oldgpu::rows_in_int16(o_.row_inputs, next != nullptr ? std::min(device_.caps().cc_major, next->device_.caps().cc_major) : device_.caps().cc_major);
+    if (next != nullptr) next->rows_int16_ = rows_int16_;
+    if (rows_int16_) {
+        rounding_ += rounding_.empty() ? "row-inputs" : ",row-inputs";
+        int64_t n = 0;
+        for (int64_t l = 0; l < gm_.n_layers; ++l) n += experts_int16(l);
+        basalt::log::info("basalt generate", "--row-inputs %s: a few tokens' large products read their inputs in 16 bits, and the experts' of %lld of %lld layers%s",
+                          o_.row_inputs.c_str(), static_cast<long long>(n), static_cast<long long>(gm_.n_layers),
+                          n == gm_.n_layers ? "" : !basalt::platform::cpu_has_avx2() ? " (this CPU lacks AVX2, so they stay in FP32)" : " (the others are of a type without such a product)");
+    } else if (o_.row_inputs == "auto") {
+        basalt::log::info("basalt generate", "--row-inputs auto: this run keeps FP32 inputs, for 16 bits were measured faster only with RTX 30 cards alone");
+    }
     if (!place_history(next.get(), vram_context)) return fail(2, err_);
     // a K/V in RAM is locked by now, so what is free from here on is the experts' and the conversations'
     const uint64_t all = experts_bytes() + (next != nullptr ? next->experts_bytes() : 0);
@@ -6481,7 +6566,10 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     if (!load_plans()) return fail(1, err_);
     if (head_short_.is_open() || (next != nullptr && next->head_short_.is_open())) rounding_ += rounding_.empty() ? "head-shortlist" : ",head-shortlist";
     usual_rows_ = std::min(kChunkRows, chunk_rows_);
-    if (windows_ && o_.serve) copy_rows_ = static_cast<int>(std::min<int64_t>(o_.copy_window, usual_rows_));
+    // the copies come from the server's lookup in the conversation: without it nothing proposes one, and nothing rounds more
+    if (windows_ && o_.serve && o_.suffix_draft > 0) copy_rows_ = static_cast<int>(std::min<int64_t>(o_.copy_window, usual_rows_));
+    if (o_.copy_window > 0 && o_.serve && o_.suffix_draft <= 0)
+        basalt::log::info("basalt generate", "--copy-window does nothing here: the lookup in the conversation is off (--suffix-draft 0)");
     if (lookup_held()) rounding_ += rounding_.empty() ? "copy-window" : ",copy-window";
     if (next != nullptr) {
         chunk_rows_ = next->chunk_rows_ = std::min(chunk_rows_, next->chunk_rows_);
