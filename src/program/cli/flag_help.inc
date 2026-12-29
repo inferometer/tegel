@@ -152,7 +152,7 @@
 "                       tokens 3.1 % sooner on an RTX 3060 held at 100 W. Against the exact arithmetic fast\n"
 "                       held on prompts up to 32,000 tokens and missed the project's limit at 60,000 (KLD +0.0016,\n"
 "                       at most +0.0030 for a limit of +0.0020; best token -0.04 points, at least -0.38 for -0.30).\n"
-"                       Gemma 4 on an old-GPU build takes the\n"
+"                       The other old-GPU runtimes with this flag take the\n"
 "                       same two forms for the same prompt parts. GTX cards compute this attention in FP32\n"
 "                       either way\n"
 "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
