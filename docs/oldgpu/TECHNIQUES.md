@@ -907,8 +907,9 @@ has the same bits beside any others, in any block and on any card of a run.
   experts' tier). With experts in RAM it does not time: such tokens used 37 % of their experts off the card where texts used 5 to 9 % (RTX
   2070), and the timing said -3 % where 500 to 624 written tokens were 2.8 and 3.2 % faster with the queue; there the two
   ways take turns on the replies' own tokens and the medians of 128 or 256 steps a way decide, against the way measured on cards of that kind, which stays unless overturned by a margin (`SideTrial` and `SideSteps` in
-  `src/oldgpu/side_ways.hpp`, run by the shared driver; [GEMMA4.md](GEMMA4.md)). A trial ends after 512 written steps at the latest, whatever
-  share of them was clean, so no more than 256 run the slower way. 26B A4B UD-IQ2_XXS, 128
+  `src/oldgpu/side_ways.hpp`, run by the shared driver; [GEMMA4.md](GEMMA4.md)). A trial ends after 512 steps of its own kind at the latest, whatever
+  share of them was clean, so no more than 256 of them run the slower way. Its kind is single written rows, or for Qwen3.6 windows of the full
+  width, which have a trial of their own; a narrower window counts for neither, so in a drafted chat the windows' trial can stay open for long. 26B A4B UD-IQ2_XXS, 128
   tokens written after 2,048 / 8,192 / 16,384, same texts: RTX A4000 78.1 / 74.7 / 70.9 to 80.9 / 77.3 / 73.2 tok/s, RTX 3060 67.9 / 64.0 / 60.0
   to 70.5 / 66.2 / 62.2 (means of two; [GEMMA4.md](GEMMA4.md)). A bench of the kernels alone had the MLP beside the experts slower at one row on
   the RTX 3060 (187 against 165 us); in the engine, beside the router too, it gains there.

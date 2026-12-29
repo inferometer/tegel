@@ -409,8 +409,8 @@ where a drafter is there (half of them where the answer is plain), and takes the
 start line gives the times (`--side-queues auto: a single row: one queue; ms a step, ...`). With experts in RAM it does not time at the start,
 because the start's tokens use far more experts off the card than a text does ([GEMMA4.md](GEMMA4.md)): there the two ways take
 turns on the first written tokens of the replies (128 or 256 steps a way, single rows and full windows apart; half of them run the
-slower way, once a start, 256 tokens at most), and a line then names the way kept. A window narrower than the full
-one is not timed and runs the way kept so far. Only a step in which the K/V grows is left out; a step that brings an expert onto the card counts, because three written steps in four do (535 of 700 on an RTX 2070). Unless the steps show the other way by a margin, that is the way
+slower way, once a start: at most 256 single rows and 256 full windows), and a line then names the way kept. A window narrower
+than the full one is not timed, counts towards no end and runs the way kept so far, so with a drafter the windows' trial can stay open for long. Only a step in which the K/V grows is left out; a step that brings an expert onto the card counts, because three written steps in four do (535 of 700 on an RTX 2070). Unless the steps show the other way by a margin, that is the way
 texts measured for the placement: the side queue on one RTX 20 card, one queue everywhere else. Until the line a run's speed is
 a mix of both, so a timed comparison sets `on` or `off`. On the RTX 3060, which holds every
 expert, `auto` took the queue in every start and wrote 3 to 5 % faster without drafts (83.5 / 82.5 / 78.8 to 87.8 / 86.7 / 82.8 tok/s
