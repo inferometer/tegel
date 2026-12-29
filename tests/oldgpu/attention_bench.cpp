@@ -129,10 +129,6 @@ void gemma(const char* name, int n_head, int n_kv, int hd, int rot, int window, 
         if (need > have) scratch = dev<float>(have = need);
         line(name, rows, end, "base FP32 rows", us_of([&] { g4::attend(a, rows, scratch, nullptr); }), work(rows, end));
     };
-    for (const int64_t end : kDepths) {
-        a.pos0 = end - kPrompt;
-        if (g4::attend_cores()) line(name, kPrompt, end, "base tensor-core chunk", us_of([&] { g4::attend_chunk(a, kPrompt, nullptr); }), work(kPrompt, end));
-    }
     for (const int rows : written) rows_fp32(rows, kDepths[1]);
     gqa::Cores c;
     c.q = a.q, c.k_weight = a.k_norm, c.rope = a.rope, c.kv = a.kv, c.out = a.out;

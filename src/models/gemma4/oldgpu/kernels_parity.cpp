@@ -248,28 +248,7 @@ void attention(const Layer& l, std::mt19937& rng) {
     expect(alone, "attend: a row alone has the bits it has in a window" + tag);
     as_first_card("attend" + tag, got);
 
-    // a chunk's rows on FP16 tensor cores: other rounding (queries, derived keys and weights in FP16), the same answer
-    if (attend_cores()) {
-        Dev<float> chunk(q_last.size());
-        Attend c = a;
-        c.out = chunk.p;
-        attend_chunk(c, l.rows, nullptr);
-        const Floats on_cores = chunk.host();
-        const double e1 = off(on_cores, want);
-        // on these random heads (scores of tens) the rounding measured at most 0.8 % of the largest value on an RTX 3070
-        expect(e1 < 2e-2, "attend_chunk against the reference" + tag + ": off by " + std::to_string(e1) + " of the largest");
-        bool alone = true;
-        for (const int r : {0, l.rows / 2, l.rows - 1}) {
-            Dev<float> one(static_cast<size_t>(qd));
-            Attend b = c;
-            b.q = dq.p + static_cast<size_t>(r) * qd, b.pos0 = l.pos0 + r, b.out = one.p;
-            attend_chunk(b, 1, nullptr);
-            alone = alone && same(one.host(), Floats(on_cores.begin() + static_cast<size_t>(r) * qd, on_cores.begin() + static_cast<size_t>(r + 1) * qd));
-        }
-        expect(alone, "attend_chunk: a row alone has the bits it has in a chunk" + tag);
-        as_first_card("attend_chunk" + tag, on_cores);
-    }
-    // the shared kernel of src/oldgpu on the same cores: the same rounding, the keys' plain values weighted in the query
+    // a chunk's rows on FP16 tensor cores (oldgpu/gqa_cores.hpp): queries, derived keys and weights rounded to FP16
     {
         namespace gqa = basalt::oldgpu::gqa;
         gqa::Cores c;
@@ -302,7 +281,7 @@ void attention(const Layer& l, std::mt19937& rng) {
                 expect(same(parts2.host(), on_cores), "attend_on_cores: the same bits in two calls" + tag);
             }
             as_first_card("attend_on_cores" + tag, on_cores);
-            // a few rows: the keys in parts, a row's parts its own
+            // a few rows: the keys in parts, a row's parts its own; two FP16 terms, so close to the FP32 kernel
             const int few = std::min(l.rows, 8);
             Dev<float> room(gqa::cores_scratch_floats(c, few)), window(static_cast<size_t>(few) * qd);
             gqa::Cores w = c;
@@ -310,7 +289,7 @@ void attention(const Layer& l, std::mt19937& rng) {
             gqa::attend_few_on_cores(w, few, room.p, nullptr);
             const Floats in_window = window.host();
             const double e2 = off(in_window, Floats(want.begin(), want.begin() + static_cast<size_t>(few) * qd));
-            expect(e2 < 2e-2, "attend_few_on_cores against the reference" + tag + ": off by " + std::to_string(e2) + " of the largest");
+            expect(e2 < 1e-3, "attend_few_on_cores against the reference" + tag + ": off by " + std::to_string(e2) + " of the largest");
             alone = true;
             for (const int r : {0, few / 2, few - 1}) {
                 Dev<float> one(static_cast<size_t>(qd));

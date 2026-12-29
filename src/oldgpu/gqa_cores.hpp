@@ -30,9 +30,11 @@ struct Cores {
 bool cores_can(const Cores& a, const char*& why);
 /// A prompt's rows. Throws where cores_can() is false.
 void attend_on_cores(const Cores& a, int rows, void* stream);
-/// A few rows (written ones, a window of drafts): the same arithmetic with the keys in parts on the grid of positions,
-/// every part a block of its own, and the parts joined in rising order. A row's parts follow from its own keys, so one
-/// row and a window give it the same bits; they are not attend_on_cores()' bits. Scratch for `rows` rows at any depth:
+/// A few rows (written ones, a window of drafts): the keys in parts on the grid of positions, every part a block of its
+/// own, and the parts joined in rising order. Queries, softmax weights and derived keys are two FP16 terms each here (the
+/// value and what its rounding left), so the result is within FP32's own error of unrounded sums; a few rows wait for
+/// memory, not for products. A row's parts follow from its own keys, so one row and a window give it the same bits.
+/// Scratch for `rows` rows at any depth:
 size_t cores_scratch_floats(const Cores& a, int rows);
 void attend_few_on_cores(const Cores& a, int rows, float* scratch, void* stream);
 

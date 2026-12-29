@@ -8,6 +8,7 @@
 #include "models/gemma4/oldgpu/row_math.hpp"
 #include "oldgpu/chunk_buffers.hpp"
 #include "oldgpu/experts_layout.hpp"
+#include "oldgpu/gqa_cores.hpp"
 #include "oldgpu/growing_kv.hpp"
 #include "oldgpu/routing.hpp"
 #include "oldgpu/rows.hpp"
@@ -294,7 +295,13 @@ bool Stage::open(const Setup& s, std::string& err) {
         !good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) || !load(err) || !buffers(err))
         return false;
     mem_.room.codes = mem_.room.codes && s.least_cc >= prefill::mmq::kLeastCc;   // the weakest card decides for all
-    chunk_cores_ = s.half_cores && attend_cores();
+    cores_ = s.half_cores;
+    for (const Layer& l : layers_) {
+        basalt::oldgpu::gqa::Cores c;
+        const char* why = nullptr;
+        c.sh.n_head = l.sh.n_head, c.sh.n_kv = l.sh.n_kv, c.sh.hd = l.sh.hd, c.sh.rot = l.sh.rot, c.sh.window = l.sh.window, c.kv = l.kv;
+        cores_ = cores_ && basalt::oldgpu::gqa::cores_can(c, why);
+    }
     if (!dense_.open(mem_.room, err)) return false;
     for (Layer& l : layers_)
         for (Matrix* m : {&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down})
@@ -371,9 +378,10 @@ bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_)
 bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::string& err) {
     const LayerShape& sh = l.sh;
     const size_t E = static_cast<size_t>(g_.n_embd), qd = static_cast<size_t>(sh.n_head) * sh.hd, kd = static_cast<size_t>(sh.n_kv) * sh.hd;
-    // A long prompt's rows share one pass over their keys on FP16 tensor cores where every card of the run has them
-    // (a run's cards round alike); its other rows, and every row on a GTX card, keep the FP32 kernel's bits.
-    const bool on_cores = cores && chunk_cores_;
+    // Where every card of the run has FP16 tensor cores (a run's cards round alike) the attention runs on them: a long
+    // prompt's rows share one pass over their keys, rounded once; every other row takes two FP16 terms, within FP32's
+    // error of the FP32 kernel, which is every row's on a GTX card.
+    const bool one_pass = cores && cores_;
     for (int r0 = 0; r0 < rows; r0 += kPiece) {
         const int n = std::min(kPiece, rows - r0);
         const float* x = in_ + static_cast<size_t>(r0) * E;
@@ -386,8 +394,11 @@ bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::s
             // as many rows as the scratch holds of their parts; a window layer's ring holds kRingPast rows beyond the window
             int group = std::min(n - at, sh.window > 0 ? kRingPast : n);
             a.q = qp_ + static_cast<size_t>(at) * qd;
-            if (!on_cores) {   // the tensor-core kernel has no scratch
-                const size_t a_row = attend_scratch_floats(1, sh.n_head, sh.hd, attend_parts(a, group));
+            basalt::oldgpu::gqa::Cores c;
+            c.q = a.q, c.pos0 = a.pos0, c.k_weight = a.k_norm, c.rope = a.rope, c.kv = a.kv;
+            c.sh.n_head = sh.n_head, c.sh.n_kv = sh.n_kv, c.sh.hd = sh.hd, c.sh.rot = sh.rot, c.sh.window = sh.window;
+            if (!one_pass) {   // one pass has no scratch
+                const size_t a_row = cores_ ? basalt::oldgpu::gqa::cores_scratch_floats(c, 1) : attend_scratch_floats(1, sh.n_head, sh.hd, attend_parts(a, group));
                 group = static_cast<int>(std::clamp<size_t>(kScratch / 4 / a_row, 1, static_cast<size_t>(group)));
             }
             Prepare p;
@@ -396,7 +407,9 @@ bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::s
             p.q_out = qp_ + static_cast<size_t>(at) * qd;
             prepare(p, group, stream_);
             a.out = q_ + static_cast<size_t>(at) * qd;   // over the projection's rows, which prepare() has read
-            if (on_cores) attend_chunk(a, group, stream_);
+            c.out = a.out;
+            if (one_pass) basalt::oldgpu::gqa::attend_on_cores(c, group, stream_);
+            else if (cores_) basalt::oldgpu::gqa::attend_few_on_cores(c, group, scratch_, stream_);
             else attend(a, group, scratch_, stream_);
             at += group;
         }

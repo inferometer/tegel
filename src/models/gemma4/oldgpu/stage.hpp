@@ -10,8 +10,9 @@
 //              rms(x) * pre_ffw_norm_2; their weighted sum
 //   x = (x + rms(rms(mlp) * post_ffw_norm_1 + rms(experts) * post_ffw_norm_2) * post_ffw_norm) * layer_scalar
 // Rows of a decode window and of prompts up to 64 tokens: exact FP32 products with the CPU's bits. Longer prompts: the
-// dense and expert products rounded (Dense, RowExperts), and where every card of the run has FP16 tensor cores their
-// attention with queries and weights rounded to FP16 (attend_chunk); the norms and the router stay FP32 for every row.
+// dense and expert products rounded (Dense, RowExperts). Where every card of the run has FP16 tensor cores the attention
+// runs on them (oldgpu/gqa_cores.hpp): a longer prompt's with queries and weights rounded to FP16, every other row's
+// with two FP16 terms each, within FP32's error; on GTX cards it is the FP32 kernel. The norms and the router stay FP32.
 #pragma once
 
 #include "basalt/core/checkpoint_regions.hpp"
@@ -197,7 +198,7 @@ private:
     // a chunk's rows (use_rows): the stage's own, or lent by the experts for chunks over kPiece rows
     uint8_t* own_rows_ = nullptr;
     bool lends_ = false;
-    bool chunk_cores_ = false;             ///< a long prompt's attention runs on FP16 tensor cores (attend_chunk)
+    bool cores_ = false;                   ///< the attention runs on FP16 tensor cores (oldgpu/gqa_cores.hpp)
     int rows_ = 0;
     float *x_ = nullptr, *in_ = nullptr, *y_ = nullptr, *expert_in_ = nullptr, *routed_ = nullptr;
     float *weights_ = nullptr, *pairs_ = nullptr, *rlog_ = nullptr;

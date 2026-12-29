@@ -59,12 +59,13 @@ struct Parts {
 };
 
 /// HD the head's width, NT a warp's tiles of 8 queries, W the warps, S a step's keys, QS the queries in shared memory
-/// (else in registers), ONE keys from values.
-template <int HD, int NT, int W, int S, bool QS, bool ONE>
+/// (else in registers), ONE keys from values, TWO queries, softmax weights and derived keys as two FP16 terms each (the
+/// value and what its rounding left), a product for each: within FP32's own error of the unrounded sums.
+template <int HD, int NT, int W, int S, bool QS, bool ONE, bool TWO>
 struct Plan {
     static constexpr int T = W * 32, QB = W * NT * 8, H = HD / 2, ROT = HD / 8;
     static constexpr int LD = HD + 8, LR = 2 * ROT + 8;   ///< a staged row's halves: eight neighbouring rows reach different banks
-    static constexpr int kValues = S * LD, kKeys = ONE ? S * LR : S * LD, kQueries = QS ? QB * LD : 0;
+    static constexpr int kValues = S * LD, kKeys = ONE ? (TWO ? 2 : 1) * S * LR : S * LD, kQueries = QS ? (TWO ? 2 : 1) * QB * LD : 0;
     static constexpr size_t kShared = static_cast<size_t>(kValues + kKeys + kQueries) * sizeof(uint16_t);
     // pieces of 16 bytes a thread stages a step
     static constexpr int kPieces = ONE ? 0 : S * (HD / 8) / T;                  ///< of the values, and as many of the keys
@@ -73,14 +74,24 @@ struct Plan {
     static_assert(S % 16 == 0 && HD % 32 == 0 && (ONE || S * (HD / 8) % T == 0) && (!ONE || S * (HD / 8 - 2 * (ROT / 8)) % T == 0));
 };
 
-template <int HD, int NT, int W, int S, bool QS, bool ONE>
+template <int HD, int NT, int W, int S, bool QS, bool ONE, bool TWO>
 __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts parts, float* __restrict__ scratch) {
-    using P = Plan<HD, NT, W, S, QS, ONE>;
+    using P = Plan<HD, NT, W, S, QS, ONE, TWO>;
     constexpr int T = P::T, QB = P::QB, H = P::H, ROT = P::ROT, LD = P::LD, LR = P::LR;
     extern __shared__ __align__(16) uint16_t room[];
     uint16_t* const vs = room;
     uint16_t* const ks = room + P::kValues;
     uint16_t* const qs = room + P::kValues + P::kKeys;
+    uint16_t* const ks2 = ks + S * LR;      // TWO: the derived keys' second terms
+    uint16_t* const qs2 = qs + QB * LD;     // TWO: the queries' second terms
+    /// x as FP16 pairs: the values, and with TWO what the rounding left.
+    const auto split = [](float x, float y, uint32_t& hi, uint32_t& lo) {
+        hi = pack(x, y);
+        if constexpr (TWO) {
+            const float2 r = unpack(hi);
+            lo = pack(x - r.x, y - r.y);
+        }
+    };
 
     const Shape& sh = a.sh;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31, g = lane >> 2, l = lane & 3;
@@ -91,6 +102,7 @@ __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts 
 
     // ---- the queries ----
     uint32_t qr[QS ? 1 : NT][QS ? 1 : HD / 8];   // registers: tile nt's query g, values 8 d + 2 l and the next
+    uint32_t qr2[QS || !TWO ? 1 : NT][QS || !TWO ? 1 : HD / 8];
     if constexpr (QS) {
         for (int i = t; i < QB * (HD / 4); i += T) {
             const int h = i / (HD / 4), col = i % (HD / 4) * 4;
@@ -102,7 +114,10 @@ __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts 
                     x.x *= n.x, x.y *= n.y, x.z *= n.z, x.w *= n.w;
                 }
             }
-            *reinterpret_cast<uint2*>(qs + h * LD + col) = make_uint2(pack(x.x, x.y), pack(x.z, x.w));
+            uint2 hi, lo;
+            split(x.x, x.y, hi.x, lo.x), split(x.z, x.w, hi.y, lo.y);
+            *reinterpret_cast<uint2*>(qs + h * LD + col) = hi;
+            if constexpr (TWO) *reinterpret_cast<uint2*>(qs2 + h * LD + col) = lo;
         }
     } else {
 #pragma unroll
@@ -112,7 +127,9 @@ __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts 
 #pragma unroll
             for (int d = 0; d < HD / 8; ++d) {
                 const float2 x = h < all ? *reinterpret_cast<const float2*>(from + 8 * d) : make_float2(0.0f, 0.0f);
-                qr[nt][d] = pack(x.x, x.y);
+                uint32_t lo;
+                split(x.x, x.y, qr[nt][d], lo);
+                if constexpr (TWO) qr2[nt][d] = lo;
             }
         }
     }
@@ -202,7 +219,7 @@ __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts 
                 const float4* hi = reinterpret_cast<const float4*>(a.rope.hi + (static_cast<size_t>(key >> 8) * H + d0) * 2);
                 const float4* wx = reinterpret_cast<const float4*>(a.k_weight + d0);
                 const float4* wy = reinterpret_cast<const float4*>(a.k_weight + H + d0);
-                uint32_t kx[4], ky[4];
+                uint32_t kx[4], ky[4], kx2[4], ky2[4];
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
                     const float2 x = unpack((&na[i][0].x)[e]), y = unpack((&na[i][1].x)[e]);
@@ -216,10 +233,14 @@ __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts 
                         const float c = __fmaf_rn(hc, lc, -(hsn * lsn)), sn = __fmaf_rn(hsn, lc, hc * lsn);
                         r[0][z] = __fmaf_rn(xv, c, -(yv * sn)), r[1][z] = __fmaf_rn(yv, c, xv * sn);
                     }
-                    kx[e] = pack(r[0][0], r[0][1]), ky[e] = pack(r[1][0], r[1][1]);
+                    split(r[0][0], r[0][1], kx[e], kx2[e]), split(r[1][0], r[1][1], ky[e], ky2[e]);
                 }
                 *reinterpret_cast<uint4*>(ks + j * LR + d0) = make_uint4(kx[0], kx[1], kx[2], kx[3]);
                 *reinterpret_cast<uint4*>(ks + j * LR + ROT + d0) = make_uint4(ky[0], ky[1], ky[2], ky[3]);
+                if constexpr (TWO) {
+                    *reinterpret_cast<uint4*>(ks2 + j * LR + d0) = make_uint4(kx2[0], kx2[1], kx2[2], kx2[3]);
+                    *reinterpret_cast<uint4*>(ks2 + j * LR + ROT + d0) = make_uint4(ky2[0], ky2[1], ky2[2], ky2[3]);
+                }
             }
             constexpr int kRest = HD / 8 - 2 * (ROT / 8), kHalfRest = kRest / 2;
 #pragma unroll
@@ -263,27 +284,39 @@ __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts 
             for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
                 for (int i = 0; i < 4; ++i) c[kt][nt][i] = 0.0f;
-        uint32_t qb[NT][4];
+        uint32_t qb[NT][4], qb2[NT][4];
 #pragma unroll
         for (int d = 0; d < HD / 16; ++d) {
             if constexpr (QS) {
                 if (d % 2 == 0)
 #pragma unroll
-                    for (int nt = 0; nt < NT; ++nt) load4(qb[nt], qs + ((warp * NT + nt) * 8 + (lane & 7)) * LD + 16 * d + (lane >> 3) * 8);
+                    for (int nt = 0; nt < NT; ++nt) {
+                        const int at = ((warp * NT + nt) * 8 + (lane & 7)) * LD + 16 * d + (lane >> 3) * 8;
+                        load4(qb[nt], qs + at);
+                        if constexpr (TWO) load4(qb2[nt], qs2 + at);
+                    }
             }
+            const bool turned = ONE && 16 * d % H < ROT;
 #pragma unroll
             for (int kt = 0; kt < S / 16; ++kt) {
-                uint32_t ka[4];
+                uint32_t ka[4], ka2[4];
                 load4(ka, key_at(kt * 16 + (lane & 15), d) + (lane >> 4) * 8);
+                if (TWO && turned) load4(ka2, key_at(kt * 16 + (lane & 15), d) + S * LR + (lane >> 4) * 8);
 #pragma unroll
                 for (int j = 0; j < 2; ++j)
 #pragma unroll
-                    for (int nt = 0; nt < NT; ++nt) product(c[kt][nt], ka[2 * j], ka[2 * j + 1], QS ? qb[nt][d % 2 * 2 + j] : qr[nt][2 * d + j]);
+                    for (int nt = 0; nt < NT; ++nt) {
+                        product(c[kt][nt], ka[2 * j], ka[2 * j + 1], QS ? qb[nt][d % 2 * 2 + j] : qr[nt][2 * d + j]);
+                        if constexpr (TWO) {
+                            product(c[kt][nt], ka[2 * j], ka[2 * j + 1], QS ? qb2[nt][d % 2 * 2 + j] : qr2[nt][2 * d + j]);
+                            if (turned) product(c[kt][nt], ka2[2 * j], ka2[2 * j + 1], QS ? qb[nt][d % 2 * 2 + j] : qr[nt][2 * d + j]);
+                        }
+                    }
             }
         }
 
         // ---- softmax ----
-        uint32_t w16[S / 16][NT][2];   // the weights in FP16, as the scores lie
+        uint32_t w16[S / 16][NT][2], w2[S / 16][NT][2];   // the weights in FP16, as the scores lie
         float fade[NT][2];
         bool fades = false;
 #pragma unroll
@@ -318,9 +351,11 @@ __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts 
 #pragma unroll
                     for (int b = 0; b < 2; ++b)
                         if (e == 1) {
-                            w16[kt][nt][b] = pack(c[kt][nt][2 * b], c[kt][nt][2 * b + 1]);
-                            const float2 r = unpack(w16[kt][nt][b]);   // the weights the cores multiply by
-                            c[kt][nt][2 * b] = r.x, c[kt][nt][2 * b + 1] = r.y;
+                            split(c[kt][nt][2 * b], c[kt][nt][2 * b + 1], w16[kt][nt][b], w2[kt][nt][b]);
+                            if constexpr (!TWO) {
+                                const float2 r = unpack(w16[kt][nt][b]);   // the weights the cores multiply by
+                                c[kt][nt][2 * b] = r.x, c[kt][nt][2 * b + 1] = r.y;
+                            }
                         }
                 top[nt][e] = next;
             }
@@ -336,14 +371,17 @@ __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts 
                 sum[nt][e] = __fmaf_rn(sum[nt][e], fade[nt][e], more);
             }
         // the weights as the sums read them: lane (g, l) takes keys 2 l and 2 l + 1 of an eight for query g
-        uint32_t pb[NT][S / 8];
+        uint32_t pb[NT][S / 8], pb2[NT][S / 8];
+        const auto turn = [&](uint32_t w) {
+            const uint32_t x = __shfl_sync(0xffffffffu, w, 8 * l + (g >> 1)), y = __shfl_sync(0xffffffffu, w, 8 * l + 4 + (g >> 1));
+            return (g & 1) ? (x >> 16) | (y & 0xffff0000u) : (x & 0xffffu) | (y << 16);
+        };
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
             for (int k8 = 0; k8 < S / 8; ++k8) {
-                const uint32_t x = __shfl_sync(0xffffffffu, w16[k8 / 2][nt][k8 % 2], 8 * l + (g >> 1));
-                const uint32_t y = __shfl_sync(0xffffffffu, w16[k8 / 2][nt][k8 % 2], 8 * l + 4 + (g >> 1));
-                pb[nt][k8] = (g & 1) ? (x >> 16) | (y & 0xffff0000u) : (x & 0xffffu) | (y << 16);
+                pb[nt][k8] = turn(w16[k8 / 2][nt][k8 % 2]);
+                if constexpr (TWO) pb2[nt][k8] = turn(w2[k8 / 2][nt][k8 % 2]);
             }
 
         // ---- sums ----
@@ -364,7 +402,10 @@ __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts 
 #pragma unroll
                 for (int j = 0; j < 2; ++j)
 #pragma unroll
-                    for (int nt = 0; nt < NT; ++nt) product(o[2 * v + j][nt], va[2 * j], va[2 * j + 1], pb[nt][k8]);
+                    for (int nt = 0; nt < NT; ++nt) {
+                        product(o[2 * v + j][nt], va[2 * j], va[2 * j + 1], pb[nt][k8]);
+                        if constexpr (TWO) product(o[2 * v + j][nt], va[2 * j], va[2 * j + 1], pb2[nt][k8]);
+                    }
             }
     }
 
@@ -430,22 +471,31 @@ size_t shared_room() {
     return p.sharedMemPerBlockOptin;
 }
 
-template <int HD, int NT, int W, int S, bool QS, bool ONE>
+template <int HD, int NT, int W, int S, bool QS, bool ONE, bool TWO>
 bool launch(const Cores& a, int rows, const Parts& parts, float* scratch, size_t most, cudaStream_t s) {
-    using P = Plan<HD, NT, W, S, QS, ONE>;
+    using P = Plan<HD, NT, W, S, QS, ONE, TWO>;
     if (P::kShared > most) return false;
     const int all = rows * (a.sh.n_head / a.sh.n_kv);
-    cudaFuncSetAttribute(cores_kernel<HD, NT, W, S, QS, ONE>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(P::kShared));
+    cudaFuncSetAttribute(cores_kernel<HD, NT, W, S, QS, ONE, TWO>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(P::kShared));
     const dim3 grid(static_cast<unsigned>(a.sh.n_kv), static_cast<unsigned>((all + P::QB - 1) / P::QB), static_cast<unsigned>(scratch ? parts.count : 1));
-    cores_kernel<HD, NT, W, S, QS, ONE><<<grid, P::T, P::kShared, s>>>(a, rows, parts, scratch);
+    cores_kernel<HD, NT, W, S, QS, ONE, TWO><<<grid, P::T, P::kShared, s>>>(a, rows, parts, scratch);
     return true;
 }
 
-void launch(const Cores& a, int rows, const Parts& parts, float* scratch, cudaStream_t s) {
+/// A prompt's rows: one rounding.
+void launch_prompt(const Cores& a, int rows, cudaStream_t s) {
     const size_t most = shared_room();
-    if (a.sh.hd == 128) (void) launch<128, 2, 16, 64, false, false>(a, rows, parts, scratch, most, s);
-    else if (a.sh.hd == 256) (void) launch<256, 1, 8, 32, false, false>(a, rows, parts, scratch, most, s);
-    else (void) (launch<512, 1, 8, 16, true, true>(a, rows, parts, scratch, most, s) || launch<512, 1, 4, 16, true, true>(a, rows, parts, scratch, most, s));
+    const Parts none;
+    if (a.sh.hd == 128) (void) launch<128, 2, 8, 64, false, false, false>(a, rows, none, nullptr, most, s);   // 16 warps would leave a thread 128 registers
+    else if (a.sh.hd == 256) (void) launch<256, 1, 8, 32, false, false, false>(a, rows, none, nullptr, most, s);
+    else (void) (launch<512, 1, 8, 16, true, true, false>(a, rows, none, nullptr, most, s) || launch<512, 1, 4, 16, true, true, false>(a, rows, none, nullptr, most, s));
+}
+/// A few rows: two terms.
+void launch_few(const Cores& a, int rows, const Parts& parts, float* scratch, cudaStream_t s) {
+    const size_t most = shared_room();
+    if (a.sh.hd == 128) (void) launch<128, 1, 16, 64, false, false, true>(a, rows, parts, scratch, most, s);
+    else if (a.sh.hd == 256) (void) launch<256, 1, 8, 32, false, false, true>(a, rows, parts, scratch, most, s);
+    else (void) (launch<512, 1, 4, 16, true, true, true>(a, rows, parts, scratch, most, s) || launch<512, 1, 2, 16, true, true, true>(a, rows, parts, scratch, most, s));
 }
 
 /// The parts of a row at `pos`: kPartKeys keys each, doubled until the row has at most kMostParts.
@@ -483,7 +533,7 @@ bool cores_can(const Cores& a, const char*& why) {
     else if (one != (sh.hd == 512) || (one && (sh.rot * 8 != sh.hd || a.k_weight == nullptr || a.rope.lo == nullptr)))
         why = "heads of 512 only with keys from the values and an eighth of the width rotated, narrower ones only with keys of their own";
     else if (a.kv.cap < 64) why = "a cache of fewer than 64 cells";
-    else if (sh.hd == 512 && shared_room() < Plan<512, 1, 4, 16, true, true>::kShared) why = "too little shared memory a block";
+    else if (sh.hd == 512 && shared_room() < std::max(Plan<512, 1, 4, 16, true, true, false>::kShared, Plan<512, 1, 2, 16, true, true, true>::kShared)) why = "too little shared memory a block";
     return why == nullptr;
 }
 
@@ -491,7 +541,7 @@ void attend_on_cores(const Cores& a, int rows, void* stream) {
     if (rows <= 0) return;
     const char* why = nullptr;
     if (!cores_can(a, why)) throw std::invalid_argument(std::string("oldgpu gqa attend_on_cores: ") + why);
-    launch(a, rows, Parts{}, nullptr, static_cast<cudaStream_t>(stream));
+    launch_prompt(a, rows, static_cast<cudaStream_t>(stream));
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string("oldgpu gqa attend_on_cores: ") + cudaGetErrorString(e));
 }
 
@@ -511,7 +561,7 @@ void attend_few_on_cores(const Cores& a, int rows, float* scratch, void* stream)
         Cores b = a;
         b.q += at * width, b.out += at * width, b.pos0 += at;
         if (b.gate) b.gate += at * width;
-        launch(b, n, parts, scratch, s);
+        launch_few(b, n, parts, scratch, s);
         join_kernel<<<static_cast<unsigned>(n * a.sh.n_head), kJoin, 0, s>>>(b, parts, scratch);
         at += n;
     }

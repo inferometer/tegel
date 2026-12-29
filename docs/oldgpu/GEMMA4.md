@@ -46,15 +46,16 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
   from the value as it reads it. The 26B takes 10,240 bytes a position in its five full layers and 300 MiB for the rings of
   its 25 window layers (calculated): 0.31 GiB of full cells at 32,768 tokens, 1.25 GiB at 131,072. The full cells grow
   with the conversation in steps of 2,048 positions into VRAM that experts hold until then.
-- **Attention in FP32** for every written row and for prompts of up to 64 tokens, on every card, with one order of sums,
-  so that a card's result has the bits of the host reference's order and a row has the same bits alone and in a window.
+- **Attention on FP16 tensor cores** where every card of the run has them (RTX 20 and later), by the kernel Muse Glimmer
+  shares (`src/oldgpu/gqa_cores`). Every sum is FP32. A longer prompt's rows: a block takes 64 queries of a key head
+  through their keys once, with the softmax kept running; queries, the keys a full layer derives from its values and the
+  softmax weights are rounded to FP16. Written rows and prompts of up to 64 tokens: a row's keys are divided over many
+  blocks and joined in one order, and queries, derived keys and weights are two FP16 terms each (the value and what its
+  rounding left), so the result is within FP32's own error of unrounded sums and a row has the same bits alone and in a
+  window.
+- **Attention in FP32** for every row on GTX cards, and on every card of a run that has one, with one order of sums.
   This kernel gives each row blocks of its own, so each row reads all its keys again: 205 MB of cells a row in the 26B's
   25 window layers, and 20 KB a position of depth in its five full layers (calculated from the cells' sizes).
-- **A longer prompt's attention on FP16 tensor cores** where every card of the run has them (RTX 20 and later): a block
-  takes 64 queries of a window layer's key head, or 32 of a full layer's, through their keys once, with the softmax kept
-  running. Queries, the keys a full layer derives from its values and the softmax weights are rounded to FP16; the sums
-  are FP32. Calculated, not measured: a window layer's row reads 0.64 MB of cells in place of 8.2 MB. On GTX cards a
-  long prompt keeps the FP32 kernel.
 - **Experts.** The router's eight of 128 a token. Up to 64 rows are computed exactly in FP32, on the card for the experts
   it holds and on the CPU for the others; longer pieces of a prompt go through the shared tier's rounded products. No
   expert is ever left out. The router's result goes to the host first and the dense MLP of the same layer is computed while
