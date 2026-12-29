@@ -558,9 +558,19 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   of room), so a span's activations are 8 wide loads a thread, issued while the span before settles: that halved the time of the
   first form, which read them as 32 single loads. Each warp works on its own quarter of 40's chains, so the float sums keep 40's
   order and the rows 40's bits: no gate.
-- **When:** RTX 30 and newer (the copy needs sm_80), every window of 3 rows and more of the matrices that 40 writes in 8 bits,
-  of 5 and more for Q8_0; 1 and 2 rows stay with 40's chains, and RTX 20 keeps 40's tile from 7 rows.
-- **Where:** `src/oldgpu/q8_block.cuh` (`row::q8_few_kernel`), `q8_rows.cu` (`kFewFrom`).
+- **When:** RTX 30 and newer (the copy needs sm_80), from a window that depends on the type and the matrix's shape
+  (`few_from` in `q8_rows.cu`): 3 rows for Q2_K, Q3_K, Q5_K and Q6_K and for every type where the matrix has at least twice as
+  many rows as columns; otherwise 4 for Q4_K and 5 for the grid types and Q8_0; IQ1_S and IQ1_M from 11 (calculated from the
+  times at 8 and 16 rows: no window of 9 to 12 rows is measured). Below that 40's chains, also where 40's tile would begin: on
+  these cards the chains beat it up to 8 rows. RTX 20 keeps 40's tile from 7 rows.
+- **Where:** `src/oldgpu/q8_block.cuh` (`row::q8_few_kernel`), `q8_rows.cu` (`few_from`).
+- **The threshold's table,** RTX A4000 at 140 W, ms a product, chains against this kernel (job dense-few8; the card ran warm, so
+  compare within a type). 17,408 x 5,120, 3 rows: IQ3_S 0.210 and 0.194, IQ4_XS 0.193 and 0.176, Q3_K 0.254 and 0.159, Q4_K
+  0.220 and 0.180. 5,120 x 17,408 (long rows): IQ3_XXS 3 rows 0.165 and 0.202, 4 rows 0.183 and 0.208, 5 rows 0.228 and 0.205;
+  Q4_K 0.176 and 0.203, 0.213 and 0.201, 0.238 and 0.203. 5,120 x 5,120: IQ3_XXS 0.054 and 0.072, 0.067 and 0.069, 0.077 and
+  0.067; Q4_K 0.057 and 0.061, 0.071 and 0.066. IQ1_S at 17,408 x 5,120: 0.152 to 0.296 for 3 to 8 rows of chains against 0.362
+  to 0.375, at 16 rows 0.402 against two launches of chains (0.59, calculated); IQ1_M the same. The kernel's IQ1 decoding is what
+  costs: nothing was tried on it.
 - **Kernel alone,** ms a product under steady load (32 products back to back, median of 9 batches), 40's chains or tile (the
   better) against this. RTX A4000 held at 140 W by its box (1,380 to 1,515 MHz in these blocks), 17,408 x 5,120: IQ3_S 4 rows
   0.218 and 0.176, 8 rows 0.307 and 0.180, 16 rows 0.315 and 0.271; IQ3_XXS 0.206 and 0.169, 0.291 and 0.176, 0.300 and 0.257;
