@@ -257,6 +257,7 @@ public:
 
     int max_window() const override { return c_.window_rows(); }
     int every_window_to() const override { return c_.every_window_to(); }
+    int window_shape(double* check, double* rest, int n) const override { return c_.window_shape(check, rest, n); }
     int max_lookup_window() const override { return c_.lookup_rows(); }
     bool lookup_held() const override { return c_.lookup_held(); }
     bool copy_drafts() const override { return c_.window_rows() > 1; }
