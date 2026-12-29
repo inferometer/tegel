@@ -61,7 +61,8 @@ Decoding and encoding its 32 frames took 0.3 s there.
 Two cards with the layers split: Qwen4 on two RTX A4000 kept its text bits and answered the pictures one-shot, through
 the server and from disk. On an RTX 3070 with an RTX 2070 SUPER (`max-context` 131072, with the DFlash 2 drafter, as
 `tegel setup` starts it) the three pictures and a second turn were answered right too; 250 to 300 tokens each took 79 to
-99 ms on the RTX 3070 and borrowed 210 to 219 MiB (ec5b95f49). Flash-Next on the same pair kept its text bits with
+99 ms on the RTX 3070 and borrowed 210 to 219 MiB (ec5b95f49). A picture of 3840 by 2160 pixels, 3,995 tokens, took 1.7 s there
+and borrowed 832 MiB (one run, 73f167e31). Flash-Next on the same pair kept its text bits with
 `--vision` and answered the seven picture requests and the clip right.
 
 ## Limits
