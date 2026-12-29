@@ -648,6 +648,22 @@ int run_held_copy_test() {
     const double later = run_of(h, 600, widest);
     check(widest == kWidest && later < 0.6 * 600 / kRegular * 26.0 && later <= first, "a long copy takes the widest window once the line is measured");
     check(std::abs(h.cost_ms(100) - wide_ms(100)) < 15.0, "the cost of a width is the line through the measured ones");
+    {
+        HeldCopy e = h;   // a text quoted in pieces: every copy ends a few tokens after it went wide
+        e.new_reply();
+        int early = 0, late = 0;
+        for (int i = 0; i < 12; ++i) (i < 4 ? early : late) += (run_of(e, 140, widest), widest > kRegular);
+        check(early > 0 && late == 0, "copies that keep breaking are tried wide a few times, then wait for a longer copy");
+        run_of(e, 600, widest);
+        check(widest == kWidest, "a long copy is still taken wide");
+        int wide = 0;
+        for (int i = 0; i < 6; ++i) {
+            run_of(e, 140, widest);
+            run_of(e, 600, widest);
+            wide += widest == kWidest;
+        }
+        check(wide == 6, "and so is each long copy between short ones");
+    }
     const double brief = run_of(h, 24, widest);
     check(widest == kRegular && brief <= 6 * 26.0, "a copy of a few tokens is not read as a prompt");
     h.new_reply();
