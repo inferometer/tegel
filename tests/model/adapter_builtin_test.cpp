@@ -131,6 +131,11 @@ int main(int argc, char** argv) {
 #else
     expect("nemotronh", false);
 #endif
+#ifdef BASALT_MODEL_LFM3
+    expect("lfm3", true);
+#else
+    expect("lfm3", false);
+#endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
 #if defined(BASALT_TEGEL_OLDGPU)
     // on a card before sm_80 a model has a runtime of its own or is refused, whichever of the cards it is; sm_86 takes all
@@ -350,6 +355,7 @@ int main(int argc, char** argv) {
         {"museglimmer", {"fp16", "fp8", "int8", "nvfp4"}, {}},
 #endif
         {"nemotronh", {"fp16"}, {}},
+        {"lfm3", {"fp16"}, {}},
     };
     const auto names_of = [](const model::KvFormats& f, bool experimental_only) {
         std::vector<std::string> out;
@@ -415,7 +421,7 @@ int main(int argc, char** argv) {
             {"Flash-Next", "qwen4exp"}, {"Qwen4-35B-A3B", "qwen4exp"}, {"DeepSeek", "deepseek41"}, {"Qwen3.8-27B", "qwen35"},
             {"Qwen3.6-35B-A3B", "qwen35moe"}, {"Hy4-flash", "hy4flash"}, {"Inkling 2 Mini", "inkling2"},
             {"ERNIE-5.5-Flash", "ernie55"}, {"Gemma 4", "gemma4"}, {"Mistral 5 Nano", "mistral5"}, {"Muse Glimmer 1.5", "museglimmer"},
-            {"Nemotron Cascade 3", "nemotronh"}};
+            {"Nemotron Cascade 3", "nemotronh"}, {"LFM3", "lfm3"}};
         const auto trim = [](std::string t) {
             const size_t b = t.find_first_not_of(' '), e = t.find_last_not_of(' ');
             return b == std::string::npos ? std::string() : t.substr(b, e - b + 1);

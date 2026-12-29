@@ -24,6 +24,7 @@ computes with them. A second card can take part of the work.
 |---|---|---|
 | [Inkling 2 Mini](docs/oldgpu/INKLING2.md) | GTX 10, RTX 20 and RTX 30; two RTX cards together | Two cards write about a quarter faster than one. Tested with prompts up to 32,000 tokens |
 | [Qwen3.8-27B](docs/oldgpu/QWEN38_27B.md) | GTX 10, RTX 20 and RTX 30 | Not a mixture of experts, so it should fit in VRAM: two 8 GB cards wrote 21 tok/s, 34 with drafting; one wrote 5 to 8 |
+| [LFM3 1.7B](docs/models/lfm3.md) | RTX 20 and RTX 30, one card; run on an RTX 2060 | Small: under 2 GiB of VRAM with a context of 32,768, so it fits beside other work |
 | [Muse Glimmer 1.5](docs/models/museglimmer.md#cards-without-fp4-tensor-cores) | GTX 10, RTX 20 and RTX 30 | The same: two 8 GB cards wrote 21 tok/s, 37 with drafting on code; one wrote 4 to 8 |
 
 **Not yet**: the other models, images and video. GTX 16 cards have run Qwen4 and small Qwen3.5 models only.

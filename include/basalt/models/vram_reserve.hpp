@@ -80,6 +80,10 @@ inline constexpr VramReserveDefault kNemotronhReserve = {
     "nemotronh", 512, 512, "the room the expert tier never grows into: the kernels loaded at their first launch and the prompt products' pools",
     "512 MiB on Nemotron Cascade 3"};
 
+inline constexpr VramReserveDefault kLfm3Reserve = {
+    "lfm3", 128, 128, "the kernels loaded at their first launch and the prompt products' pools",
+    "128 MiB on LFM3"};
+
 inline constexpr VramReserveDefault kQwen35Reserve = {
     "qwen35", 0, 0, "nothing: the model's plan counts what it allocates", ""};
 
@@ -87,6 +91,6 @@ inline constexpr VramReserveDefault kQwen35Reserve = {
 inline constexpr const VramReserveDefault* kVramReserveDefaults[] = {
     &kQwen4expReserve, &kQwen4A3bReserve, &kGemma4Reserve, &kInkling2Reserve, &kMuseglimmerReserve, &kHy4flashReserve,
     &kGlm5nextReserve, &kDeepseek41Reserve, &kErnie55Reserve, &kMistral5Reserve,
-    &kNemotronhReserve, &kQwen35Reserve};
+    &kNemotronhReserve, &kLfm3Reserve, &kQwen35Reserve};
 
 }  // namespace basalt::models

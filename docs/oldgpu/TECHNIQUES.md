@@ -11,55 +11,55 @@ card is no promise for another one.
 Read from the code, not from runs. **yes**: the model's old-GPU path uses it. **COULD**: it fits the model, and the model does not have it. These are
 the gaps. **-**: it does not apply; the section says why. **tried**: built and measured, without a gain.
 
-Q4 = Qwen4-35B-A3B, FN = Qwen3.8-Flash-Next, NC = NemoChonk, NT = Nemotron Cascade 3, IK = Inkling 2 Mini, 27B = Qwen3.8-27B, MG = Muse Glimmer 1.5.
-The last two are dense: they have no experts.
+Q4 = Qwen4-35B-A3B, FN = Qwen3.8-Flash-Next, NC = NemoChonk, NT = Nemotron Cascade 3, IK = Inkling 2 Mini, 27B = Qwen3.8-27B, MG = Muse Glimmer 1.5,
+L3 = LFM3. The last three are dense: they have no experts. LFM3 has 1 GB of weights and runs on one card only, so nothing of it crosses the link.
 
-| Technique | Q4 | FN | NC | NT | IK | 27B | MG |
-|---|---|---|---|---|---|---|---|
-| [1 Skip the zeros after a squared ReLU](#1-skip-the-zeros-after-a-squared-relu) | - | - | yes | yes (l) | - | - | - |
-| [2 CPU computes some of a prompt's experts](#2-cpu-computes-some-of-a-prompts-experts) | yes | yes (a) | yes | yes | yes | - | - |
-| [3 CPU and link share a token's misses](#3-cpu-and-link-share-a-tokens-misses) | yes | yes | yes | yes | yes | - | - |
-| [4 Read ahead over the link](#4-read-ahead-over-the-link) | yes | yes | yes | yes | yes | yes | yes |
-| [5 Lend expert places to long chunks](#5-lend-expert-places-to-long-chunks) | yes | yes | yes | yes | yes | - | - |
-| [6 Longer chunks where the link is the limit](#6-longer-chunks-where-the-link-is-the-limit) | yes | yes | yes | **COULD** | **COULD** | yes | yes |
-| [7 Adaptive expert swaps](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | yes | yes | - | - |
-| [7 A recorded start profile](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | **COULD** | yes | - | - |
-| [8 Hosted MLP divided, one row](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | yes |
-| [8 Hosted MLP divided, draft windows](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | yes (b) |
-| [9 Second card as helper for experts](#9-a-second-card-as-helper) | **COULD** (c) | **COULD** (c) | yes | **COULD** | yes | - | - |
-| [10 Split with overlapping chunks](#10-split-with-overlapping-chunks) | yes | yes | yes | yes | yes | yes | yes |
-| [10 Idle card of a split helps short prompts](#10-split-with-overlapping-chunks) | yes | yes | **COULD** | **COULD** | - | - | - |
-| [10 Checkpoints inside a prompt without the second card's wait](#10-split-with-overlapping-chunks) | yes | yes | yes | **COULD** | **COULD** | **COULD** | **COULD** |
-| [11 Cut the layers by measured speed](#11-cut-the-layers-by-measured-speed) | yes | yes | tried | tried | yes | - | - |
-| [12 Output matrix on both cards](#12-output-matrix-on-both-cards) | yes | yes | yes | yes | **COULD** | **COULD** | **COULD** |
-| [13 Integer products for prompts](#13-integer-products-for-prompts) | yes | yes (d) | yes | yes | yes | yes | yes |
-| [14 Prompt attention on tensor cores](#14-prompt-attention-on-tensor-cores) (RTX) | yes | yes | yes | yes | yes | yes | yes |
-| [15 One read of the weights for a few rows](#15-one-read-of-the-weights-for-a-few-rows) | yes | yes | yes | yes | yes | yes | yes |
-| [16 Recurrence beside the next products](#16-recurrence-beside-the-next-products) | **COULD** | **COULD** | yes | **COULD** | - | **COULD** | - |
-| [30 Recurrence in chunks on tensor cores](#30-recurrence-in-chunks-on-tensor-cores) (RTX) | yes | **COULD** | **COULD** | - | - | **COULD** | - |
-| [31 Hyper-connection products on tensor cores](#31-hyper-connection-products-on-tensor-cores) (RTX) | yes | **COULD** | - | - | - | - | - |
-| [32 BF16 products on tensor cores](#32-bf16-products-on-tensor-cores) (RTX) | yes | **COULD** | - | - | - | - | - |
-| [17 Short list of logits from the card](#17-short-list-of-logits-from-the-card) | yes | yes | yes | yes | **COULD** | **COULD** (e) | **COULD** (e) |
-| [34 An estimate before the output matrix](#34-an-estimate-before-the-output-matrix) (option) | yes | COULD | - | - | - | COULD | - |
-| [18 Routes written straight to host memory](#18-routes-written-straight-to-host-memory) | yes | yes | **COULD** | **COULD** | yes | - | - |
-| [19 K/V that grows with the chat](#19-kv-that-grows-with-the-chat) | yes | yes | yes | **COULD** | yes | - | - |
-| [20 K/V in RAM](#20-kv-in-ram-and-in-int8) | yes | yes (f) | **COULD** | - | - | - | - |
-| [20 K/V in INT8](#20-kv-in-ram-and-in-int8) | yes | yes | **COULD** | **COULD** | yes | **COULD** | **COULD** |
-| [21 Park chats in RAM](#21-park-chats-in-ram) | yes | yes | yes | yes | yes | **COULD** | **COULD** |
-| [22 Lookup drafting](#22-lookup-drafting) | yes | yes (g) | yes | yes | **COULD** | yes (h) | yes (h) |
-| [23 Keep and replay recurrent state](#23-keep-and-replay-recurrent-state) | yes | yes | yes | yes | **COULD** | yes | - |
-| [24 The model's own drafter](#24-the-models-own-drafter) | yes | **COULD** | **COULD** | - | **COULD** | yes | yes |
-| [24 Draft with a part of the output matrix](#24-the-models-own-drafter) | yes | - | - | - | - | yes | **COULD** |
-| [25 Read n-gram rows ahead](#25-read-n-gram-rows-ahead) | yes | yes | - | - | - | - | - |
-| [26 Page-locked memory](#26-page-locked-memory-huge-pages) | yes | yes | yes | yes | yes | yes | yes |
-| [27 Ask for several cache cells before the first is used](#27-ask-for-several-cache-cells-before-the-first-is-used) | yes | yes | tried | yes | yes | yes | yes (i) |
-| [28 A block keeps its weights while many rows pass](#28-a-block-keeps-its-weights-while-many-rows-pass) | (j) | (j) | (j) | (j) | yes | (j) | (j) |
-| [29 Fixed places in a RAM too small for all experts](#29-fixed-places-in-a-ram-too-small-for-all-experts) | yes | yes | (k) | (k) | (k) | - | - |
-| [35 Small tables on the card, not in host memory](#35-small-tables-on-the-card-not-in-host-memory) | yes | yes | yes | yes | yes | - | - |
-| [36 FP32 prompt attention in tiles](#36-fp32-prompt-attention-in-tiles) | (n) | (n) | (n) | (n) | (n) | yes | yes |
-| [37 Written rows in 16 bits](#37-written-rows-in-16-bits) | (m) | (m) | (m) | (m) | (m) | (m) | yes |
-| [38 The first of two cards works ahead on drafts](#38-the-first-of-two-cards-works-ahead-on-drafts) | tried | (o) | (o) | (o) | (o) | (o) | yes |
-| [39 Windows of 16-bit rows on the int8 tensor cores](#39-windows-of-16-bit-rows-on-the-int8-tensor-cores) | (m) | (m) | (m) | (m) | (m) | (m) | yes |
+| Technique | Q4 | FN | NC | NT | IK | 27B | MG | L3 |
+|---|---|---|---|---|---|---|---|---|
+| [1 Skip the zeros after a squared ReLU](#1-skip-the-zeros-after-a-squared-relu) | - | - | yes | yes (l) | - | - | - | - |
+| [2 CPU computes some of a prompt's experts](#2-cpu-computes-some-of-a-prompts-experts) | yes | yes (a) | yes | yes | yes | - | - | - |
+| [3 CPU and link share a token's misses](#3-cpu-and-link-share-a-tokens-misses) | yes | yes | yes | yes | yes | - | - | - |
+| [4 Read ahead over the link](#4-read-ahead-over-the-link) | yes | yes | yes | yes | yes | yes | yes | - |
+| [5 Lend expert places to long chunks](#5-lend-expert-places-to-long-chunks) | yes | yes | yes | yes | yes | - | - | - |
+| [6 Longer chunks where the link is the limit](#6-longer-chunks-where-the-link-is-the-limit) | yes | yes | yes | **COULD** | **COULD** | yes | yes | - |
+| [7 Adaptive expert swaps](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | yes | yes | - | - | - |
+| [7 A recorded start profile](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | **COULD** | yes | - | - | - |
+| [8 Hosted MLP divided, one row](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | yes | - |
+| [8 Hosted MLP divided, draft windows](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | yes (b) | - |
+| [9 Second card as helper for experts](#9-a-second-card-as-helper) | **COULD** (c) | **COULD** (c) | yes | **COULD** | yes | - | - | - |
+| [10 Split with overlapping chunks](#10-split-with-overlapping-chunks) | yes | yes | yes | yes | yes | yes | yes | - |
+| [10 Idle card of a split helps short prompts](#10-split-with-overlapping-chunks) | yes | yes | **COULD** | **COULD** | - | - | - | - |
+| [10 Checkpoints inside a prompt without the second card's wait](#10-split-with-overlapping-chunks) | yes | yes | yes | **COULD** | **COULD** | **COULD** | **COULD** | - |
+| [11 Cut the layers by measured speed](#11-cut-the-layers-by-measured-speed) | yes | yes | tried | tried | yes | - | - | - |
+| [12 Output matrix on both cards](#12-output-matrix-on-both-cards) | yes | yes | yes | yes | **COULD** | **COULD** | **COULD** | - |
+| [13 Integer products for prompts](#13-integer-products-for-prompts) | yes | yes (d) | yes | yes | yes | yes | yes | yes |
+| [14 Prompt attention on tensor cores](#14-prompt-attention-on-tensor-cores) (RTX) | yes | yes | yes | yes | yes | yes | yes | yes |
+| [15 One read of the weights for a few rows](#15-one-read-of-the-weights-for-a-few-rows) | yes | yes | yes | yes | yes | yes | yes | yes |
+| [16 Recurrence beside the next products](#16-recurrence-beside-the-next-products) | **COULD** | **COULD** | yes | **COULD** | - | **COULD** | - | - |
+| [30 Recurrence in chunks on tensor cores](#30-recurrence-in-chunks-on-tensor-cores) (RTX) | yes | **COULD** | **COULD** | - | - | **COULD** | - | - |
+| [31 Hyper-connection products on tensor cores](#31-hyper-connection-products-on-tensor-cores) (RTX) | yes | **COULD** | - | - | - | - | - | - |
+| [32 BF16 products on tensor cores](#32-bf16-products-on-tensor-cores) (RTX) | yes | **COULD** | - | - | - | - | - | - |
+| [17 Short list of logits from the card](#17-short-list-of-logits-from-the-card) | yes | yes | yes | yes | **COULD** | **COULD** (e) | **COULD** (e) | yes |
+| [34 An estimate before the output matrix](#34-an-estimate-before-the-output-matrix) (option) | yes | COULD | - | - | - | COULD | - | - |
+| [18 Routes written straight to host memory](#18-routes-written-straight-to-host-memory) | yes | yes | **COULD** | **COULD** | yes | - | - | - |
+| [19 K/V that grows with the chat](#19-kv-that-grows-with-the-chat) | yes | yes | yes | **COULD** | yes | - | - | **COULD** |
+| [20 K/V in RAM](#20-kv-in-ram-and-in-int8) | yes | yes (f) | **COULD** | - | - | - | - | - |
+| [20 K/V in INT8](#20-kv-in-ram-and-in-int8) | yes | yes | **COULD** | **COULD** | yes | **COULD** | **COULD** | **COULD** |
+| [21 Park chats in RAM](#21-park-chats-in-ram) | yes | yes | yes | yes | yes | **COULD** | **COULD** | yes |
+| [22 Lookup drafting](#22-lookup-drafting) | yes | yes (g) | yes | yes | **COULD** | yes (h) | yes (h) | yes |
+| [23 Keep and replay recurrent state](#23-keep-and-replay-recurrent-state) | yes | yes | yes | yes | **COULD** | yes | - | (p) |
+| [24 The model's own drafter](#24-the-models-own-drafter) | yes | **COULD** | **COULD** | - | **COULD** | yes | yes | yes |
+| [24 Draft with a part of the output matrix](#24-the-models-own-drafter) | yes | - | - | - | - | yes | **COULD** | **COULD** |
+| [25 Read n-gram rows ahead](#25-read-n-gram-rows-ahead) | yes | yes | - | - | - | - | - | - |
+| [26 Page-locked memory](#26-page-locked-memory-huge-pages) | yes | yes | yes | yes | yes | yes | yes | yes |
+| [27 Ask for several cache cells before the first is used](#27-ask-for-several-cache-cells-before-the-first-is-used) | yes | yes | tried | yes | yes | yes | yes (i) | **COULD** |
+| [28 A block keeps its weights while many rows pass](#28-a-block-keeps-its-weights-while-many-rows-pass) | (j) | (j) | (j) | (j) | yes | (j) | (j) | (j) |
+| [29 Fixed places in a RAM too small for all experts](#29-fixed-places-in-a-ram-too-small-for-all-experts) | yes | yes | (k) | (k) | (k) | - | - | - |
+| [35 Small tables on the card, not in host memory](#35-small-tables-on-the-card-not-in-host-memory) | yes | yes | yes | yes | yes | - | - | - |
+| [36 FP32 prompt attention in tiles](#36-fp32-prompt-attention-in-tiles) | (n) | (n) | (n) | (n) | (n) | yes | yes | **COULD** |
+| [37 Written rows in 16 bits](#37-written-rows-in-16-bits) | (m) | (m) | (m) | (m) | (m) | (m) | yes | (m) |
+| [38 The first of two cards works ahead on drafts](#38-the-first-of-two-cards-works-ahead-on-drafts) | tried | (o) | (o) | (o) | (o) | (o) | yes | - |
+| [39 Windows of 16-bit rows on the int8 tensor cores](#39-windows-of-16-bit-rows-on-the-int8-tensor-cores) | (m) | (m) | (m) | (m) | (m) | (m) | yes | (m) |
 
 - (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
 - (b) Windows of up to 64 rows. From 8 or 9 rows the CPU was too slow on the two machines measured, and the window crosses the link whole.
@@ -76,6 +76,7 @@ The last two are dense: they have no experts.
 - (m) Not tried. It pays only for weights of the types IQ1 to IQ3, and needs a KL comparison for each model.
 - (n) Kernels of their own, not compared with this one.
 - (o) Not tried. It needs a split and a drafter that makes more drafts at once than a window takes.
+- (p) Nothing to replay: a convolution layer keeps the inputs of the last 64 positions, so a refused draft is only written over.
 
 ## Experts and the link
 

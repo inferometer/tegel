@@ -31,6 +31,7 @@ const ModelShape kShapes[] = {
     {"Mistral-5-Nano", "mistral5", "mistral5", 72, 3072, 512, "", nullptr},
     {"Muse-Glimmer-1.5-30B", "museglimmer", "museglimmer", 52, 6656, 0, "", nullptr},
     {"Cascade-3-30B-A3B", "nemotronh", "nemotron_h_moe", 52, 2688, 128, "", "nemotron_h_moe"},
+    {"LFM3-1.7B", "lfm3", "lfm3", 24, 2048, 0, "", nullptr},
 };
 // registry:end
 

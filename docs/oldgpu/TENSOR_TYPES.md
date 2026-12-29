@@ -16,6 +16,7 @@ because most of a token's work is there.
 | Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0, and NVFP4 with MXFP8 of the public pack; the others of the shared tier have not been run | Q8_0; output head also BF16 | runs on one card, or with a second one for experts; not tuned, no drafter: [its page](INKLING2.md) |
 | Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, IQ1 to IQ4; the converter refuses Q2_0 | run with IQ1_S to IQ4_XS and Q3_K to Q6_K, on 8 GB alone and split over two; the public NVFP4 pack tried once: [its page](QWEN38_27B.md) |
 | Muse Glimmer 1.5 (`museglimmer`) | none (dense) | the GGUF's own types; run with GSQ-RCO-IQ3_S, and the public NVFP4 pack tried on one card | runs on one card with MLPs in host memory, or split over two; not tuned: [its page](../models/museglimmer.md#cards-without-fp4-tensor-cores) |
+| LFM3 1.7B (`lfm3`) | none (dense) | the GGUF's own types; tried with Q4_0 and a Q6_K token table | tuned for tensor cores, with its drafter or without: [its page](../models/lfm3.md) |
 | Every other model | | | not brought up on old GPUs yet |
 
 NemoChonk GGUFs with other expert types (the IQ2 and IQ3 builds) keep them when converted without `--compat-bf16`; that
@@ -212,6 +213,7 @@ are lent. Inkling does not lend yet: its prompt buffers stay on the card.
 | NemoChonk GSQ-RCO-IQ3_S | IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS | Q8_0, Q4_K, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS, BF16 |
 | Nemotron Cascade 3 | Q4_0 | Q8_0 |
 | Inkling 2 Mini IQ4_NL | IQ4_NL, Q8_0 | Q8_0 |
+| LFM3 1.7B QAD-Q4_0 with its DFlash 2 drafter | none (dense) | Q4_0, Q6_K; the drafter Q4_0 and Q8_0 |
 | Muse Glimmer 1.5 GSQ-RCO-IQ3_S with its DFlash 2 drafter | none (dense) | IQ1_S to IQ4_XS, Q2_0, Q2_K, Q3_K, Q4_K, Q8_0, BF16; the drafter Q4_K and BF16 |
 
 On the CPU, the AVX2 rows gave the bits of the scalar decoder on real experts of Q2_K to Q5_K, Q4_0, Q8_0, Q2_0, the IQ2,

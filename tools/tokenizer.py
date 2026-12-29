@@ -110,12 +110,13 @@ MISTRAL5_PATTERNS = [
 ]
 PRE_PATTERNS = {"joyai-llm": JOYAI_PATTERNS, "ernie55": ERNIE55_PATTERNS, "mistral5": MISTRAL5_PATTERNS, "tekken": MISTRAL5_PATTERNS, "hy_v4": JOYAI_PATTERNS,
                 "inkling2": INKLING2_PATTERNS, "gpt-4o": INKLING2_PATTERNS, "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS,
-                "museglimmer": INKLING2_PATTERNS, "pixtral": PIXTRAL_PATTERNS}
+                "museglimmer": INKLING2_PATTERNS, "pixtral": PIXTRAL_PATTERNS,
+                "lfm2": GLM4_PATTERNS}   # LFM2 and LFM3: Llama 3's split, the same expression
 PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "mistral5": "TEKKEN", "tekken": "TEKKEN", "hy_v4": "HY_V4", "inkling2": "GPT4O",
-               "gpt-4o": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4", "museglimmer": "GPT4O", "pixtral": "PIXTRAL"}
+               "gpt-4o": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4", "museglimmer": "GPT4O", "pixtral": "PIXTRAL", "lfm2": "LLAMA3"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
-IGNORE_MERGES = {"inkling2", "gpt-4o", "glm4", "glm5", "qwen4", "mistral5", "tekken", "museglimmer", "pixtral"}   # qwen4: the qwen35 split, tiktoken-encoded
+IGNORE_MERGES = {"inkling2", "gpt-4o", "glm4", "glm5", "qwen4", "mistral5", "tekken", "museglimmer", "pixtral", "lfm2"}   # qwen4: the qwen35 split, tiktoken-encoded
 # GGUFs of these architectures name the pixtral split `tekken` (the source tokenizer.json has the pixtral regex);
 # normalize that label so the pack's tokenizer.json names the split it was built with.
 ARCH_PRE_ALIASES = {"nemotron_h_moe": {"tekken": "pixtral"}, "nemotron_h": {"tekken": "pixtral"},
