@@ -105,10 +105,15 @@ struct LoadRequest {
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
+    bool image_full_size = false;     ///< --image-full-size: a picture larger than the card encodes is not scaled down
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
     double prefill_cpu_share = -1.0;  ///< --prefill-cpu-share, 0 to 1 (below 0: not given)
+    bool prompt_attention_fast = false;    ///< --prompt-attention fast, for the models whose runtime reads it here
+    bool written_attention_cores = false;  ///< --written-attention cores
+    std::string side_queues = "auto";      ///< --side-queues: auto, on or off, for the models whose runtime reads it here
+    int prompt_chunk = 0;             ///< program::CommonOptions::prompt_chunk
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
@@ -360,6 +365,16 @@ public:
     virtual bool lookup_held() const { return false; }
     /// The widest window the draft policy and a copy that has not held yet choose from.
     int policy_window() const { return lookup_held() ? max_window() : max_lookup_window(); }
+    /// Up to here every window size is worth its rows; above, the kernels take whole tiles (DraftPolicy::whole_tiles_above). 0: all sizes.
+    virtual int every_window_to() const { return 0; }
+    /// What a decode step costs by its window's rows, when the model knows it from its kernels for this file and card: for
+    /// t = 1 .. n rows, check[t - 1] is the window's check and rest[t - 1] what a drafted step carries besides (the drafter's
+    /// pass), both in one unit of the model's choice. Returns the widths filled; 0: not known, the draft policy keeps its own
+    /// first guess and learns the prices from the rounds (DraftPolicy::shape).
+    virtual int window_shape(double* check, double* rest, int n) const {
+        (void) check, (void) rest, (void) n;
+        return 0;
+    }
     /// A solo slot may take drafts from the request that drew its first token in this session.
     virtual bool draft_on_admission() const { return false; }
     /// Whether a fully verified greedy series of this width can save the next neural draft pass.
@@ -510,6 +525,13 @@ public:
     /// restore_cells from a disk read that left the cells in its files (`shapes`: the layers as restore_cells takes them,
     /// with empty buffers), each piece copied into the session as it arrives.
     virtual Result restore_cells_read(const std::vector<core::ConversationKv>& shapes, core::ConversationKvRead& kv, int64_t positions) { (void) shapes; (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    /// The cells [from, positions) into memory of the session's own, and back to where they were. drop_aside() frees that memory.
+    virtual bool sets_cells_aside() const { return false; }
+    virtual Result put_cells_aside(int64_t from, int64_t positions) { (void) from; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    virtual Result cells_from_aside() { return {Status::NotImplemented, "this model keeps no cells"}; }
+    virtual void drop_aside() {}
+    /// Whether reading the next prompt's start ahead was measured to pay on this model (--read-ahead auto).
+    virtual bool gains_ahead() const { return false; }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
     /// Conversations shorter than this are cheaper to read again than to keep on disk.

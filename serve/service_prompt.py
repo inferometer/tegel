@@ -282,6 +282,7 @@ class ServicePrompt:
         prompt; with thinking, run() writes it once the thinking is over.  `image_access`: what this request's
         connection may name as an image; without one, the remote policy."""
         self.embeddings.path = None
+        self.request_ctx.chat = (messages, tools, kwargs)    # for run(), on this thread
         kwargs = self.thinking_kwargs(kwargs)
         try:
             return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)

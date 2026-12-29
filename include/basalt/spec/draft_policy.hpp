@@ -36,6 +36,7 @@
 #pragma once
 
 #include <array>
+#include <span>
 #include <cstdint>
 
 namespace basalt::spec {
@@ -48,10 +49,31 @@ public:
     /// `timed` false: round times are not read, every round costs the prior shape of its size, so the picks follow the
     /// drafts' outcomes alone (the same tokens give the same windows on every run). `off_card_share` in [0, 1] blends the
     /// unmeasured prior from resident GPU Tensor Core scaling (0) to CPU-spilled MoE scaling (1).
-    /// `gain`: drafting goes on only while its rounds give 1 + gain times the tokens per ms of plain rounds. Plain
-    /// rounds are then timed first and again from time to time (a start's slow rounds must not stand for good), a
+    /// `gain`: drafting goes on only while its rounds give 1 + gain times the tokens per ms of plain rounds. A plain
+    /// round is then timed again from time to time (a start's slow rounds must not stand for good), a
     /// drafting phase is judged by all its rounds and ends when it is behind them, and every reply begins as a probe.
     explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, double off_card_share = 1.0, double gain = 0.0);
+
+    /// Above `rows` a runtime's kernels take whole tiles, and the widths between cost nearly what the next one does: only 8, 16 and 32
+    /// rows are taken there. On a machine where a row costs a token such a window loses much, so it is not found out by losing: until
+    /// it has been timed twice it is tried only where its drafts promise nearly all of it, its rounds are its price as they are, and
+    /// one dearer for its tokens than a window of `rows` is timed again only after a wait that doubles.
+    void whole_tiles_above(int rows) { every_ = rows; }
+    /// A model that knows its kernels' prices for this file and card: for a window of t = 1 .. check.size() rows, what its check costs
+    /// and what a drafted step carries besides (the drafter's pass), in any one unit. The first request then prices every width by
+    /// it: a width not timed yet costs what the nearest timed one does times the shape between them, no width is tried only to
+    /// learn its price, and plain rounds are not timed apart, as the shape says what one costs beside a drafted step.
+    void shape(std::span<const double> check, std::span<const double> rest);
+    bool priced() const { return shaped_; }   // whether shape() gave it a model's prices
+    /// For a log of the steps: why the last window() or choose_window() took a width that was not its best by price ('w': one row
+    /// past it, to learn its price; 'f': a lookup's whole proposal, for the same; 'o': old prices are tried again; 0: by price),
+    /// and why draft_next() last said no ('p': plain rounds are timed; 'r': drafting was behind them and rests).
+    char probed() const { return probed_; }
+    char plain_why() const { return probing_plain_ ? 'p' : 'r'; }
+    /// The drafts to ask for where a loop would ask for `n` of a drafter and a window has room for `most`. With whole tiles: those of a
+    /// window up to `rows`, as a drafter's further rows cost time too, or a tile's once the last windows kept every row they had.
+    /// With a model's own prices: at least the drafts of the widest window that pays when every draft holds.
+    int drafts(int n, int most);
 
     struct Pick {
         bool lookup = false;
@@ -92,10 +114,12 @@ public:
     /// Whether the drafter runs after this window (a decode loop asks once a round, before it would launch it).
     bool draft_next();
     /// After a timed round: whether its window verified the drafter's drafts (`verified`), whether the drafter ran after it
-    /// (`drafted`), its rows, the tokens it committed and its time. Rounds that change regime are not counted.
-    void observe_round(bool verified, bool drafted, int t, int tokens, double round_ms);
+    /// (`drafted`), its rows, the tokens it committed and its time. `after_ms`: the part of that time the drafter run after
+    /// it took, where the loop times it; a round of one row without drafts then tells what a plain round costs although
+    /// the drafter followed it, as a reply's first round does.
+    void observe_round(bool verified, bool drafted, int t, int tokens, double round_ms, double after_ms = 0.0);
     double drafting_rate() const { return d_ms_ > 0 ? d_tok_ / d_ms_ : 0.0; }   // tokens per ms of drafted rounds
-    double plain_rate() const { return p_ms_ > 0 ? 1.0 / p_ms_ : 0.0; }        // tokens per ms of plain rounds
+    double plain_rate() const;                                                 // tokens per ms of plain rounds
 
     double lookup_rate(int match, bool sampled = false) const;   // current q for a match length
     double chance_rate(float chance) const;   // current q for a draft stated at `chance`
@@ -118,11 +142,22 @@ private:
     Pick lookup_over(int t, double rate, int lookup_k, int match, bool sampled) const;   // the lookup window, if it beats `rate` at t
     double drafter_tokens(const float* chance, int t) const;               // expected tokens of a drafter window of t
 
+    bool offered(int t, int most, double e) const;   // a width to weigh, where `most` rows can be had and `e` tokens are expected of t
+    void observe_tile(int t, double round_ms);
+    bool dear_tile(int t) const;                     // timed, and dearer for its tokens than a window of every_
+
     int max_t_;
+    int every_ = kMaxT;                                    // up to here every width is taken
+    std::array<long, kMaxT + 1> rest_{};                   // of a width above: the rounds its price stands, at least kStale
+    int whole_ = 0;                                        // windows of every_ rows or more in a row that kept all of them
+    bool asked_ = false, asked_next_ = false;              // a tile's drafts were asked for: for this window, for the next
     double margin_;
     double gain_;
     bool timed_;
     std::array<double, kMaxT + 1> shape_{};
+    bool shaped_ = false;                                  // shape_ is the model's own
+    double plain_share_ = 1.0;                             // a plain round's part of a drafted step of one row
+    mutable char probed_ = 0;
     double scale_ = 0.0;                                   // round ms = scale x base(size)
     std::array<double, kMaxT + 1> base_{}, base_n_{};      // by window size; rounds behind it
     std::array<long, kMaxT + 1> seen_{};                   // the round each size was last measured
@@ -134,8 +169,11 @@ private:
     LookupCount lookups_[2]{};                             // of greedy requests, of sampled ones
     std::array<double, kChanceBins> c_ok_{}, c_n_{};       // drafter drafts accepted / tested, by stated chance, decayed
     // drafting against plain rounds
-    double d_tok_ = 0.0, d_ms_ = 0.0, p_ms_ = 0.0;         // EMAs: drafted rounds' tokens and ms, plain rounds' ms
-    int d_n_ = 0, p_n_ = 0;                                // rounds behind them (since the last reset of their phase)
+    double d_tok_ = 0.0, d_ms_ = 0.0;                      // EMAs: drafted rounds' tokens and ms
+    int d_n_ = 0;                                          // rounds behind them (since the last reset of their phase)
+    std::array<double, 5> p_last_{};                       // the last plain rounds' ms
+    double p_ms_ = 0.0;                                    // their median
+    int p_n_ = 0;                                          // plain rounds timed
     long p_at_ = -1;                                       // the regime round plain rounds were last measured
     long regime_round_ = 0;
     bool drafting_ = true, probing_plain_ = false;
@@ -147,24 +185,28 @@ private:
     int probe_n_ = 0;
 };
 
-/// How wide one request may copy while it samples (temperature above 0) or a grammar constrains it.
+/// How wide one request may copy where a wide copy has to be earned (earned()).
 ///
 /// A copy is verified row by row against the pick of that row's own draw, so its width changes nothing in the output. It
 /// only costs time: a sampled or constrained reply leaves its source sooner than a greedy one, and the rows behind that
-/// point were run for nothing. So the width starts at the neural window, doubles while copies hold, and halves as soon as
-/// a wide one breaks off early, with a few rounds at the neural width behind it. The state is the request's own: the
-/// policies above outlive requests and are shared by the slots. A greedy, unconstrained request takes the full width at
-/// once (SuffixDrafter::lookup_rows) and neither asks nor trains this.
+/// point were run for nothing; and a model that states its prices (DraftPolicy::priced) pays for a window above the
+/// drafter's whether the copy holds or not. So the width starts at the neural window, doubles while copies hold, and
+/// halves as soon as a wide one breaks off early, with a few rounds at the neural width behind it. The state is the
+/// request's own: the policies above outlive requests and are shared by the slots. Any other request takes the full
+/// width at once (SuffixDrafter::lookup_rows) and neither asks nor trains this.
 class WideCopy {
 public:
     static constexpr int kCooldown = 2;       // rounds at the neural width after a wide miss
     static constexpr int kSeriesMisses = 3;   // wide series that broke off in a row before the request proposes no more
 
+    /// Whether the request's copies earn their width: it samples, a grammar constrains it, or the model states prices.
+    static constexpr bool earned(bool greedy, bool constrained, bool priced) { return !greedy || constrained || priced; }
     /// The widest window for a copy behind a match of `match` tokens. `neural`: the drafter's widest window; `lookup`: the
     /// verifier's. At most `neural` means no wide window.
     int cap(int neural, int lookup, int match) const;
-    /// The same for a periodic series, which has no match length: three observed periods stand behind it.
-    int series_cap(int neural, int lookup) const;
+    /// The same for a periodic series, which has no match length: three observed periods stand behind it. `priced`: the
+    /// model states prices, and a series goes only as wide as the request's copies have.
+    int series_cap(int neural, int lookup, bool priced = false) const;
     /// After a round: its rows `t` and the drafts accepted. `copied`: its drafts were a copy; `match`: the copy's match
     /// length, 0 for a series.
     void observe(int neural, int lookup, bool copied, int match, int t, int accepted);
@@ -191,14 +233,17 @@ public:
     /// After a round: whether its drafts were a copy, its rows `t` (wide above `regular`), the drafts accepted and its time
     /// (0: not timed, which widens nothing).
     void observe(bool copied, int regular, int t, int accepted, double round_ms);
-    void new_reply() { streak_ = 0; }
+    void new_reply() { streak_ = cut_ = wait_ = 0; }
 
     int streak() const { return streak_; }
     double cost_ms(int rows) const;   // of a wide window that holds; 0 before one was measured
 
 private:
+    static constexpr int kMostWait = 256;  // a copy that held this long is tried wide whatever broke off before it
     int streak_ = 0;                       // copied tokens accepted in a row
     int tried_ = 0;                        // wide windows that broke off before one was measured
+    int cut_ = 0;                          // wide windows that broke off in a row, in this reply
+    int wait_ = 0;                         // from the second of them: the copy that must hold before the next wide window
     double tok_ = 0.0, ms_ = 0.0;          // regular copy rounds: decayed sums of their tokens and time
     double n_ = 0.0, w_ = 0.0, t_ = 0.0, ww_ = 0.0, wt_ = 0.0;   // wide windows that held: decayed sums for the line
 };

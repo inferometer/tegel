@@ -144,6 +144,9 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::vram_reserve_mib: o.vram_reserve_mib = (int) v.number; o.vram_reserve_given = true; break;
     case Flag::max_running: o.max_running = (int) v.number; break;   // a model of one slot has no slot flags: the table leaves it out
     case Flag::grammar: o.grammar = text == "on"; break;
+    case Flag::read_ahead:
+        o.read_ahead = text == "on" ? CommonOptions::ReadAhead::on : text == "off" ? CommonOptions::ReadAhead::off : CommonOptions::ReadAhead::auto_mode;
+        break;
     case Flag::script_filter:
         o.script_filter = text == "auto"        ? CommonOptions::ScriptFilter::auto_mode
                           : text == "ban-cjk"   ? CommonOptions::ScriptFilter::ban_cjk
@@ -220,6 +223,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::reproducible: o.reproducible = true; break;
     case Flag::vision: o.vision = true; o.vision_in_engine = true; break;
     case Flag::vision_external: o.vision = true; break;
+    case Flag::image_full_size: o.image_full_size = true; break;
     case Flag::prompt_cache: o.prompt_cache = (int) v.number; o.prompt_cache_given = true; break;
     case Flag::conversation_cache_dir: o.conversation_cache_dir = text; break;
     case Flag::conversation_cache_prefault_mib: o.conversation_cache_prefault_mib = v.number; break;
@@ -318,6 +322,20 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_rows: o.diag_rows = (int) v.number; break;
     case Flag::diag_drafter_gpu: o.drafter_device = (int) v.number; break;
     case Flag::diag_tree_verify: diag.exp["dense-tree-check"] = 1.0; break;
+    case Flag::exp: {
+        const std::string list = args.next(row.name);   // NAME=VALUE[,NAME=VALUE...]
+        for (size_t at = 0; at < list.size();) {
+            size_t end = list.find(',', at);
+            if (end == std::string::npos) end = list.size();
+            const std::string kv = list.substr(at, end - at);
+            at = end + 1;
+            const size_t eq = kv.find('=');
+            if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt", "--exp needs NAME=VALUE"); return 2; }
+            if (kv.substr(0, eq) == "dmtp_case") diag.exp_case = kv.substr(eq + 1);   // a path, not a number
+            else diag.exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+        }
+        break;
+    }
     case Flag::no_prompt_skip: o.no_prompt_skip = true; break;
     case Flag::rope_scaling: o.rope.type = text; break;
     case Flag::rope_scale: o.rope.scale = v.real; break;

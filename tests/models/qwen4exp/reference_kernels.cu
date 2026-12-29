@@ -1,6 +1,7 @@
 // tests/models/qwen4exp/reference_kernels.cu - plain loops, one element, cell and stream after another, whose bits the
 // kernels of backend_ext_kernels.cu and backend_ext_qsa.cu have to keep.
 #include "models/qwen4exp/backend_ext_math.cuh"
+#include "models/qwen4exp/backend_ext_pair.cuh"
 #include "models/qwen4exp/backend_ext_reduce.cuh"
 #include "reference_kernels.hpp"
 
@@ -116,7 +117,9 @@ __global__ void attention_kernel(AttentionReference a) {
 
 __global__ void route_exp_kernel(const float* a, const float* b, double* out, int count) {
     const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (i < count) out[i] = math::route_exp(a[i], b[i]);
+    if (i >= count) return;
+    const pair::Pair e = pair::exp_of_difference(a[i], b[i]);
+    out[i] = static_cast<double>(e.h) + static_cast<double>(e.l);
 }
 
 }  // namespace

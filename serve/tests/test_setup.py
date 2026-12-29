@@ -133,7 +133,7 @@ def test_a_model_that_runs_only_with_short_chats_is_offered_and_not_recommended(
     presets = table.presets(big, pc)
     assert [p["id"] for p in presets] == ["recommended", "roomy"] and {p["settings"]["max-context"] for p in presets} == {f["context"]}
     assert presets[0]["title"] == "The longest chat that fits" and "vram-reserve-mib" not in presets[1]["settings"]
-    advice = words.against("Qwen3.8-27B", f)
+    advice = words.against("Qwen3.8-27B", f, table.whole(big, pc))
     assert f"only with chats of up to {f['context'] >> 10}K tokens" in advice and "GB of it run from RAM, and it writes very slowly." in advice
     assert table.fit(by_id("qwen38-27b/UD-Q3_K_XL"), report(G1660))["fit"] == table.NO                     # not even a short one
 
@@ -152,6 +152,18 @@ def test_a_model_that_would_crawl_is_advised_against_with_one_that_fits(tmp_path
     assert basis.endswith("VRAM is that of both cards together.") and two["Muse Glimmer 1.5"]["fit"] == table.SLOW
     texts = [words.preset(p) for p in table.presets(by_id("qwen4/UD-IQ4_XS"), report(R3070, R2070))]
     assert [("over both cards" in t) for t in texts] == [True, False, False]
+
+
+def test_a_dense_model_is_offered_with_the_chats_that_leave_all_of_it_on_the_cards():
+    big, pc = by_id("qwen38-27b/UD-IQ3_XXS"), report(R3070, R2070)
+    long, faster, _ = table.presets(big, pc)
+    n = faster["settings"]["max-context"]
+    assert (long["title"], faster["id"], faster["title"]) == ("Long chats", "whole", "Faster, shorter chats") and long["settings"]["max-context"] == table.CONTEXT
+    assert table.WHOLE <= n and table.fit(big, pc, context=n)["hosted"] == 0 < table.fit(big, pc, context=n + table.STEP)["hosted"]
+    assert words.preset(faster).startswith(f"Up to {n >> 10}K tokens, all of the model on the cards. ")
+    assert f"With chats of up to {n >> 10}K tokens all of it is in VRAM" in words.against("Qwen3.8-27B", long["fit"], faster["fit"])
+    assert table.whole(big, report(R3070)) is None and table.whole(by_id("qwen4/UD-IQ4_XS"), pc) is None
+    assert table.whole(by_id("qwen38-27b/UD-Q3_K_XL"), pc) is None                                      # only with chats too short to be of use
 
 
 def test_a_chat_counts_in_the_format_that_the_program_takes():
@@ -174,6 +186,17 @@ def test_more_card_memory_takes_less_ram():
         return table.fit(by_id("flash-next/GSQ-RCO-IQ3_XXS"), report(*cards), 0, None)["ram"] / table.GIB
     small, big = card(0, "RTX 3070", "8.6"), card(0, "RTX 3090", "8.6", 24)
     assert ram(big) < ram(small, R2070) < ram(small) and ram(big) >= table.PROGRAM / table.GIB
+
+
+def test_a_share_of_nothing_is_not_named():
+    big = [card(i, "RTX 3090", "8.6", 24) for i in (0, 1)]
+    held = table.fit(by_id("qwen4/Q8_0"), report(*big, ram=64, free=0.25))              # all experts on the cards, RAM short for the program itself
+    assert held["fit"] == table.GOOD and held["near"] and words.verdict(held).startswith("Fits. This is close")
+    for free in range(1, 160):
+        for model, cards in (("qwen38-27b/UD-IQ3_XXS", [R3070, R2070]), ("qwen38-27b/UD-Q3_K_XL", [card(0, "RTX 3080", "8.6", 20)]),
+                             ("muse/GSQ-RCO-IQ3_S", [R3070, R2070]), ("qwen4/UD-IQ1_S", [card(0, "RTX 3060", "8.6", 12)])):
+            for context in (0, 8192, 36864):
+                assert "Slower: 0.0 GB" not in words.verdict(table.fit(by_id(model), report(*cards, ram=64, free=free / 4), context=context))
 
 
 def test_only_cards_this_program_runs_on_are_used():
@@ -305,6 +328,32 @@ def test_changes_are_checked():
     for bad in ({"gpu": "7"}, {"max-context": "8k"}, {"max-context": 1}, {"port": 80}, {"model": "/etc/passwd"}, {"idle-unload": True}):
         with pytest.raises(ValueError):
             table.changed(settings, fields, bad)
+
+
+def test_several_chats_are_offered_where_the_runtime_writes_them_together():
+    def fields(name, *cards):
+        settings = {**table.presets(by_id(name), report(*cards))[0]["settings"], "port": 8080}
+        return settings, table.details(by_id(name), cards, settings)
+    assert not any(f["key"] == "max-running" for f in fields("qwen4/UD-IQ4_XS", R3070)[1])
+    settings, offered = fields("inkling2/IQ4_NL", R3070)
+    field = next(f for f in offered if f["key"] == "max-running")
+    assert (field["value"], field["max"]) == (1, 4) and "0.6 GB" in field["label"]
+    assert "measured" not in field["label"]
+    nemo = next(f for f in fields("nemochonk/UD-Q4_K_XL", R3070, R2070)[1] if f["key"] == "max-running")   # a figure of one case says which
+    assert nemo["max"] == 4 and "0.1 GB" in nemo["label"] and "measured on two 8 GB cards" in nemo["label"]
+    assert "max-running" not in table.changed(settings, offered, {"max-running": 1})
+    assert table.changed(settings, offered, {"max-running": 3})["max-running"] == 3
+    with pytest.raises(ValueError):
+        table.changed(settings, offered, {"max-running": 5})
+
+
+def test_further_chats_count_as_card_memory():
+    model, pc = by_id("inkling2/IQ4_NL"), report(R3070)
+    settings = {**table.presets(model, pc)[0]["settings"], "max-context": 65536}
+    needs = [table.vram({**model, "takes": {**model["takes"], "card-mib": 1230 + n * 584}}, [R3070], 65536) for n in (0, 3)]
+    tight = {**R3070, "vram_mib": round(sum(needs) / 2 / table.MIB / (1 + table.NEAR)) + table.DRIVER // table.MIB}
+    assert table.refused(model, report(tight), settings) is None
+    assert table.refused(model, report(tight), {**settings, "max-running": 4})["verdict"] == "vram"
 
 
 # ---- the download
@@ -519,6 +568,7 @@ def test_a_drafter_is_downloaded_and_set_where_it_is_wanted(drafts, tmp_path):
         with pytest.raises(guided.SetupError):
             pc.answer(*bad)
     pc.answer("stories", False)
+    assert pc.use == "stories"
     arrive(pc, "settings")
     assert not (folder / "d.basalt").exists() and not (folder / "D").exists() and "mtp" not in pc.changed("recommended", {})
     with pytest.raises(guided.SetupError):
@@ -577,6 +627,8 @@ def test_a_pack_that_is_there_comes_first(pc, tmp_path, monkeypatch):
     rows = arrive(pc, "choose")["models"]
     assert [(m["id"], m["installed"]) for m in rows] == [("flash-next/GSQ-RCO-IQ3_XXS", True), ("qwen4", False)]    # and not a second time below
     pc.begin(rows[0]["size"])
+    arrive(pc, "use")
+    pc.answer("mix", False)
     arrive(pc, "settings")
     pc.back()
     (tmp_path / "models/q.basalt").unlink()

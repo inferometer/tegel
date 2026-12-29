@@ -35,11 +35,6 @@
 #include <utility>
 #include <vector>
 
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-#include <immintrin.h>
-#include <intrin.h>
-#endif
-
 namespace basalt::backend::common {
 namespace {
 
@@ -48,35 +43,8 @@ constexpr uint32_t kActShift = 0;
 constexpr uint32_t kActMask = 0x7u;
 
 bool cpu_expert_avx2_available() {
-#if defined(__x86_64__) || defined(_M_X64)
-#if defined(__GNUC__) || defined(__clang__)
-    static const bool ok = [] {
-        __builtin_cpu_init();
-        return __builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("fma") != 0 &&
-               __builtin_cpu_supports("f16c") != 0;
-    }();
+    static const bool ok = platform::cpu_has_avx2();
     return ok;
-#elif defined(_MSC_VER)
-    static const bool ok = [] {
-        int info[4] = {0, 0, 0, 0};
-        __cpuid(info, 1);
-        if (!((info[2] >> 27) & 1)) return false;  // OSXSAVE
-        const bool avx = ((info[2] >> 28) & 1) != 0;
-        const bool fma = ((info[2] >> 12) & 1) != 0;
-        const bool f16c = ((info[2] >> 29) & 1) != 0;
-        if (!avx || !fma || !f16c) return false;
-        const unsigned long long xcr0 = _xgetbv(0);
-        if ((xcr0 & 0x6) != 0x6) return false;
-        __cpuidex(info, 7, 0);
-        return ((info[1] >> 5) & 1) != 0;
-    }();
-    return ok;
-#else
-    return false;
-#endif
-#else
-    return false;
-#endif
 }
 
 /// One processor of each physical core: two threads of a core share the units a row kernel keeps busy.
@@ -462,7 +430,11 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
         const float* u = up_buf.data() + static_cast<size_t>(t) * static_cast<size_t>(len);
         const bool swiglu = ctx.activation == ActivationKind::SwiGLU || ctx.activation == ActivationKind::SiLU;
         const float gc = ctx.plan->gate_softcap, uc = ctx.plan->up_softcap;
-        if (swiglu && gc > 0.0f) {
+        if (ctx.plan->gelu_tanh) {
+            for (int j = 0; j < len; ++j) dst[j] = expert_math::gelu_tanh(g[j]) * u[j];
+        } else if (ctx.plan->gate_max > 0.0f) {
+            for (int j = 0; j < len; ++j) dst[j] = expert_math::swiglu_clamped(g[j], u[j], ctx.plan->gate_max, ctx.plan->up_limit);
+        } else if (swiglu && gc > 0.0f) {
             if (cpu_expert_avx2_available()) cpu_expert_swiglu_softcapped_avx2(g, u, dst, gc, uc, len);
             else for (int j = 0; j < len; ++j) dst[j] = expert_math::swiglu_softcapped(g[j], u[j], gc, uc);
         } else if (swiglu && cpu_expert_avx2_available()) {
@@ -562,6 +534,9 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     if (capped && (!gated || !(plan->gate_softcap > 0.0f) || !(plan->up_softcap > 0.0f) ||
                    (activation != ActivationKind::SwiGLU && activation != ActivationKind::SiLU)))
         return refuse("soft caps need a gated SwiGLU and both caps");
+    if ((plan->gelu_tanh || plan->gate_max != 0.0f || plan->up_limit != 0.0f) &&
+        (!gated || capped || plan->scale_tail || (plan->gelu_tanh ? plan->gate_max != 0.0f || plan->up_limit != 0.0f : !(plan->gate_max > 0.0f) || !(plan->up_limit > 0.0f))))
+        return refuse("hard limits or GELU need gated experts without soft caps or a tail of scales, one of the two, both limits");
     if (plan->down_by_column && (cpu_detail::by_column_scale_bytes(plan->down_fmt) == 0 || plan->n_embd % 32 != 0 || plan->n_ff % 32 != 0))
         return refuse("down weights by column need MXFP4 or Q4_0 and multiples of 32");
     if (plan->scale_tail && !gated) return refuse("a tail of scales needs gated experts");

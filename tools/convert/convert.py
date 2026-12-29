@@ -7,7 +7,9 @@
     python3 tools/convert/convert.py --gguf Hy4-flash-BF16.gguf --nvfp4 --hf-dir HF_DIR --mmproj MMPROJ.gguf [--dfly FILE] --out MODEL.basalt \\
         [--dense-q6k] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --gguf QWEN4-00001-of-0000N.gguf --mtp-only --out MTP.basalt [--compat-bf16] [--name NAME] [--force]
-    python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
+    python3 tools/convert/convert.py --gguf QWEN35.gguf --drafter DFLASH2.gguf --out MODEL.basalt [--mtp-source MTP.gguf] [--mmproj MMPROJ.gguf] \\
+        [--compat-bf16] [--preserve-dense-quants] [--name NAME] [--force]
+    python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf [--drafter DFLASH2.gguf]
     python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --drafter DFLASH2_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --drafter DFLASH2_DIR --out DRAFTER.basalt [--draft-vocab IDS] [--name NAME] [--force]
@@ -46,6 +48,9 @@ Inputs
                      with a self-distilled MTP layer carry one. Its size is checked and its SHA-256 goes to meta.mtp.
                      With --sections-from and --checkpoint it replaces the mtp/dense copied from BASE (same size required)
   --draft-vocab FILE the token subset the draft head may propose (int32 ids; needs --mtp-source)
+  --drafter FILE     with a qwen35 --gguf: the model's DFlash 2 block drafter as a GGUF (general.architecture `dflash`,
+                     e.g. z-lab/Qwen3.8-27B-DFlash2-GGUF), added as dflash.* tensors, every byte as stored, with its
+                     settings as qwen35.dflash.*; --verify takes the same --drafter FILE
 
 From an NVFP4 checkpoint (--sections-from with --checkpoint)
   --checkpoint DIR   NVIDIA Model Optimizer's NVFP4 safetensors (config.json, the model-NNNNN-of-NNNNN shards, the FP8
@@ -291,6 +296,10 @@ def convert(a) -> None:
         # mtp/* sections); the rule renames and re-encodes the source tensors itself.
         from arch import qwen35 as Q35
         return Q35.build(a, paths, out, dry)
+    if arch.name == "qwen35moe":
+        # the routed-expert variant from its GGUF: a qwen35 pack's gguf/meta.tensors and the experts section
+        from arch import qwen35moe as Q36
+        return Q36.build(a, paths, out, dry)
     if arch.name == "mistral5":
         # mistral5 packs carry every tensor in gguf/meta.tensors plus the experts section; the arch rule maps the
         # nemochonk GGUF tensor names and inverse converted forms itself.
@@ -771,7 +780,7 @@ def main():
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
     ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
-                    "--checkpoint: Google's assistant drafter added as assistant.* tensors; with a Muse Glimmer --gguf: its "
+                    "--checkpoint: Google's assistant drafter added as assistant.* tensors; with a Muse Glimmer or qwen35 --gguf: its "
                     "DFlash 2 drafter's GGUF, added as dflash.* tensors; with --into a qwen4exp pack: "
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
                          "that section in place of PACK's")
@@ -1066,10 +1075,14 @@ def main():
         return
     src_arch = source_architecture(Path(a.gguf[0]))
     if src_arch == "dflash":
-        ap.error("a DFlash GGUF is a drafter, not a model: --gguf takes the Muse Glimmer GGUF, --drafter this one")
+        ap.error("a DFlash GGUF is a drafter, not a model: --gguf takes the model's GGUF, --drafter this one")
     if src_arch in ("inkling2_loop", "inkling2"):
         import inkling2_gguf as IG
         IG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
+        return
+    if src_arch == "gemma4":   # weights as stored, for Tegel's old-card runtime
+        import gemma4_gguf as GG
+        GG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
         return
     arch = A.for_architecture(src_arch)
     from gguf_reader import GGUFFile

@@ -8,6 +8,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "oldgpu/chunk_buffers.hpp"
 #include "oldgpu/routing.hpp"
+#include "oldgpu/token_rows.hpp"
 #include "oldgpu/window.hpp"
 
 #include <algorithm>
@@ -217,7 +218,7 @@ void Stage::use_rows(const ChunkRows& c) {
 
 bool Stage::ready(int rows, std::string& err) {
     if (!lends_ || (rows > kPiece) == (rows_ > kPiece)) return true;
-    if (!drain(err) || !experts_.ready(rows, err)) return false;
+    if (!drain(err) || !experts_.ready(rows, chunk_rows(nullptr, s_.chunk).bytes, err)) return false;
     use_rows(rows > kPiece ? chunk_rows(experts_.lent(), s_.chunk) : chunk_rows(own_rows_, kPiece));
     return true;
 }
@@ -335,12 +336,10 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
     const core::OnDevice on(s_.device);
     const int E = g_.n_embd;
     if (!drain(err)) return false;   // the last chunk may still read emb_h_
-    const uint64_t row = matrix_bytes(kQ8, 1, E);
+    const basalt::oldgpu::TokenRows table{kQ8, table_, g_.n_vocab, E};
     for (int r = 0; r < rows; ++r) {
         if (tokens[r] < 0 || tokens[r] >= g_.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
-        const uint8_t* from = table_ + static_cast<uint64_t>(tokens[r]) * row;
-        float* to = emb_h_ + static_cast<size_t>(r) * static_cast<size_t>(E);
-        for (int i = 0; i < E; i += 32, from += 34) dequantize_q8_0(from, to + i);
+        table.row(tokens[r], 1.0f, emb_h_ + static_cast<size_t>(r) * static_cast<size_t>(E));
     }
     return take_rows(emb_h_, rows, err);
 }

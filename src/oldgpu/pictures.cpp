@@ -3,6 +3,7 @@
 
 #include "oldgpu/picture_products.hpp"
 
+#include "basalt/core/long_work.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -33,6 +34,17 @@ bool PatchPictures::open(const core::FileRange& section, const char* projector, 
 
 uint64_t PatchPictures::host_bytes() const { return card_ ? card_->weights_bytes() : 0; }
 
+namespace {
+// The CPU encoder's steps for someone who waits (core/long_work.hpp): a layer of a large picture takes seconds. Without a
+// listener the encoder gets no tap and runs as it always did.
+vision::TapFn cpu_steps() {
+    if (!core::long_work_listener()) return {};
+    return [](const std::string& name, const float*, size_t) {
+        if (name.rfind("layer_out.", 0) == 0) core::long_work();
+    };
+}
+}  // namespace
+
 bool PatchPictures::encode(const std::vector<float>& patches, vision::Size canvas, const Room& room, std::vector<float>& rows, std::string& err) {
     if (!opened()) { err = "started without --vision"; return false; }
     const int merge = mmproj_.hp().merge, cell = mmproj_.hp().patch * merge;
@@ -47,7 +59,7 @@ bool PatchPictures::encode(const std::vector<float>& patches, vision::Size canva
     }
     borrowed_ = 0;
     if (!on_cpu(tokens, room, err)) return false;
-    if (!cpu_->encode(patches, canvas, rows)) { err = "the vision encoder failed on the CPU"; return false; }
+    if (!cpu_->encode(patches, canvas, rows, cpu_steps())) { err = "the vision encoder failed on the CPU"; return false; }
     log::info("basalt vision", "picture of %d tokens encoded on the CPU in %.0f ms", tokens, ms());
     return true;
 }
@@ -88,9 +100,19 @@ bool PatchPictures::encode_padded(const vision::Image& img, int cells, const Roo
     }
     borrowed_ = 0;
     if (!on_cpu(cells, room, err)) return false;
-    if (!cpu_->encode_padded(img, rows)) { err = "the vision encoder failed on the CPU"; return false; }
+    if (!cpu_->encode_padded(img, rows, cpu_steps())) { err = "the vision encoder failed on the CPU"; return false; }
     log::info("basalt vision", "picture of %d tokens encoded on the CPU in %.0f ms", cells, ms());
     return true;
+}
+
+int PatchPictures::most_tokens(uint64_t room, int cap) const {
+    int lo = 0, hi = card_ ? cap : 0;   // the region grows with the rows
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (card_->arena_bytes(mid) <= room) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
 }
 
 void PatchPictures::done() {

@@ -96,6 +96,14 @@ its chunk of 512 tokens). The checkpoints taken on the way stay, so the same pro
 whose copy was still under way is not kept, which costs that prompt one chunk more. A read that is stopped because the machine runs short
 of RAM ends the same way, also when RAM comes back at that moment.
 
+Tegel's own chat page sends a model's earlier replies back without their thinking, and so may other clients. The next prompt then parts from
+what the engine holds where the thinking began, and the reply is read again. A client that sends the thinking back gains nothing here, and
+loses nothing: opencode does over chat completions (2.4.2, seen for replies without tool calls). With `--read-ahead` (cards before Blackwell; `auto`: NemoChonk; never on Qwen4, which is always served in a batch slot) the engine
+reads it half a second after the reply, once, while no request is there, and stops at the next layer when a request or a command comes. It starts
+with a chat's second reply, when the server has seen that the client drops the thinking, and not while several chats take turns. A request that
+goes on otherwise finds everything as it was. One that comes into the read waits about as long as after a cancelled read (NemoChonk on an
+RTX 3070 and an RTX 2070 SUPER, three each: 330 against 318 ms to the first token, which does not rule out some 10 ms more). The log says `read ahead:`; the answers are the same with and without it.
+
 ### Session affinity
 
 With several slots, a request that names its session goes to the slot that session's conversation sits in, so the next turn continues

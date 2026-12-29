@@ -1,5 +1,7 @@
 // tests/model/conversation_session_test.cpp - the logits a prompt read hands out, over a conversation that only counts.
 #include "model/conversation_session.hpp"
+#include "model/conversation_slots.hpp"
+#include "../platform/address_limit.hpp"
 
 #include "basalt/core/conversation_memory.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -8,15 +10,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <vector>
-
-#if defined(__linux__)
-#include <sys/resource.h>
-#include <unistd.h>
-#endif
 
 using namespace basalt::model;
 
@@ -346,7 +342,8 @@ static void windows() {
     check(s->copy_logits(2, row).ok() && row[0] == 2.0f && row[1] == 0.0f, "a middle row's logits");
     check(!s->copy_logits(4, row).ok(), "no logits past the window");
     const int kept = 2;
-    check(s->decode_kept(nullptr, &kept, 1).ok() && c.position() == 2, "the rows past the kept ones are dropped");
+    ModelSession* const self = s.get();
+    check(s->decode_kept(&self, &kept, 1).ok() && c.position() == 2, "the rows past the kept ones are dropped");
     d.pos = 1;
     d.n_tokens = 1;
     check(s->decode_window(d).ok() && c.position() == 2, "a request inside the last window drops what follows it");
@@ -370,7 +367,7 @@ static void windows() {
     check(s->off_card_expert_share() == 0.75, "the draft policy's first guess of a row's cost sees the experts in RAM");
     check(s->draft_begin(7, 3, 3).status == basalt::model::Status::NotImplemented && c.position() == 6,
           "no drafter: the window's rows stay until the engine says which it keeps");
-    check(s->decode_kept(nullptr, &kept, 1).ok() && c.position() == 4, "the refused proposals are dropped");
+    check(s->decode_kept(&self, &kept, 1).ok() && c.position() == 4, "the refused proposals are dropped");
 }
 
 /// Three tokens of 40, 35 and 25 %.
@@ -560,7 +557,8 @@ static void copies_end() {
         const uint32_t not_first = 0b1110;
         check(s->resample_row(5, &not_first, nullptr, token).ok() && token == 1, "a guard that refuses the pick draws from the single row again");
         const int three = 3;
-        check(s->decode_kept(nullptr, &three, 1).ok() && c.position() == 3, "a reply that ends inside the copy keeps fewer rows");
+        ModelSession* const self = s.get();
+        check(s->decode_kept(&self, &three, 1).ok() && c.position() == 3, "a reply that ends inside the copy keeps fewer rows");
         DecodeRequest d;
         const int32_t one = Copying::sure(2);
         d.tokens = &one, d.n_tokens = 1, d.pos = 3, d.next_token = &token;
@@ -1029,7 +1027,6 @@ static void checkpoints() {
     }
 }
 
-#if defined(__linux__)
 /// Cells for which the memory is refused half way: the copy is given up, not the request.
 class Large final : public Counting {
 public:
@@ -1045,18 +1042,15 @@ public:
 static void refused_memory() {
     Large c;
     const auto s = make_conversation_session(c, "none");
-    uint64_t pages = 0;
-    std::ifstream("/proc/self/statm") >> pages;
-    rlimit old{};
-    getrlimit(RLIMIT_AS, &old);
-    rlimit few = old;
-    few.rlim_cur = pages * static_cast<uint64_t>(sysconf(_SC_PAGESIZE)) + (64u << 20);
-    setrlimit(RLIMIT_AS, &few);
     std::vector<basalt::core::ConversationKv> kv;
     bool refused = false;
     std::string err;
-    const bool taken = basalt::core::copy_where_memory([&] { return s->save_cells(kv, 1).ok(); }, refused, err);
-    setrlimit(RLIMIT_AS, &old);
+    bool taken = false;
+    {
+        const basalt::test::AddressLimit limit(64u << 20);
+        if (!limit.set) return;
+        taken = basalt::core::copy_where_memory([&] { return s->save_cells(kv, 1).ok(); }, refused, err);
+    }
     check(!taken && refused && err == "out of memory" && c.copied == 0, "a copy whose memory is refused is given up");
     kv.clear();
     const int32_t t = 1;
@@ -1065,7 +1059,6 @@ static void refused_memory() {
     r.n_tokens = 1;
     check(s->prefill_chunk(r).ok() && c.position() == 1, "and the session reads on");
 }
-#endif
 
 /// Reads pictures: an encoded picture is two rows of its first byte, and a feed notes which of its positions had a row.
 class Seeing : public Counting {
@@ -1125,7 +1118,29 @@ static void pictures() {
     check(c.seen.size() == 2 && c.seen[0].at == 8 && c.seen[0].token == 99 && c.seen[1].value == 8.0f, "with the runtime's picture token at them");
 }
 
+// What a runtime says of its windows' prices reaches the session, also through a slot's view of it.
+void window_prices() {
+    struct Priced final : Counting {
+        int every_window_to() const override { return 4; }
+        int window_shape(double* check, double* rest, int n) const override {
+            for (int t = 0; t < std::min(n, 3); ++t) check[t] = 40.0 + t, rest[t] = 8.0;
+            return std::min(n, 3);
+        }
+    } c;
+    struct One final : ConversationSlots {
+        bool select(int) override { return true; }
+    } slots;
+    const auto view = conversation_slot(c, slots, 0);
+    const auto own = make_conversation_session(c, "none"), slot = make_slot_session(*view, slots, 0, "none");
+    for (const ModelSession* s : {own.get(), slot.get()}) {
+        double price[8] = {}, rest[8] = {};
+        check(s->window_shape(price, rest, 8) == 3 && price[2] == 42.0 && rest[0] == 8.0 && s->every_window_to() == 4,
+              s == own.get() ? "a session hands on its runtime's window prices" : "and so does a slot's session");
+    }
+}
+
 int main() {
+    window_prices();
     pictures();
     refusals();
     copies_end();
@@ -1172,9 +1187,7 @@ int main() {
     redraws();
     parking();
     checkpoints();
-#if defined(__linux__)
     refused_memory();
-#endif
     std::printf("conversation_session_test: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;
 }

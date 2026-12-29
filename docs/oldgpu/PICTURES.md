@@ -1,7 +1,10 @@
-# Pictures on GTX 10, RTX 20 and RTX 30 cards
+# Pictures and video on GTX 10, RTX 20 and RTX 30 cards
 
-Qwen4-35B-A3B reads pictures on these cards. The other models of an old-GPU build do not yet, and no model reads video
-there yet. What a picture is and how a client sends one: [vision](../running.md#vision---vision).
+Qwen4-35B-A3B and Qwen3.8-Flash-Next read pictures and video on these cards, and this page is about those two. Inkling 2 Mini
+reads pictures with a tower of its own, answered right on RTX A4000 cards and not yet run on a GTX 10 or RTX 20
+([its page](INKLING2.md#pictures)). NemoChonk's pictures are written and have not run with the model
+([its page](../models/mistral5.md#on-rtx-20-and-rtx-30-cards)). The other models of an old-GPU build read text only. Video needs
+FFmpeg's libraries on the machine ([video](../running.md#video)). What a picture is and how a client sends one: [vision](../running.md#vision---vision).
 
 ## The vision tower
 
@@ -14,7 +17,10 @@ converting again: download the model's projector in BF16 (`mmproj-BF16.gguf` of
 ```
 
 The file grows by the tower and no other part of it moves. `--roll-back --into PACK --undo-dir undo-tower` puts the pack
-back bit for bit. A pack of several parts is refused: join it first (`tools/resplit.py`).
+back bit for bit. A pack of several parts is refused: join it first (`tools/resplit.py`). Flash-Next's projector is
+`mmproj-Qwen3.8-Flash-Next-BF16.gguf` of
+[ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF), 0.9 GB, added the
+same way.
 
 ## Starting
 
@@ -36,6 +42,7 @@ cards; `cpu` and a GPU number start Basalt's separate encoder program, which no 
 
 | Card | 256 tokens | 1,024 tokens |
 |---|---|---|
+| RTX A4000 | 72 ms | 260 ms |
 | RTX 2070 SUPER | 129 ms | 387 ms |
 | GTX 1080 | 0.67 s | 4.5 s |
 | CPU (Ryzen 5 2600, 6 threads) | 4.2 s | 28.5 s |
@@ -46,14 +53,24 @@ does (0.7 % on another picture): the card rounds activations to BF16 and attenti
 
 ## What was tested
 
-Three drawn pictures with one right answer each (shapes to count, printed text, a bar chart), on a GTX 1080: all
-answered right, by the one-shot prompt and through the server, with the lookup drafter on; a second turn on a chat with
-a picture reuses the picture's cells; two pictures in one message; a chat with a picture continued from disk after the
-server started again. Card and CPU encoder gave the same answers there. On an RTX A4000 the same pictures were answered
-right by an earlier build, whose products were cuBLAS's. Two cards together have not run a picture yet.
+Three drawn pictures with one right answer each (shapes to count, printed text, a bar chart), on a GTX 1080 and an RTX
+A4000: all answered right, by the one-shot prompt and through the server, with the lookup drafter on; a second turn on
+a chat with a picture reuses the picture's cells; two pictures in one message; a chat with a picture continued from disk
+after the server started again. On the GTX 1080, card and CPU encoder gave the same answers. A drawn clip of four seconds
+(a disc that moves over a printed word) on the RTX A4000: direction and word right, a second turn reuses the clip's cells.
+Decoding and encoding its 32 frames took 0.3 s there.
+
+Two cards with the layers split: Qwen4 on two RTX A4000 kept its text bits and answered the pictures one-shot, through
+the server and from disk. On an RTX 3070 with an RTX 2070 SUPER (`max-context` 131072, with the DFlash 2 drafter, as
+`tegel setup` starts it) the three pictures and a second turn were answered right too; 250 to 300 tokens each took 79 to
+99 ms on the RTX 3070 and borrowed 210 to 219 MiB (ec5b95f49). A picture of 3840 by 2160 pixels, 3,995 tokens, took 1.7 s there
+and borrowed 832 MiB (one run, 73f167e31). Flash-Next on the same pair kept its text bits with
+`--vision` and answered the seven picture requests and the clip right.
 
 ## Limits
 
 - A conversation saved to disk without `--vision` is not continued with it, and the other way round.
+- A DFlash 2 drafter counts positions as text does. After a picture its drafts may be accepted less often; the output is
+  the model's own either way. Not measured.
 - GTX 10 cards have no FP16 tensor cores: products and attention run in FP32 there, which is why a large picture takes
   seconds.

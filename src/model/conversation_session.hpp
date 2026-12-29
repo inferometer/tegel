@@ -69,6 +69,9 @@ public:
     /// Where a prompt may be divided without a change of its bits: at multiples of so many tokens. More than 1 for a runtime with
     /// kernels that compute neighbouring rows together; it takes the number from those kernels.
     virtual int block_rows() const { return 1; }
+    /// Whether a reply that a client sends back without its thinking takes long enough to read again that the idle engine
+    /// should have read it: measured on the model.
+    virtual bool gains_ahead() const { return false; }
     /// A piece of a prompt of at most so many tokens has the bits of single rows; a longer one may round its sums.
     static constexpr int kExactRows = 64;
     /// The next feed()s read `tokens` prompt tokens together: what a runtime chooses by a prompt's length goes by this, so
@@ -95,6 +98,10 @@ public:
     virtual bool shortlist(int row, int n, float temperature, ShortList& out) { (void) row; (void) n; (void) temperature; out = {}; return true; }
     /// The most tokens a decoded feed() takes of which keep() can drop some; 1 without windows.
     virtual int window_rows() const { return 1; }
+    /// ModelSession::every_window_to().
+    virtual int every_window_to() const { return 0; }
+    /// ModelSession::window_shape().
+    virtual int window_shape(double*, double*, int) const { return 0; }
     /// The same for a feed() whose tokens are copies of the conversation, which need no drafter: at least window_rows(). A runtime
     /// whose further rows cost little takes more of them, and the server weighs each window's length by the times it measures.
     virtual int lookup_rows() const { return window_rows(); }
@@ -145,6 +152,9 @@ public:
     virtual bool hold(int64_t positions) { (void) positions; return true; }
     /// The last hold() failed for lack of room alone and left the conversation as it was: the request ends, the engine serves on.
     virtual bool refused() const { return false; }
+    /// The room of the cells past `positions` goes where another conversation of the runtime can take it (0: this one left
+    /// the card). A runtime of one conversation gives room back by its own rule.
+    virtual void trim(int64_t positions) { (void) positions; }
     /// The positions behind one pooled row of cells().
     virtual int64_t pooled_cells() const { return 1; }
     /// Copies `bytes` between host memory and a part of cells() on `device`, after the work queued there; the bytes have
@@ -200,9 +210,13 @@ public:
     virtual const std::string& error() const = 0;
     /// What two cards do together: "peer", or "split:A/B", where A of the B parts that --gpu-share counts are the first card's.
     const std::string& two_cards() const { return two_cards_; }
+    /// The options in force that round more than the exact form, by their flags' names with commas between: a client that
+    /// measures one reads here whether it took effect.
+    const std::string& rounding() const { return rounding_; }
 
 protected:
     std::string two_cards_;   ///< set at the load, empty for one card
+    std::string rounding_;    ///< set at the load, empty for the exact form
 };
 
 /// sample_host's pick after token `row` of the last feed() without its logits on the host; -1 where it takes them.

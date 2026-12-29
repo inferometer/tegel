@@ -6,6 +6,7 @@
 // row.  The lanes and their sums are those of backend/common/expert_math.hpp.
 #pragma once
 
+#include "oldgpu/row_product.hpp"
 #include "oldgpu/row_spans_k.cuh"
 
 namespace basalt::oldgpu::row {
@@ -39,6 +40,16 @@ ROW_FN float odd_multiple(float d, uint32_t f19) { return d * fmaf(32.0f, __uint
 /// kStep is 4, 8 or 16.  kAhead is the number of spans a row is read ahead: types that are decoded fast wait for the memory.
 template <QuantFormat F>
 struct Packed;
+/// Of its table: 16 bits, or its Entry.
+template <typename P>
+struct EntryOf {
+    using Is = uint16_t;
+};
+template <typename P>
+    requires requires { typename P::Entry; }
+struct EntryOf<P> {
+    using Is = typename P::Entry;
+};
 
 /// How a warp copies a span of each of its 8 M rows to shared memory, kWide 16-byte words a row: here as they lie, with
 /// wide consecutive loads.  A type whose blocks lie on odd addresses brings its own.
@@ -95,7 +106,7 @@ struct Copy {
 /// The shared memory of a block of T threads that sum M rows each; fill() before a __syncthreads().
 template <QuantFormat F, int M, int T>
 struct BlockRoom {
-    uint16_t table[Packed<F>::kEntries];
+    typename EntryOf<Packed<F>>::Is table[Packed<F>::kEntries];
     alignas(16) typename Copy<F, M>::Room rows[T / 32];
     ROW_FN void fill() {
         for (int i = threadIdx.x; i < Packed<F>::kEntries; i += T) table[i] = Packed<F>::entry(i);
@@ -191,10 +202,11 @@ ROW_FN void block_tile(BlockRoom<F, M, T>& room, const At& at, const float* cons
         }
 }
 
-/// Block (b, r) of T threads: T / 4 * M weight rows with the activation rows V r to V r + V - 1.
+/// Block (b, r) of T threads: T / 4 * M weight rows with the activation rows V r to V r + V - 1; out is `by` times the sums
+/// for a type of row_product_scales.
 template <QuantFormat F, int M, int V, int T>
 __global__ void __launch_bounds__(T) block_kernel(const uint8_t* __restrict__ w, int64_t row_bytes, int n_out, int n_in,
-                                                 const float* __restrict__ x, float* __restrict__ out, int64_t ld_out) {
+                                                 const float* __restrict__ x, float* __restrict__ out, int64_t ld_out, float by) {
     __shared__ BlockRoom<F, M, T> room;
     room.fill();
     __syncthreads();
@@ -211,7 +223,7 @@ __global__ void __launch_bounds__(T) block_kernel(const uint8_t* __restrict__ w,
 #pragma unroll
         for (int k = 0; k < V; ++k) {
             const int o = first + kBlockGroups * m + g;
-            if (o < n_out) out[(static_cast<int64_t>(blockIdx.y) * V + k) * ld_out + o] = sum[m][k];
+            if (o < n_out) out[(static_cast<int64_t>(blockIdx.y) * V + k) * ld_out + o] = kRowScaled<F> ? sum[m][k] * by : sum[m][k];
         }
 }
 

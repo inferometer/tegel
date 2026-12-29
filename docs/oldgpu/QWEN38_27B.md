@@ -2,7 +2,9 @@
 
 An old-GPU build runs the dense Qwen models (`qwen35`: Qwen3.8-27B, Qwen3.5) on a runtime of its own,
 `src/models/qwen35/oldgpu`, with the shared kernels of `src/oldgpu`. The upstream runtime needs FP8 and FP4 tensor cores.
-`qwen35moe` still uses the older path.
+The routed-expert variant `qwen35moe` runs on the same runtime: unsloth's UD-IQ2_M file of Qwen3.6-35B-A3B was converted, verified
+and timed on an RTX 3060 12 GB and a GTX 1080 and answers as llama.cpp does; two cards together and the other file sizes are
+untested ([Qwen3.6-35B-A3B on old cards](QWEN36_35B.md)).
 
 ## Pack
 
@@ -62,16 +64,90 @@ of the speed of IQ4_XS ([tensor types](TENSOR_TYPES.md)).
 The arithmetic goes by how many prompt tokens are read in one go, which is what a request adds after the cached beginning of its
 conversation; the server also stops at its checkpoints, so the last few tokens of a long prompt are often read by themselves.
 
-- Up to 64 tokens, and every generated token, are computed in FP32. Their bits are the same on every card, wherever the layers are cut,
-  however many MLPs are in host memory, and with or without drafting.
+- Up to 64 tokens, and every generated token, have one of two arithmetics, fixed when the model loads. With every MLP on RTX 20 or
+  RTX 30 cards, the matrices of the types IQ1 to IQ4 and Q2_K to Q6_K, the head among them, meet activations of 8 bits, a scale
+  every 32 values, and add up in integers ([40](TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)); all other
+  products are FP32. With MLPs in host memory
+  or a GeForce 10 or 16 card in the run, every product is FP32. Within either, the bits are the same on every card, wherever the
+  layers are cut, and with or without drafting.
+  UD-IQ3_XXS wholly on one RTX A4000 (140 W), context 16,896, FP16 keys and values, greedy, prompt read cold and ended where a reply
+  starts, 128 tokens written, old new new old (75e4bce9df64 of 87c428d19 against 2c77c83bf262 with the switch): after 2,048 tokens
+  55.67 and 56.00 ms a token before, 43.79 and 43.83 with it (-22 %); after 8,192 tokens 56.80 and 56.99 before, 44.75 and 44.78 with
+  it (-21 %). Reading unchanged (711 to 739 tok/s). The price, on 72 conversations of 1,000 to 32,765 tokens, 9,216 rows, KL
+  divergence to the BF16 model against the FP32 rows: 0.05632 against 0.05624, one-sided bound of the difference +0.00018 (limit
+  +0.002); first choice right 91.07 and 91.06 %, bound -0.09 points (limit -0.3); the 5 conversations of 16,000 tokens and more:
+  +0.00049 and 0.00. The BF16 reference was made layer by layer with the release's own code (transformers 5.27.1, its sha256
+  4afa81d7b148e83f); the conversations' replies are Muse Glimmer's words, not this model's, the same for both sides.
+  That was with the types IQ1 to IQ3 only. With IQ4, the K types and the head in 8 bits too, the prompt's recurrence in chunks
+  ([30](TECHNIQUES.md#30-recurrence-in-chunks-on-tensor-cores)) and Q3_K's re-laid tile (42), the same card, file and settings,
+  before, llama.cpp b13708, after, after, llama.cpp, before (5524375f57b2, and 574bc54175fe, a build that also held the add and
+  norm in one launch and a read-ahead for BF16 rows that is not in the tree): reading 2,048 tokens 711 and 733 tok/s before, 808
+  and 806 after, llama.cpp 776 and 765; reading 8,192: 707 and 710, 779 and 778, llama.cpp 776 and 770. Writing after 2,048
+  tokens: 42.38 and 43.87 ms a token before, 40.10 and 40.25 after, llama.cpp 39.63 and 40.37; after 8,192: 44.21 and 44.79, 41.16
+  and 41.19, llama.cpp 40.93 and 41.33. The price of the three together against the rows before, same reference and
+  conversations: KL divergence 0.05646 against 0.05624, bound of the difference +0.00037; first choice right 90.99 and 91.06 %,
+  bound -0.18 points; the 5 conversations of 16,000 tokens and more: bound -0.00047 and -0.07 points. The gate ran on UD-IQ3_XXS:
+  a type that only another file of this model holds passed the kernel test and no gate of its own.
 - More than 64 tokens round the activations to 8 bits for the integer products, and use FP16 tensor cores for attention and for BF16 and
   MXFP8 matrices. This holds for all of them, whatever the chunk size and wherever an MLP sits. When a GTX 10 or GTX 16 card takes part, no
   card uses the FP16 cores.
 
 ## Drafting
 
-`--spec N` checks windows of up to 4 tokens; `--spec 0` turns drafting off. A draft reads only the first 65,536 rows of the output head,
-since token ids run roughly by frequency; a wrong draft costs time and never changes the text.
+A pack with the DFlash 2 block drafter ([z-lab/Qwen3.8-27B-DFlash2](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)) drafts with it: up
+to 7 tokens at once, from the rows of five of the model's layers, and `--spec N` checks windows of up to 8 tokens. It runs on the card with
+the output head, with the code Muse Glimmer's drafter uses; with two cards the first card's rows cross to it with each chunk.
+
+A window of copies needs no drafter (the server's prompt lookup, `--suffix-draft`), and where every MLP is on cards with the few-row
+kernel it may hold 16 rows, the rows that kernel takes in one pass; elsewhere it ends at the drafter's 8 as before. The rows are the
+written rows' arithmetic at every width, so the reply is the plain one. Checking 9 rows costs 80 ms, 11 rows 82, 16 rows 86 after
+2,048 tokens (63 for 8): from 9 rows on the kernel holds two rows a thread, so the price steps there and is nearly level to 16. The
+wider buffers take 38 MiB of the card. A request earns the width: its first copy stays within the drafter's 8 rows, a copy that held
+opens 16, and a wide one that broke off closes it again for two rounds (the server's draft policy), because a wide window that keeps
+one token costs a third more than a narrow one and chats lost by it before.
+
+UD-IQ3_XXS wholly on one RTX A4000 (140 W), FP16 keys and values, 2,048 tokens read cold, then the same 32 tokens of the reply given
+and up to 256 written, `--spec 8`, twelve texts, copies of 8 (the tree before, 8e0cf7418e39) against earned copies of 16
+(2b1b7e35ef56), each twice in the order 8, 16, 16, 8, then once the policy without the 16 rows and once without the lookup (job
+dense-look3; the two runs of an arm within 0.5 % on every text). All written tokens over all the time: 62.4 tok/s with copies of 8
+and 64.7 with 16 (+3.7 %); the policy alone 62.5; without the lookup 60.6. Over the nine texts that write all 256: 61.2 and 63.7,
+without the lookup 59.2. By text, tok/s with 8, with 16, without the lookup:
+
+| text | written | copies of 8 | copies of 16 | no lookup |
+| --- | --- | --- | --- | --- |
+| code_go_http | 256 | 96.8 | 119.6 | 91.6 |
+| code_cuda | 256 | 92.7 | 109.4 | 86.4 |
+| prose_bash_manual | 256 | 87.3 | 96.1 | 78.5 |
+| prose_python_reference | 256 | 63.7 | 68.8 | 54.6 |
+| chat_a | 256 | 80.3 | 80.3 | 80.6 |
+| chat_b | 63 | 81.0 | 81.0 | 81.2 |
+| chat_c | 95 | 89.5 | 89.5 | 96.1 |
+| code_python | 50 | 63.7 | 63.7 | 63.8 |
+| code_cpp_model | 256 | 47.8 | 47.7 | 48.3 |
+| prose_docs | 256 | 66.2 | 65.9 | 66.8 |
+| prose_novel_en | 256 | 40.4 | 40.3 | 40.4 |
+| prose_legal | 256 | 39.1 | 39.1 | 39.1 |
+
+The four texts that repeat long stretches gain 8 to 24 %; no text loses more than 0.5 %. All twelve replies are those of
+`--suffix-draft 0`, token for token, in every arm. On the same nine full texts llama.cpp b13708 with its draft model wrote 64.3 tok/s
+with `ngram-mod` and 60.7 with `ngram-simple` in an earlier job on this card (dense-look2; its replies differ from ours on some
+texts, so only the texts with equal replies compare exactly). The lookup itself costs where it finds nothing to keep: chat_c writes
+96.1 tok/s without it and 89.5 with it.
+
+Where every MLP is on cards with the few-row kernel (RTX 30 and newer), the model hands the server's draft policy the price of a step
+by the rows it checks, so the first request already offers the widest window that pays. The prices are measured on one RTX A4000 at 140 W
+with the UD-IQ3_XXS file (step logs of jobs dense-d2 and dense-d3, `--draft-log`): checking 1 row 40 ms, 2 rows 47, 3 rows 56, 4 rows 58
+to 59, 5 rows 61 to 64, 8 rows 64 after 2,048 tokens and 68 after 8,192; the drafter after a step 8 to 9.5 ms (handed over as 8 and 10.5). The server's own times
+replace them as steps are timed, so another card or file corrects itself. Measured with them, same card, cold, 128 tokens written,
+`--spec 8`: 56.8 and 56.6 tok/s after 2,048 tokens (31 steps, 97 drafts kept of 203) against 49.2 without the prices (40 steps) and 24.4
+plain; 45.9 and 45.9 after 8,192 (38 steps, 91 of 200) against 46.2 and 24.0. llama.cpp b13708 with the same files and its best count
+of drafts (5 a step): 55.3 after 2,048 (another reply) and 46.0 after 8,192 (the same reply as ours). The reply is the plain one's in
+every case.
+
+Without it the MTP layer drafts one token a step, and `--spec N` checks windows of up to 4 tokens. Such a draft reads only the first 65,536
+rows of the output head, since token ids run roughly by frequency.
+
+`--spec 0` turns drafting off. A wrong draft costs time and never changes the text.
 
 ## Speed
 
@@ -129,7 +205,16 @@ MLPs in host memory (not timed). With 131,072 none starts, and the error says ho
 
 ## Not there yet
 
-One conversation at a time, no `--kv` but fp16, no `--kv-resident`, no rope scaling, and at most two cards.
+One conversation at a time, `--kv fp16` only, no `--kv-resident`, no rope scaling, and at most two cards.
+
+`--kv int8` is refused for this model on these cards. The attention it shares with Qwen3.6-35B-A3B has 8-bit cells (codes with a scale
+for each 32 values, 272 bytes a cell instead of 512), and there they are measured
+([QWEN36_35B.md](QWEN36_35B.md#flags)); with this model, and beside its block drafter, they have not run.
+
+A long prompt read in one piece and the same prompt cut by the conversation cache (the default: the server reads up to a state it keeps, then
+the rest) have different last digits, because a long piece's rounding depends on the rows it holds. That is the server's and this runtime's
+shared code; it was measured with Qwen3.6-35B-A3B ([there](QWEN36_35B.md#on-the-real-model): mean KLD 0.00133 between the two, both level
+against llama.cpp), not with this model.
 
 ## Pictures and video
 

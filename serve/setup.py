@@ -129,10 +129,16 @@ class Setup:
             raise SetupError("the setup is not at this step")
         if use not in words.USES or drafts and "drafter" not in self.model or pictures and "pictures" not in self.model:
             raise SetupError("there is no such answer")
-        self.use, self.drafts, self.pictures = use, drafts, pictures
+        # a model without a drafter was not asked what it is for: tune asks then
+        self.use, self.drafts, self.pictures = use if "drafter" in self.model else None, drafts, pictures
+        asked = self.model
         if pictures:
-            self.model = table.with_pictures(self.model)
-        self._go()
+            self.model = table.with_pictures(asked)
+        try:
+            self._go()
+        except SetupError:
+            self.model, self.use, self.drafts, self.pictures = asked, None, False, False       # the question is open again
+            raise
 
     def _get(self, model: dict) -> None:
         self.use, self.drafts, self.pictures = None, False, False
@@ -658,7 +664,8 @@ class Setup:
 
     def _fit(self, model: dict) -> dict:
         parts = self._wanted() if model is self.model else [model]
-        more = 2 * table.download_bytes(model["pictures"]) if model is self.model and self._to_add() else 0      # its file, and again in the pack
+        part = model["pictures"] if model is self.model and self._to_add() else None
+        more = self._to_download(part) + table.download_bytes(part) if part else 0           # what is left of its file, and the file again in the pack
         return table.fit(model, self.report, sum(map(self._still_needed, parts)) + more, self._disk_free())
 
     def _refuse(self, model: dict) -> None:
@@ -725,7 +732,7 @@ class Setup:
     def _size(self, model: dict, fit: dict, installed: bool) -> dict:
         row = {"id": model["id"], "name": model["name"], "quant": model["quant"], "title": words.size_title(model["quant"], model["source"]["repo"]),
                "fit": fit["fit"], "takes": words.takes(fit), "verdict": words.verdict(fit) + (f". {model['note']}" if "note" in model else ""), "installed": installed,
-               "ask": words.against(model["name"], fit) if fit["fit"] == table.POOR else "",
+               "ask": words.against(model["name"], fit, table.whole(model, self.report)) if fit["fit"] == table.POOR else "",
                "estimate": bool(model.get("estimate")), "asks": table.asks(model),
                "download_bytes": self._to_download(model), "pack_bytes": model["pack-bytes"]}
         return {**row, "size": words.size(row), "download_text": words.download(row, str(self.models_dir))}

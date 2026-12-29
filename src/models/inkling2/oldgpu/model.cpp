@@ -95,7 +95,7 @@ Rates rates_of(const Pack& p, const uint8_t* file, int device, bool half_cores) 
 model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "inkling2: " + e}; };
     if (req.paths.empty()) return fail("no model path");
-    if (req.sessions > 1) return {model::Status::Refused, "inkling2: one slot only on this card"};
+    if (req.sessions > kMostChats) return {model::Status::Refused, "inkling2: at most " + std::to_string(kMostChats) + " slots on this card"};
     if (!open_pack(req.paths.front(), pack_, err_)) return fail(err_);
     const Geometry& g = pack_.geo;
     desc_.arch = kArch;
@@ -110,6 +110,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     map_ = std::move(*map);
 
     zha_ = req.kv == "zha";
+    if (req.vision && req.sessions > 1) return {model::Status::Refused, "inkling2: pictures are read with one conversation: --max-running 1, or without --vision"};
+    if (zha_ && req.sessions > 1) return {model::Status::Refused, "inkling2: --kv zha holds one conversation: --max-running 1, or --kv fp16 or int8"};
     const std::vector<model::GpuCards::Card>& cards = req.gpus.cards;
     const bool two = cards.size() > 1, choose = two && req.gpus.mode == program::GpuMode::Auto;
     if (zha_ && two && (req.gpus.mode == program::GpuMode::Split || req.gpus.diag_cut > 0 || !req.gpus.given.empty()))
@@ -123,12 +125,15 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.last = g.n_layers;
     s.context = context_;
     s.kv = kv_ = req.kv == "int8" ? Kv::Int8 : Kv::Fp16, s.zha = zha_;
-    s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(kChunk, context_));
+    // a chunk's uploads do not grow with its rows, so a long prompt goes in longer ones where the context holds more
+    s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(kLongChunk, context_));
+    s.chats = std::max(1, req.sessions);
     s.cpu_share = req.prefill_cpu_share;
     backend::common::set_cpu_threads(req.pool_workers);
     s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, g, s.ranked, err_)) return fail(err_);
+    picture_full_ = req.image_full_size;
     if (req.vision) {
         // the tower waits in RAM; the first card's last expert places are what a picture borrows
         if (g.image_token < 0 || g.image_token >= g.n_vocab) return fail("--vision: the pack names no image token");
@@ -136,11 +141,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         std::string why;
         if (!pictures_.open(pack_.vision, kProjector, g.n_embd, true, static_cast<int>(std::max(1u, std::thread::hardware_concurrency() / 2)), why))
             return fail("--vision: " + why);
-        s.picture_bytes = pictures_.card_bytes(kPictureCells);
-        basalt::log::info("basalt inkling2", "pictures: the vision tower waits in RAM (%.2f GiB page-locked); %s", static_cast<double>(pictures_.host_bytes()) / kGiB,
-                          s.picture_bytes > 0 ? ("a picture of up to " + std::to_string(kPictureCells) + " cells borrows " + std::to_string(s.picture_bytes >> 20) + " MiB of card " +
-                                                 std::to_string(s.device) + " from the experts, a larger one is encoded on the CPU").c_str()
-                                              : "the CPU encodes (the card encoder needs FP16 tensor cores and cuBLAS)");
+        // the most a picture asks for; the first card's experts lend it, or what they have (note_picture_limit)
+        s.picture_bytes = pictures_.card_bytes(kMaxCells);
     }
 
     // What two cards do together, in the order to try: gpu-mode auto goes on to the next where one does not start.
@@ -196,9 +198,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         Stage::Setup first = s;
         first.link[0] = links[0];
         if (way == Way::Split) first.last = cut, first.other = cards[1].device;
-        if (way == Way::Helper) first.helper = cards[1].device, first.link[1] = links[1];
+        // a helper's rows and results cross in page-locked RAM of the chunk's size, and its read gains nothing from more rows
+        if (way == Way::Helper) first.helper = cards[1].device, first.link[1] = links[1], first.chunk = std::min(first.chunk, kChunk);
         first_ = std::make_unique<Stage>();
         if (!first_->open(first, err_)) return false;
+        note_picture_limit();
         stages_ = {first_.get()};
         chunk_ = first_->chunk();
         if (way != Way::Split) return true;
@@ -236,8 +240,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         if (t->most_kv_bytes() > t->kv_bytes())
             basalt::log::info("basalt inkling2", "card %d: the K/V grows with the chat, %.2f GiB at %lld tokens, where %lld experts stay", t->device(),
                               static_cast<double>(t->most_kv_bytes()) / kGiB, static_cast<long long>(context_), static_cast<long long>(experts.steady()));
-        if (t->chunk() < s.chunk)
-            basalt::log::info("basalt inkling2", "card %d: a prompt is read %d tokens at a time, not %d, beside the K/V of %lld tokens", t->device(), t->chunk(), s.chunk,
+        if (const int asked = way == Way::Helper ? std::min(s.chunk, kChunk) : s.chunk; t->chunk() < asked)
+            basalt::log::info("basalt inkling2", "card %d: a prompt is read %d tokens at a time, not %d, beside the K/V of %lld tokens", t->device(), t->chunk(), asked,
                               static_cast<long long>(context_));
         if (const int ring = experts.sides().front()->ring(), usual = way == Way::Helper ? RoutedExperts::kLongRing : RoutedExperts::kRing; ring < usual && context_ > t->chunk())
             basalt::log::info("basalt inkling2", "card %d: its upload ring has %d parts, not %d, beside the K/V of %lld tokens: %lld experts have a place", t->device(), ring, usual,
@@ -253,10 +257,79 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     return {};
 }
 
-model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+model::Result Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (stages_.empty()) return {model::Status::Error, "inkling2: the model is not planned"};
-    sessions.push_back(model::make_conversation_session(*this, kv_name()));
+    if (req.sessions <= 1) {   // one conversation: the model itself, and nothing ever selects
+        sessions.push_back(model::make_conversation_session(*this, kv_name()));
+        return {};
+    }
+    chats_.assign(static_cast<size_t>(req.sessions), Chat{});
+    for (int i = 0; i < req.sessions; ++i) {
+        slots_.push_back(model::conversation_slot(*this, *this, i));
+        sessions.push_back(model::make_slot_session(*slots_.back(), *this, i, kv_name()));
+    }
     return {};
+}
+
+void Model::trim(int64_t positions) {
+    // one conversation keeps its room until a shorter one has written kLongAnswer tokens (feed): nobody else wants it
+    // with several, what this one has past `positions` is another's room at once: a conversation that left the card keeps its first step
+    if (!chats_.empty()) (void) hold_kv(std::max<int64_t>(positions, 1), true, true);
+}
+
+bool Model::select(int slot) {
+    if (slot == chat_) return true;
+    if (slot < 0 || slot >= static_cast<int>(chats_.size())) return err_ = "no such conversation", false;
+    if (!settle()) return false;   // a second card runs a chunk behind
+    chats_[static_cast<size_t>(chat_)] = {pos_, read_to_, written_, long_read_};
+    for (Stage* s : stages_) s->select(slot);
+    const Chat& c = chats_[static_cast<size_t>(slot)];
+    pos_ = c.pos, read_to_ = c.read_to, written_ = c.written, long_read_ = c.long_read;
+    chat_ = slot;
+    last_rows_ = 0;   // the chunk's buffers hold another conversation's rows by now
+    return true;
+}
+
+bool Model::feed_slots(std::span<const model::SlotRows> rows) {
+    if (chats_.empty()) return err_ = "this start feeds one conversation at a time", false;
+    if (!end_pictures()) return false;
+    pieces_.clear(), pieces_tokens_.clear();
+    for (const model::SlotRows& r : rows) {
+        const bool twice = std::any_of(pieces_.begin(), pieces_.end(), [&](const Stage::Piece& p) { return p.chat == r.slot; });
+        if (r.n < 1 || twice || !select(r.slot)) return twice || r.n < 1 ? (err_ = "a conversation's rows come once in a feed of several", false) : false;
+        if (pos_ + r.n > context_) return err_ = "a feed outside the context", false;
+        read_to_ = 0, written_ += r.n;
+        if (!hold_kv(pos_ + r.n, written_ >= kLongAnswer)) return false;   // its room before anything of the feed is computed
+        pieces_.push_back({r.slot, pos_, r.n});
+        pieces_tokens_.insert(pieces_tokens_.end(), r.tokens, r.tokens + r.n);
+    }
+    const int n = static_cast<int>(pieces_tokens_.size());
+    if (n < 1 || n > kSlotsRows) return err_ = "a feed of several conversations outside its rows", false;
+    Part part{&streams_[parts_++ % (2 * kParts)], 0, n};
+    Stage::Rows how;
+    how.streams = part.streams, how.tokens = pieces_tokens_.data(), how.feed = n, how.pieces = pieces_;
+    // each piece has its own position; with two cards each runs its layers for all rows, which cross in one transfer
+    if (second_ && !second_->settle(err_)) return false;
+    float* across = nullptr;
+    for (int run = 0; run < first_->runs(); ++run) {
+        how.run = run, how.across = nullptr;
+        if (run > 0 && !first_->take_rows(across, n, err_)) return false;
+        if (!first_->forward(n, 0, how, err_)) return false;
+        if (!second_) break;
+        Stage& second = second_->stage;
+        if ((across = second_->buffer(err_)) == nullptr || !first_->give_rows(across, how, n, err_)) return false;
+        if (run + 1 < first_->runs()) how.across = across;   // its streams come back in the buffer they went in
+        if (!second.take_rows(across, n, err_) || !second.forward(n, 0, how, err_) || !second.drain(err_)) return false;
+    }
+    last_[0] = part, last_[1] = {};
+    together_.assign(chats_.size(), {});
+    for (int at = 0; const Stage::Piece& p : pieces_) {
+        if (!select(p.chat)) return false;   // the stage is on the last piece's conversation, as this is at the end
+        pos_ += p.rows;
+        together_[static_cast<size_t>(p.chat)] = {at, p.rows};
+        at += p.rows;
+    }
+    return true;
 }
 
 bool Model::reset() {
@@ -274,11 +347,11 @@ int Model::first_rows(int n, bool prompt) const {
     return std::min(n, (n / 2 + Stage::kPiece - 1) / Stage::kPiece * Stage::kPiece);
 }
 
-bool Model::hold_kv(int64_t positions, bool give_back) {
+bool Model::hold_kv(int64_t positions, bool give_back, bool left) {
     refused_ = false;
     for (Stage* s : stages_) {
-        if (!s->moves_kv(positions, give_back)) continue;
-        if (!settle() || !s->hold_kv(positions, give_back, refused_, err_)) return false;   // a card before it may keep the cells it has grown
+        if (!s->moves_kv(positions, give_back, left)) continue;
+        if (!settle() || !s->hold_kv(positions, give_back, refused_, err_, left)) return false;   // a card before it may keep the cells it has grown
         basalt::log::info("basalt inkling2", "card %d: a K/V for %lld tokens, %lld experts have a place", s->device(), static_cast<long long>(positions), static_cast<long long>(s->experts().slots()));
     }
     return true;
@@ -290,6 +363,14 @@ bool Model::encode_picture(const uint8_t* data, size_t bytes, std::vector<float>
     std::vector<uint8_t> alpha;
     ImagePlan plan;
     if (!vision::decode_image(data, bytes, img, err_, vision::kMaxImagePixels, &alpha) || !plan_image(img.w, img.h, plan, err_)) return false;
+    if (const int most = picture_cells_ > 0 ? picture_cells_ : kCpuCells; !picture_full_ && plan.cols * plan.rows > most) {
+        // more cells than the card encodes: the CPU would take minutes, so the picture is scaled as the release scales one over its own limit
+        const int cells = plan.cols * plan.rows;
+        if (!plan_image(img.w, img.h, plan, err_, most)) return false;
+        basalt::log::warn("basalt inkling2", "picture of %d x %d pixels (%d cells) scaled to %d x %d (%d cells), %s; --image-full-size reads it at its own size, on the CPU in minutes where the card has no room",
+                          img.w, img.h, cells, plan.w, plan.h, plan.cols * plan.rows,
+                          picture_cells_ > 0 ? "the most the card's experts have room for" : "no card encodes here and the CPU is slow");
+    }
     if (!alpha.empty() || plan.scaled) prepared = encoder_input(img, alpha, plan);
     if (!settle()) return false;
     const core::OnDevice on(first_->device());
@@ -309,6 +390,21 @@ bool Model::encode_picture(const uint8_t* data, size_t bytes, std::vector<float>
     grid = {plan.cols, plan.rows};
     if (rows.size() != static_cast<size_t>(n_rows) * static_cast<size_t>(pack_.geo.n_embd)) return err_ = "the vision tower's rows are not the model's width", false;
     return true;
+}
+
+void Model::note_picture_limit() {
+    picture_cells_ = 0;
+    if (!pictures_.opened()) return;
+    const uint64_t room = first_->picture_room();
+    const int lo = picture_cells_ = pictures_.most_tokens(room, kMaxCells);
+    if (lo > 0)
+        basalt::log::info("basalt inkling2", "pictures: the vision tower waits in RAM (%.2f GiB page-locked); card %d encodes a picture of up to %d cells in up to %.0f MiB that its experts "
+                          "lend while it is read (they keep %.2f GiB of copies in RAM)%s",
+                          static_cast<double>(pictures_.host_bytes()) / kGiB, first_->device(), lo, static_cast<double>(pictures_.card_bytes(lo)) / 1048576.0,
+                          static_cast<double>(room) / kGiB, lo < kMaxCells ? "; a larger one is scaled down to that" : "");
+    else
+        basalt::log::warn("basalt inkling2", "pictures: card %d's experts have no room to lend the encoder: the CPU encodes, slowly, and a picture of more than %d cells is scaled down",
+                          first_->device(), kCpuCells);
 }
 
 bool Model::end_pictures() {
@@ -357,14 +453,20 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
             }
     }
     std::copy(parts, parts + kParts, last_);
+    together_.clear();
     pos_ += n;
     last_rows_ = n;
     return true;
 }
 
 bool Model::logits(int row, std::vector<float>& out) {
-    if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
     out.resize(static_cast<size_t>(pack_.geo.n_vocab));
+    if (!together_.empty()) {   // this conversation's rows among those of the feed of several
+        const SlotsRow mine = together_[static_cast<size_t>(chat_)];
+        if (row < 0 || row >= mine.rows) return err_ = "logits of a row that was not fed", false;
+        return stages_.back()->logits(*last_[0].streams, mine.at + row, out.data(), err_);
+    }
+    if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
     return stages_.back()->logits(*last_[row < last_[0].rows ? 0 : 1].streams, row, out.data(), err_);
 }
 

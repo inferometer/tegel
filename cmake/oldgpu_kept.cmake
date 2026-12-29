@@ -1,10 +1,10 @@
 # cmake/oldgpu_kept.cmake - which of Basalt's files a build for older cards compiles (fork-owned).
 #
-# Basalt's sources stay in the tree as they are, so that merging it stays easy. Qwen4, Mistral 5, Inkling 2 and Muse Glimmer
-# run on Tegel's own runtimes here, so Basalt's engine and kernels for them could only be compiled, never run.
+# Basalt's sources stay in the tree as they are, so that merging it stays easy. Qwen4, Mistral 5, Inkling 2, Muse Glimmer and
+# Gemma 4 run on Tegel's own runtimes here, so Basalt's engine and kernels for them could only be compiled, never run.
 #
 #   A kernel file (.cu) of Basalt's is compiled when it is listed in TEGEL_KEPT_KERNELS, a C++ file in the folder of one of
-#   these four models when it is listed in TEGEL_KEPT_SOURCES. Everything else is as Basalt has it. Tegel's own files need
+#   these five models when it is listed in TEGEL_KEPT_SOURCES. Everything else is as Basalt has it. Tegel's own files need
 #   no entry: src/oldgpu, src/backend, src/models/nemotronh, and names with `oldgpu` or `backend_ext`.
 #
 # After a merge a new file of Basalt's is therefore left out by itself. When something here needs it, the link names the
@@ -52,7 +52,6 @@ set(TEGEL_KEPT_KERNELS
   # models without a runtime of Tegel's
   src/models/deepseek41/*.cu
   src/models/ernie55/*.cu
-  src/models/gemma4/*.cu
   src/models/glm5next/*.cu
   src/models/hy4flash/*.cu
   # what Tegel's runtimes take from the four models
@@ -68,6 +67,9 @@ set(TEGEL_KEPT_KERNELS
   src/models/qwen4exp/kernels/rope.cu)
 
 set(TEGEL_KEPT_SOURCES
+  src/models/gemma4/adapter.cpp
+  src/models/gemma4/pack.cpp
+  src/models/gemma4/vision.cpp
   src/models/inkling2/adapter.cpp
   src/models/inkling2/dflash2.cpp
   src/models/inkling2/pack.cpp
@@ -115,7 +117,7 @@ set(TEGEL_TEST_FILES
 set(TEGEL_TESTS_LEFT_OUT
   bf16_gemv_parity conversation_snapshot_test cvec_parity dec_commit_parity dec_gdn_parity dec_moe_parity
   dec_moe_peer_tile_parity decode_cluster_parity dense_tc_parity dequant_bf16_test dequant_f16_parity dm_table_put_parity
-  expert_dispatch_test gdn_head_split_parity gdn_parity gr_parity hc8_parity hc_fused_parity head_topk_parity i8p_head_parity
+  expert_dispatch_test gemma4_kernels_parity gemma4_vision_parity gdn_head_split_parity gdn_parity gr_parity hc8_parity hc_fused_parity head_topk_parity i8p_head_parity
   inkling2_dspark_parity inkling2_experts_parity inkling2_kernels_parity inkling2_kv_int8_parity inkling2_kv_nvfp4_parity
   inkling2_prompt_parity kv_disk_verifier_test kv_hybrid_parity kv_k8v5_parity kv_nvfp4_parity kv_q4_parity kv_q8_parity
   kv_stream_disk_parity kv_stream_parity mid_chain_hold mid_chain_parity mistral5_peer_exchange_parity mistral5_vision_parity
@@ -140,7 +142,7 @@ function(_tegel_left_out source out)
     if(source MATCHES "^src/.*\\.cu$")
       set(kept FALSE)
       set(list ${TEGEL_KEPT_KERNELS})
-    elseif(source MATCHES "^src/models/(inkling2|mistral5|museglimmer|qwen4exp)/.*\\.cpp$")
+    elseif(source MATCHES "^src/models/(gemma4|inkling2|mistral5|museglimmer|qwen4exp)/.*\\.cpp$")
       set(kept FALSE)
       set(list ${TEGEL_KEPT_SOURCES})
     endif()

@@ -19,22 +19,29 @@
 
 namespace basalt::oldgpu {
 
-/// Rows in device memory: codes [rows][n_in] as the values lie, d [rows][n_in / 32].
+/// Rows in device memory: codes [rows][n_in] as the values lie, d [rows][n_in / 32]; quarters [rows][n_in], the codes once more
+/// as a thread of the tensor cores' product takes them: of a span of 256 values, the four values 4 w to 4 w + 3 of group g at
+/// byte 4 (16 (w mod 4) + 2 g + w / 4).
 struct Q8Codes {
     int8_t* codes = nullptr;
     float* d = nullptr;
+    int8_t* quarters = nullptr;
 };
 
 /// Whether q8_product has this type at this width.
 bool q8_rows_take(backend::QuantFormat f, int64_t n_in);
+/// The bytes a matrix's address is a multiple of: Q4_K and Q5_K are read 16 at a time.
+constexpr int q8_rows_align(backend::QuantFormat f) { return f == backend::QuantFormat::Q4_K || f == backend::QuantFormat::Q5_K ? 16 : 2; }
 /// The room for codes, and the codes in it.
 uint64_t q8_codes_bytes(int rows, int64_t n_in);
 Q8Codes q8_codes_at(void* p, int rows, int64_t n_in);
 cudaError_t q8_codes(cudaStream_t s, const float* x, int rows, int n_in, const Q8Codes& to);
-/// out [rows][n_out] = x W^T: up to 8 rows a pass over the weights, from 7 rows on 16 a pass on the int8 tensor cores of RTX 20
-/// and RTX 30, with the same bits. The card needs byte dot products (sm_61).
+/// out [rows][n_out] = x W^T: up to 8 rows a pass over the weights; on the int8 tensor cores 16 a pass, on RTX 30 from 3 rows
+/// on and on RTX 20 from 8 or 9, with the same bits. The card needs byte dot products (sm_61). `w` is a multiple of
+/// q8_rows_align(), else cudaErrorInvalidValue; up to 2 bytes behind the matrix are read with it, for whole words, and not used.
 cudaError_t q8_product(cudaStream_t s, backend::QuantFormat f, const uint8_t* w, int n_out, int n_in, const Q8Codes& x, int rows, float* out, int64_t ld_out);
-/// The same by one way, for tests and timings: 0 without the tensor cores, 1 with them from 7 rows on (RTX 20 and RTX 30), -1 as q8_product.
+/// The same by one way, for tests and timings: 0 without the tensor cores, 1 with them from there on (RTX 20 and RTX 30), 2 with
+/// them from 3 rows on (RTX 30), -1 as q8_product.
 cudaError_t q8_product_by(cudaStream_t s, backend::QuantFormat f, const uint8_t* w, int n_out, int n_in, const Q8Codes& x, int rows, float* out, int64_t ld_out, int tile);
 
 }  // namespace basalt::oldgpu

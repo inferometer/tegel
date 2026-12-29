@@ -18,17 +18,20 @@ GIB, MIB = 1 << 30, 1 << 20
 # CONTEXT or very slowly, and is offered with advice against it.
 GOOD, SLOW, POOR, NO = "good", "slow", "poor", "no"
 SHORT_TITLE = "The longest chat that fits"
+TITLES = {"short": SHORT_TITLE, "crawl": "Long chats"}                # of the first choice of settings, where it is not simply recommended
 DRIVER = 600 * MIB                          # of each card, taken by the driver and a desktop
 PROGRAM = 4 * GIB                           # free RAM beside what a model holds: 2 GiB the program takes, 2 it leaves free (--ram-reserve-mib)
 PINNED = 1 + 1 / 36                         # the driver's list of page-locked RAM (pin_tracking_bytes)
 MAPPED = 1 / 512                            # the card's table of it (pin_mapping_bytes)
 NEAR = 0.05                                 # with less than this part of the memory left, setup's sum is not certain
 MOST = 1 / 3                                # of a dense model: with more of it in RAM it writes very slowly
+TRIFLE = 0.05 * GIB                         # bytes outside the memory they should lie in that count as none: the texts would call them 0.0 GB
 BARE = 0.02                                 # a card that holds less of the experts than this holds none that matter
 CONTEXT, LONGER = 128 << 10, 256 << 10      # the tokens a chat can have: what every choice is judged by and offers, and the longer choice
 CONTEXT_MIN = 2048                          # what a person can type
 # bytes of a stored value: the 8-bit formats have a 16-bit scale for 64 values, and one that is not listed counts as fp16
 KV_BYTES = {"fp16": 2.0, "int8": 1 + 2 / 64, "fp8": 1 + 2 / 64}
+WHOLE = 36 << 10                            # the shortest longest chat for which a dense model is offered to lie wholly in VRAM
 SHORTEST, STEP = 8 << 10, 4 << 10           # the shortest longest chat that is offered at all, and the steps in which it is looked for
 RESIDENT = 20480                            # tokens of a history in RAM that stay on the card (KV streaming's smallest window)
 CLASS, LEAST = 4, 3                         # bits: no file above or below these classes is recommended
@@ -178,6 +181,18 @@ def shortened(f: dict, wanted: int) -> dict:
     return {**f, "fit": POOR, "verdict": "short", "near": False, "wanted": wanted, "slower": f["verdict"] if f["fit"] != GOOD else None}
 
 
+def whole(model: dict, report: dict) -> dict | None:
+    """fits() of the longest context with which none of a dense model runs from RAM, where that is long enough to be of use."""
+    if "memory" not in model or model["memory"]["experts"]:
+        return None
+    out = None
+    for tokens in range(WHOLE, context_of(model), STEP):
+        if (f := fits(model, report, 0, None, tokens, 0))["fit"] != GOOD or f["hosted"]:
+            break
+        out = f
+    return out
+
+
 def fits(model: dict, report: dict, disk_needed: int, disk_free: int | None, context: int, keep: int) -> dict:
     """What the size takes on this PC with `context` tokens (else the recommended ones), in bytes, and how that fits: {"fit", "verdict",
     "vram", "ram", "over", ...}. `over` is what lies outside the memory it should lie in, `hosted` what the CPU has a part in.
@@ -211,16 +226,20 @@ def _fits(model: dict, report: dict, disk_needed: int, disk_free: int | None, co
         outside = max(0, held["experts"] - max(0, spare))
     else:
         outside = max(0, need - room)                       # a dense model's MLPs that run from RAM
+    hosted = outside
+    if outside < TRIFLE:
+        need, outside = need if held["experts"] else need - outside, 0
     fixed = history * PINNED + held["table"] + PROGRAM
-    out |= {"vram": need, "ram": outside * PINNED + fixed, "history": history, "hosted": outside,
+    out |= {"vram": need, "ram": outside * PINNED + fixed, "history": history, "hosted": hosted,
             "near": need - held["mlp"] > (1 - NEAR) * room or bool(history) and fixed > (1 - NEAR) * ram_free}
     short = out["ram"] - ram_free
+    out["near"] |= not outside and short >= GIB             # nothing to read from the SSD, but the program itself needs more than is free
     if need - held["mlp"] > room:
         return answer(NO, "vram", vram=need - held["mlp"])
     if history and fixed > ram_free:                        # the program does not start then
         return answer(NO, "ram", ram=fixed)
     if held["experts"]:
-        if short >= GIB:
+        if outside and short >= GIB:
             return answer(SLOW, "ssd", over=min(short, outside))
         return answer(SLOW, "bare") if spare < BARE * held["experts"] else answer(GOOD, "fits")
     if outside and short > 0:
@@ -245,10 +264,12 @@ def presets(model: dict, report: dict) -> list[dict]:
     if len(cards) > 1:
         base["gpu-mode"] = model["two-cards"]
     base["max-context"] = context
-    out = [{"id": "recommended", "title": SHORT_TITLE if first["verdict"] == "short" else "Recommended", "settings": base, "fit": first}]
+    out = [{"id": "recommended", "title": TITLES.get(first["verdict"], "Recommended"), "settings": base, "fit": first}]
     if first["verdict"] != "short" and model.get("context", 0) >= LONGER and ((longer := fit(model, report, context=LONGER))["fit"] in (GOOD, out[0]["fit"]["fit"])
                                                        or longer["verdict"] == "bare"):
         out.append({"id": "longer", "title": "Longer context", "settings": {**base, "max-context": LONGER}, "fit": longer})
+    if first["fit"] != GOOD and (faster := whole(model, report)):
+        out.insert(1, {"id": "whole", "title": "Faster, shorter chats", "settings": {**base, "max-context": faster["context"]}, "fit": faster})
     roomy = fit(model, report, context=context, keep=GIB)
     spare = roomy["fit"] != NO                              # else only the pause frees memory
     out.append({"id": "roomy", "title": "Leave room for other programs", "spare": spare, "fit": roomy if spare else out[0]["fit"],
@@ -291,6 +312,8 @@ def gains(model: dict, cards: list[dict]) -> dict:
 def refused(model: dict, report: dict, settings: dict) -> dict | None:
     """fits() of a person's own settings, where it says no by more than the part that it may be wrong by."""
     some = {**report, "usable_gpus": [int(i) for i in settings["gpu"].split(",")]}
+    if (more := settings.get("max-running", 1) - 1) and "chats" in model:
+        model = {**model, "takes": {**model["takes"], "card-mib": model["takes"]["card-mib"] + more * model["chats"]["card-mib"]}}
     f = fits(model, some, 0, None, settings["max-context"], 0)
     over = {"vram": (f["vram"], f["vram_free"]), "ram": (f.get("ram", 0), f["ram_free"])}.get(f["verdict"])
     return f if over and over[0] > (1 + NEAR) * over[1] else None
@@ -304,6 +327,10 @@ def details(model: dict, cards: list[dict], settings: dict) -> list[dict]:
         choices = [settings["gpu"], *(str(c["index"]) for c in cards)]
         out.append({"key": "gpu", "label": "Cards (" + ", ".join(f"{c['index']}: {short_name(c)}" for c in cards) + ")",
                     "value": settings["gpu"], "choices": list(dict.fromkeys(choices))})
+    if chats := model.get("chats"):
+        each = f"each further one takes about {chats['card-mib'] / 1024:.1f} GB of card memory" + (f", measured {chats['measured']}" if "measured" in chats else "")
+        out.append({"key": "max-running", "label": f"Chats that write at the same time ({each})", "value": settings.get("max-running", 1),
+                    "min": 1, "max": chats["most"]})
     out += [{"key": "vram-reserve-mib", "label": "Card memory left free, in MiB (0: the model's own choice)",
              "value": settings.get("vram-reserve-mib", 0), "min": 0, "max": 8192},
             {"key": "ram-reserve-mib", "label": "RAM left free, in MiB", "value": settings.get("ram-reserve-mib", 2048), "min": 1024, "max": 65536},
@@ -328,4 +355,4 @@ def changed(settings: dict, fields: list[dict], changes: dict) -> dict:
         out[key] = value
     if "," not in out["gpu"]:
         out.pop("gpu-mode", None)
-    return {k: v for k, v in out.items() if not (v == 0 and k in ("vram-reserve-mib", "idle-unload"))}
+    return {k: v for k, v in out.items() if v != {"vram-reserve-mib": 0, "idle-unload": 0, "max-running": 1}.get(k)}

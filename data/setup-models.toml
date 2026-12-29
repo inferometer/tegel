@@ -22,7 +22,17 @@
 #                 measured: what it changed, in percent of the tokens written a second, from .. to, for each use the setup asks for;
 #                 `on` names the cards; the first one with the same number of cards, and with the card's arch where it names some, counts
 #   pictures      where its runtime reads pictures: the projector GGUF that is added to the finished pack for that, in files, and card-mib,
-#                 the least and the most that a picture borrows of the main card while it is read
+#                 what a picture of 256 tokens and one of the most it can have (4,096) borrow of the main card while they are read
+#   chats         where its runtime writes several chats at once (`max-running`): the most, and card-mib, the card memory each further one takes;
+#                 measured, the only case the figure was measured in, where it is not known to hold elsewhere (setup says it)
+#   rounding      options of the engine that round more than its exact form, so that the model writes a little differently: `tegel tune`
+#                 measures such an option on the PC and asks before it turns it on. A row needs an accuracy test that passed on chats; a
+#                 missed depth is allowed only where a person asked for the option and `price` says so. flag, value: the setting;
+#                 title, choices: what tune calls it, the exact form and the other; faster: how the question names it; speeds: reading
+#                 (judged by the reading time alone, if the turn gets no longer) or turn; arch-min: the
+#                 oldest card that computes it differently, with `cards` to say so; tensor: a tensor's type that the file must have;
+#                 price: the test's result in plain words; file: the size it was measured with; figures: KLD and best token against
+#                 the exact form and on what texts, shown on request
 # A size:
 #   pack-bytes    of the finished .basalt; pack: its name, where it is not that of the first file
 #   note          what else to know before it is chosen, shown behind how it fits
@@ -66,10 +76,41 @@ measured = [
 ]
 
 [models.pictures]
-card-mib = [211, 339]
+card-mib = [211, 851]
 files = [
     { path = "mmproj-BF16.gguf", to = "Qwen4-35B-A3B-mmproj-BF16.gguf", bytes = 902822144, sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e" },
 ]
+
+# docs/precision/qwen4-35b-a3b.md, "One rounding"
+[[models.rounding]]
+flag = "prompt-attention"
+value = "fast"
+title = "Prompt attention"
+choices = ["two roundings", "one rounding"]
+faster = "Rounding once in prompt attention"
+speeds = "reading"
+arch-min = 7.5
+cards = "a GTX card computes it without rounding, and so does an RTX card beside one"
+price = "It changes the output a little. In our tests nothing was lost in chats and in texts up to 32,000 tokens. At 60,000 tokens it may be slightly worse."
+file = "UD-IQ4_XS"
+figures = """One rounding minus two, both against FP32 arithmetic; KLD (at most, 95 %) and best token in points (at least): \
+136 conversations -0.0004 (+0.0004) and +0.08 (-0.10); 9 texts at 16,000 tokens -0.0015 (+0.0005) and +0.01 (-0.16); \
+at 32,000 tokens -0.0008 (+0.0006) and +0.16 (-0.21); 8 texts at 60,000 tokens +0.0016 (+0.0030) and -0.04 (-0.38). \
+Tegel's limits are +0.002 and -0.3, so 60,000 tokens is outside them."""
+
+# docs/oldgpu/TECHNIQUES.md, 34
+[[models.rounding]]
+flag = "head-shortlist"
+value = true
+title = "Output matrix"
+choices = ["every word scored", "the likeliest words only"]
+faster = "Scoring only the likeliest words"
+speeds = "turn"
+tensor = { name = "output.weight", type = "Q6_K" }
+price = "It changes the output only if one of the likeliest words is missed. In 17,408 test positions none of the 20 likeliest was."
+file = "UD-IQ4_XS"
+figures = """17,408 positions of 136 conversations of 800 to 32,000 tokens, with a margin of 4: none of the 20 likeliest tokens \
+missed in any. A miss in fewer than one position of 5,800 would not have shown. KLD was not measured: the other tokens get no score."""
 
 [[models.sizes]]
 quant = "UD-IQ1_S"
@@ -149,6 +190,12 @@ convert = ["--compat-bf16", "--no-vision"]
 two-cards = "split"
 context = 262144
 
+[models.pictures]
+card-mib = [216, 861]
+files = [
+    { path = "mmproj-Qwen3.8-Flash-Next-BF16.gguf", bytes = 907543008, sha256 = "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0" },
+]
+
 [[models.sizes]]
 quant = "GSQ-RCO-IQ3_XXS"
 pack-bytes = 78093451755
@@ -170,6 +217,9 @@ repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
 revision = "230bd63684ec5070de38c6feecec8ce2767de429"
 licence = "mistral-5-ecosystem-open-weight-license"
 takes = { context-kib = 9, card-mib = 1280, lent-mib = 1380 }
+# card-mib: measured for the second chat on an RTX 3070 with an RTX 2070 SUPER, layers divided, 32,768 tokens, fp8. It holds for that
+# case only: one card, other contexts and a third or fourth chat are not measured.
+chats = { most = 4, card-mib = 124, measured = "on two 8 GB cards with chats of up to 32,768 tokens" }
 disk = { state-mib = 14 }
 convert = []
 two-cards = "auto"
@@ -220,6 +270,7 @@ gguf = ["inkling2_loop", 2304, 24]
 repo = "ggml-org/Inkling-2-Mini-GGUF"
 revision = "0bdc580634ceac4c4d921f452777bf44228de9af"
 takes = { context-kib = 34, card-mib = 1230, lent-mib = 1000 }
+chats = { most = 4, card-mib = 584 }
 convert = ["--workers", "4"]
 two-cards = "auto"
 context = 1048576

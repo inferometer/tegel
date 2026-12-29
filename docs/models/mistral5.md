@@ -14,8 +14,9 @@ a GTX 10 card.
 
 - **Cards:** one, or two in `gpu-mode` `peer`, `split` or `auto`. `peer` is faster and ran contexts up to 196,608 on two 8 GB cards, with
   shorter prompt chunks the longer the context; 262,144 needs `split` or `--kv fp8`. `auto` picks between them ([GPUs](../configuration/gpus.md#modes)).
-  One 8 GB card alone starts up to a context of about 165,000, but reads long prompts in full chunks only up to about 51,000
-  ([MEMORY.md](../oldgpu/MEMORY.md)).
+  One 8 GB card alone starts up to a context of about 165,000, but reads long prompts in full chunks of 8,192 tokens only up to about 70,000,
+  and from about 50,000 on such a chunk keeps memory that experts have below that ([MEMORY.md](../oldgpu/MEMORY.md)). The start prints
+  its chunk and why; `--prefill` sets the longest.
 - **Helper or split on two 8 GB cards** (RTX 3070 with RTX 2070 SUPER, 300 tokens written after each prompt, a kept chat with the prompt
   cache). With a helper at a context of 175,000 a turn comes sooner than on the split at 262,144: 6 to 7 % for 285 new tokens, 12 to
   14 % for 601, and a cold prompt of 12,000 tokens 4 %; it writes 5.5 % faster. A cold prompt of 60,000 tokens took the helper 19 %
@@ -37,10 +38,32 @@ a GTX 10 card.
   (3.1 GiB) then waits in RAM; a picture is encoded on the first card in the last places of its experts (0.3 GiB for a picture of
   448 x 336 pixels, 0.9 GiB for the largest, 1,540 x 1,540; calculated), which keep a copy in RAM, or on the CPU when the places
   are too few. No cuBLAS: the products are the engine's own, FP16 inputs on tensor cores and FP32 without, the attention FP32. The
-  encoder's kernels agree with plain loops on a small made-up tower (RTX 3070); nothing was compared on the release's weights yet.
-- **One request at a time** and no drafter: the pack holds none. The server verifies up to 4 tokens a pass where a
+  encoder's kernels agree with plain loops on a small made-up tower (RTX 3070). On the release's weights the card's rows and the
+  CPU's differ by at most 0.3 % of the largest value for a picture of 24 cells and 1.7 % for one of 108 cells (RTX 3070, noise as
+  the picture, commit 63f92af94; the test allows 2 %). `--vision` warns at the start that pictures are untested with this model.
+- **No drafter:** the pack holds none. The server verifies up to 4 tokens a pass where a
   reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain
   decoding. `--spec N` sets the window (2 to 8), `--spec 0` or `--suffix-draft 0` turns it off.
+- **Several chats at once:** one request runs at a time unless `--max-running N` (2 to 4, with `--serve`) asks for more. Each
+  chat then has its own recurrent state on the cards (30 MiB), and as much is kept free for its checkpoint; the start line says
+  the size. Each chat's K/V grows with it, and all of them together have one context's room on the cards: past that a chat that
+  is not running waits in RAM. Chats that write at the same time go through the blocks together, a token of each a pass: the
+  recurrent blocks and the attention run each chat's row on its own state and caches, everything else once for all rows; with
+  the blocks divided over two cards all rows cross in one transfer. A chat that writes alone has its lookup windows as before;
+  while several write there are none. A prompt is read in one piece, and the others wait for it. Pictures are read with one
+  chat. Without the flag nothing changes: one chat, the same bits, the same memory.
+  - **Same output:** checked on an RTX 3070 with an RTX 2070 SUPER (UD-Q4_K_XL, 22 blocks a card, `--max-context 32768`,
+    `--max-running 2`), with `--kv fp16` and with `--kv fp8`: two chats of two turns each, prompts of 262 to 2,315 tokens, 32
+    tokens written, greedy. All four answers and the logits of the kept row at each of the 124 decoded positions were those
+    of the same chats on a start without the flag, both when the two wrote at the same time and when they wrote one after
+    the other with their lookup windows (`--exp concur9_logit_hash=1` prints a hash of every decoded row; a row of a window
+    that does not hold is computed again, and the last one of a position counts).
+  - **Without the flag:** one chat of 2,048 tokens read and 32 written has the logits and the experts on the cards that it
+    had before several chats were built, with fp16 and with fp8.
+  - **Memory:** on that pair a second chat takes 39 of the 2,608 experts off the cards at the start (20 and 19, 0.13 GiB,
+    with fp8): its state, the room kept for its checkpoint and the first 2,048 positions of its caches. One card, more
+    than two chats and longer contexts were not measured. The server holds 18 checkpoints of 30 MiB in RAM with two chats,
+    6 with one.
 - **First read after a start:** a little slower than later ones, once: the CPU's part of the experts goes by measured times, and the first
   prompt has none yet. 601 tokens took 1,203 ms, against 1,172 ms with the fixed rule before (RTX 3070 with an RTX 2070 SUPER, 8b0b0b82f).
 

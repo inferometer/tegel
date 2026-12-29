@@ -1,5 +1,5 @@
 // src/oldgpu/zha.cuh - what the kernels of zha_*.cu share: the 4-bit and 8-bit rows as numbers, and which chunks are far.
-// Adapted from PolyStrata #336 by CrownedSilverFox (src/poly/inkling2_zha.cu at 8d510bf9e, MIT; see THIRD_PARTY_LICENSES).
+// Adapted from PolyStrata #336 by CrownedSilverFox (as of commit 8d510bf9e, MIT; its files are named in THIRD_PARTY_LICENSES).
 #pragma once
 
 #include "oldgpu/zha_kernels.hpp"
