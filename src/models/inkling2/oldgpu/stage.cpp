@@ -331,7 +331,7 @@ bool Stage::ready(int rows, std::string& err) {
     // a chunk borrows the places its own rows need, in whole pieces: a turn of a chat takes few experts off the card
     const int held = rows > kPiece ? std::min(s_.chunk, (rows + kPiece - 1) / kPiece * kPiece) : kPiece;
     if (!lends_ || held == chunk_rows_) return true;
-    if (!experts_.ready(rows, lent_bytes(held), err)) return false;
+    if (!experts_.ready(rows, lent_bytes(held), err, held)) return false;
     const ChunkRows c = held > kPiece ? chunk_rows(experts_.lent(), held) : chunk_rows(own_rows_, kPiece);
     use_rows(c);
     if (index_.on()) index_.lend(held > kPiece ? experts_.lent() + c.bytes : nullptr);
@@ -347,7 +347,7 @@ uint8_t* Stage::lend_pictures(uint64_t bytes, std::string& err) {
 bool Stage::end_pictures(std::string& err) {
     const core::OnDevice on(s_.device);
     // as ready() left them: a long chunk's buffers borrowed, or none
-    return good(cudaStreamSynchronize(stream_), "the stage's work", err) && experts_.ready(lends_ && chunk_rows_ > kPiece ? chunk_rows_ : 1, lent_bytes(chunk_rows_), err);
+    return good(cudaStreamSynchronize(stream_), "the stage's work", err) && experts_.ready(lends_ && chunk_rows_ > kPiece ? chunk_rows_ : 1, lent_bytes(chunk_rows_), err, chunk_rows_);
 }
 
 bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {

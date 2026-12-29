@@ -216,7 +216,7 @@ public:
     template <class Pick>
     bool forward(int rows, bool prompt, bool rounded, const Pick& pick) {
         need_ = lent_ > 0 && rows > kOwn ? lent_ / kRows * static_cast<uint64_t>(rows) : 0;   // as a stage whose buffers grow with the rows
-        bool good = tier.ready(rows, need_, err);
+        bool good = tier.ready(rows, need_, err, need_ > 0 ? rows : 0);
         if (need_ > 0) good = good && cudaMemsetAsync(tier.lent(), 0xff, need_, stream) == cudaSuccess;
         good = good && tier.begin(prompt, rounded, err);
         for (int l = 0; good && l < static_cast<int>(model_.shape().layers.size()); ++l) {

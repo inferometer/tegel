@@ -99,7 +99,7 @@ public:
     /// `parts` more in memory of the owner's, which has other uses: the ring has them while use_more(true) says so.
     bool more_parts(uint8_t* at, int parts, std::string& err);
     /// Waits for the ring's copies and those of done(), so nothing of them reaches memory that changes its use.
-    bool use_more(bool yes, std::string& err);
+    bool use_more(int parts, std::string& err);
     /// Parts sent and not taken.
     int ahead() const { return ahead_; }
     void forget_ahead() { ahead_ = 0; }

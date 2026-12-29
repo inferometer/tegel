@@ -50,8 +50,23 @@ public:
     bool open(const Setup& s, std::string& err);
     /// The buffers of chunks over own_rows rows, in lent_bytes() of memory that others write between two such chunks.
     bool lend(uint8_t* at, std::string& err);
-    /// From here on the lent buffers, or its own again: once everything queued on the card has run.
-    bool use_lent(bool yes, std::string& err);
+    /// Where one chunk's loan lies in the lent memory, in bytes from its start: the owner's buffers for the longest chunk
+    /// (`owner_most` bytes: the main card's; a helper has none), then the ring's parts beside the side's own, then the side's
+    /// buffers. Every loan ends where the longest chunk's does, and what lies before `begin` stays the experts'.
+    struct Loan {
+        uint64_t begin = 0;                      ///< the first byte the loan uses: the owner's `owner_bytes` lie here
+        uint64_t ring = 0;                       ///< the first of its `parts` parts of the ring, which are the last in memory
+        uint64_t buffers = 0;                    ///< the side's buffers, the longest chunk's for every loan
+        int parts = 0;
+    };
+    /// The loan of a chunk whose buffers hold `rows` rows. `parts`: the ring's parts beside the side's own (-1: as many of
+    /// them as the rows are of the longest chunk's; the experts a layer needs come over the link in the same time whatever
+    /// its rows, and a short layer cannot run far behind them).
+    static Loan loan(const Setup& s, int rows, uint64_t owner_most, uint64_t owner_bytes, int parts = -1);
+    Loan loan(int rows, uint64_t owner_most, uint64_t owner_bytes, int parts = -1) const { return loan(s_, rows, owner_most, owner_bytes, parts); }
+    /// From here on the lent buffers with `parts` of the ring's parts beside its own, or its own again (-1): once everything
+    /// queued on the card has run.
+    bool use_lent(int parts, std::string& err);
     bool helper() const { return s_.helper; }
     int device() const { return s_.device; }
     int ring() const { return s_.parts; }        ///< the upload ring's parts beside a long chunk
@@ -84,6 +99,7 @@ private:
     static int most_pairs(const Setup& s, int rows) { return std::min(std::max(4096, s.max_rows), rows * s.model->shape().n_used); }
     static constexpr int kOwnParts = 3;          ///< of the ring: one is read, one lies ready, one fills
     static int own_parts(const Setup& s) { return s.own_rows < s.max_rows ? kOwnParts : s.parts; }
+    static int more_parts(const Setup& s) { return std::max(0, s.parts - own_parts(s)); }
     /// The largest expert's room in the upload ring.
     static size_t room(const Setup& s) { return core::ExpertCard::stride({s.model->shape().largest(true), 0}); }
     /// A part of it: full of experts as most layers have them. A part holds fewer of a larger kind.
