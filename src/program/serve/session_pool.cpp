@@ -36,10 +36,9 @@ basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::C
 void hold_checkpoints(const CommonOptions& o, uint64_t state, int64_t context) {
     basalt::platform::HostMemory ram;
     if (state == 0 || !basalt::platform::host_available_memory(ram)) return;
-    const auto share = basalt::program::conv_cache::share_ram(basalt::core::kPostPlanHostBytes,
-                                                              ram.capacity(basalt::platform::total_physical_memory()).available, state,
-                                                              context, 0, o.prompt_cache_given ? o.prompt_cache : -1);
-    const size_t n = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, state, share.checkpoints, 0);
+    const size_t n = basalt::program::conv_cache::held_before_load((uint64_t) o.checkpoint_pool_mib << 20, state, basalt::core::kPostPlanHostBytes,
+                                                                   ram.capacity(basalt::platform::total_physical_memory()).available, context,
+                                                                   o.prompt_cache_given ? o.prompt_cache : -1, o.batch);
     if (n == 0) return;   // reserve_checkpoints() has the words for it
     if (!basalt::core::CheckpointBytes::allocator_type::reserve(state, n + 1, &basalt::core::kCheckpointPin))
         basalt::log::warn("basalt serve", "no RAM for %zu checkpoints of %.1f MiB before the experts", n, (double) state / 1048576.0);

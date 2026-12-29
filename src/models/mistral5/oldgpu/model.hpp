@@ -10,6 +10,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
+#include "model/conversation_slots.hpp"
 #include "models/mistral5/oldgpu/pictures.hpp"
 #include "models/mistral5/oldgpu/stage.hpp"
 #include "oldgpu/cell_copies.hpp"
@@ -58,7 +59,7 @@ private:
     std::thread worker_;
 };
 
-class Model final : public model::LoadedModel, private model::Conversation {
+class Model final : public model::LoadedModel, private model::Conversation, private model::ConversationSlots {
 public:
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return context_; }
@@ -80,11 +81,20 @@ private:
     }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     /// Room in every card's K/V for the first `positions` positions; `give_back`: a short chat gives the experts what a long one took.
-    bool hold_kv(int64_t positions, bool give_back);
+    /// `left`: the conversation left the cards, and gives all it has past them.
+    bool hold_kv(int64_t positions, bool give_back, bool left = false);
+    /// With --max-running the cards hold several conversations, and the calls above reach the one select() named last.
+    bool select(int slot) override;
+    /// A written token of each of several conversations in one forward (Stage::forward's `chats`).
+    int slots_rows() const override { return kMostChats; }
+    bool feed_slots(std::span<const model::SlotRows> rows) override;
+    void trim(int64_t positions) override;
     /// feed()'s work; the position stays.
     bool advance(const int32_t* tokens, int n, bool prompt);
     bool settle() override { return !second_ || second_->settle(err_); }
     bool logits(int row, std::vector<float>& out) override;
+    /// Row `row` of this conversation's last feed among the rows the stages hold, or -1 with the error.
+    int fed_row(int row);
     bool shortlist(int row, int n, float temperature, model::ShortList& out) override;
     int window_rows() const override { return window_; }
     bool keep(int64_t position) override;
@@ -122,6 +132,11 @@ private:
     static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gives back what a long one took
     static constexpr int kWindow = 8;    ///< rows a decoded feed has at most
 
+public:
+    static constexpr int kMostChats = 4;   ///< conversations side by side (--max-running)
+
+private:
+
     Pack pack_;
     model::ModelDesc desc_;
     platform::MappedFile map_;
@@ -140,6 +155,17 @@ private:
     bool refused_ = false;             ///< the last hold_kv() lacked only room
     int last_rows_ = 0;
     int decoded_ = 0;                  ///< rows of the last feed, if it decoded them
+    /// A conversation that waits while another one runs.
+    struct Chat {
+        int64_t pos = 0, read_to = 0, written = 0, reading = 0;
+        bool rounded = false;
+    };
+    std::vector<Chat> chats_;          ///< by slot, with several
+    std::vector<int> together_;        ///< by slot, its row in the last feed_slots() or -1; empty: the last feed was one conversation's
+    std::vector<Stage::ChatRows> pieces_;   ///< of the feed_slots() under way
+    std::vector<int32_t> pieces_tokens_;
+    int chat_ = 0;                     ///< the one the members above are of
+    std::vector<std::unique_ptr<model::Conversation>> slots_;   ///< each slot's view of the model, which its session serves
     int aside_next_ = -1;              ///< the copy the next prompt feed leaves of the state at its end
     int64_t aside_job_[2] = {-1, -1};  ///< by copy, the second card's chunk that leaves it
     basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
