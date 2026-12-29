@@ -8,7 +8,7 @@ MIT License, Copyright (c) 2026 Jesús Gulfo; donor files `include/basalt/kernel
 The idea came from elsewhere: CrownedSilverFox's ZHA index (arXiv 2610.42112) for Inkling 2's full-attention layers in
 PolyStrata ([#336](https://github.com/simplexai-labs/PolyStrata/pull/336), 25 Nov 2026), a month before Basalt-Ada's. No
 code of it is used in the files below. `--kv zha` of Inkling 2 Mini is that method, in `src/oldgpu/zha*`
-([INKLING2.md](INKLING2.md#a-longer-chat-than-the-card-holds)), and uses none of these files.
+([INKLING2_KV.md](INKLING2_KV.md#a-longer-chat-than-the-card-holds)), and uses none of these files.
 
 This is an **approximate, output-changing, explicit opt-in** attention/KV mode. ZHA has **no
 measured model-quality or speed result** here: only synthetic kernel implementation tests were run.
