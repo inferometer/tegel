@@ -80,5 +80,43 @@ class RetireCase(unittest.TestCase):
         self.assertIn("wait", eng.stopped)                      # this exit stops the child too
 
 
+    def test_a_long_encode_that_says_it_works_is_waited_for(self):
+        """A picture read on the CPU at its own size takes minutes: each ENC BUSY line starts the wait anew, so an answer
+        after more than the timeout arrives; the clock is a stand-in."""
+        from unittest import mock
+        eng, lines = self._engine([("line", "ENC BUSY"), ("line", "ENC BUSY"), ("line", "ENC BUSY"), ("line", "ENC OK 4480 70 64 760000")])
+        now = [0.0]
+
+        def get(timeout=0.0, _get=lines.get):
+            self.assertGreater(timeout, 0.1)      # never a read past the deadline
+            now[0] += 250.0                       # each line comes 250 s after the one before
+            return _get(timeout)
+
+        lines.get = get
+        with mock.patch("serve.engine.process.time.monotonic", lambda: now[0]):
+            got = eng._encode("ENC img out", 1, "image", timeout=300.0)
+        self.assertEqual(got, ["OK 4480 70 64 760000"])
+        self.assertEqual(now[0], 1000.0)          # the answer came after 1,000 s with a timeout of 300
+        self.assertFalse(eng.ended)
+        self.assertEqual(eng.stopped, [])
+
+    def test_a_silent_encode_still_ends_after_the_timeout(self):
+        from unittest import mock
+        eng, lines = self._engine([("line", "ENC BUSY"), ("line", "something"), ("line", "ENC OK 1 2 2 5")])
+        times = iter([250.0, 600.0])              # busy at 250 s: wait until 550 s; a diagnostic comes at 600 s
+        now = [0.0]
+
+        def get(timeout=0.0, _get=lines.get):
+            now[0] = next(times)
+            return _get(timeout)
+
+        lines.get = get
+        with mock.patch("serve.engine.process.time.monotonic", lambda: now[0]):
+            with self.assertRaises(EngineDied):
+                eng._encode("ENC img out", 1, "image", timeout=300.0)
+        self.assertTrue(eng.ended)
+        self.assertEqual([e[1] for e in lines.script], ["ENC OK 1 2 2 5"])   # the late answer stays unread
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -568,6 +568,7 @@ def test_a_drafter_is_downloaded_and_set_where_it_is_wanted(drafts, tmp_path):
         with pytest.raises(guided.SetupError):
             pc.answer(*bad)
     pc.answer("stories", False)
+    assert pc.use == "stories"
     arrive(pc, "settings")
     assert not (folder / "d.basalt").exists() and not (folder / "D").exists() and "mtp" not in pc.changed("recommended", {})
     with pytest.raises(guided.SetupError):
