@@ -2,6 +2,7 @@
 #include "oldgpu/q8_rows.hpp"
 
 #include "oldgpu/q8_block.cuh"
+#include "oldgpu/q8_fp4.cuh"
 
 #include <algorithm>
 #include <mutex>
@@ -53,14 +54,15 @@ struct Call {
 
 constexpr int kTileFrom = 7;
 /// The window from which q8_few_kernel is the faster way for a type and a shape, measured on an RTX A4000 (docs/oldgpu/TECHNIQUES.md,
-/// 41). Q8_0's chains decode nothing and hold out to 4 rows; the kernel's IQ1 decoding costs three chains of one row, so those
+/// 41). Q8_0's chains decode nothing and NVFP4's little (they read a row as fast as the card reads memory), so both hold out to 4
+/// rows on every shape; the kernel's IQ1 decoding costs three chains of one row, so those
 /// types take it only where two launches of chains would be needed anyway; the other grid types gain at 3 rows only where the
 /// matrix has at least twice as many rows as columns, and with long rows the chains hold out to 4.
 template <QuantFormat F>
 constexpr int few_from(int n_out, int n_in) {
     using Q = QuantFormat;
     if (F == Q::IQ1_S || F == Q::IQ1_M) return 11;   // calculated from the times at 8 and 16 rows; no window of 9 to 12 rows is measured
-    if (F == Q::Q8_0) return 5;
+    if (F == Q::Q8_0 || F == Q::NVFP4) return 5;
     if (F == Q::Q2_K || F == Q::Q3_K || F == Q::Q5_K || F == Q::Q6_K || n_out >= 2 * n_in) return 3;
     return F == Q::Q4_K ? 4 : 5;
 }
@@ -147,6 +149,7 @@ bool dispatch(QuantFormat f, const Call& c) {
         case Q5_K: return pick<Q5_K>(c);
         case Q6_K: return pick<Q6_K>(c);
         case Q8_0: return pick<Q8_0>(c);
+        case NVFP4: return pick<NVFP4>(c);
         default: return false;
     }
 }
@@ -158,7 +161,7 @@ bool q8_rows_take(QuantFormat f, int64_t n_in) {
     if (n_in <= 0 || n_in % kSpan != 0) return false;
     switch (f) {
         case IQ1_S: case IQ1_M: case IQ2_XXS: case IQ2_XS: case IQ2_S: case IQ3_XXS: case IQ3_S: case IQ4_XS: case IQ4_NL:
-        case Q2_K: case Q3_K: case Q4_K: case Q5_K: case Q6_K: case Q8_0: return true;
+        case Q2_K: case Q3_K: case Q4_K: case Q5_K: case Q6_K: case Q8_0: case NVFP4: return true;
         default: return false;
     }
 }

@@ -46,4 +46,8 @@ if(BUILD_TESTING)
   add_executable(oldgpu_rows_joined_bench EXCLUDE_FROM_ALL tests/oldgpu/rows_joined_bench.cu)
   target_link_libraries(oldgpu_rows_joined_bench PRIVATE tegel_rows basalt_backend_common ${_gpu_runtime_target})
   set_target_properties(oldgpu_rows_joined_bench PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+  # NVFP4 with a few rows: FP32 activations against 8-bit ones; not a test
+  add_executable(oldgpu_nvfp4_few_bench EXCLUDE_FROM_ALL tests/oldgpu/nvfp4_few_bench.cu)
+  target_link_libraries(oldgpu_nvfp4_few_bench PRIVATE tegel_rows basalt_backend_common ${_gpu_runtime_target})
+  set_target_properties(oldgpu_nvfp4_few_bench PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 endif()

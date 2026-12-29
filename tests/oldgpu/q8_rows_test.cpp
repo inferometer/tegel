@@ -79,6 +79,29 @@ Steps steps(QuantFormat f, const uint8_t* b) {
         }
         return t;
     }
+    if (f == NVFP4) {   // two scales a group: the unit is the smaller power of two, or the larger over 2^12 (q8_fp4.cuh)
+        constexpr int kTwice[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+        for (int g = 0; g < 8; ++g) {
+            const uint8_t* block = b + 36 * (g / 2);
+            int e[2], m[2];
+            for (int h = 0; h < 2; ++h) {
+                const int bits = block[2 * (g % 2) + h] & 127;
+                e[h] = std::max(bits >> 3, 1), m[h] = (bits & 7) | (bits >= 8 ? 8 : 0);
+            }
+            const int least = std::max(std::min(e[0], e[1]), std::max(e[0], e[1]) - 12);
+            t.unit[g] = std::ldexp(1.0f, least - 11);
+            for (int i = 0; i < 32; ++i) {
+                const int h = i / 16, code = (block[4 + 16 * (g % 2) + 8 * h + i % 8] >> (4 * (i % 16 / 8))) & 15;
+                const int factor = e[h] >= least ? m[h] << (e[h] - least) : m[h] >> (least - e[h]);
+                t.v[32 * g + i] = (code & 8 ? -1 : 1) * kTwice[code & 7] * factor;
+                // the decoder's value, but for a scale's bits below the unit, and but for the code that is no number
+                const bool whole = e[h] >= least && (block[2 * (g % 2) + h] & 127) != 127;
+                const float want = decoded(32 * g + i);
+                g_far += whole && !(std::fabs(t.unit[g] * static_cast<float>(t.v[32 * g + i]) - want) <= 1e-5f * std::fabs(want) + 1e-30f);
+            }
+        }
+        return t;
+    }
     for (int g = 0; g < 8; ++g) {
         uint32_t h = b[0] | (static_cast<uint32_t>(b[1]) << 8);
         if (f == IQ1_M) h = (b[49] >> 4) | (b[51] & 0xF0u) | ((b[53] & 0xF0u) << 4) | ((b[55] & 0xF0u) << 8);
@@ -213,7 +236,7 @@ int main(int argc, char** argv) {
     const bool times = argc > 1 && std::strcmp(argv[1], "--times") == 0;
     const std::pair<QuantFormat, const char*> types[] = {{IQ1_S, "IQ1_S"}, {IQ1_M, "IQ1_M"}, {IQ2_XXS, "IQ2_XXS"}, {IQ2_XS, "IQ2_XS"}, {IQ2_S, "IQ2_S"}, {IQ3_XXS, "IQ3_XXS"},
                                                          {IQ3_S, "IQ3_S"},   {IQ4_XS, "IQ4_XS"}, {IQ4_NL, "IQ4_NL"},   {Q2_K, "Q2_K"},     {Q3_K, "Q3_K"},   {Q4_K, "Q4_K"},
-                                                         {Q5_K, "Q5_K"},     {Q6_K, "Q6_K"},     {Q8_0, "Q8_0"}};
+                                                         {Q5_K, "Q5_K"},     {Q6_K, "Q6_K"},     {Q8_0, "Q8_0"},     {NVFP4, "NVFP4"}};
     const auto wanted = [&](const char* name) {   // type names after the other arguments: those types alone
         bool any = false, it = false;
         for (int a = 1; a < argc; ++a)
