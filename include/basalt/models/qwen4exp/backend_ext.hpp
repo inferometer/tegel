@@ -720,8 +720,8 @@ struct PromptProductsArgs {
     int64_t rows = 0;    ///< the most rows of one dense product
     int64_t items = 0;   ///< the most items of one PromptExpertsArgs
     int64_t cols = 0;    ///< the most columns of a matrix
-    std::vector<std::pair<backend::QuantFormat, int64_t>> matrices;   ///< the dense matrices' formats and rows
-    std::vector<RoutedExpertsPlan> experts;                           ///< the layers' experts
+    std::vector<std::pair<backend::QuantFormat, int64_t>> matrices{}; ///< the dense matrices' formats and rows
+    std::vector<RoutedExpertsPlan> experts{};                         ///< the layers' experts
     QsaKvMode kv_mode = QsaKvMode::F16;                               ///< QsaAttnPlan's, as are fp32 and one_rounding
     bool fp32 = false;
     bool one_rounding = false;
