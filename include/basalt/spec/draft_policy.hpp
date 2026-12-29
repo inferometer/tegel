@@ -36,6 +36,7 @@
 #pragma once
 
 #include <array>
+#include <span>
 #include <cstdint>
 
 namespace basalt::spec {
@@ -58,8 +59,19 @@ public:
     /// it has been timed twice it is tried only where its drafts promise nearly all of it, its rounds are its price as they are, and
     /// one dearer for its tokens than a window of `rows` is timed again only after a wait that doubles.
     void whole_tiles_above(int rows) { every_ = rows; }
+    /// A model that knows its kernels' prices for this file and card: for a window of t = 1 .. check.size() rows, what its check costs
+    /// and what a drafted step carries besides (the drafter's pass), in any one unit. The first request then prices every width by
+    /// it: a width not timed yet costs what the nearest timed one does times the shape between them, no width is tried only to
+    /// learn its price, and plain rounds are not timed apart, as the shape says what one costs beside a drafted step.
+    void shape(std::span<const double> check, std::span<const double> rest);
+    /// For a log of the steps: why the last window() or choose_window() took a width that was not its best by price ('w': one row
+    /// past it, to learn its price; 'f': a lookup's whole proposal, for the same; 'o': old prices are tried again; 0: by price),
+    /// and why draft_next() last said no ('p': plain rounds are timed; 'r': drafting was behind them and rests).
+    char probed() const { return probed_; }
+    char plain_why() const { return probing_plain_ ? 'p' : 'r'; }
     /// The drafts to ask for where a loop would ask for `n` of a drafter and a window has room for `most`. With whole tiles: those of a
     /// window up to `rows`, as a drafter's further rows cost time too, or a tile's once the last windows kept every row they had.
+    /// With a model's own prices: at least the drafts of the widest window that pays when every draft holds.
     int drafts(int n, int most);
 
     struct Pick {
@@ -104,7 +116,7 @@ public:
     /// (`drafted`), its rows, the tokens it committed and its time. Rounds that change regime are not counted.
     void observe_round(bool verified, bool drafted, int t, int tokens, double round_ms);
     double drafting_rate() const { return d_ms_ > 0 ? d_tok_ / d_ms_ : 0.0; }   // tokens per ms of drafted rounds
-    double plain_rate() const { return p_ms_ > 0 ? 1.0 / p_ms_ : 0.0; }        // tokens per ms of plain rounds
+    double plain_rate() const;                                                 // tokens per ms of plain rounds
 
     double lookup_rate(int match, bool sampled = false) const;   // current q for a match length
     double chance_rate(float chance) const;   // current q for a draft stated at `chance`
@@ -140,6 +152,9 @@ private:
     double gain_;
     bool timed_;
     std::array<double, kMaxT + 1> shape_{};
+    bool shaped_ = false;                                  // shape_ is the model's own
+    double plain_share_ = 1.0;                             // a plain round's part of a drafted step of one row
+    mutable char probed_ = 0;
     double scale_ = 0.0;                                   // round ms = scale x base(size)
     std::array<double, kMaxT + 1> base_{}, base_n_{};      // by window size; rounds behind it
     std::array<long, kMaxT + 1> seen_{};                   // the round each size was last measured
@@ -208,14 +223,17 @@ public:
     /// After a round: whether its drafts were a copy, its rows `t` (wide above `regular`), the drafts accepted and its time
     /// (0: not timed, which widens nothing).
     void observe(bool copied, int regular, int t, int accepted, double round_ms);
-    void new_reply() { streak_ = 0; }
+    void new_reply() { streak_ = cut_ = wait_ = 0; }
 
     int streak() const { return streak_; }
     double cost_ms(int rows) const;   // of a wide window that holds; 0 before one was measured
 
 private:
+    static constexpr int kMostWait = 256;  // a copy that held this long is tried wide whatever broke off before it
     int streak_ = 0;                       // copied tokens accepted in a row
     int tried_ = 0;                        // wide windows that broke off before one was measured
+    int cut_ = 0;                          // wide windows that broke off in a row, in this reply
+    int wait_ = 0;                         // from the second of them: the copy that must hold before the next wide window
     double tok_ = 0.0, ms_ = 0.0;          // regular copy rounds: decayed sums of their tokens and time
     double n_ = 0.0, w_ = 0.0, t_ = 0.0, ww_ = 0.0, wt_ = 0.0;   // wide windows that held: decayed sums for the line
 };

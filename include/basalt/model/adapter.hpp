@@ -363,6 +363,14 @@ public:
     int policy_window() const { return lookup_held() ? max_window() : max_lookup_window(); }
     /// Up to here every window size is worth its rows; above, the kernels take whole tiles (DraftPolicy::whole_tiles_above). 0: all sizes.
     virtual int every_window_to() const { return 0; }
+    /// What a decode step costs by its window's rows, when the model knows it from its kernels for this file and card: for
+    /// t = 1 .. n rows, check[t - 1] is the window's check and rest[t - 1] what a drafted step carries besides (the drafter's
+    /// pass), both in one unit of the model's choice. Returns the widths filled; 0: not known, the draft policy keeps its own
+    /// first guess and learns the prices from the rounds (DraftPolicy::shape).
+    virtual int window_shape(double* check, double* rest, int n) const {
+        (void) check, (void) rest, (void) n;
+        return 0;
+    }
     /// A solo slot may take drafts from the request that drew its first token in this session.
     virtual bool draft_on_admission() const { return false; }
     /// Whether a fully verified greedy series of this width can save the next neural draft pass.

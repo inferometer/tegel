@@ -63,6 +63,7 @@ The last two are dense: they have no experts.
 | [38 The first of two cards works ahead on drafts](#38-the-first-of-two-cards-works-ahead-on-drafts) | tried | (o) | (o) | (o) | (o) | (o) | yes |
 | [39 Windows of 16-bit rows on the int8 tensor cores](#39-windows-of-16-bit-rows-on-the-int8-tensor-cores) | - | - | - | - | - | - | replaced by 40 |
 | [40 Written rows in 8 bits, read where the weights lie](#40-written-rows-in-8-bits-read-where-the-weights-lie) | (m) | (m) | (m) | (m) | (m) | yes | yes |
+| [43 A chunk's rows rounded once for its experts](#43-a-chunks-rows-rounded-once-for-its-experts) | yes | yes | **COULD** | **COULD** | **COULD** | - | - |
 
 - (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
 - (b) Windows of up to 64 rows. From 8 or 9 rows the CPU was too slow on the two machines measured, and the window crosses the link whole.
@@ -155,7 +156,7 @@ VRAM?
 - **Output:** same bits; the CPU does the card's integer arithmetic.
 - **Beside a helper** (10): in Qwen4's runtime the CPU's part is chosen first, by what both links bring together, and the two cards divide the rest.
 - **Gap, Qwen4 and Flash-Next:** a chunk with over 20,480 expert outputs (2,560 and 2,048 rows) is added up in several sums, its experts in ascending
-  order. The CPU's experts would lie in all of the sums, and each sum would have to wait for its own.
+  order (43). The CPU's experts would lie in all of the sums, and each sum would have to wait for its own.
 
 ### 3 CPU and link share a token's misses
 For each layer of a written token, the CPU computes some missing experts and the link brings the others, so that both end together. It times itself.
@@ -610,6 +611,22 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   Not in the tree: it needs a switch a model and that model's gate. Muse's gate with this entry is not in yet, and Qwen4's files
   with Q3_K experts have had no check.
 
+### 43 A chunk's rows rounded once for its experts
+- **What:** each row of a chunk goes to eight experts or more, and every launch gathered its rows in FP32 and rounded them again. Now all of a
+  chunk's rows are rounded once, while the host reads the routes, and a launch gathers the codes. The outputs then join the rows' sums in the
+  card's memory, a pass over all rows for each sum: a chunk of 8,192 rows takes three sums of 24,576 outputs, not four of 20,480 (34 MB more), and
+  the first of them applies the shared expert's gate, which had a pass of its own.
+- **When:** Qwen4 and Flash-Next, chunks of over 64 tokens whose gate, up and down take one kind of codes (`rounded_alike()`); others round
+  in each launch as before.
+- **Output:** the same bits.
+- **Origin:** Basalt gathers rows from codes made once in its peer cards' share and in ERNIE's prompt path (`gather_q8`); written new for these launches.
+- **Where:** `rounds_once()`, `kItemsPerLongSum` and `fill_sums()` in Qwen4's runtime, `PromptExpertsArgs::rounded`, `RoutedAddArgs::gate`.
+- **Measured,** Qwen4 UD-IQ4_XS, RTX 3070, 8,192 tokens, read in tok/s, two arms each: 3,996 and 3,989 before, 4,075 and 4,057 rounded once, 4,111
+  and 4,101 with three sums (trial build). Two sums brought 4,130 and 4,127 for 168 MB more: not taken. All of the same-bit
+  parts together (this one, 33's pairs, 31's tiles; b9dbe03a7 against ab6fe2ca8), RTX 3060 at 100 W, four cold processes each: 2,369 to 2,439 at 8,192
+  tokens (+2.9 %) and 2,256 to 2,322 at 16,384 (+3.0 %); writing the same.
+- **Gap:** `RowExperts`, which NemoChonk, Nemotron and Inkling use, rounds in every launch (read in the code, not measured).
+
 ### 16 Recurrence beside the next products
 - **What:** a recurrence has few threads and long waits. On a second stream the next piece's products fill the card.
 - **When:** the model has a recurrent layer, and a trace shows the card nearly idle in it.
@@ -655,7 +672,13 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   (1,024 threads, as the read of Basalt's prompt path has, `hc_read_kernel` at Basalt-Ampere 4aaccf2ab; written new) and a thread
   keeps its eight values in registers. The sums are added in the old order, so the bits are the same, on every card. Measured, RTX
   3070, 8,192 tokens, synced stages: hyper-connections 0.057 to 0.051 ms a token.
-- **Tried:** the codes exact in FP16 with their scales on the FP32 sums: 553 us, error 4.2e-4. The card's fast exponential in the gate:
+- **The injection rides along:** its four outputs are in the last tile of the matrix before them, eight outputs wider; they had a tile of 64
+  outputs for themselves. **RTX 20 takes tiles of 256 rows,** not 128, in a piece of more than 128 rows, so a weight is decoded half as often
+  (`hc_tall_tiles()`); RTX 30 keeps 128. Same bits. The norm and both products alone, 2,048 rows, us, before, with the injection along, and with tall
+  tiles too: RTX 2070 SUPER 1,901 to 2,206, 1,816 to 1,825, 1,670 to 1,711; RTX 3070 1,253 to 1,344, 1,240 to 1,270, 1,324 to 1,423; RTX 3060 at 100 W
+  2,004 to 2,015, 1,974, 1,937 (there only the first product's tile was tall).
+- **Tried:** asking for the normalized rows the mix reads before the product runs: no gain. The codes exact in FP16 with their scales on the
+  FP32 sums: 553 us, error 4.2e-4. The card's fast exponential in the gate:
   no gain.
 - **Gap:** Flash-Next keeps the integer products until its outputs are measured.
 
@@ -750,8 +773,13 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   and on cards from sm_70 on the others then wait for ever: a prompt stood still about once in a few 10^7 weights (found by the 16-bit
   activations' gate on an RTX 2070). The kernel test now makes one lane decide alone in every row (`lone_lane`), which stops the test at
   once if a shuffle behind it is not taken by all lanes; with the fault put back it does stop.
-- **Checked:** the card's FP64 exponential against the C library's over 10^7 arguments (the kernel test fails above two ulp; the margins
-  allow seven). The stage report counts the rows left to the host.
+- **In FP32 pairs:** the first form computed in FP64, whose units are a thirty-second (RTX 20) or a sixty-fourth (RTX 30) of the FP32
+  ones. Now a value is the sum of two FP32 ones, about 46 bits (`backend_ext_pair.cuh`: the error-free sums and products of Dekker and
+  Knuth, and an exponential on a table of 128 steps), and the margins grew with the error: 2^-44 for each unit a score lies below the best
+  one, 2^-43 for a sum. Kernel alone, 8,192 rows, us, 256 experts with 8 chosen and 512 with 10: RTX 2070 SUPER 526 to 580 and 97, 914 and
+  172 to 174; RTX 3070 429 and 80, 747 and 185; RTX 3060 at 100 W 667 and 109 to 117, 1,158 and 206 to 216.
+- **Checked:** the pairs' exponential against the C library's over 10^7 arguments: at most 0.53 of the bound of 2^-46 a unit that the kernel
+  test holds it to, a quarter of the margin. The stage report counts the rows left to the host.
 
 ### 27 Ask for several cache cells before the first is used
 - **What:** a kernel that walks a K/V cache reads the cells of its next step into registers before it computes with those of this step. A warp
@@ -974,6 +1002,33 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 
     3 of the 42 replies part from the one written without the flag (one at the row behind a copy, two elsewhere); before the rows were read
     again 6 of 42 did. So the flag stays off by default: it is for those who take a reply that may differ in a token for the speed.
+  - **Where it pays, beside exact windows of 8 rows** (RTX 3060 at 100 W, UD-IQ4_XS, greedy, the engine's own time, each arm twice in the
+    order A B B A, a35559c17; the same tokens in every arm of every text):
+
+    | Texts | Tokens | Without | `--copy-window 256` |
+    |---|---|---|---|
+    | 21 texts to return with small changes | 33,093 | 135.5 / 135.7 | 190.9 / 190.8 |
+    | of them 16 code files with one name changed | | 150 to 164 | 220 to 307: 1.45 to 1.94 times |
+    | of them 5 licences quoted in pieces | | 66 to 85 | 0.92 to 1.00 times: the worst 80 to 74 |
+    | 16 ordinary answers (prose, questions, new code, chats) | 8,930 | 67.9 / 68.0 | 67.8 / 67.8 |
+
+    A text quoted in pieces lost because each copy held just long enough to be tried wide and then ended: every wide window of such a
+    reply broke off. So from the second wide window that breaks off in a row within a reply, the next waits for a copy twice as long as
+    the one that just broke (at most 256 tokens), and a wide window that holds clears the wait. The same card, the five licences, 5,422
+    tokens, each arm twice (the arm without the flag is a35559c17's, the two others 98d56a6ac's parent 40553aa94 without and with the wait):
+
+    | | Without the flag | 256, before the wait | 256, with the wait |
+    |---|---|---|---|
+    | The five licences | 79.8 | 76.2 (0.956 times) | 80.1 (1.004 times) |
+    | The worst of them | 79.6 / 80.0 | 72.9 / 73.7 | 80.4 / 79.6 |
+    | All 21 texts | 135.5 / 135.7 | 192.7 / 191.6 | 196.0 / 194.1 |
+
+    The 16 code files together are level with the wait (0.991 times, inside the spread of two runs); single files moved by up to a tenth
+    either way. An ordinary answer copies nothing long and loses nothing.
+  - **Not the same from run to run.** How wide a window is follows the times the server measures, and what is read wide is read in a
+    prompt's arithmetic. So with the flag two runs of the same request can differ: here 1 of 126 replies did (one of four runs of one
+    text; the other three and both runs without the flag wrote the same tokens). Setup may offer the flag to those who edit files, with
+    these figures and the plain sentence that a reply can differ, also between two runs.
 
 ### 23 Keep and replay recurrent state
 - **What:** a refused draft must leave no trace. K/V rows are written over, a recurrent state is not: keep the state before the window and run it
@@ -1119,6 +1174,7 @@ it. The CPU's experts in 3 use AVX2 at most.
 | 40's rows in blocks of 64 or 256 threads, 2 or 4 weight rows a block, a sum a warp | all slower than 128 threads on one row with a sum a thread (0.192 against 0.20 to 0.23 ms) | the row waits for memory; more threads a row add reads in flight, more rows a block take them away |
 | Several matrices of a layer in one launch (40's rows) | 4,096-wide shapes 0.048 to 0.040 ms, the MLP's unchanged | a launch costs about 4 us; only small shapes notice |
 | Written rows' attention (`gqa::attend_rows`: Muse, the DFlash 2 drafter) in chunks of 128 or 64 keys instead of 256. **Open, not closed** | one row, RTX A4000 at 140 W, Muse's kernel test with the constant changed (9bb6e6e1990e, f6f9d4444599, 2055e432e7c2), twice in mirrored order, ms for 256 / 128 / 64: a layer with a window, 4,096 keys seen, 0.044 / 0.024 to 0.027 / 0.025; the drafter's shape at 3,000 keys 0.034 / 0.021 / 0.015; a layer that sees all 6,000 keys 0.053 / 0.047 / 0.054; 16 rows 0.181 / 0.167 to 0.184 / 0.205 | half of a single row's time is the chain of reads inside a block where few keys are seen, and 128 takes it without slowing the windows; where every processor of the card has a block already it is bound by throughput. Worth about 1.0 ms of Muse's 43.8 ms plain token at 2,048 tokens (calculated: 39 layers with a window, 13 without), next to nothing with the drafter. It changes the order of the softmax's sums, so other bits and a full gate: to go with the next change of that kernel's bits |
+| Qwen4's residual rows and expert outputs of a prompt in FP16, not FP32, in the card's memory | pair at 16,384 tokens +3.8 to +5.9 %, at 8,192 +3.2 %. Conversations within the limits, but at a depth of 16,000 tokens the KL bound against the exact arm was +0.0055 (limit +0.002; mean +0.0024, 8,955 rows) | 43 is what of it keeps the bits |
 | Flash-Next's hyper-connections in INT8 | reading 8 to 10.5 % faster, not merged | mean KL rose by 0.0016, over the limit of 0.0008 |
 | A long prompt leaves the expert tier alone | first 25 tokens 3 to 22 % slower | likely: the answer needs the prompt's experts |
 | First card runs the next window ahead (Qwen4 split) | code +4.6 %, chat +0.4 %, prose -1.0 to -1.5 % | a wrong guess is lost work |
