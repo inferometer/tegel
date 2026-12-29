@@ -482,7 +482,7 @@ bool launch(const Cores& a, int rows, const Parts& parts, float* scratch, size_t
     return true;
 }
 
-/// A prompt's rows: one rounding.
+/// A prompt's rows with one rounding.
 void launch_prompt(const Cores& a, int rows, cudaStream_t s) {
     const size_t most = shared_room();
     const Parts none;
@@ -536,12 +536,13 @@ bool cores_can(const Cores& a, const char*& why) {
     return why == nullptr;
 }
 
-void attend_on_cores(const Cores& a, int rows, void* stream) {
+void attend_on_cores(const Cores& a, int rows, bool two, void* stream) {
     if (rows <= 0) return;
     const char* why = nullptr;
     if (!cores_can(a, why)) throw std::invalid_argument(std::string("oldgpu gqa attend_on_cores: ") + why);
     if (a.sh.hd == 128) throw std::invalid_argument("oldgpu gqa attend_on_cores: no plan for heads of 128 values");
-    launch_prompt(a, rows, static_cast<cudaStream_t>(stream));
+    if (two) launch_few(a, rows, Parts{}, nullptr, static_cast<cudaStream_t>(stream));   // without parts: every row's keys in one pass
+    else launch_prompt(a, rows, static_cast<cudaStream_t>(stream));
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string("oldgpu gqa attend_on_cores: ") + cudaGetErrorString(e));
 }
 

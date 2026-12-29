@@ -27,6 +27,9 @@ public:
     /// The dry run: what plan() would take on each card and in RAM, from the pack's header and index alone.
     static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out);
 
+    /// --prompt-attention fast: a long prompt's attention rounds its values to FP16 once.
+    static bool& prompt_once();
+
     static constexpr int kChunk = 4096;   ///< a prompt's rows at a time, where the cards have the room
     static constexpr int kWindow = 16;    ///< rows a decoded feed has at most (Stage::kRingPast holds more)
 
