@@ -1579,8 +1579,17 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   crossing of them whatever its length. RTX 3070 alone, 39 of 52 MLPs in host memory, the server, a file of 2,742 tokens written again, 900 tokens,
   two runs each: 56.5 s to 47.3 s for the request, the same text (31a451e29 against 214b5977c). 624 of the 915 tokens came in whole copied
   windows, 39 of 16 rows before and 20 of 32 after. New text is equal (one card -1.5 %, two cards -0.6 %). The 27B's window has 4 rows.
-- **Sampled and constrained requests** widen their copies by what their own copies earned (`WideCopy`, upstream 8d3a3c66b). Not timed here.
-  A greedy request of a model that states prices does the same (24).
+- **Every request's copies earn their width** (`WideCopy`, upstream 8d3a3c66b, there for sampled and constrained requests alone): they start at the
+  drafted width, double while they hold and halve when a wide one breaks off. It acts where a model's copies may be wider than its drafts and
+  are not read as a prompt: NemoChonk, Nemotron, Muse, and the 27B where its few-row kernel runs (`oldgpu_copy_windows_test`).
+  NemoChonk and Nemotron check up to 16 copied rows so, 4 before. NemoChonk on an RTX 3070 and an RTX 2070 SUPER as a split, FP16 K/V,
+  `--max-context 262144`, two runs a side (31e69fbbb against 51bc3e03a), the same texts: 512 tokens that repeat code of a chat of 22,500 tokens
+  5,395 and 5,360 ms in place of 5,653 and 5,698, at 23,756 tokens 5,297 and 5,325 in place of 5,949 and 5,873; 256 tokens of prose level. The full
+  width at once was no better on a GTX 1080 with Nemotron, 32 rows gave no more than 16, and prices stated for the widths made it worse.
+- **Room for the rows:** what a recurrent layer reads of a window is kept until the server says how many rows stay. With memory of its own
+  that is 5 MiB a row on each of the two cards in NemoChonk: 16 rows took ten experts' places a card, and a cold read of 22,500 tokens took 14.08 and
+  14.05 s in place of 13.76 and 13.79. It now lies in the buffers of a prompt piece, 512 rows of which a written step uses 16 at most: the
+  same places as before, and that read is not slower.
 - **Each reply starts with little trust in copies:** the policy (`DraftPolicy`) outlives requests, and after a file written again the next short
   reply kept trying copies that did not hold. A new reply keeps two windows' weight of such successes, and all it knows of failures. Simulated:
   a JSON answer of 46 tokens after a file costs 5 to 8 % over plain writing instead of 10 to 15 %; a file written again costs the same.
@@ -1783,8 +1792,11 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
     slowest is -3.0 %, and the plain mean of +12.5 % is carried by five short answers that gain 30 to 115 %. The two loads of an answer lie
     1.0 % apart in the median before (5.3 % at most, and one answer 53 %) and 0.4 % with the prices (2.5 % at most). The table that was timed: 46, 64, 72, 79, 83, 87, 88,
     89 ms for 1 to 8 rows and 114 to 130 for 9 to 16, so the policy now takes 8 rows where it took 3 to 5 while it learned, and 16 rows
-    in 68 steps that kept 10 drafts each. The timing took 3.2 s of the load, and two times of a width lay 1 to 3.5 % apart. On a pair
-    of cards (RTX 3070 + RTX 2070 SUPER) the texts are equal too; its speed is not timed yet.
+    in 68 steps that kept 10 drafts each. The timing took 3.2 s of the load, and two times of a width lay 1 to 3.5 % apart.
+    On an RTX 3070 and an RTX 2070 SUPER as a split, IQ3_S, FP32 rows, sixteen answers of 46 to 300 tokens behind 871 to 1,945 read, two
+    loads a side (cd976f073826 against 70415ae8a989): the same tokens in all four. All 3,256 written tokens together 104.3 s before and
+    101.1 s with the prices (+3.1 %); by answer the median is +1.1 %, ten gain (the most +27 %), five lie within -1.1 % and one of 46
+    tokens is 8.1 % slower in both loads. The timing took 5.3 to 5.4 s of the load there.
 - **The 27B's block drafter against llama.cpp, by text.** One RTX A4000 at its 140 W limit, Qwen3.8-27B UD-IQ3_XXS with the DFlash 2
   drafter, Tegel d15290d81dca with `--spec 8 --kv fp16` (the model's prices, above) against llama.cpp b13708 with its best count of
   drafts (5 a step). Twelve texts, 2,048 tokens read cold, then the same first 32 tokens of the reply given to both and 256 written; one

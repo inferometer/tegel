@@ -760,6 +760,12 @@ endif()
 # which is correct: an engine that targets one GPU should not report a pass for having no GPU.
 basalt_gpu_test(NAME cuda_device_selftest COMMAND basalt-device --selftest)
 
+add_executable(oldgpu_copy_windows_test tests/oldgpu/copy_windows_test.cpp)
+target_include_directories(oldgpu_copy_windows_test PRIVATE src)
+target_link_libraries(oldgpu_copy_windows_test PRIVATE warnings)
+basalt_embed_manifest(oldgpu_copy_windows_test)
+basalt_cpu_test(NAME oldgpu_copy_windows_test COMMAND oldgpu_copy_windows_test)
+
 add_executable(oldgpu_staged_test tests/oldgpu/staged_test.cpp)
 target_include_directories(oldgpu_staged_test PRIVATE src include ${_gpu_include_directories})
 target_link_libraries(oldgpu_staged_test PRIVATE warnings Threads::Threads)

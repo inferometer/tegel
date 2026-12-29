@@ -173,7 +173,7 @@ private:
     float *scan_ = nullptr, *history_ = nullptr;
     uint16_t* kv_ = nullptr;
     uint64_t kv_bytes_ = 0;
-    // a decoded window: the state before it and, by mixer, the window's rows of the projection its recurrence read (keep)
+    // a decoded window: the state before it and, by mixer, the window's rows of the projection its recurrence read (keep), in proj_
     uint8_t* before_ = nullptr;
     float* window_proj_ = nullptr;
     int decoded_ = 0;                              ///< rows of the last forward, if it decoded them

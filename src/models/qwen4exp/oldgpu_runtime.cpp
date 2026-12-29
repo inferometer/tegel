@@ -41,6 +41,7 @@
 #include "models/qwen4exp/oldgpu_prompt_rows.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
 #include "models/qwen4exp/oldgpu_table_check.hpp"
+#include "models/qwen4exp/oldgpu_windows.hpp"
 #include "oldgpu/card_clock.hpp"
 #include "oldgpu/card_rates.hpp"
 #include "oldgpu/cell_copies.hpp"
@@ -263,8 +264,8 @@ public:
     }
     int every_window_to() const override { return backend_ext::kEveryRowCount; }
     int window_rows() const override { return windows_ ? std::min(o_.spec, kRowTokens) : 1; }
-    int lookup_rows() const override { return std::max(window_rows(), copy_rows_); }
-    bool lookup_held() const override { return copy_rows_ > window_rows(); }
+    int lookup_rows() const override { return copy_windows(window_rows(), copy_rows_).copies; }
+    bool lookup_held() const override { return copy_windows(window_rows(), copy_rows_).held; }
     bool keep(int64_t position) override;
     bool keep_exact(int64_t position) override;
     bool drafts() const override { return !o_.mtp.empty(); }

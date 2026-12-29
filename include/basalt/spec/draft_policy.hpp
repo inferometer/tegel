@@ -185,22 +185,18 @@ private:
     int probe_n_ = 0;
 };
 
-/// How wide one request may copy where a wide copy has to be earned (earned()).
+/// How wide one request may copy: the width is earned by its own copies.
 ///
 /// A copy is verified row by row against the pick of that row's own draw, so its width changes nothing in the output. It
-/// only costs time: a sampled or constrained reply leaves its source sooner than a greedy one, and the rows behind that
-/// point were run for nothing; and a model that states its prices (DraftPolicy::priced) pays for a window above the
-/// drafter's whether the copy holds or not. So the width starts at the neural window, doubles while copies hold, and
-/// halves as soon as a wide one breaks off early, with a few rounds at the neural width behind it. The state is the
-/// request's own: the policies above outlive requests and are shared by the slots. Any other request takes the full
-/// width at once (SuffixDrafter::lookup_rows) and neither asks nor trains this.
+/// only costs time: the rows behind the point where the reply leaves its source were run for nothing. So the width starts
+/// at the neural window, doubles while copies hold, and halves as soon as a wide one breaks off early, with a few rounds
+/// at the neural width behind it. The state is the request's own: the policies above outlive requests and are shared by
+/// the slots.
 class WideCopy {
 public:
     static constexpr int kCooldown = 2;       // rounds at the neural width after a wide miss
     static constexpr int kSeriesMisses = 3;   // wide series that broke off in a row before the request proposes no more
 
-    /// Whether the request's copies earn their width: it samples, a grammar constrains it, or the model states prices.
-    static constexpr bool earned(bool greedy, bool constrained, bool priced) { return !greedy || constrained || priced; }
     /// The widest window for a copy behind a match of `match` tokens. `neural`: the drafter's widest window; `lookup`: the
     /// verifier's. At most `neural` means no wide window.
     int cap(int neural, int lookup, int match) const;

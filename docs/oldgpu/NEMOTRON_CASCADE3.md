@@ -64,8 +64,13 @@ RTX 3070.
 ## Windows for repeated text
 
 The model has no draft layer, so a server drafts only by lookup: where a reply repeats text of its conversation, the tokens that followed there
-are verified in one pass of up to 4 rows (`--spec N` sets 2 to 8; `--spec 0`, `--suffix-draft 0` or `--reproducible` turn it off). A refused draft
+are verified in one pass. A request's copies start at up to `--spec N` rows (2 to 8, default 4), or at 8 behind a match of 8 or more tokens, and widen up
+to 16 while they hold; a periodic series may start at 16. `--spec 0`, `--suffix-draft 0` or `--reproducible` turn the windows off. A refused draft
 leaves no trace: the Mamba layers' state and convolution tails are kept before a window and run again over the rows that stay.
+
+Beside their logits the 16 rows take no VRAM of their own: what `keep()` reads again of them lies in rows of a prompt's buffer that a written step does
+not use. A GTX 1080 wrote the same three replies with copies of up to 16 rows as with 4, and one that repeats code 9 % faster (trial build 801f4d4af,
+context 32,768). The checks and speeds below are from builds whose copies had at most `--spec` rows.
 
 - **Tokens:** plain decoding, windows of 4 with right drafts, windows of 6 with wrong drafts mixed in and windows of 8 that run every row gave
   the same 160 tokens after a 705-token prompt, on a GTX 1080, an RTX 2070 SUPER, an RTX 3070 and the two RTX cards with the layers divided
