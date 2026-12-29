@@ -15,6 +15,9 @@ int SessionRuntime::init_before_input() {
     policy.emplace(session().policy_window(), 0.03, session().timed_windows() && !o.reproducible, off_card, session().draft_gain());
     bpolicy.emplace(session().policy_window(), 0.03, session().timed_windows() && !o.reproducible, off_card, session().draft_gain());
     if (const int all = session().every_window_to(); all > 0) policy->whole_tiles_above(all), bpolicy->whole_tiles_above(all);
+    double check[basalt::spec::DraftPolicy::kMaxT], rest[basalt::spec::DraftPolicy::kMaxT];
+    if (const int n = session().window_shape(check, rest, basalt::spec::DraftPolicy::kMaxT); n > 0)   // a batch's rounds cost otherwise
+        policy->shape({check, static_cast<size_t>(n)}, {rest, static_cast<size_t>(n)});
     if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);
