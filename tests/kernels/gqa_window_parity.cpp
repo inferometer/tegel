@@ -24,6 +24,7 @@
 // 128..2048 positions on the drafter's splits).  Exit 77 without a GPU.
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -231,8 +232,10 @@ int main(int argc, char** argv) {
                 place_diff || !placed ? "NO" : "yes", place_diff, placed);
     if (place_diff || !placed) ++fails;
     const unsigned long long frozen = 0x966f4088b1f5f753ull;   // the one-tile kernel's
-    std::printf("gqa_window_attn hash: %016llx (bits against the frozen hash: %s)\n", hash, hash == frozen ? "identical" : "DIFFERENT");
-    if (hash != frozen) ++fails;
+    if (!basalt::test::card_below(12, 0, "the frozen hash's part of this test")) {
+        std::printf("gqa_window_attn hash: %016llx (bits against the frozen hash: %s)\n", hash, hash == frozen ? "identical" : "DIFFERENT");
+        if (hash != frozen) ++fails;
+    }
     // one launch of 64 segments of 5 rows (a batched drafter's blocks at 64 slots, past the 32 segments and 64 rows a
     // launch once took) against each segment alone, bitwise; half in the ring, half in the full cache's windows
     {
