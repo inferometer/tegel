@@ -52,6 +52,7 @@ COLD = 2000                                 # tokens of a new chat
 # Tokens of the kept chat and of a follow-up in it. Coding with agents was seen to read about 25 new tokens for each one written, half of
 # its requests bring more than 12,000 new ones, and to chats of 40,000 and more.
 FOLLOW_UP, DEEP = (16000, 4000), (60000, 12000)
+TALK = (4000, 300)                          # the same for chat and stories: most turns of a chat are the next one in it
 FOR = {"coding": "code", "chat": "chat", "stories": "stories", "mix": "mix"}
 ASKS = {"code": "Write a new Python class for this module that records every change with a timestamp and can print a report. Answer with code only.",
         "chat": "I am new to this. Which three things should I look at first, and why? Explain in a friendly way.",
@@ -297,17 +298,20 @@ def other_text() -> list[dict]:
 
 
 def text_of(use: str, context: int, full: bool = False) -> list[list[dict]]:
-    """The chats of one start: the first gets the server going, each of the others is a turn that is timed. For coding and a mix it is a
-    question in a chat that is kept, for chat and stories the beginning of one."""
+    """The chats of one start: the first is the chat that is kept, each of the others is a turn that is timed. For coding and a mix it is a
+    question in the kept chat, for chat and stories the next turn in it and then the beginning of a new chat."""
     doc = (ROOT / "docs/running.md").read_text(encoding="utf-8")
+    told = {"role": "assistant", "content": "I have read it. What would you like to know or change?"}
     if use in ("chat", "stories"):
-        return [[user("Say hello.")], [user(doc[:COLD * CHARS] + "\n\n" + ASKS[use])]]
+        kept, new = (min(TALK[0], context // 2), TALK[1])
+        text = doc[COLD * CHARS:]                           # not the text of the new chat: that one is read cold
+        chat = [user(text[:kept * CHARS] + "\n\nThis is what I am reading. I have questions about it.")]
+        return [chat, [*chat, told, user(f"{text[kept * CHARS:(kept + new) * CHARS]}\n\n{ASKS[use]}")], [user(doc[:COLD * CHARS] + "\n\n" + ASKS[use])]]
     kept, new = DEEP if full and context >= 2 * DEEP[0] else FOLLOW_UP
     if context < 2 * kept:                                  # a short chat then, of the same shape
         kept, new = context // 2, context // 8
     code = sources()
     chat = [user(code[:kept * CHARS] + "\n\nThis is the project I work on. Read it, I have questions about it.")]
-    told = {"role": "assistant", "content": "I have read it. What would you like to know or change?"}
     more = {"code": code[kept * CHARS:(kept + new) * CHARS], "chat": doc[:1100], "stories": doc[1100:2200]}
     return [chat, *([*chat, told, user(f"{more[k]}\n\n{ASKS[k]}")] for k in (("code",) if use == "code" else ASKS))]
 

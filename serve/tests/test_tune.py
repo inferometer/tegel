@@ -365,7 +365,13 @@ def test_a_start_is_timed_with_the_text_of_the_use(tmp_path, monkeypatch):
     assert given["engine"] == {"conversation-cache-mib": 512} and given["models"] == [{"model": "m.basalt", "mtp": "d.basalt"}]
     asked = []
     tune.Tune("tegel", tmp_path / "c.json", "stories", 300, {}, 131072).measure(entry)
-    assert "lighthouse" in asked[4][0][0]["content"] and [n for _, n in asked] == [16, 16, 256, 16, 256] and asked[2][0] != asked[4][0]
+    # hello, the kept chat and both turns once before; then the kept chat, the next turn in it and a new chat
+    assert [n for _, n in asked] == [16, 16, 160, 160, 16, 160, 160] and all("lighthouse" in asked[i][0][-1]["content"] for i in (5, 6))
+    kept, turn, cold = (asked[i][0] for i in (4, 5, 6))
+    assert turn[:1] == kept and len(turn) == 3 and len(cold) == 1 and cold[0]["content"][:200] not in kept[0]["content"]
+    assert 4000 * 4 <= len(kept[0]["content"]) < 4100 * 4 and 300 * 4 <= len(turn[2]["content"]) < 400 * 4 and len(cold[0]["content"]) > 2000 * 4
+    short = tune.text_of("chat", 4096)
+    assert len(short) == 3 and 2048 * 4 <= len(short[0][0]["content"]) < 2148 * 4
     asked = []
     tune.Tune("tegel", tmp_path / "c.json", "code", 300, {}, 131072, full=True).measure(entry, "N-gram table")
     assert [n for _, n in asked] == [1, 16, 16, 480, 16, 480]     # other text first
