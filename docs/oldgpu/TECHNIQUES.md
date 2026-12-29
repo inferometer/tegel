@@ -966,11 +966,12 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   but 45.4 to 44.3 at 4,000. Same bits.
 - **K/V in INT8:** half the room. It changes the output and needs a KL comparison. Inkling: `src/models/inkling2/oldgpu/cells.cuh`, the kernels
   take the format as a template argument. It costs that model accuracy measurably, so FP16 stays its default ([INKLING2.md](INKLING2.md#kv)).
-  Qwen3.6-35B-A3B and Qwen3.8-27B: `--kv int8`, codes of 8 bits with a scale for each 32 values (`src/oldgpu/attend.cu`, `attend_cores.cu`),
+  Qwen3.6-35B-A3B: `--kv int8`, codes of 8 bits with a scale for each 32 values (`src/oldgpu/attend.cu`, `attend_cores.cu`),
   272 bytes a cell in place of 512. Qwen3.6 UD-IQ2_M on an RTX 3060, cc16aab6b, 1,280 scored rows: against FP16 the first choice is equal
   in 98.98 % of the written rows (KLD 0.00114) and 99.06 % of the read ones (0.00229), no more than two FP16 programs differ; reading
   is 1 / 3 / 4 % slower at 2,048 / 8,192 / 16,384 and writing level to 2 % slower, on a card that holds every expert either way. Its gain,
-  experts that keep their places at a long context on a smaller card, is not measured, so it is off unless asked for. The 27B has not run it.
+  experts that keep their places at a long context on a smaller card, is not measured, so it is off unless asked for. Qwen3.8-27B
+  shares the attention and refuses the option until it has run there.
 - **Full attention with its K/V in RAM, `--kv zha`:** the card holds summaries of every 64 keys, and a row reads only the chunks they rank best.
   For chats too long for the card; it changes the output more than INT8. The method and most kernels are CrownedSilverFox's (PolyStrata #336, commit
   8d510bf9e, MIT, after arXiv 2610.42112). Code: `src/oldgpu/zha*`, which takes any model with 128 values a head and three query heads for a

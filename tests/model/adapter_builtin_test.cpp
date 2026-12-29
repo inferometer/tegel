@@ -329,7 +329,7 @@ int main(int argc, char** argv) {
         {"qwen35", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
 #endif
 #if defined(BASALT_TEGEL_OLDGPU)
-        {"qwen35moe", {"fp16"}, {}},
+        {"qwen35moe", {"fp16", "int8"}, {}},
 #else
         {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
 #endif
