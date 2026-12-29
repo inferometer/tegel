@@ -1050,8 +1050,8 @@ has the same bits beside any others, in any block and on any card of a run.
   | 8 texts at 60,000 tokens | -0.00170 | +0.00102 | +0.050 | -0.021 |
 
   A greedy text can still get another word where two are nearly equal.
-- **Muse Glimmer 1.5 and Qwen3.8-27B** (`--row-inputs int16`; their `auto` where every card of the run is an RTX 30 and no MLP lies in
-  host memory, else `auto` is FP32: `oldgpu::own_row_inputs()`, and the start's line says which form the run took and why): every matrix of the layers and the head, through `Dense`
+- **Muse Glimmer 1.5 and Qwen3.8-27B** (`--row-inputs int16`; their `auto` where every card of the run is an RTX 30, no MLP lies in
+  host memory and the file is led by the types IQ1 to IQ3, else `auto` is FP32: `oldgpu::own_row_inputs()`, and the start's line says which form the run took and why): every matrix of the layers and the head, through `Dense`
   (`Room::few_fine`), where the whole model lies on RTX 20 or RTX 30 cards. The CPU has no 16-bit rows for these models, so as soon as one
   MLP lies in host memory every row is FP32 whatever the flag says (`oldgpu::row_inputs()`, `src/oldgpu/row_inputs.hpp`, with its host
   test). Until b03502f55 the MLP matrices, over half of a written token, stayed FP32 with this flag, because `Dense` kept FP32 rows for a
@@ -1124,8 +1124,14 @@ has the same bits beside any others, in any block and on any card of a run.
   | 8 | 55.6 | 65.2 | +17 % | 91.9 | 202.7 | +121 % |
 
   So do not turn it on there in the hope of speed.
-- **Gap:** no accuracy test for Muse and the 27B yet, whose `auto` is FP32. The other models on `RowExperts` and `Dense` could have it, each after
-  a test of its own.
+- **How far the default reaches for Muse and the 27B:** as far as the accuracy runs. Each used one file (Muse GSQ-RCO IQ3_S, the 27B
+  UD-IQ3_XXS), with 67 and 70 % of the bytes of the layers' and the output matrices in the types IQ1 to IQ3. `auto` therefore takes
+  `int16` only for a file with over half of those bytes in IQ1 to IQ3 (`RowFile::measured()`, counted from the file's tensors at the
+  start). Of the 27B's public files that is UD-IQ1_S to UD-IQ3_S and UD-Q2_K_XL (59 to 90 %); UD-Q3_K_XL (40 %), UD-IQ4_XS (15 %)
+  and the Q4 to Q8 files keep FP32, with the reason in the start's line, and take `int16` by the flag. With 8-bit inputs it was the
+  higher types where long texts missed the limits (40), so a file led by them needs a run of its own before the default is widened.
+- **Gap:** the 27B's UD-Q3_K_XL and higher files have no accuracy run with `int16`; neither model has one with pictures in the prompt.
+  The other models on `RowExperts` and `Dense` could have 16-bit inputs, each after a test of its own.
 
 ### 30 Recurrence in chunks on tensor cores
 - **What:** a delta-rule recurrence takes a row after the other, each a walk over the state. 16 rows can be solved at once: their

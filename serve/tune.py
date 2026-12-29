@@ -257,6 +257,21 @@ def tensor_type(pack: Path, name: str) -> str:
     return ""
 
 
+LOW_TYPES = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S"}
+ROW_TYPES = LOW_TYPES | {"IQ4_XS", "IQ4_NL", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0"}
+
+
+def led_by_low_types(pack: Path) -> bool:
+    """Whether the matrices that rounded rows read (the layers' and the output matrix) are IQ1 to IQ3 in over half of their bytes: the
+    kind of file that --row-inputs auto takes 16-bit inputs for (src/oldgpu/row_inputs.hpp, RowFile). A pack that does not say: no."""
+    low = more = 0
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError, struct.error):
+        for name, t in json.loads(setup_packs.ModelFile(str(pack)).read("meta"))["tensors"].items():
+            if (name.startswith("blk.") or name == "output.weight") and len(t["shape"]) >= 2 and t["type"] in ROW_TYPES:
+                low, more = (low + t["bytes"], more) if t["type"] in LOW_TYPES else (low, more + t["bytes"])
+    return low > more
+
+
 def rounding(option: dict, model: dict, entry: dict, shared: dict, report: dict, folder: Path) -> Choices | str:
     """The exact form and the one that rounds more, where this program, these cards and this file can run the second."""
     key, exact, rounded = option["flag"], *option["choices"]
@@ -268,8 +283,8 @@ def rounding(option: dict, model: dict, entry: dict, shared: dict, report: dict,
     known = {str(c["index"]): c for c in table.usable_cards(report)}
     if not all(i in known and float(known[i]["arch"]) >= option.get("arch-min", 0) for i in card_list(entry)):
         return option["cards"]
-    if "own" in option and all(float(known[i]["arch"]) >= option["own-arch-min"] for i in card_list(entry)):
-        return option["own"]            # the model's default rounds here already: no offer of a coarser form against "not rounded"
+    if "own" in option and all(float(known[i]["arch"]) >= option["own-arch-min"] for i in card_list(entry)) and led_by_low_types(folder / entry["model"]):
+        return option["own"]            # the model's default rounds here already: no offer of this or a coarser form against "not rounded"
     if (needs := option.get("tensor")) and (has := tensor_type(folder / entry["model"], needs["name"])) != needs["type"]:
         return f"it takes {needs['name']} in {needs['type']}, and this file has it in {has or 'another type'}"
     return Choices(exact, [(rounded, entry | {key: option["value"]})])

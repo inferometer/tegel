@@ -308,6 +308,24 @@ measured = [
     { on = "an RTX 3070 with an RTX 2070 SUPER", cards = 2, code = [35, 38], chat = [18, 23], stories = [10, 21] },
 ]
 
+# docs/oldgpu/TECHNIQUES.md, 46: the default for files led by IQ1 to IQ3; offered for the other files, which have no accuracy run
+[[models.rounding]]
+flag = "row-inputs"
+value = "int16"
+title = "Inputs of written tokens in 16 bits"
+choices = ["not rounded", "in 16 bits"]
+faster = "Rounding the inputs of written tokens' large products to 16 bits"
+speeds = "turn"
+arch-min = 8.0
+cards = "it is timed on RTX 30 cards only"
+own-arch-min = 8.0
+own = "on RTX 30 cards that hold the whole model these inputs are rounded to 16 bits by default with this kind of file. The way back to exact rows is row-inputs = \"fp32\" in the settings"
+price = "It changes the output slightly. Our tests lost nothing with it in chats and after 16,000 and 32,000 tokens."
+file = "UD-IQ3_XXS"
+figures = """16 bits minus FP32 inputs; KLD (at most, 95 %) and best token in points: 72 conversations against the BF16 model -0.0000002 (+0.0000004) \
+and 0.00 (the replies are another model's words); 6 texts at 16,000 tokens 0.000000 (+0.000000) and 0.00, at 32,000 tokens \
++0.0004 (+0.0009) and 0.00. Tegel's limits are +0.002 and -0.3."""
+
 # docs/oldgpu/TECHNIQUES.md, 40: it failed the depth test and is here because such trade-offs are to be offered with their price
 [[models.rounding]]
 flag = "row-inputs"
@@ -318,9 +336,10 @@ faster = "Rounding the inputs of written tokens' large products to 8 bits"
 speeds = "turn"
 arch-min = 7.5
 cards = "a GTX card writes its rows exactly, and so does an RTX card beside one"
-# --row-inputs auto is int16 where every card is an RTX 30 and the whole model lies on the cards (docs/oldgpu/TECHNIQUES.md, 46)
+# --row-inputs auto is int16 where every card is an RTX 30, the whole model lies on the cards and the file is led by IQ1 to IQ3
+# (docs/oldgpu/TECHNIQUES.md, 46)
 own-arch-min = 8.0
-own = "on RTX 30 cards that hold the whole model these inputs are rounded to 16 bits by default, which lost nothing in our tests; 8 bits are not offered on top of that. The way back to exact rows is row-inputs = \"fp32\" in the settings"
+own = "on RTX 30 cards that hold the whole model these inputs are rounded to 16 bits by default with this kind of file, which lost nothing in our tests; 8 bits are not offered on top of that. The way back to exact rows is row-inputs = \"fp32\" in the settings"
 price = "It changes the output. In chats our tests lost nothing. In long texts the most likely word differed from exact arithmetic in about 3 more positions of 1,000 after 16,000 tokens and 2 more after 32,000, which is outside Tegel's limit of 3 once the uncertainty is counted."
 file = "UD-IQ3_XXS"
 figures = """8 bits minus FP32 inputs; KLD (at most, 95 %) and best token in points (at least): 72 conversations against the BF16 model \
@@ -368,6 +387,24 @@ measured = [
     { on = "an RTX 3070 with an RTX 2070 SUPER", cards = 2, code = [35, 35], chat = [39, 39], stories = [18, 29] },
 ]
 
+# docs/oldgpu/TECHNIQUES.md, 46: the default for files led by IQ1 to IQ3; offered for the other files, which have no accuracy run
+[[models.rounding]]
+flag = "row-inputs"
+value = "int16"
+title = "Inputs of written tokens in 16 bits"
+choices = ["not rounded", "in 16 bits"]
+faster = "Rounding the inputs of written tokens' large products to 16 bits"
+speeds = "turn"
+arch-min = 8.0
+cards = "it is timed on RTX 30 cards only"
+own-arch-min = 8.0
+own = "on RTX 30 cards that hold the whole model these inputs are rounded to 16 bits by default with this kind of file. The way back to exact rows is row-inputs = \"fp32\" in the settings"
+price = "It changes the output slightly. Our tests lost nothing with it in chats and after 16,000 and 32,000 tokens."
+file = "GSQ-RCO-IQ3_S"
+figures = """16 bits minus FP32 inputs; KLD (at most, 95 %) and best token in points (at least): 72 conversations against the BF16 model \
++0.000003 (+0.000010) and 0.00; 6 texts at 16,000 tokens -0.00003 (+0.00004) and +0.02 (-0.01), at 32,000 tokens 0.000000 (+0.000001) \
+and +0.03. Tegel's limits are +0.002 and -0.3."""
+
 # docs/oldgpu/TECHNIQUES.md, 40: it missed the depth test and is here because such trade-offs are to be offered with their price
 [[models.rounding]]
 flag = "row-inputs"
@@ -378,9 +415,10 @@ faster = "Rounding the inputs of written tokens' large products to 8 bits"
 speeds = "turn"
 arch-min = 7.5
 cards = "a GTX card writes its rows exactly, and so does an RTX card beside one"
-# --row-inputs auto is int16 where every card is an RTX 30 and the whole model lies on the cards (docs/oldgpu/TECHNIQUES.md, 46)
+# --row-inputs auto is int16 where every card is an RTX 30, the whole model lies on the cards and the file is led by IQ1 to IQ3
+# (docs/oldgpu/TECHNIQUES.md, 46)
 own-arch-min = 8.0
-own = "on RTX 30 cards that hold the whole model these inputs are rounded to 16 bits by default, which lost nothing in our tests; 8 bits are not offered on top of that. The way back to exact rows is row-inputs = \"fp32\" in the settings"
+own = "on RTX 30 cards that hold the whole model these inputs are rounded to 16 bits by default with this kind of file, which lost nothing in our tests; 8 bits are not offered on top of that. The way back to exact rows is row-inputs = \"fp32\" in the settings"
 price = "It changes the output. In chats our tests lost nothing. In texts of 16,000 tokens the model chose another first word in 4 more positions of 1,000, which is outside Tegel's limit of 3; at 32,000 tokens in 2 more."
 file = "GSQ-RCO-IQ3_S"
 figures = """8 bits minus FP32 inputs, both against exact arithmetic throughout; KLD (at most, 95 %) and best token in points (at least): \

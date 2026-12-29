@@ -13,6 +13,7 @@
 #include "models/qwen35/meta.hpp"
 #include "models/qwen35/sizing.hpp"
 #include "oldgpu/cells.hpp"
+#include "oldgpu/pack_form.hpp"
 #include "oldgpu/token_rows.hpp"
 
 #include <algorithm>
@@ -74,7 +75,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     half_cores_ = core::devices_tensor_cores({setups.front().device, setups.back().device});
     using basalt::oldgpu::RowInputs;
     cards_ = {half_cores_, core::devices_least_cc({setups.front().device, setups.back().device})};
-    const RowInputs asked = basalt::oldgpu::row_inputs_of(req.row_inputs, basalt::oldgpu::own_row_inputs(cards_));   // --row-inputs
+    const RowInputs asked = basalt::oldgpu::row_inputs_of(req.row_inputs, basalt::oldgpu::own_row_inputs(cards_, row_file_));   // --row-inputs
     const bool rounded = basalt::oldgpu::row_inputs(asked, half_cores_, 0) != RowInputs::Fp32;
     few_rows_ = rounded;
     for (const Stage::Setup& s : setups) {   // q8_few_kernel's copies to shared memory: sm_80 and newer
@@ -147,7 +148,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     }
     int hosted = 0;
     for (const Stage::Setup& s : setups) hosted += s.hosted;
-    rows_why_ = basalt::oldgpu::choose_row_inputs(req.row_inputs, cards_, hosted).why;
+    rows_why_ = basalt::oldgpu::choose_row_inputs(req.row_inputs, cards_, hosted, row_file_).why;
     if (basalt::oldgpu::row_inputs(asked, half_cores_, hosted) == RowInputs::Fp32) {
         for (Stage::Setup& s : setups) s.few_codes = false, s.window = window_;
         few_rows_ = false, lookup_ = window_;
@@ -161,7 +162,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (req.paths.empty()) return fail("no model path");
     if (req.sessions > 1) return {model::Status::Refused, "qwen35: one slot only on this card"};
     pack_.file = std::make_unique<GgufFile>(req.paths.front());
-    for (const TensorInfo& t : pack_.file->tensors()) pack_.tensors[t.name] = &t;
+    for (const TensorInfo& t : pack_.file->tensors()) {
+        pack_.tensors[t.name] = &t;
+        if (t.shape.size() >= 2 && (t.name.rfind("blk.", 0) == 0 || t.name == "output.weight"))   // what rounded rows read: --row-inputs auto
+            basalt::oldgpu::add_matrix(row_file_, basalt::oldgpu::block_type(static_cast<int>(t.type)), tensor_payload_bytes(t));
+    }
     pack_.geo = geometry(*pack_.file, err_);
     if (!err_.empty()) return fail(err_);
     if (const std::string why = Stage::refusal(pack_.geo); !why.empty()) return {model::Status::NotImplemented, "qwen35: " + why};

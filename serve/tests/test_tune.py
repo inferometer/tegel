@@ -470,27 +470,49 @@ def test_what_rounds_more_is_tried_where_the_cards_and_the_file_can_run_it(tmp_p
     assert found(MATRIX, entry, G1080) == [("the likeliest words only", {"head-shortlist": True})]
 
 
-def test_where_the_default_rounds_already_the_coarser_form_is_not_offered_and_the_way_back_is_named(tmp_path):
+def test_where_the_default_rounds_already_no_rounding_is_offered_and_elsewhere_16_bits_are(tmp_path, monkeypatch):
     for name in ("muse", "qwen38-27b"):
         model = next(m for m in table.load() if m["model"] == name)
-        rows8, = model["rounding"]
+        rows16, rows8 = model["rounding"]
         entry = {"model": model["pack"], "gpu": "0"}
+        assert (rows16["value"], rows8["value"]) == ("int16", "int8") and rows16["own-arch-min"] == rows8["own-arch-min"] == 8.0
 
-        def found(*cards):
-            c = tune.rounding(rows8, model, {**entry, "gpu": ",".join(str(c["index"]) for c in cards)}, {}, report(*cards), tmp_path)
+        def found(option, *cards):
+            c = tune.rounding(option, model, {**entry, "gpu": ",".join(str(c["index"]) for c in cards)}, {}, report(*cards), tmp_path)
             return c if isinstance(c, str) else [(label, {k: v for k, v in e.items() if k not in entry and k != "gpu"}) for label, e in c.others]
-        assert rows8["own-arch-min"] == 8.0
-        back = found(R3070)                                     # every card an RTX 30: the default is int16 there
-        assert isinstance(back, str) and "16 bits by default" in back and 'row-inputs = "fp32"' in back and "not offered" in back
-        assert found(R2070) == [("in 8 bits", {"row-inputs": "int8"})]                                  # an RTX 20: the default is exact, the offer stands
-        assert found(R3070, {**R2070, "index": 1}) == [("in 8 bits", {"row-inputs": "int8"})]           # and so with one beside an RTX 30
-        assert "GTX" in found(G1080) and "GTX" in found(R3070, {**G1080, "index": 1})
+        monkeypatch.setattr(tune, "led_by_low_types", lambda _pack: True)       # a file of the measured kind: on RTX 30 the default is int16
+        for option in (rows16, rows8):
+            back = found(option, R3070)
+            assert isinstance(back, str) and "16 bits by default" in back and 'row-inputs = "fp32"' in back
+        assert "not offered" in found(rows8, R3070)
+        monkeypatch.setattr(tune, "led_by_low_types", lambda _pack: False)      # another file: the default is exact, and both are offered
+        assert found(rows16, R3070) == [("in 16 bits", {"row-inputs": "int16"})] and found(rows8, R3070) == [("in 8 bits", {"row-inputs": "int8"})]
+        for kind in (True, False):
+            monkeypatch.setattr(tune, "led_by_low_types", lambda _pack, kind=kind: kind)
+            assert found(rows8, R2070) == [("in 8 bits", {"row-inputs": "int8"})]                             # an RTX 20: the default is exact
+            assert found(rows8, R3070, {**R2070, "index": 1}) == [("in 8 bits", {"row-inputs": "int8"})]      # and so with one beside an RTX 30
+            assert "RTX 30 cards only" in found(rows16, R2070) and "RTX 30 cards only" in found(rows16, R3070, {**R2070, "index": 1})
+            assert "GTX" in found(rows8, G1080) and "GTX" in found(rows8, R3070, {**G1080, "index": 1})
+
+
+def test_a_packs_kind_is_read_from_its_tensors(tmp_path, monkeypatch):
+    def pack(tensors):
+        monkeypatch.setattr(tune.setup_packs, "ModelFile", lambda _path: type("F", (), {"read": lambda self, _part: json.dumps({"tensors": tensors})})())
+        return tune.led_by_low_types(tmp_path / "x.basalt")
+    t = lambda kind, size, dims=2: {"type": kind, "bytes": size, "shape": [4] * dims}
+    assert pack({"blk.0.ffn_up.weight": t("IQ3_XXS", 7047), "blk.0.attn_q.weight": t("IQ4_XS", 2000), "output.weight": t("Q4_K", 961)})    # 70 %
+    assert not pack({"blk.0.ffn_up.weight": t("IQ3_S", 4756), "blk.0.attn_q.weight": t("IQ4_XS", 7238)})                                  # 40 %
+    assert not pack({"blk.0.ffn_up.weight": t("Q8_0", 9000), "token_embd.weight": t("IQ3_S", 99999), "blk.0.norm.weight": t("IQ3_S", 99999, 1)})
+    assert not pack({"blk.0.ffn_up.weight": t("BF16", 9000)}) and not pack({})
+    monkeypatch.setattr(tune.setup_packs, "ModelFile", lambda _path: (_ for _ in ()).throw(OSError("no such file")))
+    assert not tune.led_by_low_types(tmp_path / "none.basalt")
 
 
 def test_only_a_model_with_an_accuracy_test_has_what_rounds_more():
     have = {m["model"] for m in table.load() if m.get("rounding")}
     assert have == {"qwen4", "muse", "qwen38-27b"} and all(o["price"] and o["figures"] and o["file"] == "UD-IQ4_XS" for o in QWEN["rounding"])
-    rows8, = next(m for m in table.load() if m["model"] == "muse")["rounding"]      # it missed a depth: the price has to say so
+    rows16, rows8 = next(m for m in table.load() if m["model"] == "muse")["rounding"]
+    assert (rows16["flag"], rows16["value"], rows16["file"]) == ("row-inputs", "int16", "GSQ-RCO-IQ3_S") and "lost nothing" in rows16["price"]      # it missed a depth: the price has to say so
     assert (rows8["flag"], rows8["value"]) == ("row-inputs", "int8") and "outside Tegel's limit" in rows8["price"] and "-0.40 (-0.57)" in rows8["figures"]
     assert "60,000 tokens +0.0016 (+0.0030)" in ATTENTION["figures"] and "17,408 test positions" in MATRIX["price"]
 
