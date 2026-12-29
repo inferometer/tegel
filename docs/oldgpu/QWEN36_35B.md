@@ -4,8 +4,8 @@ An old-GPU build runs [Qwen3.6-35B-A3B](../models/qwen36-35b-a3b.md) (`qwen35moe
 `src/models/qwen35/oldgpu`, with the routed experts in the shared expert tier of `src/oldgpu`. The upstream runtime needs FP4 tensor cores and
 a 24 GB card.
 
-**Status: the real model answers and matches llama.cpp; no speed figure yet.** Unsloth's UD-IQ2_M file was converted, verified and run on
-an RTX 3060 ([On the real model](#on-the-real-model)). Speed, two cards, the drafter, the other file sizes and GTX 10 cards have not run.
+**Status: the real model answers and matches llama.cpp, and one card has a speed table.** Unsloth's UD-IQ2_M file was converted, verified and run on
+an RTX 3060 ([On the real model](#on-the-real-model)). There is a [first speed table](#speed) from that card. Two cards, the drafter, the other file sizes and GTX 10 cards have not run.
 Numbers on this page that are not from that run or from the synthetic test are calculated from tensor sizes, and say so.
 
 ## Pack
@@ -111,10 +111,14 @@ Q5_K and Q6_K), converted to a pack of the same size whose every section verifie
 - With room for 4,717 of the 10,240 experts on the card, the rest in RAM, all 1,280 rows had the same bytes as with every expert on the
   card, decoded and with the long prompt. Tokens decoded in windows of 1 and of 16 from the first token on had the bytes of the decoded
   rows (three conversations).
-- With the conversation cache on (the default), a long prompt's rows differ a little from the same prompt with `--prompt-cache 0`: mean KLD
-  0.00133, first choice equal in 98.83 % of the rows. The server then reads the prompt up to a kept state and the rest in a second pass,
-  and a long piece's rounding depends on the rows it holds. That cause is read from the log and the code; the run that separates it from
-  the other candidates has not come back.
+- With the conversation cache on (the default), a long prompt is read up to a state the server keeps and the rest in a second pass, and
+  a long piece's rounding depends on the rows it holds. So a prompt read in one piece (`--prompt-cache 0`) and the same prompt cut by the
+  cache differ in their last digits: mean KLD 0.00133 between them, first choice equal in 98.83 % of the rows, a fifth of what llama.cpp
+  differs from itself. Against llama.cpp the two are level: 97.42 % and 0.00620 in one piece, 97.58 % and 0.00627 cut by the cache. That
+  the cache's cut is the cause was tested: with the cache on and nothing else changed, conversations had the bytes of the same
+  conversations sent in several requests (4 of 4), and not those of `--prompt-cache 0` (0 of 4).
+- Since the gated delta net reads long prompts in chunks (commit `903d91354`), a long prompt's rows have other last digits again (mean KLD
+  0.00241 against before); against llama.cpp they are level with before, 97.34 % and 0.00657. Decoded rows kept their bytes (3 of 3).
 - The kernel tests passed on that card: `oldgpu_kernels_test` 176 checks, `oldgpu_dense_parity` 532, `oldgpu_hybrid_parity` 60,
   `oldgpu_experts_test` 120, `qwen35_oldgpu_moe_test` 25, `oldgpu_routing_parity`.
 
@@ -123,6 +127,25 @@ from its log afterwards: 65 tokens a second read, no line of a CUDA device). Its
 itself" above is the CPU against the CPU; the same rows computed on the card have not come back.
 
 The speeds in that run's log come from prompts of a few dozen tokens and are not benchmarks.
+
+## Speed
+
+RTX 3060 12 GB (power limit 100 W, Ryzen 7 3700X), UD-IQ2_M, `--kv fp16 --spec 0 --max-context 16896`, the conversation cache off, each prompt
+read cold and 128 tokens written; this runtime at `903d91354` and llama.cpp b13759 (`-c 16896 -ub 512 -ctk f16 -ctv f16 -fa on`) on the same
+GGUF and token ids, in the order A B B A, one load each; the mean of each one's two loads. 29 December.
+
+| prompt tokens | read, this runtime | read, llama.cpp | written, this runtime | written, llama.cpp |
+|---|---|---|---|---|
+| 2,048 | 2,617 tok/s | 1,707 | 83.0 tok/s | 80.0 |
+| 8,192 | 2,421 | 1,742 | 81.6 | 79.5 |
+| 16,384 | 2,199 | 1,679 | 78.3 | 76.1 |
+
+- Reading is 1.53, 1.39 and 1.31 times llama.cpp's. Writing is level: llama.cpp's own two loads differ by 6.7 % at 2,048 (77.4 and 82.6),
+  more than the gap between the two programs.
+- llama.cpp placed the model itself and did not hold all of it on the card: its log says that tensors were kept on the CPU, and the card held
+  10,941 MiB against this runtime's 11,147 with every expert on it. Which tensors is not known yet. A card that holds the whole model in both
+  programs has not been measured.
+- The load average was 7.7 when the first load began and 2.9 by the last, so the machine had not been idle before the run.
 
 ## Checked
 

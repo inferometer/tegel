@@ -156,3 +156,8 @@ One conversation at a time, no images, `--kv` fp16 (the default) or int8, no `--
 `--kv int8` came with the attention this runtime shares with Qwen3.6-35B-A3B (codes of 8 bits with a scale for each 32 values, 272 bytes a
 cell instead of 512). For this model it has not run: neither its price in accuracy nor its gain is measured, the setup does not offer it
 (it takes each model's default, fp16), and nobody should use it here before it is measured.
+
+A long prompt read in one piece and the same prompt cut by the conversation cache (the default: the server reads up to a state it keeps, then
+the rest) have different last digits, because a long piece's rounding depends on the rows it holds. That is the server's and this runtime's
+shared code; it was measured with Qwen3.6-35B-A3B ([there](QWEN36_35B.md#on-the-real-model): mean KLD 0.00133 between the two, both level
+against llama.cpp), not with this model.
