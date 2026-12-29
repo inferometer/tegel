@@ -324,11 +324,15 @@ int main(int argc, char** argv) {
     const std::vector<KvExpect> kv_expect = {
         {"qwen4exp", {"fp16", "int8", "nvfp4", "k8v4", "k8v5"}, {"k8v5"}},
 #if defined(BASALT_TEGEL_OLDGPU)
-        {"qwen35", {"fp16"}, {}},
+        {"qwen35", {"fp16", "int8"}, {}},
 #else
         {"qwen35", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
 #endif
+#if defined(BASALT_TEGEL_OLDGPU)
+        {"qwen35moe", {"fp16"}, {}},
+#else
         {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
+#endif
         {"deepseek41", {"fp8", "fp16"}, {}},
         {"hy4flash", {"fp16", "fp8", "f32"}, {}},
 #if defined(BASALT_TEGEL_OLDGPU)
@@ -475,10 +479,10 @@ int main(int argc, char** argv) {
         for (const auto& [arch, supported] : kv_declared) {
 #if defined(BASALT_TEGEL_OLDGPU)
             // the row lists the upstream build's formats, its text this one's
-            if (arch == "mistral5" || arch == "qwen35" || arch == "museglimmer" || arch == "inkling2") {
+            if (arch == "mistral5" || arch == "qwen35" || arch == "qwen35moe" || arch == "museglimmer" || arch == "inkling2") {
                 const char* text = arch == "mistral5" ? "takes `fp16` (its default) or `fp8` for Mistral 5 Nano"
                                    : arch == "inkling2" ? "and `fp16` or `int8` for Flash-Next, Qwen4-35B-A3B and Inkling 2 Mini"
-                                                        : "An old-GPU build keeps Qwen3.8-27B and Muse Glimmer 1.5 in `fp16` alone";
+                                                        : "An old-GPU build keeps Qwen3.8-27B, Qwen3.6-35B-A3B and Muse Glimmer 1.5 in `fp16` alone";
                 check(row.find(text) != std::string::npos, (std::string("docs: the `kv` row names the format of ") + arch + " on an old-GPU build").c_str());
                 continue;
             }

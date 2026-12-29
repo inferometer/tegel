@@ -521,6 +521,11 @@ target_include_directories(respell_bound_test PRIVATE src/program/serve include 
 target_link_libraries(respell_bound_test PRIVATE serve_shared warnings)
 basalt_embed_manifest(respell_bound_test)
 basalt_cpu_test(NAME respell_bound_test COMMAND respell_bound_test)
+add_executable(policy_prices_test tests/program/policy_prices_test.cpp)
+target_include_directories(policy_prices_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(policy_prices_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(policy_prices_test)
+basalt_cpu_test(NAME policy_prices_test COMMAND policy_prices_test)
 set_tests_properties(respell_bound_test PROPERTIES TIMEOUT 60)
 # SessionRequest::prepare_image over contiguous image pads and mismatch checks (CPU only)
 add_executable(prepare_image_test tests/program/prepare_image_test.cpp)
@@ -725,3 +730,15 @@ endif()
 # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
 # which is correct: an engine that targets one GPU should not report a pass for having no GPU.
 basalt_gpu_test(NAME cuda_device_selftest COMMAND basalt-device --selftest)
+
+add_executable(oldgpu_staged_test tests/oldgpu/staged_test.cpp)
+target_include_directories(oldgpu_staged_test PRIVATE src include ${_gpu_include_directories})
+target_link_libraries(oldgpu_staged_test PRIVATE warnings Threads::Threads)
+basalt_embed_manifest(oldgpu_staged_test)
+basalt_cpu_test(NAME oldgpu_staged_test COMMAND oldgpu_staged_test)
+
+add_executable(oldgpu_expert_math_test tests/oldgpu/expert_math_test.cpp)
+target_include_directories(oldgpu_expert_math_test PRIVATE src)
+target_link_libraries(oldgpu_expert_math_test PRIVATE warnings)
+basalt_embed_manifest(oldgpu_expert_math_test)
+basalt_cpu_test(NAME oldgpu_expert_math_test COMMAND oldgpu_expert_math_test)

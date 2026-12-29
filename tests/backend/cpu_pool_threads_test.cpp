@@ -23,11 +23,8 @@ void same(int got, int want, const char* what) {
     failed += got != want;
 }
 
-int threads_now() {
-    int n = 0;
-    for ([[maybe_unused]] const auto& t : fs::directory_iterator("/proc/self/task")) ++n;
-    return n;
-}
+/// 0 where the OS has no list of them.
+int threads_now() { return platform::threads_in_disk_wait().threads; }
 
 /// One product large enough for several tasks; n as run_cpu_swiglu takes it.
 bool compute(int n) {
@@ -64,11 +61,14 @@ int main() {
     same(on16("0::/box\n"), 16, "cgroup v2, no quota");
     fs::remove_all(dir);
 
-#if defined(__linux__)
+    const int before = threads_now();
+    if (before == 0) {
+        std::printf(failed ? "FAILED\n" : "all passed\n");
+        return failed != 0;
+    }
     const int cores = std::clamp(static_cast<int>(platform::detect_cpu_topology(false).worker_cores.size()), 1, 64);
     const double quota = kernels::cpu::cgroup_cpu_quota();
     std::printf("this machine: %d cores, quota %.2f CPUs (0: none)\n", cores, quota);
-    const int before = threads_now();
     if (cores >= 3) {
         failed += !compute(2);
         same(threads_now() - before, 2, "a call for 2");
@@ -78,7 +78,6 @@ int main() {
     failed += !compute(0);
     const int by_default = cpu_pool_threads(cores, quota);
     same(threads_now() - before, std::max(cores >= 3 ? 3 : 0, by_default == 1 ? 0 : by_default), "then one for the default");
-#endif
     std::printf(failed ? "FAILED\n" : "all passed\n");
     return failed != 0;
 }

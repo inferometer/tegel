@@ -83,10 +83,16 @@ inline constexpr VramReserveDefault kNemotronhReserve = {
 inline constexpr VramReserveDefault kQwen35Reserve = {
     "qwen35", 0, 0, "nothing: the model's plan counts what it allocates", ""};
 
+/// The routed-expert variant on an old GPU (src/models/qwen35/oldgpu): the other old-card expert runtimes' figure, borrowed,
+/// not measured for this model. Read through old_gpu_reserve_mib. Basalt's own runtime of it keeps kQwen35Reserve.
+inline constexpr VramReserveDefault kQwen35MoeReserve = {
+    "qwen35moe", 512, 512, "the room the expert tier never grows into: the kernels loaded at their first launch and the prompt products' pools",
+    "512 MiB on Qwen3.6-35B-A3B (old-GPU build)"};
+
 /// Every entry, in the order the docs row lists them.
 inline constexpr const VramReserveDefault* kVramReserveDefaults[] = {
     &kQwen4expReserve, &kQwen4A3bReserve, &kGemma4Reserve, &kInkling2Reserve, &kMuseglimmerReserve, &kHy4flashReserve,
     &kGlm5nextReserve, &kDeepseek41Reserve, &kErnie55Reserve, &kMistral5Reserve,
-    &kNemotronhReserve, &kQwen35Reserve};
+    &kNemotronhReserve, &kQwen35Reserve, &kQwen35MoeReserve};
 
 }  // namespace basalt::models

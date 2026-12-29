@@ -177,8 +177,8 @@ int beside_checks = 0;   // experts whose integer products the CPU repeated
 int ram_form_checks = 0;   // of them, those the CPU also read in the RAM tier's form
 
 /// Experts of two types, a card's against the CPU's. `n_ff` > 0: that hidden width, for a matrix that can lie by columns. `gate`:
-/// the gate rows' type when it is not `up`.
-void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act, int rows = 11, int n_ff = 0, QuantFormat gate = QuantFormat::Unknown) {
+/// the gate rows' type when it is not `up`. `bound`: of the rounded products' error against the exact ones.
+void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act, int rows = 11, int n_ff = 0, QuantFormat gate = QuantFormat::Unknown, double bound = 0.05) {
     const bool mixed = gate != QuantFormat::Unknown;
     if (!mixed) gate = up;
     // blocks of 32: an odd number of them, so that every other row may begin half a word late
@@ -213,7 +213,7 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act,
     for (int p = pairs - 1; p >= 0; --p) ids[p] = p < 14 ? 1 : p % 3, of[ids[p]].push_back(p);
     const std::vector<float> x = normal(static_cast<size_t>(rows) * s.n_in, 1.5f);
     std::vector<float> host(static_cast<size_t>(pairs) * s.n_in);
-    const std::string name = std::string(gated ? "gated " : "") + (act.up_softcap > 0 ? "capped " : "") + (mixed ? backend::quant_format_name(gate) + std::string(" + ") : "") + backend::quant_format_name(up) + " / " + backend::quant_format_name(down);
+    const std::string name = std::string(gated ? "gated " : "") + (act.up_softcap > 0 ? "capped " : "") + (act.gelu ? "GELU " : act.gate_max > 0 ? "limited " : "") + (mixed ? backend::quant_format_name(gate) + std::string(" + ") : "") + backend::quant_format_name(up) + " / " + backend::quant_format_name(down);
 
     const RowExperts model(s, act, "test", core::device_tensor_cores());
     std::string err;
@@ -264,7 +264,7 @@ void experts(QuantFormat up, QuantFormat down, bool gated, ExpertActivation act,
             }
         }
     }
-    check(same && std::isfinite(size) && size > 0 && std::sqrt(off / size) < 0.05 && err.empty(), name + ": the CPU's bits; " + rounded + " " + err);
+    check(same && std::isfinite(size) && size > 0 && std::sqrt(off / size) < bound && err.empty(), name + (same ? ": the CPU's bits; " : ": OTHER BITS than the CPU's; ") + rounded + " " + err);
 }
 
 /// A layer whose every launch has one expert, with 1, 5 or 9 pairs: the launches that leave the most bytes of their tables unused.
@@ -363,6 +363,30 @@ int main() {
         refused("NVFP4 beside another type", QuantFormat::NVFP4, QuantFormat::Q8_0, 512, 512, true, {});
         refused("a width of 1.25 blocks", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 40, true, {});
         experts(QuantFormat::IQ2_XS, QuantFormat::Q2_0, true, {}, 200);   // more items than travel with a launch
+        // the newer models' gated forms: hard limits, wide and so tight that most values meet them, and GELU; every type on the
+        // card against the CPU, then a few with many rows and with the CPU's integer products
+        {
+            ExpertActivation limits, tight, gelu;
+            limits.gate_max = limits.up_limit = 10.0f, tight.gate_max = 0.5f, tight.up_limit = 0.25f, gelu.gelu = true;
+            for (const QuantFormat f : kTypes) {
+                if (f == QuantFormat::NVFP4) continue;   // a tail of scales has neither
+                // These random matrices give gate and up values far beyond either pair of limits, so most outputs sit at a limit and
+                // the rounded products' error is measured against a much smaller sum than without limits: 0.02 to 0.13 on an RTX
+                // 3070 where the same types without limits stay under 0.05. That reading is not proven; the bound here is wide, the
+                // exact products' bits are what these cases check, and a model's rounded path needs its own KLD run.
+                experts(f, f, true, tight, 11, 0, QuantFormat::Unknown, 0.25), experts(f, f, true, gelu);
+                experts(f, f, true, limits, 11, 0, QuantFormat::Unknown, 0.25);
+            }
+            experts(QuantFormat::IQ4_NL, QuantFormat::IQ3_S, true, limits, 11, 0, QuantFormat::Unknown, 0.25), experts(QuantFormat::IQ2_XS, QuantFormat::Q2_0, true, tight, 200, 0, QuantFormat::Unknown, 0.25);
+            experts(QuantFormat::Q4_K, QuantFormat::Q8_0, true, gelu, 200), experts(QuantFormat::IQ4_NL, QuantFormat::IQ4_NL, true, limits, 200, 0, QuantFormat::Unknown, 0.25);
+            ExpertActivation one = limits, both = limits, capped = limits;
+            one.up_limit = 0.0f, both.gelu = true, capped.gate_softcap = 4.0f, capped.up_softcap = 25.0f;
+            refused("one limit of two", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, true, one);
+            refused("limits with GELU", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, true, both);
+            refused("limits with soft caps", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, true, capped);
+            refused("limits without a gate", QuantFormat::Q8_0, QuantFormat::Q8_0, 576, 1088, false, limits);
+            refused("NVFP4 with limits", QuantFormat::NVFP4, QuantFormat::NVFP4, 512, 512, true, limits);
+        }
         // the CPU's integer products beside the link: ungated, capped, and many rows an expert
         experts(QuantFormat::Q4_0, QuantFormat::Q4_0, false, {}), experts(QuantFormat::IQ4_NL, QuantFormat::IQ4_NL, false, {0.0f, 16.0f});
         experts(QuantFormat::IQ4_NL, QuantFormat::IQ4_NL, true, {4.0f, 25.0f}, 200), experts(QuantFormat::Q4_0, QuantFormat::Q4_0, false, {}, 200);
