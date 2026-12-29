@@ -401,6 +401,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         return 2;
     }
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
+    o.ram_at_start = basalt::platform::available_memory();
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
     // a served start runs --max-running slots; 1 given is the same as unset (flag_rules.hpp): a pooled start runs one slot

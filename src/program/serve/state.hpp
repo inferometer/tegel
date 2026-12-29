@@ -139,6 +139,7 @@ public:
     int shutdown();
     int init_protocol();
     void note_free_vram();
+    void note_ram_left();
     int announce();
     // ---- start and end
     virtual int init_before_input() = 0;

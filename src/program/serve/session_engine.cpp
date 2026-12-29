@@ -158,6 +158,7 @@ int SessionRuntime::init_after_input() {
             return 1;
         }
     note_free_vram();
+    note_ram_left();
     start_guard();
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own
     if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());

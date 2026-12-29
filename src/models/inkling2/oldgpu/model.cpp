@@ -11,6 +11,7 @@
 #include "models/inkling2/vision.hpp"
 #include "oldgpu/card_rates.hpp"
 #include "oldgpu/cells.hpp"
+#include "oldgpu/expert_ranking.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -38,6 +39,7 @@ bool rank_experts(const std::string& profile, const Geometry& g, std::vector<std
     std::vector<std::pair<int32_t, int32_t>> listed;
     int64_t slots = 0;
     if (!profile.empty() && !core::read_expert_profile(core::FileRange(profile), g.n_layers, g.n_expert, listed, slots, err)) return false;
+    basalt::oldgpu::say_ranking(profile, listed.size());
     std::vector<uint8_t> seen(static_cast<size_t>(g.n_layers) * static_cast<size_t>(g.n_expert), 0);
     const auto add = [&](int32_t l, int32_t e) {
         uint8_t& s = seen[static_cast<size_t>(l) * static_cast<size_t>(g.n_expert) + static_cast<size_t>(e)];
