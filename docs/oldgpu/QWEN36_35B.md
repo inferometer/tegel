@@ -137,21 +137,39 @@ The speeds in that run's log come from prompts of a few dozen tokens and are not
 ## Speed
 
 RTX 3060 12 GB (power limit 100 W, Ryzen 7 3700X), UD-IQ2_M, `--kv fp16 --spec 0 --max-context 16896`, the conversation cache off, each prompt
-read cold and 128 tokens written; this runtime at `903d91354` and llama.cpp b13759 (`-c 16896 -ub 512 -ctk f16 -ctv f16 -fa on`) on the same
-GGUF and token ids, in the order A B B A, one load each; the mean of each one's two loads. 29 December.
+read cold and 128 tokens written, the same GGUF and token ids for both programs, 29 December. This runtime at `903d91354`, every expert on
+the card (11,147 MiB): two loads in the order A B B A around llama.cpp's automatic placement. llama.cpp b13759 with every layer on the
+card (`-c 16896 -ub 512 -ctk f16 -ctv f16 -fa on -ngl 99 --fit off`, 11,283 MiB): two loads of a later run on the same machine, 0.3 %
+apart. The mean of each one's two loads:
 
 | prompt tokens | read, this runtime | read, llama.cpp | written, this runtime | written, llama.cpp |
 |---|---|---|---|---|
-| 2,048 | 2,617 tok/s | 1,707 | 83.0 tok/s | 80.0 |
-| 8,192 | 2,421 | 1,742 | 81.6 | 79.5 |
-| 16,384 | 2,199 | 1,679 | 78.3 | 76.1 |
+| 2,048 | 2,617 tok/s | 1,786 | 83.0 tok/s | 87.3 |
+| 8,192 | 2,421 | 1,829 | 81.6 | 84.4 |
+| 16,384 | 2,199 | 1,764 | 78.3 | 80.8 |
 
-- Reading is 1.53, 1.39 and 1.31 times llama.cpp's. Writing is level: llama.cpp's own two loads differ by 6.7 % at 2,048 (77.4 and 82.6),
-  more than the gap between the two programs.
-- llama.cpp placed the model itself and did not hold all of it on the card: its log says that tensors were kept on the CPU, and the card held
-  10,941 MiB against this runtime's 11,147 with every expert on it. Which tensors is not known yet. A card that holds the whole model in both
-  programs has not been measured.
-- The load average was 7.7 when the first load began and 2.9 by the last, so the machine had not been idle before the run.
+- Reading is 1.47, 1.32 and 1.25 times llama.cpp's. Writing is 5, 3 and 3 % slower: 12.0 ms a token against 11.4 at 2,048.
+- The two programs were not timed in one interleaved run: llama.cpp's figures above come from a run of its own after the A B B A one.
+- Left to place the model itself, llama.cpp kept some tensors of the last layers in host memory (10,941 MiB on the card) and was slower:
+  1,707 / 1,742 / 1,679 read and 80.0 / 79.5 / 76.1 written, its two loads 6.7 % apart in writing at 2,048. That was the B of the
+  A B B A run; the table has its faster placement.
+- The load average was 7.7 when the first load of the A B B A run began and 2.9 by the last, so the machine had not been idle before it.
+
+**The same card with room for fewer experts** (`--vram-reserve-mib`, one load each, 256 tokens written; a 12 GB card held back, which is
+not an 8 GB card: its link and CPU are its own):
+
+| experts on the card | read 16,384 | read 8,192 | written after 16,384 | after 8,192 | written tokens' experts found on the card |
+|---|---|---|---|---|---|
+| 10,240 of 10,240 | 2,099 tok/s | 2,410 | 78.4 tok/s | 80.8 | 99.9 % |
+| 4,704 (the room of an 8 GB card) | 2,238 | 2,445 | 77.6 | 81.5 | 87.5 to 90.8 % |
+| 2,615 (the room of a 6 GB card) | 2,231 | 2,443 | 73.7 | 78.5 | 66.8 to 73.4 % |
+
+- A second load with 4,704 experts gave the first one's figures within 0.2 %.
+- With experts in RAM the link carried up to 6.2 GB/s (4,704) and 10.4 GB/s (2,615) to the card while reading, and 8 to 9 cores of the
+  CPU were busy in both phases, against 1 to 4 with every expert on the card.
+- The load with every expert read slower than those with fewer. Not explained: its 16,384 was its first read of that length, which costs
+  that load about 180 ms once in the other run, and a gap of 1.5 to 2 % remains in repeats; it also ran first.
+- No real 8 GB or 6 GB card has run this model.
 
 ## Checked
 
