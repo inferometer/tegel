@@ -98,23 +98,6 @@ figures = """One rounding minus two, both against FP32 arithmetic; KLD (at most,
 at 32,000 tokens -0.0008 (+0.0006) and +0.16 (-0.21); 8 texts at 60,000 tokens +0.0016 (+0.0030) and -0.04 (-0.38). \
 Tegel's limits are +0.002 and -0.3, so 60,000 tokens is outside them."""
 
-# docs/oldgpu/TECHNIQUES.md, 46
-[[models.rounding]]
-flag = "row-inputs"
-value = "int16"
-title = "Inputs of written tokens"
-choices = ["not rounded", "in 16 bits"]
-faster = "Rounding the inputs of written tokens' large products to 16 bits"
-speeds = "turn"
-arch-min = 8.0
-cards = "it is slower on GTX 10 and RTX 20 cards"
-price = "It changes the output a little. In our tests nothing was lost in chats and in texts up to 60,000 tokens."
-file = "UD-IQ4_XS"
-figures = """16 bits minus FP32 inputs. KLD (at most, 95 %) and best token in points (at least): 136 conversations against the BF16 model \
--0.0003 (+0.0001) and +0.01 (-0.04); against exact FP32 arithmetic 9 texts at 16,000 tokens +0.0004 (+0.0009) and +0.03 (-0.06), \
-at 32,000 tokens -0.0000 (+0.0000) and +0.17 (+0.05), 8 texts at 60,000 tokens -0.0017 (+0.0010) and +0.05 (-0.02). \
-Tegel's limits are +0.002 and -0.3, so all four are inside them."""
-
 # docs/oldgpu/TECHNIQUES.md, 34
 [[models.rounding]]
 flag = "head-shortlist"

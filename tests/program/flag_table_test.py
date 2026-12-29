@@ -82,7 +82,7 @@ CASES = [
     ("gemma4", ["--side-queues", "on"], None, "side_queues=\"on\""),
     ("gemma4", ["--side-queues", "off"], None, "side_queues=\"off\""),
     ("gemma4", ["--side-queues", "some"], 2, "--side-queues: auto, on or off"),
-    ("qwen4exp", [], None, "row_inputs=\"fp32\""),                                    # finish_flags() sets the model's default
+    ("qwen4exp", [], None, "row_inputs=\"auto\""),                                    # finish_flags() sets the model's default
     ("qwen4exp", ["--row-inputs", "int16"], None, "row_inputs=\"int16\""),
     ("qwen4exp", ["--row-inputs", "half"], 2, "--row-inputs: auto, fp32 or int16, got 'half'"),
     ("gemma4", ["--row-inputs", "int16"], 2, "unknown argument: --row-inputs"),
