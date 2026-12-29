@@ -1369,6 +1369,15 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
     were level on the card the table came from (RTX A4000, off, on, on, off, all replies equal: -0.2 % in the mean, one text 1.9 % slower
     with four more single-row rounds in both loads) and the load took about 2 s longer. Whether timing is better on other cards is not
     measured.
+    Muse (IQ3_S with its DFlash 2 drafter, wholly on an RTX A4000, 28 answers of the gate's conversations, 871 to 2,105 tokens read
+    and up to 300 written, loads in the order before, with, with, before, the engine's own time; dec922cea, 4a70103c0c68 against
+    9aca2b13747b): every answer has the same tokens in the four loads and in a fifth without drafts. All 5,766 written tokens together:
+    32.0 and 31.9 tokens a second before, 33.5 and 33.5 with the prices (+4.8 %). By answer the median is +5.2 %, 25 of 28 gain, the
+    slowest is -3.0 %, and the plain mean of +12.5 % is carried by five short answers that gain 30 to 115 %. The two loads of an answer lie
+    0.5 % apart in the median, 5 % at most (one answer of the old program 53 %). The table that was timed: 46, 64, 72, 79, 83, 87, 88,
+    89 ms for 1 to 8 rows and 114 to 130 for 9 to 16, so the policy now takes 8 rows where it took 3 to 5 while it learned, and 16 rows
+    in 68 steps that kept 10 drafts each. The timing took 3.2 s of the load, and two times of a width lay 1 to 3.5 % apart. On a pair
+    of cards (RTX 3070 + RTX 2070 SUPER) the texts are equal too; its speed is not timed yet.
 - **The 27B's block drafter against llama.cpp, by text.** One RTX A4000 at its 140 W limit, Qwen3.8-27B UD-IQ3_XXS with the DFlash 2
   drafter, Tegel d15290d81dca with `--spec 8 --kv fp16` (the model's prices, above) against llama.cpp b13708 with its best count of
   drafts (5 a step). Twelve texts, 2,048 tokens read cold, then the same first 32 tokens of the reply given to both and 256 written; one
