@@ -837,8 +837,14 @@ has the same bits beside any others, in any block and on any card of a run.
   Output: it changes. On Muse's own weights (the first 4.2 million of three matrices a type) the weights move by 0.73 to
   0.75 % of their size for Q2_K, 0.51 to 0.52 % for IQ2_S and 0.52 to 0.55 % for IQ2_XS (root mean square), a single weight
   by up to 0.8 to 1.0 % of its block's largest, and about one block in nine of IQ2_XS and IQ2_S stays as it was. A chunk's
-  rows lie 1.34 to 1.38 times as far from the FP32 rows (random weights: Q2_K 6.04e-3 to 8.10e-3 of a row). No accuracy gate
-  has judged it yet. Qwen4's UD-IQ4_XS file has none of the three types; Flash-Next's GSQ-RCO-IQ3_XXS has IQ2_XS or IQ2_S as
+  rows lie 1.34 to 1.38 times as far from the FP32 rows (random weights: Q2_K 6.04e-3 to 8.10e-3 of a row).
+  The price, Muse Glimmer 1.5 on an RTX A4000, written rows after a cold read with the flag minus the same without it, both
+  against a run that writes every row (six texts of 995 rows; bound = 1.645 standard errors over the texts): after 16,000
+  tokens KLD -0.00005 (upper bound +0.00011) and first choice -0.15 points (lower bound -0.25); after 32,000 tokens -0.00005
+  (-0.00001) and -0.08 points (-0.20). So the KLD is level and a few first choices are lost: five of the six texts are below
+  zero at 16,000. That is inside the limits of our gate (+0.002 and -0.3 points) and not inside those of its early pass on six
+  texts, and the three other texts were not run, so the gate is undecided and the flag stays off unless asked for.
+  Conversations have not been measured. Qwen4's UD-IQ4_XS file has none of the three types; Flash-Next's GSQ-RCO-IQ3_XXS has IQ2_XS or IQ2_S as
   gate and up of 20 of its 48 layers' experts.
   Test: `prefill_mmq_tiles_test` runs the three once more as bytes, against llama.cpp's arithmetic written again on the host:
   every launch shape, and weight by weight for 6,144 blocks of 32 a type.
