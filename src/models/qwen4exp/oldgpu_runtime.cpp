@@ -2137,6 +2137,14 @@ bool OldGpuQwen4Runtime::setup_layers() {
             L.qsa_idx_plan.eps = eps_;
             L.qsa_sel_plan = QsaSelectPlan{};
             L.qsa_sel_plan.shape = shape;
+            // a pooled key is a row of RMS 1 times these weights, then turned: no longer than their largest times sqrt(dim)
+            float most = 0.0f;
+            for (int64_t i = 0; i < gm_.idx_key_dim; ++i) {
+                float w;
+                std::memcpy(&w, dense_rows_.at(b + "indexer.k_norm.weight").data + i * 4, 4);
+                most = std::isfinite(w) ? std::max(most, std::fabs(w)) : INFINITY;
+            }
+            L.qsa_sel_plan.key_norm = std::sqrt(static_cast<float>(gm_.idx_key_dim)) * most * 1.001f;
             L.qsa_attn_plan = QsaAttnPlan{};
             L.qsa_attn_plan.shape = shape;
             L.qsa_attn_plan.kv_mode = o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16;
@@ -6454,7 +6462,8 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     if (!place_history(next.get(), vram_context)) return fail(2, err_);
     // a K/V in RAM is locked by now, so what is free from here on is the experts' and the conversations'
     const uint64_t all = experts_bytes() + (next != nullptr ? next->experts_bytes() : 0);
-    const RamRoom ram = ram_for_experts(o_, gm_, all);
+    // with --vision the tower's weights are page-locked after the experts (open_pictures): counted here as the start's plan counts them
+    const RamRoom ram = ram_for_experts(o_, gm_, all, o_.vision_in_engine ? model_file_.range("vision/mmproj").bytes : 0);
     ram_whole_ = ram.experts >= all;
     ram_held_ = ram.experts > 0;
     if (ram.known && (ram_whole_ || !ram_held_))   // else hold_rest() says what the shortage comes to

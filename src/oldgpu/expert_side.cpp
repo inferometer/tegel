@@ -141,6 +141,10 @@ bool ExpertSide::launch(const Rows& r, const std::vector<Group>& g, const std::v
     ExpertProduct::Launch l;
     l.layer = r.layer, l.work = &work, l.packed = s_.helper, l.ram_form = ram_form;
     l.x = s_.helper ? now_->x : r.x;
+    size_t all = 0;
+    for (const Group& group : g) all += group.pairs.size();
+    // rounding a row costs about as much as copying it rounded twice: once for all pays from two pairs a row on
+    if (r.rounded && all >= 2 * static_cast<size_t>(r.rows)) l.rows = r.rows;
     for (size_t at = 0; at < g.size();) {
         const unsigned o = lands ? next_out_++ % kOuts : 0;
         l.out = s_.helper ? now_->out[o] : r.out;

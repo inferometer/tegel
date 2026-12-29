@@ -155,6 +155,8 @@ public:
     uint64_t in_file_bytes() const;
     int64_t lookups() const { return lookups_; }
     int64_t hits() const { return hits_; }
+    /// Experts that have taken a place on a card since the start: a decoded step in which the count rose did more than a token's work.
+    int64_t arrivals() const { return arrivals_; }
 
 private:
     /// A side for each card.
@@ -257,7 +259,7 @@ private:
     std::vector<int8_t> sent_;                   ///< by expert of the layer read ahead: the side it is on its way to, or -1
     std::vector<int32_t> ram_ids_, file_ids_;    ///< the CPU's pairs
     std::vector<std::pair<int, int>> missed_;    ///< by decoded tokens since begin()
-    int64_t lookups_ = 0, hits_ = 0;
+    int64_t lookups_ = 0, hits_ = 0, arrivals_ = 0;
 
     RamExperts ram_;
     uint64_t held_bytes_ = 0;

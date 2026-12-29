@@ -42,10 +42,14 @@ private:
     static bool lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* file, int64_t context, const std::vector<uint64_t>& free, Lay& out, std::string& err);
     /// The context without --max-context.
     static int64_t default_context(const Geometry& g);
-    /// Sets every stage's beside() by `setting` (--side-queues: auto, on or off). auto: a few rows are written both ways on the open model, a single row
-    /// at a time and, where windows are decoded, a window at a time, and oldgpu::time_side_ways() chooses. The conversation
-    /// is empty again afterwards. The lines it tells are logged by plan().
+    /// Sets every stage's beside() by `setting` (--side-queues: auto, on or off). auto, where every expert is on a card: a few rows are
+    /// written both ways on the open model, a single row at a time and, where windows are decoded, a window at a time, and
+    /// oldgpu::time_side_ways() chooses; the conversation is empty again afterwards. auto with experts in RAM: the ways take turns
+    /// on the replies' tokens (Staged's try_side_ways). The lines it tells are logged by plan().
     bool choose_queues(const std::string& setting, std::vector<std::string>& told);
+    void side_way(bool window, int way) override;
+    void side_decided(bool window, const basalt::oldgpu::SideTrial& trial) override;
+    bool beside_one_ = false, beside_few_ = false;   ///< the stages' ways for single rows and for windows
 
     int64_t vocab() const override { return pack_.geo.n_vocab; }
     std::vector<model::ConversationCells> cells(int64_t positions) const override;

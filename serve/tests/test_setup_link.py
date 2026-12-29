@@ -286,6 +286,7 @@ def test_the_part_for_pictures_is_added_to_the_pack(link_pc, site, tiny, tmp_pat
     without, with_it = view["downloads"][0]
     assert without.endswith("from it") and with_it == without.replace(" and makes", ", makes") + " and adds the part for pictures"
     link_pc.answer("mix", False)
+    assert link_pc.use is None                                              # nobody was asked what it is for, so none is recorded
     arrive(link_pc, "settings")
     pack, undo = tmp_path / "models/a--Tiny-Q8_0.basalt", tmp_path / "models/.a--Tiny-Q8_0.basalt.undo"
     before = pack.read_bytes()
@@ -311,6 +312,16 @@ def test_the_part_for_pictures_is_added_to_the_pack(link_pc, site, tiny, tmp_pat
         again(True)
         arrive(link_pc, "choose")
     assert pack.read_bytes() == before and not undo.exists()
+    link_pc.back()
+    link_pc.begin(link_pc.found[0]["id"])
+    plain = link_pc.model
+    with monkeypatch.context() as m:                                        # no room for the part in the pack: the answer is refused
+        m.setattr(link_pc, "_disk_free", lambda: len(part) // 2)
+        for _ in range(2):
+            with pytest.raises(guided.SetupError, match="cannot be set up here"):
+                link_pc.answer("mix", False, True)
+            assert link_pc.model is plain and not link_pc.pictures and link_pc.view()["state"] == "use"
+    monkeypatch.setattr(link_pc, "_disk_free", lambda: len(part) + len(part) // 2)     # its file is there already: room for one more copy is enough
     asked = again(True)
     after = arrive(link_pc, "settings")
     assert asked["downloads"][0] == ["", "The files are downloaded. Adds the part for pictures"] and after["can_delete"] == ["mm.gguf (10 KB)"]
