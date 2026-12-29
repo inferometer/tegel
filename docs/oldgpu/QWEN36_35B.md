@@ -189,9 +189,23 @@ not an 8 GB card: its link and CPU are its own):
 - A second load with 4,704 experts gave the first one's figures within 0.2 %.
 - With experts in RAM the link carried up to 6.2 GB/s (4,704) and 10.4 GB/s (2,615) to the card while reading, and 8 to 9 cores of the
   CPU were busy in both phases, against 1 to 4 with every expert on the card.
-- The load with every expert read slower than those with fewer. Not explained: its 16,384 was its first read of that length, which costs
-  that load about 180 ms once in the other run, and a gap of 1.5 to 2 % remains in repeats; it also ran first.
-- No real 8 GB or 6 GB card has run this model.
+- The load with every expert read slower than those with fewer. It is not the order of the loads: in three reads of 16,384 each, every
+  expert on the card gave 2,185 to 2,198 tok/s, 9,748 of them 2,194 to 2,201, 8,868 of them 2,205 to 2,213 and 4,704 of them 2,226 to
+  2,238. Room for the K/V does not explain it either (9,748 leave more room than the K/V takes). Not explained.
+
+**A real 8 GB card: GTX 1080** (Pascal, no tensor cores; PCIe 3.0 x8, 180 W, Ryzen 5 2600, DDR4; `9f3ba7cc2`, UD-IQ2_M, FP16 K/V, no
+drafter, cold, two loads; 6,273 of 10,240 experts on the card, 9.10 GiB in RAM, 6 CPU workers):
+
+| Prompt | Read, tok/s | Written, 128 tokens, tok/s |
+|---|---|---|
+| 2,048 | 1,180 / 1,169 | 51.9 / 51.8 |
+| 8,192 | 985 / 976 | 51.3 / 51.1 |
+| 16,384 | 788 / 781 | 49.3 / 48.9 |
+
+- 93 to 95 % of a written token's experts were on the card. llama.cpp has not run this file on that PC.
+- Its written rows of three conversations are the RTX 3060's, byte for byte. Its read rows are computed without tensor cores and differ
+  as two programs do: first choice equal in 98.96 % of 384 rows, KLD 0.00137.
+- No 6 GB card and no RTX card of 8 GB has run this model.
 
 ## Checked
 
