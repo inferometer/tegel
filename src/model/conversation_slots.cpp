@@ -6,7 +6,8 @@ namespace {
 
 class Slot final : public Conversation {
 public:
-    Slot(Conversation& c, ConversationSlots& slots, int slot) : c_(c), slots_(slots), slot_(slot) {}
+    /// The runtime's words of its load are the slot's: they are set before its slots are made.
+    Slot(Conversation& c, ConversationSlots& slots, int slot) : c_(c), slots_(slots), slot_(slot) { two_cards_ = c.two_cards(), rounding_ = c.rounding(); }
 
     // What the runtime is, whatever conversation is current.
     int64_t vocab() const override { return c_.vocab(); }
