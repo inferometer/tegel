@@ -178,6 +178,11 @@ bool Stage::buffers(std::string& err) {
     const size_t C = static_cast<size_t>(gdn_.channels()), V = static_cast<size_t>(gdn_.width()), HV = static_cast<size_t>(gdn_.v_heads), N = static_cast<size_t>(n_recurrent_);
     const size_t q = static_cast<size_t>(g.n_head) * static_cast<size_t>(g.head_dim), kv = static_cast<size_t>(g.n_kv) * static_cast<size_t>(g.head_dim);
     const size_t work = std::max({2 * static_cast<size_t>(g.n_ff), 2 * C + 2 * V + 2 * HV, 4 * q + 2 * kv, 2 * E});
+    // a long prompt's recurrence in chunks of 16 rows on the FP16 tensor cores, where every card of the run has them
+    if (s_.half_cores && n_recurrent_ > 0 && basalt::oldgpu::gdn_chunk_covers(gdn::kDim, gdn_.k_heads, gdn_.v_heads)) {
+        if (!room(gdn_chunks_, static_cast<size_t>(basalt::oldgpu::gdn_chunk_bytes(static_cast<int64_t>(P), gdn_.k_heads, gdn_.v_heads)), "the recurrence's chunks", err)) return false;
+        basalt::oldgpu::load_gdn_chunk();
+    }
     for (int i = 0; i < (windows() ? 2 : 1); ++i)
         if (!room(gdn_state_[i], N * gdn_.state_floats(), "the recurrent state", err) || !room(gdn_history_[i], N * gdn_.history_floats(), "the recurrent state", err)) return false;
     beside_ += N * (gdn_.state_floats() + gdn_.history_floats()) * 4 + backend::WeightMemory::kPage;   // the server's copy, which a checkpoint leaves by
@@ -192,6 +197,7 @@ bool Stage::buffers(std::string& err) {
     attend_scratch_ = scratch;
     if (windows() && (!room(raw_log_, N * W * C, what, err) || !room(h_log_, N * W * C, what, err) || !room(ab_log_, N * W * 2 * HV, what, err))) return false;
     dense_room_.rows = s_.chunk, dense_room_.few = s_.few_codes ? model::Conversation::kExactRows : 0;
+    dense_room_.few_types = basalt::oldgpu::kFewLow | basalt::oldgpu::kFewMore;   // this model's gate admitted the K types and IQ4 too (docs/oldgpu/QWEN38_27B.md)
     beside_ += dense_room_.bytes() + backend::WeightMemory::kBlock;
     dense_room_.half_cores = s_.half_cores;
     if (!counting_ && !dense_.open(dense_room_, err)) return false;
@@ -310,9 +316,14 @@ bool Stage::recurrent(const Layer& l, float* out, int rows, bool window, bool co
     if (!dense_.run(stream_, l.qkv, normed_, raw, rows, cores, err) || !dense_.run(stream_, l.z, normed_, z, rows, cores, err, true) ||
         !dense_.run(stream_, l.ab, normed_, ab, rows, cores, err, true))
         return false;
-    gdn::inputs(gdn_, l.gdn, raw, history(l, before), rows, h, stream_);
-    gdn::history(gdn_, raw, history(l, before), rows, history(l, after), stream_);
-    gdn::scan(gdn_, l.gdn, h, ab, state(l, before), state(l, after), rows, o, stream_);
+    if (cores && !window && gdn_chunks_ != nullptr) {   // a prompt's rows, in place: the convolution, the norm of q and k and the history inside
+        basalt::oldgpu::gdn_chunk_solve(stream_, {raw, reinterpret_cast<const uint8_t*>(l.gdn.taps), backend::QuantFormat::F32, gdn::kTaps * 4, history(l, now_), gdn_.eps, ab,
+                                                  ab + HV, l.gdn.dt, l.gdn.ssm_a, state(l, now_), o, gdn_chunks_, rows, gdn_.k_heads, gdn_.v_heads, static_cast<int>(2 * HV), true});
+    } else {
+        gdn::inputs(gdn_, l.gdn, raw, history(l, before), rows, h, stream_);
+        gdn::history(gdn_, raw, history(l, before), rows, history(l, after), stream_);
+        gdn::scan(gdn_, l.gdn, h, ab, state(l, before), state(l, after), rows, o, stream_);
+    }
     gdn::close(gdn_, l.gdn, z, rows, o, stream_);
     return dense_.run(stream_, l.out, o, out, rows, cores, err);
 }

@@ -147,6 +147,7 @@ router and sum 793 against 433, all 16,026 against 11,256.
 | Dense products of a written token | 170 launches a token against 87 | Query, key and value rows from one read of the input | Up to -0.7 ms |
 | Experts of a written token | 51 and 37 us a launch against 35 and 28 | Not looked into | Up to -0.7 ms |
 | Norms after attention and MLP | 18 and 15 us a launch against 3 | Fewer barriers a row | Up to -0.6 ms |
+| Routes copied to the host in a written token | The card idles 14 us a layer between the router and the MLP (two small copies in the same stream) | The MLP in a second stream, or the routes written by a launch into page-locked memory | -0.4 ms |
 | Router of a long prompt | 40 us a token against 2 | A real matrix product (other sums: behind the gate). A kernel with the same sums a row at a time gained nothing (measured) | Up to -35 us a token |
 
 ## Owed before it is called working

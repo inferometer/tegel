@@ -15,10 +15,12 @@ constexpr int kThreads = 256, kTileRows = 128, kTileOut = 64, kStep = 32;
 constexpr int kLd = kStep + 8;      ///< a tile row's halves: eight neighbouring rows reach different banks
 constexpr float kMost = 65504.0f;   ///< the largest FP16 value
 
-struct Tile {
-    alignas(16) uint16_t x[kTileRows][kLd];
-    alignas(16) uint16_t w[kTileOut][kLd];
+template <int kOut, int kRows = kTileRows>
+struct TileOf {
+    alignas(16) uint16_t x[kRows][kLd];
+    alignas(16) uint16_t w[kOut][kLd];
 };
+using Tile = TileOf<kTileOut>;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 __device__ __forceinline__ void load4(uint32_t (&r)[4], const void* p) {
@@ -44,8 +46,9 @@ __device__ __forceinline__ uint32_t halves(float lo, float hi) {
 /// The same for values that may lie beyond FP16.
 __device__ __forceinline__ uint32_t halves_within(float lo, float hi) { return halves(fminf(fmaxf(lo, -kMost), kMost), fminf(fmaxf(hi, -kMost), kMost)); }
 
-/// The step's products of the warp's 16 rows by all the tile's outputs join `acc`.
-__device__ __forceinline__ void multiply(const Tile& cur, float (&acc)[kTileOut / 8][4]) {
+/// The step's products of the warp's 16 rows by the first `groups` groups of eight of the tile's outputs join `acc`.
+template <int kGroups, int kRows = kTileRows>
+__device__ __forceinline__ void multiply(const TileOf<8 * kGroups, kRows>& cur, float (&acc)[kGroups][4], int groups = kGroups) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane & 7, m = lane >> 3;   // ldmatrix: matrix m, its row g
     uint32_t a0[4], a1[4];
@@ -53,7 +56,8 @@ __device__ __forceinline__ void multiply(const Tile& cur, float (&acc)[kTileOut 
     load4(a0, ar);
     load4(a1, ar + 16);
 #pragma unroll
-    for (int j = 0; j < kTileOut / 8; ++j) {
+    for (int j = 0; j < kGroups; ++j) {
+        if (j >= groups) continue;
         uint32_t b[4];
         load4(b, cur.w[8 * j + g] + 8 * m);
         product(acc[j], a0, b[0], b[1]);
