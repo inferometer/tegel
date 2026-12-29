@@ -28,6 +28,11 @@ constexpr int64_t kContext = 16384;      // without --max-context
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 /// What the driver takes beside the stage's own memory: the kernels at their first launch.
 constexpr uint64_t kKernels = 192ull << 20;
+/// --side-queues auto: the rows written each way after the warm ones, the widest window timed, the token they write, and the share
+/// a queue of its own must save to be taken (Gemma 4's figures, oldgpu/side_ways.hpp).
+constexpr int kQueueRows = 24, kQueueWarm = 4, kQueueWindow = 4;
+constexpr int64_t kQueueToken = 1000;
+constexpr double kQueueGain = 0.01;
 
 std::string gib(uint64_t b) {
     char t[32];
@@ -201,6 +206,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         basalt::log::info("basalt qwen35", "drafter: DFlash 2 on card %d, %d layers, blocks of %d, %s", last().device(), static_cast<int>(block_.layers.size()), block_.block,
                           gib(drafter_->bytes()).c_str());
     }
+    if (moe) {
+        std::vector<std::string> queues;
+        if (!choose_queues(req.side_queues, queues)) return fail(err_);
+        for (const std::string& line : queues) basalt::log::info("basalt qwen35", "%s", line.c_str());
+    }
     return {};
 } catch (const std::exception& e) {
     return {model::Status::Error, std::string("qwen35: ") + e.what()};
@@ -210,6 +220,39 @@ model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_p
     if (stages_.empty()) return {model::Status::Error, "qwen35: the model is not planned"};
     sessions.push_back(model::make_conversation_session(*this, kv_name()));
     return {};
+}
+
+bool Model::choose_queues(const std::string& setting, std::vector<std::string>& told) {
+    bool one = setting == "on", few = setting == "on";
+    const auto use = [&](bool a, bool b) {
+        for (const auto& s : stages_) s->beside(a, b);
+    };
+    const int window = std::min(window_, kQueueWindow);
+    if (setting == "auto" && context_ >= int64_t{2} * (kQueueWarm + kQueueRows) * window) {
+        static constexpr std::string_view names[] = {"one queue", "the shared expert beside"};
+        // The whole model at once: a token crosses both cards of a split. Every step writes the same token again, so that the
+        // ways route alike (oldgpu/side_ways.hpp); the context behind it grows by a row a step, the same for both ways in the
+        // order there and back.
+        const auto time = [&](int rows, const std::string& what, bool& beside) {
+            int32_t ids[kQueueWindow];
+            std::fill(ids, ids + kQueueWindow, static_cast<int32_t>(std::min<int64_t>(kQueueToken, pack_.geo.n_vocab - 1)));
+            const auto step = [&](int way) {
+                use(way == 1, way == 1);
+                if (!feed(ids, rows, false)) return false;
+                for (const auto& s : stages_)
+                    if (!s->drain(err_)) return false;
+                return true;
+            };
+            basalt::oldgpu::SideTimes t;
+            if (!reset() || !basalt::oldgpu::time_side_ways(2, kQueueWarm, kQueueRows, kQueueGain, step, t)) return false;
+            beside = t.best == 1;
+            told.push_back(basalt::oldgpu::side_line(what, names, t, kQueueRows));
+            return true;
+        };
+        if (!time(1, "a single row", one) || (window > 1 && !time(window, "a window of " + std::to_string(window) + " rows", few)) || !reset()) return false;
+    }
+    use(one, few);
+    return true;
 }
 
 bool Model::reset() {

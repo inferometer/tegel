@@ -101,6 +101,8 @@ private:
     bool read(const float* in, int rows, int64_t pos, std::string& err);
     /// Fills the one-layer drafter's cells below position(), where `token` is.
     bool catch_up(int32_t token);
+    /// --side-queues: on, off, or auto, which writes rows each way and takes the faster; `told` gets auto's start lines.
+    bool choose_queues(const std::string& setting, std::vector<std::string>& told);
 
     Pack pack_;
     platform::MappedFile map_;           ///< the pack, where the experts are read from

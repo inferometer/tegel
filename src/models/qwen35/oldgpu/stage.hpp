@@ -16,6 +16,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
+#include "oldgpu/side_queues.hpp"
 #include "oldgpu/attend.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/experts.hpp"
@@ -160,6 +161,8 @@ public:
     const basalt::oldgpu::RoutedExperts& experts() const { return experts_; }
     /// Whether prompt chunks over kPiece rows borrow experts' places for their buffers.
     bool lends() const { return lends_; }
+    /// The shared expert of a single written row, and of a window's rows, in a queue of its own beside the router and the routed experts.
+    void beside(bool one, bool few) { beside_one_ = one && side_.is_open(), beside_few_ = few && side_.is_open(); }
     /// Room in the K/V for the first `positions` positions (RoutedExperts::hold_kv), with nothing of the stage under way;
     /// moves_kv(): whether anything has to move for it. The dense model's K/V is whole from the start.
     bool moves_kv(int64_t positions, bool give_back) const { return grows_ && experts_.moves_kv(positions, give_back); }
@@ -285,6 +288,8 @@ private:
     std::unique_ptr<basalt::oldgpu::RowExperts> model_;
     basalt::oldgpu::RoutedExperts experts_;
     cudaEvent_t routed_ev_ = nullptr;
+    basalt::oldgpu::SideQueues side_;   // the last one for the shared expert
+    bool beside_one_ = false, beside_few_ = false;
     bool lends_ = false;                     ///< chunks over kPiece rows borrow experts' places for the buffers below
     bool lent_now_ = false;                  ///< they point into the lent places
     uint8_t* own_routed_ = nullptr;          ///< the stage's own: a chunk's, or kPiece rows' where the longer ones are lent
