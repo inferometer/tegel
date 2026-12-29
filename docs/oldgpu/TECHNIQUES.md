@@ -419,6 +419,12 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   36.7. For Flash-Next's BF16 matrices it pays from four tokens on (67.7 to 64.6, eight 96.7 to 84.9). With it a window of
   4 rows takes 22.5 ms in place of 24.0, one of 8 34.8 in place of 37.3. Found by comparing traces with strata-relic, whose fused read of four tokens
   took 35 us on an RTX 3060 where these steps took 67; the kernel is Tegel's own. Not on GTX 10, which keeps the steps.
+- **A matrix's scale where the sums are stored** (NVFP4, `row_product_scales()` in `row_product.hpp`). A pack's NVFP4 matrix comes with one FP32
+  scale for all its outputs, which was a launch of its own after every product: 400 a written token of Qwen3.8-27B's NVFP4 pack, 1.8 us each on an
+  RTX A4000 (traced). The row kernels of that type now multiply each sum by it as they store it. Same bits (one FP32 product of the same sum).
+  Compiled in for NVFP4 only: of the 248 row kernels of a build for sm_75 and sm_86, the code of 236 is byte for byte what it was, the 12 others
+  are NVFP4's and keep their registers. NVFP4 at 1 to 8 rows on the 27B's five shapes, medians, the same tree without and with it: -1.6 to +1.0 %
+  with the card's own drift of 1 to 13 % between the two runs without it (RTX A4000, 98d56a6ac).
 - **One launch for runs of several lengths** (IQ1, IQ2 and IQ3 experts, `launch_together()` in `row_steps.cuh`). A window's experts ran in up to three
   launches for each product, for those that 4, 2 and 1 tokens share, and a few runs of a length leave most of the card idle. Runs of 4 go as two of
   2, together with the rest: a kernel for all three lengths needs 240 registers a thread, so that only two blocks find room on an SM, this one 128.
