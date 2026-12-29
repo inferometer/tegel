@@ -204,9 +204,9 @@ def parse_index(text: bytes) -> dict:
     return out
 
 
-def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None, drafter=None) -> bool:
+def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None, drafter=None, tables=()) -> bool:
     """Verify pack sections and tensor bytes in bounded windows without mapping whole files.
-    `drafter`: the drafter's GGUF the pack was made with (--drafter). `max_ram` (bytes): budget worker buffers (RAM_PER_WORKER each), lowering worker count to fit; on Windows the
+    `drafter`: the drafter's GGUF the pack was made with (--drafter); `tables`: the GGUFs given as --ple. `max_ram` (bytes): budget worker buffers (RAM_PER_WORKER each), lowering worker count to fit; on Windows the
     process working set also gets that hard maximum."""
     if max_ram is not None and max_ram < RAM_PER_WORKER:
         raise S.ConvertError("--max-ram must be at least 64 MiB (64M)")
@@ -231,10 +231,10 @@ def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None,
         from arch import mistral5 as M5
         return M5.verify(pack, first_gguf, workers)
     with _working_set_cap(max_ram):
-        return _verify(pack, first_gguf, workers, max_ram, m, meta, drafter)
+        return _verify(pack, first_gguf, workers, max_ram, m, meta, drafter, tables)
 
 
-def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta, drafter) -> bool:
+def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta, drafter, tables=()) -> bool:
     t0 = time.time()
     w = max(1, int(workers))
     if max_ram is not None:
@@ -261,7 +261,7 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta, d
     # own section is truncation.
     copied = frozenset(meta.get("sections_from", {}).get("copied", ()))
     own = frozenset(name for name, section in arch.own_sections.items() if section in copied)
-    src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
+    src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t), tables=tables)
     # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
     arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
     if drafter:
@@ -351,7 +351,8 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta, d
                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
     for name, e in meta["tensors"].items():
         place(name, (e.get("section", "gguf"), e["offset"], e["bytes"], e))
-    missing = [n for n in src.where if n not in where]
+    left_beside = (meta.get("engram") or {}).get("tensor") if meta.get("engram_beside") else None   # checked with meta.engram below
+    missing = [n for n in src.where if n not in where and n != left_beside]
     if missing:
         bad(f"{len(missing)} source tensors are nowhere in the pack: {missing[:6]}")
 
@@ -543,7 +544,21 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta, d
     if not meta.get("license", {}).get("text"):
         bad("meta.license has no text")
     eng = meta.get("engram")
-    if eng and eng["bytes"] != m.section(eng["section"])[1]:
+    beside = meta.get("engram_beside")
+    if eng and beside:      # convert.py --table-beside: the rows are in a GGUF of the pack's folder, not in the pack
+        held = Path(pack).parent / beside["file"]
+        at = src.abs_range(eng["tensor"]) if eng["tensor"] in src.where else None
+        if eng["section"] in m.sections:
+            bad(f"meta.engram_beside names {beside['file']}, and the pack has a section {eng['section']} as well")
+        elif not held.is_file() or held.stat().st_size != beside["file_bytes"]:
+            bad(f"the Engram table's file {held} is missing or not of {beside['file_bytes']} bytes")
+        elif beside["bytes"] != eng["bytes"] or at is None or at[1:] != (beside["file_offset"], beside["bytes"]):
+            bad(f"meta.engram_beside places the table at {beside['file_offset']} (+{beside['bytes']}), the source at {at}")
+        elif not held.samefile(at[0]) and not reader.equal((str(at[0]), at[1]), (str(held), at[1]), at[2]):
+            bad(f"the Engram table in {held} differs from the source's")
+        else:
+            print(f"  engram: {beside['bytes']} bytes in {beside['file']} beside the pack, at the source's place")
+    elif eng and eng["bytes"] != m.section(eng["section"])[1]:
         bad(f"meta.engram says {eng['bytes']} bytes, section {eng['section']} is {m.section(eng['section'])[1]}")
 
     print(f"verify: {'OK' if not problems else str(len(problems)) + ' problems'} in {time.time() - t0:.0f} s")
@@ -560,6 +575,7 @@ def _main(argv=None) -> int:
     ap.add_argument("--gguf", action="append", metavar="FILE", required=True,
                     help="the source GGUF file(s), in shard order (repeat per shard)")
     ap.add_argument("--drafter", metavar="FILE", help="the drafter's GGUF the pack was made with")
+    ap.add_argument("--ple", action="append", metavar="FILE", help="the GGUF of the Engram table the pack was made with (convert.py --ple)")
     ap.add_argument("--workers", type=int, default=16,
                     help="threads that checksum the sections and compare the tensors (default 16; each compares one "
                          "tensor at a time in bounded slices)")
@@ -569,7 +585,7 @@ def _main(argv=None) -> int:
                          "also cap the process working set. Not supported for BF16-source quantized packs")
     a = ap.parse_args(argv)
     try:
-        ok = verify(a.pack, a.gguf, a.workers, a.max_ram, a.drafter)
+        ok = verify(a.pack, a.gguf, a.workers, a.max_ram, a.drafter, a.ple or ())
     except S.ConvertError as e:                     # a broken source is an error of the command, not a traceback
         print(f"verify_pack: {e}", file=sys.stderr)
         return 1

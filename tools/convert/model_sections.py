@@ -143,14 +143,22 @@ class SourceModel:
 
     headers_only = False        # the files hold no data (convert.py --headers-only): values say nothing
 
-    def __init__(self, paths, described=frozenset(), size_of=None):
+    def __init__(self, paths, described=frozenset(), size_of=None, tables=()):
         """`described`: tensors whose shard may stop after its header; their names land in `short`.
+            `tables`: GGUFs that hold a tensor the model's own files lack (--ple, as llama.cpp takes them); such a file may be a
+            shard of another build of the model, so the split keys are checked over `paths` alone.
             `size_of(name, tensor)`: the bytes the tensor occupies (default: the GGUF block geometry), which for an
             Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says."""
         self.paths = [pathlib.Path(p) for p in paths]
         self.files = [GGUFFile(p) for p in self.paths]
         self.sizes = [p.stat().st_size for p in self.paths]
         check_split(self.files)
+        for p in tables:
+            g = GGUFFile(pathlib.Path(p))
+            if "general.architecture" in g.metadata and g.metadata["general.architecture"] != self.files[0].metadata.get("general.architecture"):
+                raise ConvertError(f"{g.path.name} is a {g.metadata['general.architecture']} file, the model is "
+                                   f"{self.files[0].metadata.get('general.architecture')}")
+            self.paths.append(pathlib.Path(p)), self.files.append(g), self.sizes.append(pathlib.Path(p).stat().st_size)
         arch_name = self.files[0].metadata.get("general.architecture")
         arch = for_architecture(arch_name)
         allowed_prefixes = STANDARD_META_PREFIXES | {arch.name} | \

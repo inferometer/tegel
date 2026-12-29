@@ -50,6 +50,14 @@ class Hy4Flash(Arch):
     # llama.cpp's next-n block: the Q4_K_M GGUF keeps one, the BF16 GGUF and the GSQ-RCO and 64.5G builds have none. No engine
     # here runs it, so a file without one converts.
     needs_nextn = False
+    table_beside = True
+
+    def meta_beside(self, beside):
+        """The Engram table left in its GGUF: meta.engram has no section then, and names the file and where row 0 lies in it."""
+        if ENGRAM_TENSOR not in beside:
+            return {}
+        b = beside[ENGRAM_TENSOR]
+        return {"engram_beside": {"file": b["file"], "file_offset": b["file_offset"], "file_bytes": b["file_bytes"], "bytes": b["bytes"]}}
 
     def expert_layers(self, model):
         """Block 0 is dense: the layers that have routed experts, by id."""

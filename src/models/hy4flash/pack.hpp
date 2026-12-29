@@ -46,7 +46,8 @@ struct ExpertLayer {
 /// The Engram hash constants and table.
 struct EngramInfo {
     bool present = false;
-    uint64_t file_offset = 0;      ///< absolute offset of row 0
+    std::string path;              ///< the file that holds the rows when the pack does not (its GGUF, beside the pack); empty: the pack
+    uint64_t file_offset = 0;      ///< absolute offset of row 0 in that file
     uint64_t rows = 0;
     uint32_t row_bytes = 96;       ///< F8_E4M3 values, one byte each
     int type = 43;                 ///< the rows' type id: 43 F8_E4M3; an old-card build also reads 30 (BF16) and 20 (IQ4_NL)

@@ -38,7 +38,11 @@ config). The converter changes three things for the small files:
 - **A next-n block is not needed.** The small files have none.
 
 A pack is a copy: converting needs the GGUF's size again on the disk, the Engram table included (35.6 GB as IQ4_NL, 126.7 GB as
-BF16).
+BF16). `--table-beside` leaves the table where it is: the pack then names the GGUF that holds it and where its first row
+lies, and that file has to stay in the pack's folder under its name (the start checks its size and says so when it is gone).
+The rest of that GGUF is not read. A GSQ-RCO file has no table of its own (its publisher ships one in BF16 apart); `--ple FILE`
+names the GGUF that holds it, as llama.cpp's `--ple` does, and that may be a shard of another build. Counted from the headers
+for the GSQ-RCO IQ2_XXS file with the IQ4_NL table of the 64.5G build: a pack of 52.8 GB instead of 88.4 GB.
 
 ## Memory
 

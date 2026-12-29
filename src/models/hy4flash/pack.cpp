@@ -4,6 +4,7 @@
 #include "basalt/model/pack_json.hpp"
 
 #include <cstdlib>
+#include <filesystem>
 #include <sstream>
 
 namespace basalt::models::hy4flash {
@@ -163,22 +164,45 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         EngramInfo& e = p.engram;
         const Json* sj = ej->get("section");
         const core::ModelFile::Section* sec = p.file.find(sj && sj->is_string() ? sj->s : "engram");
+        uint64_t row0 = sec ? sec->offset : 0, beside_bytes = 0;
+        bool placed = sec != nullptr;
         const Json *rj = ej->get("rows"), *rbj = ej->get("row_bytes"), *rvj = ej->get("row_values");
         const int type = (int) num_or(ej->get("type_id"), 0);
 #if defined(BASALT_TEGEL_OLDGPU)   // the old-card runtime decodes the rows on the host, as the GGUF has them (oldgpu/kernels_host.cpp)
         const bool typed = type == 43 || type == 30 || type == 20;
         const char* const rows_as = "F8_E4M3, BF16 or IQ4_NL rows";
+        // convert.py --table-beside: the rows stayed in their GGUF, a file of the pack's folder that the pack names
+        if (const Json* bj = meta.get("engram_beside"); !sec && bj && bj->is_object()) {
+            const Json *fj = bj->get("file"), *oj = bj->get("file_offset"), *zj = bj->get("file_bytes"), *nj = bj->get("bytes");
+            if (!fj || !fj->is_string() || fj->s.empty() || fj->s.find_first_of("/\\") != std::string::npos ||
+                !oj || !oj->is_number() || oj->neg || !zj || !zj->is_number() || zj->neg || !nj || !nj->is_number() || nj->neg) {
+                err = path + ": meta.engram_beside does not name a file of the pack's folder and the table's place in it";
+                return false;
+            }
+            const std::filesystem::path beside = std::filesystem::path(path).parent_path() / fj->s;
+            std::error_code ec;
+            const uintmax_t size = std::filesystem::file_size(beside, ec);
+            if (ec || size != zj->u64() || oj->u64() > size || nj->u64() > size - oj->u64()) {
+                err = path + ": its Engram table is in " + fj->s + " (" + std::to_string(zj->u64()) +
+                      " bytes), which must lie beside the pack; that file is missing or of another size";
+                return false;
+            }
+            e.path = beside.string();
+            row0 = oj->u64();
+            beside_bytes = nj->u64();
+            placed = true;
+        }
 #else
         const bool typed = type == 43;
         const char* const rows_as = "F8_E4M3 rows";
 #endif
-        if (!sec || !typed || !rj || !rj->is_number() || rj->neg ||
+        if (!placed || !typed || !rj || !rj->is_number() || rj->neg ||
             !rbj || !rbj->is_number() || rbj->neg || !rvj || !rvj->is_number() || rvj->neg) {
             err = path + ": meta.engram has no section, missing table geometry, or is not " + rows_as;
             return false;
         }
         e.present = true;
-        e.file_offset = sec->offset;
+        e.file_offset = row0;
         e.rows = rj->u64();
         const uint64_t rb = rbj->u64(), rv = rvj->u64();
         e.row_bytes = (uint32_t) rb;
@@ -194,7 +218,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         e.primes = unsigneds(ej->get("ple.head_vocab_sizes"));
         e.offsets = unsigneds(ej->get("ple.head_offsets"));
         const size_t ne = e.layers.size();
-        if (e.rows == 0 || rv == 0 || rv > (uint64_t) g.n_embd || rb != rb_want ||
+        if (e.rows == 0 || rv == 0 || rv > (uint64_t) g.n_embd || rb != rb_want || (!e.path.empty() && beside_bytes / rb != e.rows) ||
             e.n_gram < 2 || e.n_gram > 3 || e.n_head <= 0 || e.n_head > g.n_embd ||
             (int64_t) e.n_cols() * e.row_values > g.n_embd ||
             e.mult.size() != ne * (size_t) e.n_gram ||

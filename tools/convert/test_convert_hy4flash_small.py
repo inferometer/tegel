@@ -50,6 +50,8 @@ class Q1ToQ2Test(unittest.TestCase):
 
 class Hy4FlashSmallTest(unittest.TestCase):
     engram = "IQ4_NL"
+    beside = False
+    apart = False       # the Engram table in a GGUF of its own, a shard of another build (--ple)
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -85,10 +87,16 @@ class Hy4FlashSmallTest(unittest.TestCase):
         g.add_f32("output_norm.weight", rng.standard_normal(8))
         raw("token_embd.weight", [256, 3], "Q8_0", 24)
         raw("output.weight", [8, 4], "BF16", 32)
+        main = g
+        if self.apart:
+            g = GGUFWriter()
+            g.add("split.no", 1, "u16"), g.add("split.count", 2, "u16"), g.add("split.tensors.count", 99, "i32")
         if self.engram == "IQ4_NL":
             raw("per_layer_token_embd.weight", [WIDTH, ROWS], "IQ4_NL", WIDTH // 32 * ROWS)
         else:
             raw("per_layer_token_embd.weight", [WIDTH, ROWS], "BF16", WIDTH * ROWS)
+        self.table = g.write(self.t / "other-00002-of-00002.gguf") if self.apart else None
+        g = main
         for l in range(N_BLOCKS):
             g.add_f32(f"blk.{l}.attn_norm.weight", rng.standard_normal(8))
             if l == 0:
@@ -128,7 +136,7 @@ class Hy4FlashSmallTest(unittest.TestCase):
     def build(self):
         a = type("A", (), dict(gguf=[str(self.gguf)], mmproj=None, out=str(self.t / "out.basalt"), mtp_source=None, mtp_dense=None,
                                draft_vocab=None, name="Tiny", compat_bf16=False, no_vision=False, force=False, sections_from=None,
-                               hf_dir=str(self.hf)))()
+                               hf_dir=str(self.hf), table_beside=self.beside, ple=[str(self.table)] if self.apart else None))()
         convert.convert(a)
         return ModelFile(str(self.t / "out.basalt"))
 
@@ -198,6 +206,53 @@ def q2_0_codes_and_steps(raw: bytes):
 
 class Hy4FlashSmallBf16EngramTest(Hy4FlashSmallTest):
     engram = "BF16"
+
+
+class Hy4FlashTableBesideTest(Hy4FlashSmallTest):
+    """--table-beside: the pack has no engram section and names the GGUF and the table's place in it."""
+    beside = True
+
+    def test_no_next_n_block_and_the_engram_table_as_it_is(self):
+        m = self.build()
+        meta = json.loads(m.read("meta"))
+        b = meta["engram_beside"]
+        self.assertNotIn("engram", m.names())
+        self.assertNotIn("per_layer_token_embd.weight", meta["tensors"])
+        self.assertEqual((b["file"], b["file_bytes"], b["bytes"]), (self.gguf.name, self.gguf.stat().st_size, meta["engram"]["bytes"]))
+        with open(self.gguf, "rb") as f:
+            f.seek(b["file_offset"])
+            self.assertEqual(f.read(b["bytes"]), self.raw["per_layer_token_embd.weight"])
+
+    def test_verify_misses_the_file_when_it_is_gone(self):
+        self.build()
+        pack = self.t / "out.basalt"
+        self.assertTrue(verify_pack.verify(str(pack), str(self.gguf)))
+        moved = self.t / "elsewhere"
+        moved.mkdir()
+        self.gguf = self.gguf.rename(moved / self.gguf.name)
+        self.assertFalse(verify_pack.verify(str(pack), str(self.gguf)))
+
+
+class Hy4FlashTableApartTest(Hy4FlashSmallTest):
+    """--ple: the model's GGUF has no Engram table, and a shard of another build holds it; with --table-beside it stays there."""
+    apart = True
+    beside = True
+
+    def test_no_next_n_block_and_the_engram_table_as_it_is(self):
+        m = self.build()
+        meta = json.loads(m.read("meta"))
+        b = meta["engram_beside"]
+        self.assertEqual((b["file"], b["file_bytes"]), (self.table.name, self.table.stat().st_size))
+        with open(self.table, "rb") as f:
+            f.seek(b["file_offset"])
+            self.assertEqual(f.read(b["bytes"]), self.raw["per_layer_token_embd.weight"])
+
+    def test_verify_agrees_and_catches_a_flipped_code(self):
+        self.build()
+        pack = self.t / "out.basalt"
+        self.assertTrue(verify_pack.verify(str(pack), str(self.gguf), tables=[str(self.table)]))
+        with self.assertRaises(S.ConvertError):     # the table's file given as a shard of the model
+            verify_pack.verify(str(pack), [str(self.gguf), str(self.table)])
 
 
 if __name__ == "__main__":

@@ -117,9 +117,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
             lookup_norm_.push_back(reinterpret_cast<const float*>(map_.data() + t->offset));
         }
         engram_ = std::make_unique<ngram::PleReader>();
-        if (!engram_->open(req.paths.front(), en.file_offset, en.rows, 256, uint64_t{1} << 20, err_, en.row_bytes)) return fail("the Engram table: " + err_);
-        basalt::log::info("basalt hy4flash", "Engram table: %llu rows of %d values as %s, read from the file", static_cast<unsigned long long>(en.rows), en.row_values,
-                          en.type == 30 ? "BF16 (the checkpoint's)" : en.type == 20 ? "IQ4_NL (the GGUF's rounding)" : "E4M3 (Basalt's rounding)");
+        if (!engram_->open(en.path.empty() ? req.paths.front() : en.path, en.file_offset, en.rows, 256, uint64_t{1} << 20, err_, en.row_bytes)) return fail("the Engram table: " + err_);
+        basalt::log::info("basalt hy4flash", "Engram table: %llu rows of %d values as %s, read from %s", static_cast<unsigned long long>(en.rows), en.row_values,
+                          en.type == 30 ? "BF16 (the checkpoint's)" : en.type == 20 ? "IQ4_NL (the GGUF's rounding)" : "E4M3 (Basalt's rounding)",
+                          en.path.empty() ? "the pack" : en.path.c_str());
     }
 
     Stage::Setup s;

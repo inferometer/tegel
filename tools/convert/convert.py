@@ -350,8 +350,17 @@ def convert(a) -> None:
     model = None
     try:
         print("reading the source GGUFs ...", flush=True)
+        tables = [Path(p) for p in getattr(a, "ple", None) or []]
+        for p in tables:
+            if not p.is_file():
+                die(f"missing input: {p}")
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
-                              size_of=lambda name, t: arch.own_section_bytes(name, t))
+                              size_of=lambda name, t: arch.own_section_bytes(name, t), tables=tables)
+        for g in model.files[len(model.files) - len(tables):]:
+            other = [t.name for t in g.tensors if t.name not in arch.own_sections]
+            if other or not g.tensors:
+                die(f"--ple {g.path.name}: a table's file holds {' or '.join(arch.own_sections) or 'nothing this model takes'}; it has "
+                    + (f"{len(other)} other tensors ({other[0]}, ...)" if other else "no tensor"))
         arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
         if getattr(a, "drafter", None):
             arch.add_drafter(model, Path(a.drafter))
@@ -439,6 +448,7 @@ def convert(a) -> None:
             tensor_offsets = dict(zip((x[0] for x in tensors), offs))
             own_entries = {}
             copied = []
+            beside = {}     # --table-beside: a table that stays in its GGUF, by tensor name
             for name, section in arch.own_sections.items():
                 t = own[name]
                 if name in model.short:   # its shard stops after the header: the same tensor's section in the base
@@ -469,6 +479,12 @@ def convert(a) -> None:
                         avail = Path(src).stat().st_size - off
                         if size > avail:
                             die(f"{name}: its shard holds {avail} bytes from its offset, the section needs {size}")
+                    if getattr(a, "table_beside", False):
+                        if not arch.table_beside:
+                            die(f"--table-beside: the {arch.name} runtime reads {name} from the pack only")
+                        beside[name] = {"file": Path(src).name, "file_offset": off, "file_bytes": Path(src).stat().st_size, "bytes": size}
+                        print(f"  {section}: {size} bytes stay in {Path(src).name} (from byte {off}); keep that file beside the pack", flush=True)
+                        continue
                     job.file(section, src, off, size)
                 own_entries[name] = {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                      "bytes": size, "offset": 0, "section": section}
@@ -558,6 +574,7 @@ def convert(a) -> None:
                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
                 **({"dflash2": base_meta["dflash2"]} if base is not None and "dflash2" in base_meta else {}),
+                **arch.meta_beside(beside),
             }
             if mtp_lost:
                 meta["mtp"] = None   # the MTP layer was left out
@@ -797,6 +814,12 @@ def main():
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
+    ap.add_argument("--ple", action="append", metavar="FILE",
+                    help="hy_v4_flash: the GGUF that holds the Engram table when the model's file has none (llama.cpp's --ple); it may "
+                         "be a shard of another build of the model. --verify takes the same")
+    ap.add_argument("--table-beside", action="store_true",
+                    help="hy_v4_flash: leave the Engram table in its GGUF instead of copying it into the pack (35.6 GB as IQ4_NL, 126.7 GB as "
+                         "BF16); the pack names the file, which must stay in the pack's folder under its name. For Tegel's runtime of older cards")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size without writing the output pack")
     ap.add_argument("--headers-only", metavar="ARCHS",
@@ -925,7 +948,7 @@ def main():
             ap.error("--verify takes --gguf and nothing else")
         import verify_pack
         try:
-            ok = verify_pack.verify(a.verify, a.gguf, a.workers, drafter=a.drafter)
+            ok = verify_pack.verify(a.verify, a.gguf, a.workers, drafter=a.drafter, tables=a.ple or ())
         except S.ConvertError as e:
             die(str(e))
         sys.exit(0 if ok else 1)
