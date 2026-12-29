@@ -16,8 +16,18 @@ int SessionRuntime::init_before_input() {
     bpolicy.emplace(session().policy_window(), 0.03, session().timed_windows() && !o.reproducible, off_card, session().draft_gain());
     if (const int all = session().every_window_to(); all > 0) policy->whole_tiles_above(all), bpolicy->whole_tiles_above(all);
     double check[basalt::spec::DraftPolicy::kMaxT], rest[basalt::spec::DraftPolicy::kMaxT];
-    if (const int n = session().window_shape(check, rest, basalt::spec::DraftPolicy::kMaxT); n > 0)   // a batch's rounds cost otherwise
-        policy->shape({check, static_cast<size_t>(n)}, {rest, static_cast<size_t>(n)});
+    const int priced = session().window_shape(check, rest, basalt::spec::DraftPolicy::kMaxT);
+    if (priced > 0) policy->shape({check, static_cast<size_t>(priced)}, {rest, static_cast<size_t>(priced)});   // a batch's rounds cost otherwise
+    if (session().policy_window() > 1) {
+        std::string steps;
+        char one[32];
+        for (int t = 0; t < priced; ++t) {
+            std::snprintf(one, sizeof one, t > 0 ? " %.1f" : "%.1f", check[t] + rest[t]);
+            steps += one;
+        }
+        if (priced > 0) basalt::log::info("basalt serve", "draft policy: the model's prices of a step with 1 to %d rows: %s", priced, steps.c_str());
+        else basalt::log::info("basalt serve", "draft policy: no prices from the model, the windows' widths are timed");
+    }
     if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);
