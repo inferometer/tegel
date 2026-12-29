@@ -41,10 +41,11 @@ void by_floats(const Call& c) {
     std::string err;
     if (!basalt::oldgpu::row_product(nullptr, kType, c.w, c.n_out, c.n_in, c.x, c.out, c.n_out, c.rows, err)) std::printf("%s\n", err.c_str()), std::exit(1);
 }
+bool rtx30 = false;   // the card under test: the chains' read goes by it
 template <int V>
 void chain(const Call& c, int at, int n) {
     const Q8Codes x{c.codes.codes + static_cast<int64_t>(at) * c.n_in, c.codes.d + static_cast<int64_t>(at) * (c.n_in / row::kGroup), nullptr};
-    row::q8_chain_kernel<kType, V><<<dim3(static_cast<unsigned>(c.n_out)), 128>>>(c.w, row_bytes(kType, c.n_in), c.n_in, x, nullptr, c.out + static_cast<int64_t>(at) * c.n_out, c.n_out, n);
+    row::q8_chain_launch<kType, V>(nullptr, rtx30, c.w, row_bytes(kType, c.n_in), c.n_out, c.n_in, x, nullptr, c.out + static_cast<int64_t>(at) * c.n_out, c.n_out, n);
 }
 void by_chains(const Call& c) {
     for (int at = 0; at < c.rows; at += 8) switch (std::min(8, c.rows - at)) {
@@ -60,8 +61,8 @@ void by_chains(const Call& c) {
 }
 void by_few(const Call& c) {
     const dim3 blocks(static_cast<unsigned>((c.n_out + 15) / 16));
-    if (c.rows > 8) row::q8_few_kernel<kType, 2><<<blocks, 128>>>(c.w, row_bytes(kType, c.n_in), c.n_out, c.n_in, c.codes, nullptr, c.out, c.n_out, c.rows);
-    else row::q8_few_kernel<kType, 1><<<blocks, 128>>>(c.w, row_bytes(kType, c.n_in), c.n_out, c.n_in, c.codes, nullptr, c.out, c.n_out, c.rows);
+    if (c.rows > 8) row::q8_few_kernel<kType, 2, Q8Codes><<<blocks, 128>>>(c.w, row_bytes(kType, c.n_in), c.n_out, c.n_in, c.codes, nullptr, c.out, c.n_out, c.rows);
+    else row::q8_few_kernel<kType, 1, Q8Codes><<<blocks, 128>>>(c.w, row_bytes(kType, c.n_in), c.n_out, c.n_in, c.codes, nullptr, c.out, c.n_out, c.rows);
 }
 
 int reps = 41;
@@ -90,7 +91,7 @@ int main(int argc, char** argv) {
     if (quick) reps = 1;
     cudaDeviceProp card;
     if (cudaGetDeviceProperties(&card, 0) != cudaSuccess) return std::printf("no CUDA device: skipped\n"), 77;
-    const bool few = card.major >= 8;
+    const bool few = rtx30 = card.major >= 8;
     constexpr size_t kRoom = size_t{320} << 20;
     constexpr int kMostRows = 16, kMostIn = 17408, kMostOut = 17408;
     uint8_t* w = nullptr;
