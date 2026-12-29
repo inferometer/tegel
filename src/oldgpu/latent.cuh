@@ -1,5 +1,5 @@
-// src/oldgpu/latent.cuh - what the kernel files of the latent attention share (mla.cu, pooled_index.cu, and Hy4-flash's
-// own kernels): a block's sum in one stated order, and the positions a rotated pair turns by.
+// src/oldgpu/latent.cuh - what the kernel files of the latent attention share (mla.cu, pooled_index.cu, and the kernels
+// of a model with it): a block's sum in one stated order, and the positions a rotated pair turns by.
 #pragma once
 
 #include <cuda_runtime.h>

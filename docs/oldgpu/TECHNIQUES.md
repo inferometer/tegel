@@ -352,7 +352,15 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 
 ### 14 Prompt attention on tensor cores
 FP16 attention for long feeds on RTX cards. With a GTX card in the run every card uses FP32, for equal bits. Changes the output, as 13 does.
-Code: `src/oldgpu/attend_cores.*` (27B), `src/oldgpu/gqa_cores.*` (Gemma 4, see 44); the other models have kernels of their own.
+Code: `src/oldgpu/attend_cores.*` (27B), `src/oldgpu/gqa_cores.*` (Gemma 4, see 44), `src/oldgpu/mla_cores.cu` (Hy4-flash); the other models have kernels of their own.
+
+Hy4-flash and Hy4.1-flash, which have no column in the table, attend over one latent row a position (`src/oldgpu/mla.*`), choose
+the rows of a sparse layer by an index of pooled keys (`src/oldgpu/pooled_index.*`) and take a product a head over 3-D tensors
+(`src/oldgpu/heads_product.*`). The formulas are Basalt's (`include/basalt/models/hy4flash/kernels.hpp`: `mla_prepare`, `mla_attend`,
+`q8_0_heads_gemv`; `src/models/hy4flash/kernels/indexer.cu`: `idx_pool`, `idx_scores`, `idx_select`), which follow llama.cpp's
+`hy_v4_flash` graph; the kernels are written new, in FP32 with one order for every sum. A long prompt's rows go through
+`mla::attend_cores`: scores and weighted sums as FP16 products with FP32 sums, the query in two FP16 halves, a weight rounded
+once. Checked by `oldgpu_mla_parity` against a double-precision reference; no figure with the model yet ([HY4.md](HY4.md)).
 
 Qwen4's index of block keys is appended for a whole chunk at once: one block of threads pools each block of cells that
 ends in the chunk, with the sums in the order of the appends one by one, so the bits are the same. An 8,192-token read

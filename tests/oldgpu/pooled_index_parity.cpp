@@ -53,34 +53,39 @@ void keys_and_scores(const index::Shape& s, int rows, int ring, bool pictures, u
     index::Shape ds = s;
     if (pictures) ds.cell_pos = d_pos3.p;
     Dev<float> d_k(k), d_kn(k_norm), d_wv(wv), d_wg(wg), d_ape(ape), d_nw(norm_w), d_val(static_cast<size_t>(ring) * D), d_gate(static_cast<size_t>(ring) * D);
-    index::raw_rows(ds, d_k.p, d_kn.p, d_wv.p, d_wg.p, d_pos.p, rows, ring, d_val.p, d_gate.p, nullptr);
     const int groups = rows / s.pool, g0 = first_pos / s.pool;
     Dev<uint16_t> d_pool(static_cast<size_t>(g0 + groups) * D);
-    index::pool(ds, d_val.p, d_gate.p, d_ape.p, d_nw.p, ring, first_pos, groups, d_pool.p, nullptr);
-    cu(cudaDeviceSynchronize(), "raw rows and pooled keys");
-    const std::vector<float> val = d_val.get(), gate = d_gate.get();
     std::vector<double> rv(static_cast<size_t>(rows) * D), rg(rv.size());
     index::raw_rows_reference(s, k.data(), k_norm.data(), wv.data(), wg.data(), rows, rv.data(), rg.data());
-    double w_raw = 0.0;
-    for (int r = 0; r < rows; ++r) {
-        const size_t cell = static_cast<size_t>((first_pos + r) % ring) * D;
-        w_raw = std::max({w_raw, worst(val.data() + cell, rv.data() + static_cast<size_t>(r) * D, static_cast<size_t>(D), 1e-2),
-                          worst(gate.data() + cell, rg.data() + static_cast<size_t>(r) * D, static_cast<size_t>(D), 1e-2)});
-    }
-    check(w_raw < 1e-4, name + ": value and gate rows against the reference, worst relative " + std::to_string(w_raw));
-    const std::vector<uint16_t> pooled = d_pool.get();
-    double w_key = 0.0;
+    // as a stage feeds them: a piece of whole groups that the ring holds, its keys pooled before the next piece writes over it
+    const int piece = std::min(rows, (ring / 2) / s.pool * s.pool);
+    double w_raw = 0.0, w_key = 0.0;
     std::vector<double> key(static_cast<size_t>(D));
     std::vector<float> key_f(static_cast<size_t>(D));
-    for (int g = 0; g < groups; ++g) {
-        const int gp = first_pos + g * s.pool;
-        const size_t cell = static_cast<size_t>(gp % ring) * D;
-        const int32_t text[3] = {gp, gp, gp};
-        index::pool_reference(s, val.data() + cell, gate.data() + cell, ape.data(), norm_w.data(), pictures ? pos3.data() + 3 * static_cast<size_t>(gp) : text, key.data());
-        for (int d = 0; d < D; ++d) key_f[static_cast<size_t>(d)] = index::half_value_host(pooled[static_cast<size_t>(g0 + g) * D + d]);
-        w_key = std::max(w_key, worst(key_f.data(), key.data(), static_cast<size_t>(D), 1e-2));
+    for (int r0 = 0; r0 < rows; r0 += piece) {
+        const int n = std::min(piece, rows - r0), n_groups = n / s.pool;
+        index::raw_rows(ds, d_k.p + static_cast<size_t>(r0) * D, d_kn.p, d_wv.p, d_wg.p, d_pos.p + r0, n, ring, d_val.p, d_gate.p, nullptr);
+        index::pool(ds, d_val.p, d_gate.p, d_ape.p, d_nw.p, ring, first_pos + r0, n_groups, d_pool.p + static_cast<size_t>(g0 + r0 / s.pool) * D, nullptr);
+        cu(cudaDeviceSynchronize(), "raw rows and pooled keys");
+        const std::vector<float> val = d_val.get(), gate = d_gate.get();
+        const std::vector<uint16_t> keys = d_pool.get();
+        for (int r = r0; r < r0 + n; ++r) {
+            const size_t cell = static_cast<size_t>((first_pos + r) % ring) * D, at = static_cast<size_t>(r) * D;
+            w_raw = std::max({w_raw, worst(val.data() + cell, rv.data() + at, static_cast<size_t>(D), size_of(rv.data() + at, static_cast<size_t>(D))),
+                              worst(gate.data() + cell, rg.data() + at, static_cast<size_t>(D), size_of(rg.data() + at, static_cast<size_t>(D)))});
+        }
+        for (int g = r0 / s.pool; g < r0 / s.pool + n_groups; ++g) {
+            const int gp = first_pos + g * s.pool;
+            const size_t cell = static_cast<size_t>(gp % ring) * D;
+            const int32_t text[3] = {gp, gp, gp};
+            index::pool_reference(s, val.data() + cell, gate.data() + cell, ape.data(), norm_w.data(), pictures ? pos3.data() + 3 * static_cast<size_t>(gp) : text, key.data());
+            for (int d = 0; d < D; ++d) key_f[static_cast<size_t>(d)] = index::half_value_host(keys[static_cast<size_t>(g0 + g) * D + d]);
+            w_key = std::max(w_key, worst(key_f.data(), key.data(), static_cast<size_t>(D), size_of(key.data(), static_cast<size_t>(D))));
+        }
     }
-    check(w_key < 1e-3, name + ": pooled keys against the reference, worst relative " + std::to_string(w_key));
+    check(w_raw < 2e-5, name + ": value and gate rows against the reference, worst error over a row's size " + std::to_string(w_raw * 1e6) + "e-6");
+    check(w_key < 1e-3, name + ": pooled keys against the reference (FP16), worst error over a key's size " + std::to_string(w_key * 1e6) + "e-6");
+    const std::vector<uint16_t> pooled = d_pool.get();
 
     // scores of rows with different numbers of groups, over the keys just made (from group g0 on: the earlier ones are zero)
     const int R = 11, keep = 3, n_keys = g0 + groups;
@@ -95,14 +100,16 @@ void keys_and_scores(const index::Shape& s, int rows, int ring, bool pictures, u
     const std::vector<float> sc = d_sc.get();
     double w_sc = 0.0;
     int beyond = 0;
-    for (int r = 0; r < R; ++r)
-        for (int g = 0; g < stride; ++g) {
-            const float got = sc[static_cast<size_t>(r) * stride + g];
-            if (meta[3 * static_cast<size_t>(r)] <= keep || g >= meta[3 * static_cast<size_t>(r)]) { beyond += got != 0.0f; continue; }
-            const double want = index::score_reference(s, q.data() + static_cast<size_t>(r) * s.heads * D, w.data() + static_cast<size_t>(r) * s.heads, 0.25f, pooled.data() + static_cast<size_t>(g) * D);
-            w_sc = std::max(w_sc, std::abs(got - want) / (std::abs(want) + 1e-2));
-        }
-    check(w_sc < 1e-4, name + ": scores against the reference, worst relative " + std::to_string(w_sc));
+    std::vector<double> want(static_cast<size_t>(stride));
+    for (int r = 0; r < R; ++r) {
+        const int scored = meta[3 * static_cast<size_t>(r)] <= keep ? 0 : meta[3 * static_cast<size_t>(r)];
+        for (int g = 0; g < scored; ++g)
+            want[static_cast<size_t>(g)] = index::score_reference(s, q.data() + static_cast<size_t>(r) * s.heads * D, w.data() + static_cast<size_t>(r) * s.heads, 0.25f, pooled.data() + static_cast<size_t>(g) * D);
+        // a score is a signed sum over the heads: its error is measured by the row's scores, not by one that happens to be small
+        w_sc = std::max(w_sc, worst(sc.data() + static_cast<size_t>(r) * stride, want.data(), static_cast<size_t>(scored), size_of(want.data(), static_cast<size_t>(scored))));
+        for (int g = scored; g < stride; ++g) beyond += sc[static_cast<size_t>(r) * stride + g] != 0.0f;
+    }
+    check(w_sc < 2e-5, name + ": scores against the reference, worst error over a row's size " + std::to_string(w_sc * 1e6) + "e-6");
     check(beyond == 0, name + ": no score written past a row's groups or for a row that does not select");
 }
 

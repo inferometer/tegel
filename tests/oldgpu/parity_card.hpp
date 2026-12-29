@@ -64,6 +64,15 @@ double worst(const A* got, const B* want, size_t n, double floor) {
     return w;
 }
 
+/// The root mean square of the values: the floor of worst() for sums, whose single outputs can lie near zero while their
+/// error is that of their terms.
+template <class A>
+double size_of(const A* want, size_t n) {
+    double ss = 0.0;
+    for (size_t i = 0; i < n; ++i) ss += static_cast<double>(want[i]) * static_cast<double>(want[i]);
+    return std::sqrt(ss / static_cast<double>(std::max<size_t>(n, 1))) + 1e-6;
+}
+
 /// Runs `on_card` on every visible card; 77 without one, 1 after a failed check.
 template <class F>
 int on_cards(F&& on_card) {

@@ -1,5 +1,5 @@
 // src/models/hy4flash/oldgpu/kernels_parity.cpp - the kernels only Hy4-flash has on old cards (kernels.hpp). On the host:
-// the norm of an Engram table's row (the rows' decoding is tests/oldgpu/table_row_test.cpp). On every
+// the norm of an Engram table's row (the rows' decoding is tests/oldgpu/token_rows_test.cpp). On every
 // visible card: the Engram step, the output gate and the FP32 products against references in double precision, and a
 // row's bits independent of the rows beside it. Exit 77 without a card when the host part passed.
 #include "models/hy4flash/oldgpu/kernels.hpp"
@@ -41,8 +41,9 @@ void card_part() {
         const std::vector<float> got = d_x.get();
         std::vector<double> want(got.size());
         engram_apply_reference(kv.data(), kv_b.data(), gate_w.data(), pre.data(), hs.data(), valid.data(), rows, n, 1.1920929e-07f, x.data(), want.data());
-        const double w = worst(got.data(), want.data(), got.size(), 1e-2);
-        check(w < 1e-4, "the Engram step, " + name + ": worst relative " + std::to_string(w));
+        double w = 0.0;   // a stream's values are sums: the error over a row's size
+        for (int r = 0; r < rows; ++r) w = std::max(w, worst(got.data() + static_cast<size_t>(r) * 4 * N, want.data() + static_cast<size_t>(r) * 4 * N, 4 * N, size_of(want.data() + static_cast<size_t>(r) * 4 * N, 4 * N)));
+        check(w < 2e-5, "the Engram step, " + name + ": worst error over a row's size " + std::to_string(w * 1e6) + "e-6");
         int moved = 0, differ = 0;
         for (int r = 3; r < rows; r += 5) moved += std::memcmp(got.data() + static_cast<size_t>(r) * 4 * N, x.data() + static_cast<size_t>(r) * 4 * N, 4 * N * 4) != 0;
         check(moved == 0, "the Engram step, " + name + ": a row without an n-gram keeps its bits");
@@ -64,13 +65,14 @@ void card_part() {
             const std::vector<float> y = d_y.get();
             double worst_y = 0.0;
             int beside = 0, alone = 0;
+            std::vector<double> want_y(static_cast<size_t>(n_out));
             for (int r = 0; r < rows; ++r) {
                 for (int o = 0; o < n_out; ++o) {
                     double acc = 0.0;
                     for (size_t c = 0; c < N; ++c) acc += static_cast<double>(wm[static_cast<size_t>(o) * N + c]) * xr[static_cast<size_t>(r) * N + c];
-                    acc *= scale;
-                    worst_y = std::max(worst_y, std::abs(y[static_cast<size_t>(r) * ld + o] - acc) / (std::abs(acc) + 1e-2));
+                    want_y[static_cast<size_t>(o)] = acc * scale;
                 }
+                worst_y = std::max(worst_y, worst(y.data() + static_cast<size_t>(r) * ld, want_y.data(), static_cast<size_t>(n_out), size_of(want_y.data(), static_cast<size_t>(n_out))));
                 for (int o = n_out; o < ld; ++o) beside += y[static_cast<size_t>(r) * ld + o] != 0.0f;
             }
             for (int r = 0; r < rows; r += std::max(1, rows / 3)) {
@@ -78,7 +80,7 @@ void card_part() {
                 const std::vector<float> o = d_one.get();
                 alone += std::memcmp(o.data(), y.data() + static_cast<size_t>(r) * ld, static_cast<size_t>(n_out) * 4) != 0;
             }
-            check(worst_y < 1e-4, "FP32 products " + std::to_string(n_out) + " x 3072, " + name + ": worst relative " + std::to_string(worst_y));
+            check(worst_y < 2e-5, "FP32 products " + std::to_string(n_out) + " x 3072, " + name + ": worst error over a row's size " + std::to_string(worst_y * 1e6) + "e-6");
             check(beside == 0 && alone == 0, "FP32 products " + std::to_string(n_out) + " x 3072, " + name + ": nothing written beside the outputs, a row alone has its bits");
         }
     }

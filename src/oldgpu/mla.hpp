@@ -1,12 +1,12 @@
 // src/oldgpu/mla.hpp - attention over one shared latent a position (MLA with the key projection absorbed into the query),
-// for cards without FP8 tensor cores: Hy4-flash and Hy4.1-flash; ERNIE 5.5 and GLM 5.3 Flash have the same form.
+// for cards without FP8 tensor cores.
 //
 // A cached position is one row of `rank` latent values (normed) and `rot` rotated values, read by every head. A head's
 // query is [rank absorbed values | rot rotated values]; its score with a cell is scale * (query . row), the softmax's
 // denominator also holds exp(sink[head]), and the output is the weighted sum of the rows' latent parts.
 //
-// The formulas are those of Basalt's include/basalt/models/hy4flash/kernels.hpp (mla_prepare, mla_attend), which follow
-// llama.cpp's hy_v4_flash graph (MIT, The ggml authors). The kernels here are plain FP32 for sm_60 to sm_86: no cp.async,
+// The formulas are those of Basalt's mla_prepare and mla_attend (docs/oldgpu/TECHNIQUES.md, 14, names the file), which
+// follow llama.cpp's graph of the first model with this attention (MIT, The ggml authors). The kernels here are plain FP32 for sm_60 to sm_86: no cp.async,
 // no tensor cores, and one stated order for every sum, so a row has the same bits in any call and beside any other rows.
 // Against Basalt's kernels the values agree within rounding, not bit for bit (other orders of the sums, 1 / sqrt in place
 // of rsqrt). The host functions at the end are plain references in double precision for the parity test

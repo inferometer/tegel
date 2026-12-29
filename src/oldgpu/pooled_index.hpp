@@ -1,7 +1,7 @@
 // src/oldgpu/pooled_index.hpp - the sparse attention's indexer with pooled keys, for cards without FP8 tensor cores: which
-// earlier positions a row attends. Hy4-flash keeps one key for every `pool` positions; a row scores every complete group
-// before its own, takes the `keep` best groups whole and the positions of its own group (the tail). GLM 5.3 Flash has the
-// same indexer; DeepSeek V4.1 and ERNIE 5.5 the unpooled one (pool = 1, no compressor).
+// earlier positions a row attends. The model keeps one key for every `pool` positions; a row scores every complete group
+// before its own, takes the `keep` best groups whole and the positions of its own group (the tail). pool = 1 without a
+// compressor is the unpooled indexer.
 //
 //   raw rows   a position's key k (the model's projection) normed by k_norm, then two [dim][dim] FP32 products: its value
 //              and its gate, kept for the last positions in a ring
@@ -10,9 +10,10 @@
 //   scores     score(group) = sum over heads h, in order, of w[h] * max(q[h] . key, 0)
 //   select     the `keep` groups of largest score, the lower group among equals, in group order; then the tail
 //
-// Formulas after Basalt's src/models/hy4flash/kernels/indexer.cu (idx_pool, idx_scores, idx_select) and llama.cpp's
-// hy_v4_flash graph (MIT, The ggml authors). Plain FP32 with one stated order for every sum; the selection is exact. The
-// scores have no tensor-core form here yet (Basalt has one with the query in two FP16 halves).
+// Formulas after Basalt's idx_pool, idx_scores and idx_select (docs/oldgpu/TECHNIQUES.md, 14, names the file) and
+// llama.cpp's graph of the first model with this indexer (MIT, The ggml authors). Plain FP32 with one stated order for
+// every sum; the selection is exact. The scores have no tensor-core form here yet (Basalt has one with the query in two
+// FP16 halves).
 // Host references in double precision at the end; the selection's reference is exact.
 //
 // Device pointers unless noted; a call enqueues; a failed launch throws std::runtime_error.
@@ -57,7 +58,7 @@ constexpr RowCells row_cells(int64_t pos, int keep, int pool) {
 constexpr int most_cells(int keep, int pool) { return (keep + 1) * pool; }
 
 /// The value and gate rows of `rows` positions pos[r] into rings of `ring` positions (cell pos % ring, ring a multiple of
-/// pool): k [rows][dim] normed by k_norm [dim], times w_value and w_gate [dim][dim] (FP32, row o is output o).
+/// pool, and no two of a call's positions in one cell): k [rows][dim] normed by k_norm [dim], times w_value and w_gate [dim][dim] (FP32, row o is output o).
 void raw_rows(const Shape& s, const float* k, const float* k_norm, const float* w_value, const float* w_gate, const int32_t* pos, int rows, int ring,
               float* values, float* gates, void* stream);
 
