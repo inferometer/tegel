@@ -5,8 +5,8 @@ The upstream runtime needs FP8 and FP4 tensor cores.
 
 **State: the 26B A4B runs and answers as llama.cpp does; it is slower than llama.cpp except for reading short prompts.**
 Run with one file, unsloth's UD-IQ2_XXS. The comparison with the reference and with llama.cpp was made on one kind of card only, two
-RTX A4000 (sm_86, 16 GB); speed was also measured on an RTX 3060, and on an RTX 2070 and an RTX 3070 with about half of the experts in RAM
-([Measured](#measured)). The exact path (up to
+RTX A4000 (sm_86, 16 GB); speed was also measured on an RTX 3060, and on an RTX 2070 and an RTX 3070 with part of the experts in RAM (42 to 48 %),
+where the trial of the two ways of a written token also ran ([Measured](#measured)). The exact path (up to
 64 rows, and every written token) agrees with an independent reference layer by layer and writes llama.cpp's tokens; the
 rounded path for long prompts is inside llama.cpp's own spread between two batch sizes on the texts tried, which is a
 wide yardstick for a 2-bit file. No Gemma 4 has run on a GTX card, and on the RTX 2070 its answers were compared only among
