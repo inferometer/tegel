@@ -61,6 +61,8 @@ CASES = [
     ("qwen4exp", ["--prefill-cpu-share", "0"], None, "prefill_cpu_share=0"),
     ("qwen4exp", ["--prefill-cpu-share", "1.5"], 2, "--prefill-cpu-share must be a number from 0 to 1"),
     ("gemma4", ["--prefill-cpu-share", "0"], None, "prefill_cpu_share=0"),
+    ("qwen35moe", ["--prefill-cpu-share", "0"], None, "prefill_cpu_share=0"),   # Qwen3.6-35B-A3B's experts; the dense 27B has none
+    ("qwen35", ["--prefill-cpu-share", "0"], 2, "unknown argument: --prefill-cpu-share"),
     ("inkling2", [], None, "image_full_size=false"),
     ("inkling2", ["--image-full-size"], None, "image_full_size=true"),
     ("gemma4", ["--image-full-size"], 2, "unknown argument: --image-full-size"),
@@ -84,6 +86,8 @@ CASES = [
     ("qwen4exp", ["--row-inputs", "int16"], None, "row_inputs=\"int16\""),
     ("qwen4exp", ["--row-inputs", "half"], 2, "--row-inputs: auto, fp32 or int16, got 'half'"),
     ("gemma4", ["--row-inputs", "int16"], 2, "unknown argument: --row-inputs"),
+    ("qwen35moe", ["--side-queues", "off"], None, "side_queues=\"off\""),
+    ("qwen35", ["--side-queues", "off"], 2, "unknown argument: --side-queues"),
     ("museglimmer", ["--side-queues", "on"], 2, "unknown argument: --side-queues"),
     ("museglimmer", [], None, "written_attention_cores=false"),
     ("museglimmer", ["--written-attention", "fp32"], None, "written_attention_cores=false"),

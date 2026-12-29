@@ -14,7 +14,6 @@
 #include "oldgpu/window.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <concepts>
 #include <cstdint>
 #include <functional>
@@ -143,7 +142,7 @@ public:
     bool refused() const override { return refused_; }
     bool settle() override { return !second_ || second_->settle(err_); }
     void reading(int64_t tokens, bool rounded) override { rounded_ = rounded, read_to_ = pos_ + tokens; }
-    void restored(int64_t position) override { pos_ = position, decoded_ = last_rows_ = 0, read_to_ = 0, step_ = -1; }
+    void restored(int64_t position) override { pos_ = position, decoded_ = last_rows_ = 0, read_to_ = 0, side_.drop(); }
     bool hold(int64_t positions) override { return hold_kv(positions, false); }
     double off_card_expert_share() const override { return oldgpu::off_card_expert_share(stages_); }
     void stop_when(std::function<bool()> stop) override {
@@ -155,7 +154,7 @@ public:
         if (second_) (void) second_->settle(dropped);
         pos_ = read_to_ = written_ = 0;
         last_rows_ = decoded_ = 0;
-        step_ = -1;
+        side_.drop();
         for (Stage* s : stages_)
             if (!s->reset(err_)) return false;
         return true;
@@ -166,9 +165,9 @@ public:
         if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
         if (!prompt && n > window_) return err_ = "this runtime decodes up to " + std::to_string(window_) + " tokens at a time", false;
         const FeedRoom room = feed_room(pos_, n, prompt, context_, read_to_, written_);
-        step_ = -1;
+        side_.drop();
         bool grows = false;   // a K/V block backed in this step is not a token's work
-        if (!prompt && (tries_[0] || tries_[1]))
+        if (!prompt && side_.on())
             for (const Stage* s : stages_) grows = grows || s->moves_kv(room.positions, room.give_back);
         if (!hold_kv(room.positions, room.give_back)) return false;
         last_rows_ = decoded_ = 0;
@@ -178,7 +177,7 @@ public:
             // the second card may still be at an earlier chunk, and a checkpoint that comes back next must not meet its writes
             std::string dropped;
             if (second_ && !second_->settle(dropped) && err_ == model::kReadStopped) err_ = dropped;   // a fault there outweighs the stop here
-            step_ = -1;
+            side_.drop();
             return false;
         }
         pos_ += n;
@@ -262,12 +261,11 @@ protected:
     /// For a model whose stages run decoded rows in two ways that give the same bits (a side queue): the faster one is found
     /// on the replies' own tokens (SideTrial, side_ways.hpp), for single rows and for windows apart. From plan(), once the
     /// stages are open. A step is a decoded feed up to the first logits or shortlist asked of it; a window counts at the full
-    /// width (window_rows()), a narrower one runs the plain way until the windows are decided and their way after. A step in
+    /// width (window_rows()), a narrower one runs the windows' prior way until they are decided and their way after. A step in
     /// which a K/V block was backed or an expert took a place on a card counts for neither way.
     /// `prior_single`, `prior_windows`: the way each keeps when its trial stays inside the margin (SideTrial::Rule::prior).
     void try_side_ways(bool single, bool windows, int prior_single = 0, int prior_windows = 0) {
-        tries_[0] = single, tries_[1] = windows && window_ > 1;
-        trial_[0] = SideTrial(SideTrial::Rule{.prior = prior_single}), trial_[1] = SideTrial(SideTrial::Rule{.prior = prior_windows});
+        side_.set(single, windows && window_ > 1, prior_single, prior_windows);
     }
     /// The way of the feed that follows: 0 the plain one. `window`: of several rows.
     virtual void side_way(bool window, int way) { (void) window, (void) way; }
@@ -307,32 +305,18 @@ private:
         return n;
     }
     void begin_step(int n, bool grows) {
-        const int kind = n == 1 ? 0 : 1;
-        if (!tries_[kind]) return;
-        SideTrial& t = trial_[kind];
-        const bool timed = !t.decided() && (kind == 0 || n == window_);
-        const int way = timed || t.decided() ? t.way() : 0;
-        side_way(kind == 1, way);
-        if (!timed) return;
-        step_ = kind, step_way_ = way, step_clean_ = !grows, step_arrivals_ = arrivals();
-        step_from_ = std::chrono::steady_clock::now();
+        const int way = side_.begin(n, window_);
+        if (way >= 0) side_way(n > 1, way);
+        if (side_.timed()) step_clean_ = !grows, step_arrivals_ = arrivals();
     }
     void end_step() {
-        if (step_ < 0) return;
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_from_).count();
-        const int kind = step_;
-        step_ = -1;
-        if (trial_[kind].took(step_way_, ms, step_clean_ && arrivals() == step_arrivals_)) side_decided(kind == 1, trial_[kind]);
+        bool window = false;
+        if (const SideTrial* decided = side_.end(step_clean_ && arrivals() == step_arrivals_, window)) side_decided(window, *decided);
     }
 
-    // the trial of two ways (try_side_ways): single rows, windows
-    bool tries_[2] = {false, false};
-    SideTrial trial_[2];
-    int step_ = -1;                      ///< the trial whose step is under way: 0, 1, or none
-    int step_way_ = 0;
-    bool step_clean_ = true;
-    int64_t step_arrivals_ = 0;
-    std::chrono::steady_clock::time_point step_from_{};
+    SideSteps side_;   ///< the trial of two ways (try_side_ways)
+    bool step_clean_ = true;        ///< the step under way backed no K/V block
+    int64_t step_arrivals_ = 0;     ///< arrivals() at its begin
 
     bool advance(const int32_t* tokens, int n, Feed how) {
         Stage& s = *first_;
