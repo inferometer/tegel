@@ -96,6 +96,19 @@ A pack with the DFlash 2 block drafter ([z-lab/Qwen3.8-27B-DFlash2](https://hugg
 to 7 tokens at once, from the rows of five of the model's layers, and `--spec N` checks windows of up to 8 tokens. It runs on the card with
 the output head, with the code Muse Glimmer's drafter uses; with two cards the first card's rows cross to it with each chunk.
 
+A window of copies needs no drafter (the server's prompt lookup, `--suffix-draft`), and where every MLP is on cards with the few-row
+kernel it may hold 16 rows, the rows that kernel takes in one pass; elsewhere it ends at the drafter's 8 as before. The rows are the
+written rows' arithmetic at every width, so the reply is the plain one. Checking 9 rows costs 80 ms, 11 rows 82, 16 rows 86 after
+2,048 tokens (63 for 8): from 9 rows on the kernel holds two rows a thread, so the price steps there and is nearly level to 16. The
+wider buffers take 38 MiB of the card. UD-IQ3_XXS wholly on one RTX A4000 (140 W), FP16 keys and values, 2,048 tokens read cold, then
+the same 32 tokens of the reply given and 256 written, `--spec 8`, nine texts, by the mean of the times, copies of 16, of 8, llama.cpp
+b13708 with its draft model and `ngram-mod`, the same with `ngram-simple`, each twice in the order 16, 8, mod, simple, simple, mod, 8,
+16 (job dense-look2, 45bc9486251f against the same tree without the change; the pairs within 0.5 %; another job used the box's
+processor during part of the run): 63.8 tok/s with copies of 16 and 61.3 with 8, llama.cpp 64.3 and 60.7; without the lookup 59.4.
+By text, 16 against 8: the Go text 117.3 and 96.8, the CUDA text 108.9 and 92.8, the bash manual 95.9 and 87.4, the Python reference
+67.9 and 63.8, code_cpp 48.8 and 47.9, docs 66.9 and 66.2, the novel and the legal text unchanged (40.5, 39.2), chat_a 79.0 and 80.6:
+there long matches break at the first token of a wide window. All twelve replies are those of `--suffix-draft 0`, token for token.
+
 Where every MLP is on cards with the few-row kernel (RTX 30 and newer), the model hands the server's draft policy the price of a step
 by the rows it checks, so the first request already offers the widest window that pays. The prices are measured on one RTX A4000 at 140 W
 with the UD-IQ3_XXS file (step logs of jobs dense-d2 and dense-d3, `--draft-log`): checking 1 row 40 ms, 2 rows 47, 3 rows 56, 4 rows 58
