@@ -16,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <string_view>
 #include <cstdlib>
 
 namespace basalt::models::gemma4 {
@@ -41,7 +42,7 @@ public:
     bool shares_prompt_experts() const override { return true; }
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
         if (row.id != model::Flag::prompt_attention) return false;
-        oldgpu::Model::prompt_once() = value.text == "fast";
+        oldgpu::Model::prompt_once() = value.text != nullptr && std::string_view(value.text) == "fast";
         return true;
     }
     std::vector<model::Flag> unread_flags() const override {   // one conversation at a time

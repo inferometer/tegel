@@ -17,6 +17,8 @@
 #include "models/museglimmer/oldgpu/model.hpp"
 #endif
 
+#include <string_view>
+
 namespace basalt::models::museglimmer {
 namespace {
 
@@ -41,7 +43,7 @@ public:
     void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "museglimmer: no dry run for this card's runtime"; }
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
         if (row.id != model::Flag::written_attention) return false;
-        oldgpu::Model::written_on_cores() = value.text == "cores";
+        oldgpu::Model::written_on_cores() = value.text != nullptr && std::string_view(value.text) == "cores";
         return true;
     }
 #else
