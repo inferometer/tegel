@@ -392,6 +392,12 @@ has the same bits beside any others, in any block and on any card of a run.
   thread needs 253 (heads of 512) or 228 (heads of 256), so a multiprocessor holds one block of 8 warps; with 16 warps a thread has
   128, the kernel keeps 200 to 344 bytes on the stack and takes about twice the time. The RTX 3070, whose FP32 sums run at half rate
   (22.9 against 43.3 T products/s on the RTX A4000, `core_sum_rates`), has the same times, so the kind of sum is not the limit.
+- **RTX 20:** a block of an sm_75 card has less shared memory, so heads of 512 take 32 queries a block there (64 on RTX 30), and
+  the two-term rows two rows a block. Kernels alone, RTX 2070 SUPER, us a launch: a full layer's 512 rows at 2,048 / 8,192 / 16,384
+  keys 2,672 / 11,311 / 22,713, a window layer's 560 (no figure of the kernel before on this card); written rows at 8,192 keys, FP32
+  kernel to this one, 1 / 2 / 4 / 8 rows: full layer 507 / 915 / 1,735 / 3,242 to 257 / 276 / 536 / 936, window layer 106 / 182 /
+  334 / 565 to 39.6 / 41.3 / 41.4 / 42.8. The cards of a run give the same bits whatever plan each takes: the kernel test compares an
+  RTX 2070 SUPER with an RTX 3070 in one process, all 15 layer cases, prompt rows and two-term rows.
 - **Not for Muse Glimmer's prompt rows:** its own kernel takes four rows a block at the memory's rate (1.07 GB for 512 rows at 8,192
   keys in 2.0 to 2.3 ms); the plans tried here took 2.30 ms against 2.00 to 2.06 on an RTX A4000.
 - **Where:** `src/oldgpu/gqa_cores.*`; `tests/oldgpu/attention_bench.cpp` times it beside the FP32 kernels.
