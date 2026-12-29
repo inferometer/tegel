@@ -211,7 +211,8 @@ void test_linear() {
                                 QuantFormat::Q4_0,    QuantFormat::Q4_1,   QuantFormat::Q5_0,    QuantFormat::Q5_1};
     const int cols = 2048;
     std::vector<std::array<int, 3>> cases;   // format, rows, outputs
-    for (const QuantFormat f : fmts) cases.push_back({static_cast<int>(f), 27, 133});   // a batch of every size: 16 + 8 + 3 single rows
+    for (const QuantFormat f : fmts) cases.push_back({static_cast<int>(f), 27, 133});   // a batch of every size: 16 + 8 + a part of 8
+    for (int rows = 2; rows < 8; ++rows) cases.push_back({static_cast<int>(QuantFormat::BF16), rows, 133});
     cases.push_back({static_cast<int>(QuantFormat::BF16), 519, 96});                    // whole tiles of 32 by 32, and 7 rows more
     for (const auto& [format, rows, outs] : cases) {
         const QuantFormat f = static_cast<QuantFormat>(format);
@@ -1097,7 +1098,8 @@ void test_routed_experts() {
             check(bits(one) && bits(many), name + " card experts have the CPU's bits in " + std::to_string(shared.size()) + " items, alone and in runs");
             // each length in a queue of its own
             static oldgpu::SideQueues side;
-            static_assert(oldgpu::side_use("auto", 8, true).shared && oldgpu::side_use("auto", 6, false).runs && !oldgpu::side_use("auto", 6, false).shared);
+            static_assert(oldgpu::side_use("auto", 7, true).shared && !oldgpu::side_use("auto", 7, true).shared_few && !oldgpu::side_use("auto", 7, true).runs);
+            static_assert(oldgpu::side_use("auto", 8, true).shared_few && oldgpu::side_use("auto", 6, false).runs && !oldgpu::side_use("auto", 6, false).shared);
             static_assert(!oldgpu::side_use("auto", 7, false).runs && oldgpu::side_use("on", 7, false).shared && !oldgpu::side_use("off", 8, true).runs);
             if (!side.is_open()) cu(side.open(), "side queues");
             const size_t from = static_cast<size_t>(4 * (runs.n4 - 2));

@@ -54,6 +54,9 @@ private:
     bool logits(int row, std::vector<float>& out) override;
     bool likeliest(int row, int32_t& token) override;
     int window_rows() const override { return window_; }
+    int lookup_rows() const override { return lookup_; }
+    /// From 9 rows on a window costs nearly what 16 do (window_shape()): above the drafter's widths only the full one is worth offering.
+    int every_window_to() const override { return lookup_ > window_ ? window_ : 0; }
     int window_shape(double* check, double* rest, int n) const override;
     bool keep(int64_t position) override;
     bool drafts() const override { return window_ > 1; }
@@ -75,6 +78,8 @@ private:
 
     /// A prompt's rows at a time; the longer where MLPs stream to the card, once a chunk, and where a layer's experts do.
     static constexpr int kChunk = 512, kLongChunk = 2048;
+    static constexpr int kLookup = 16;   ///< a window of copies where the few-row kernel runs: the rows it takes in one pass, exact rows as every window
+    static_assert(kLookup >= Stage::kWindow);
 
     bool split() const { return stages_.size() > 1; }
     Stage& last() const { return *stages_.back(); }
@@ -108,7 +113,7 @@ private:
     platform::MappedFile map_;           ///< the pack, where the experts are read from
     model::ModelDesc desc_;
     int64_t context_ = 0;
-    int window_ = 1, chunk_ = kChunk;
+    int window_ = 1, lookup_ = 1, chunk_ = kChunk;   ///< a drafted window's rows, a copied one's, a prompt chunk's
     bool half_cores_ = false;            ///< every card has FP16 tensor cores
     bool mtp_ = false;                   ///< the one-layer drafter drafts
     dense::BlockDrafter block_;          ///< the block drafter's shape, when that one drafts
@@ -131,7 +136,7 @@ private:
     int64_t fed_pos_ = 0;                ///< of the last feed()
     int fed_rows_ = 0;
     bool fed_prompt_ = false;
-    int32_t window_tokens_[Stage::kWindow] = {}, best_[Stage::kWindow] = {};
+    int32_t window_tokens_[kLookup] = {}, best_[kLookup] = {};
     basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
     std::string err_;
 };

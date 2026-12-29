@@ -115,6 +115,8 @@ struct CommonOptions {
     /// Blackwell go by the times they measure.
     double prefill_cpu_share = model::flag_default::prefill_cpu_share;
     bool prefill_cpu_share_given = false;
+    /// --prefill on a model that reads a prompt in one length of chunk: its longest, a multiple of 512 (0: the start chooses).
+    int prompt_chunk = 0;
     /// Stop when the model emits an end-of-turn token (the pack's own, or --eos-ids).
     bool stop_eos = false;
     /// --ram-reserve-mib: the RAM left free for the rest of the system (platform::ram_reserve); 0 turns the guard off.

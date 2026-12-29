@@ -14,8 +14,9 @@ a GTX 10 card.
 
 - **Cards:** one, or two in `gpu-mode` `peer`, `split` or `auto`. `peer` is faster and ran contexts up to 196,608 on two 8 GB cards, with
   shorter prompt chunks the longer the context; 262,144 needs `split` or `--kv fp8`. `auto` picks between them ([GPUs](../configuration/gpus.md#modes)).
-  One 8 GB card alone starts up to a context of about 165,000, but reads long prompts in full chunks only up to about 51,000
-  ([MEMORY.md](../oldgpu/MEMORY.md)).
+  One 8 GB card alone starts up to a context of about 165,000, but reads long prompts in full chunks of 8,192 tokens only up to about 70,000,
+  and from about 50,000 on such a chunk keeps memory that experts have below that ([MEMORY.md](../oldgpu/MEMORY.md)). The start prints
+  its chunk and why; `--prefill` sets the longest.
 - **Helper or split on two 8 GB cards** (RTX 3070 with RTX 2070 SUPER, 300 tokens written after each prompt, a kept chat with the prompt
   cache). With a helper at a context of 175,000 a turn comes sooner than on the split at 262,144: 6 to 7 % for 285 new tokens, 12 to
   14 % for 601, and a cold prompt of 12,000 tokens 4 %; it writes 5.5 % faster. A cold prompt of 60,000 tokens took the helper 19 %

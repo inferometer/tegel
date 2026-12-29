@@ -31,6 +31,9 @@ CASES = [
     ("-", ["--expert-cache", "12x"], 2, "--expert-cache needs an integer within range"),
     ("qwen4exp", ["--prefill", "auto:16384x"], 2, "--prefill needs an integer within range"),
     ("qwen4exp", ["--prefill", "4096"], None, "qwen4exp.prefill_chunk=4096"),
+    ("mistral5", ["--prefill", "511"], 2, "--prefill: "),                             # a build's cards decide which refusal
+    ("nemotronh", ["--prefill", "0"], 2, "--prefill: "),
+    ("gemma4", ["--prefill", "4096"], 2, "unknown argument: --prefill"),
     ("qwen4exp", ["--control-vector-layer-range", "4", "x"], 2, "--control-vector-layer-range needs an integer within range"),
     ("qwen4exp", ["--cvec-dir", "single:x"], 2, "--cvec-dir needs an integer within range"),
     ("-", ["--prompt-cache", "-4"], None, "prompt_cache=0"),                          # raised to the flag's minimum
@@ -57,7 +60,7 @@ CASES = [
     ("qwen4exp", ["--prefill-cpu-share", "0.6"], None, "prefill_cpu_share_given=true"),   # the default given is not unset
     ("qwen4exp", ["--prefill-cpu-share", "0"], None, "prefill_cpu_share=0"),
     ("qwen4exp", ["--prefill-cpu-share", "1.5"], 2, "--prefill-cpu-share must be a number from 0 to 1"),
-    ("gemma4", ["--prefill-cpu-share", "0"], 2, "unknown argument: --prefill-cpu-share"),
+    ("gemma4", ["--prefill-cpu-share", "0"], None, "prefill_cpu_share=0"),
     ("inkling2", [], None, "image_full_size=false"),
     ("inkling2", ["--image-full-size"], None, "image_full_size=true"),
     ("gemma4", ["--image-full-size"], 2, "unknown argument: --image-full-size"),
