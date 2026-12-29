@@ -197,14 +197,18 @@ the order threads finish in, so that a chat gives the same logits after a restor
   of chat swaps which of them the layers work on and copies nothing.
 - **How they run:** chats that write at the same time go through the weights together, a token of each in one pass:
   the mix, the projections, the router, the experts and the output run once for all rows, and each chat's rows attend
-  over its own caches. On one card; with a second card that takes layers the chats take turns, a token each. A prompt is
-  still read in one piece: the others wait for it.
+  over its own caches. With the layers divided over two cards each card runs its layers for all rows, and the rows of
+  all chats cross in one transfer. A prompt is still read in one piece: the others wait for it.
 - **Same output:** a chat's logits have the bits they have alone. Checked on a GTX 1080 (PCIe 3.0 x8, 180 W) with
   `--max-running 3 --max-context 32768`, with `--kv fp16` and with `--kv int8`: three chats of two turns each, prompts of
   279 to 5,254 tokens, 48 tokens written, greedy; all six answers and the logits of all 276 decoded rows were those the
   same chats got one after the other on a start without the flag. On an RTX A4000 with four chats and fp16, 800 rows were
   each decoded alone and beside one, two and three other chats: every row had one hash
-  (`--exp concur9_logit_hash=1` prints them).
+  (`--exp concur9_logit_hash=1` prints them). The same check with the layers divided over two RTX A4000
+  (`--gpu-mode split`, 12 layers a card): 800 rows, one hash each. On an RTX 3070 with an RTX 2070 SUPER (14 and 10
+  layers, `--max-running 2`): two chats of two turns, all four answers and the logits of all 184 decoded rows those of
+  the same chats alone. One chat without the flag, 2,048 tokens read and 32 written, has the same logits on either card
+  alone and with the layers divided over both.
 - **Memory:** every further chat takes room from the experts at the start, for its rings, its convolution inputs and the
   first 2,048 positions of its caches. On that GTX 1080 at 32,768 tokens of context, fp16: 1,154 of the 3,072 experts in
   VRAM with one chat, 1,030 with two slots, 912 with three: about 120 experts (0.55 GiB) a further chat. With int8:
@@ -219,10 +223,12 @@ the order threads finish in, so that a chat gives the same logits after a restor
   | GTX 1080, `--max-running 2` | 20.1, 21.5 | 24.9, 24.9 | | |
   | GTX 1080, `--max-running 3` | 18.0, 18.6 | 23.1, 21.9 | 26.2, 24.8 | |
   | RTX A4000 16 GB, `--max-running 4` | 47.8 to 49.4 | 59.0, 59.5 | 67.2, 66.8 | 71.9, 72.0 |
+  | 2 x RTX A4000, layers divided, `--max-running 4` | 52.1 to 52.5 | 63.6, 63.8 | 71.5, 71.7 | 77.1, 77.2 |
 
   GTX 1080 (PCIe 3.0 x8, 180 W): three chats of about 4,155 tokens, 160 written each, over the whole round through the
   server. RTX A4000 (2,157 of 3,072 experts on the card): four chats of 3,700 to 4,000 tokens, 200 written each, through
-  the engine's own lines, on a rented PC whose second card may have run another job. On the GTX 1080 a start with three
+  the engine's own lines, on a rented PC whose second card may have run another job; the two cards together held all
+  3,072 experts and ran nothing else. On the GTX 1080 a start with three
   slots is about a tenth slower for one chat than a start without: fewer experts are on the card. With cold prompts of
   3,253 to 4,649 tokens that start together, the reads (477 to 610 tokens a second, one after the other) stop the
   writers, and the third chat's first token comes after all three reads.
@@ -389,4 +395,4 @@ by 0.9 and 1.0 % of the rows' norm for pictures of 196 and 1,024 cells. No pictu
 
 ## Not there yet
 
-At most four conversations at a time, which take turns ([several chats](#several-chats-at-once)); no video, no drafting, `--kv` fp16, int8 or zha only.
+At most four conversations at a time ([several chats](#several-chats-at-once)); no video, no drafting, `--kv` fp16, int8 or zha only.

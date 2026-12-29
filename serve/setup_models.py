@@ -328,7 +328,7 @@ def details(model: dict, cards: list[dict], settings: dict) -> list[dict]:
         out.append({"key": "gpu", "label": "Cards (" + ", ".join(f"{c['index']}: {short_name(c)}" for c in cards) + ")",
                     "value": settings["gpu"], "choices": list(dict.fromkeys(choices))})
     if chats := model.get("chats"):
-        each = f"each further one takes about {chats['card-mib'] / 1024:.1f} GB of card memory" + ("; on two cards they take turns" if len(cards) > 1 else "")
+        each = f"each further one takes about {chats['card-mib'] / 1024:.1f} GB of card memory"
         out.append({"key": "max-running", "label": f"Chats that write at the same time ({each})", "value": settings.get("max-running", 1),
                     "min": 1, "max": chats["most"]})
     out += [{"key": "vram-reserve-mib", "label": "Card memory left free, in MiB (0: the model's own choice)",
