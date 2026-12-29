@@ -49,8 +49,8 @@ public:
     /// `timed` false: round times are not read, every round costs the prior shape of its size, so the picks follow the
     /// drafts' outcomes alone (the same tokens give the same windows on every run). `off_card_share` in [0, 1] blends the
     /// unmeasured prior from resident GPU Tensor Core scaling (0) to CPU-spilled MoE scaling (1).
-    /// `gain`: drafting goes on only while its rounds give 1 + gain times the tokens per ms of plain rounds. Plain
-    /// rounds are then timed first and again from time to time (a start's slow rounds must not stand for good), a
+    /// `gain`: drafting goes on only while its rounds give 1 + gain times the tokens per ms of plain rounds. A plain
+    /// round is then timed again from time to time (a start's slow rounds must not stand for good), a
     /// drafting phase is judged by all its rounds and ends when it is behind them, and every reply begins as a probe.
     explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, double off_card_share = 1.0, double gain = 0.0);
 
@@ -113,8 +113,10 @@ public:
     /// Whether the drafter runs after this window (a decode loop asks once a round, before it would launch it).
     bool draft_next();
     /// After a timed round: whether its window verified the drafter's drafts (`verified`), whether the drafter ran after it
-    /// (`drafted`), its rows, the tokens it committed and its time. Rounds that change regime are not counted.
-    void observe_round(bool verified, bool drafted, int t, int tokens, double round_ms);
+    /// (`drafted`), its rows, the tokens it committed and its time. `after_ms`: the part of that time the drafter run after
+    /// it took, where the loop times it; a round of one row without drafts then tells what a plain round costs although
+    /// the drafter followed it, as a reply's first round does.
+    void observe_round(bool verified, bool drafted, int t, int tokens, double round_ms, double after_ms = 0.0);
     double drafting_rate() const { return d_ms_ > 0 ? d_tok_ / d_ms_ : 0.0; }   // tokens per ms of drafted rounds
     double plain_rate() const;                                                 // tokens per ms of plain rounds
 
@@ -166,8 +168,11 @@ private:
     LookupCount lookups_[2]{};                             // of greedy requests, of sampled ones
     std::array<double, kChanceBins> c_ok_{}, c_n_{};       // drafter drafts accepted / tested, by stated chance, decayed
     // drafting against plain rounds
-    double d_tok_ = 0.0, d_ms_ = 0.0, p_ms_ = 0.0;         // EMAs: drafted rounds' tokens and ms, plain rounds' ms
-    int d_n_ = 0, p_n_ = 0;                                // rounds behind them (since the last reset of their phase)
+    double d_tok_ = 0.0, d_ms_ = 0.0;                      // EMAs: drafted rounds' tokens and ms
+    int d_n_ = 0;                                          // rounds behind them (since the last reset of their phase)
+    std::array<double, 5> p_last_{};                       // the last plain rounds' ms
+    double p_ms_ = 0.0;                                    // their median
+    int p_n_ = 0;                                          // plain rounds timed
     long p_at_ = -1;                                       // the regime round plain rounds were last measured
     long regime_round_ = 0;
     bool drafting_ = true, probing_plain_ = false;

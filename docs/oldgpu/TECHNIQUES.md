@@ -1043,14 +1043,24 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   replies quote files, the lookup alone brings much of the gain, so a figure for that must be taken against the default.
 - **A drafter that rests.** On a story half of the drafts are kept, which does not pay, and the policy kept drafting: its rule was "not slower than
   plain rounds", and the windows' times vary by more than the difference. A model can now hand the policy a gain (`ModelSession::draft_gain`, Qwen4
-  with a block drafter: 3 %): drafting goes on only when it beats plain rounds by that much. Plain rounds are then timed before the first draft and
-  again every 512 rounds, a drafting phase is judged by all its rounds (the running rate of the last few says "gains" after a patch of kept
+  with a block drafter: 3 %): drafting goes on only when it beats plain rounds by that much. A plain round is timed again every 512 rounds, a drafting phase is judged by all its rounds (the running rate of the last few says "gains" after a patch of kept
   drafts), a probe ends after half its rounds when it is below nine tenths of plain, and a reply's first rounds are watched: a chat that turns
   from code to a story stops drafting there. A model that hands in nothing has the old rule. While the drafter rests, the rows of written
   tokens wait on the card and join its context in one pass before the next draft (`Dflash2::Setup::hold`), so a resting drafter costs the experts
   it displaced and little else. RTX 3070 with RTX 2070 SUPER, as above but five chats (3c3ee52a6): the story from 0.944 and 0.991 of plain to 0.984
   and 0.992, a second story 0.996 and 0.991, code 1.371 and 1.449 (was 1.364 and 1.439), chat 1.153 and 1.198 (was 1.125 and 1.214); both sides
   without the lookup.
+- **A model's own prices for its windows.** The policy priced a window of t rows by a line through the widths it had timed, and it learned them
+  by trying: windows one row wider than the best, and at a start eight rounds in a row without the drafter to time a plain round. Where a model's
+  kernels make 3 to 8 rows cost the same, the line is wrong and the trials are lost steps. A session can now hand the policy two numbers for each
+  width (`ModelSession::window_shape`: the window's check and the rest of the step). With them no width is tried for its price, no plain round is
+  timed, and the drafter is asked for the drafts of the widest window that pays, from the first step and after a window that broke off (before,
+  as many as the last window had rows, so a window grew a row a step). Step logs of a dense 27B on an RTX A4000 with the policy before
+  (db6c921d9767, 128 tokens written after 2,048 read): 7 of 41 steps were the timed plain rounds; in 15 of 33 steps of the run without them every
+  offered draft was kept, so the offer was the limit. Replayed on the host through the new policy: no plain round, and of the windows offered
+  68 to 72 of 73 to 78 keep their width. What the full offer gives in steps is not measured yet. A model that hands in nothing keeps its
+  windows; only its start changes: a plain round's price is the median of single rounds (a reply's first round counts, less its drafter's
+  time), two drafted rounds apart until three are known, so a start has no block of plain rounds. Not yet measured on a card.
 - **A chat keeps its drafter's context.** A block drafter reads the last 2,048 positions from keys and values of its own. They were not a part of
   the state a chat is parked, stored or taken back with, so a chat that came back was drafted from its newest rows alone. Counted on a GTX 1080
   with fixed window prices and without lookup, the second turn of seven written chats, 200 tokens each: 492 windows when the chat stayed on the
