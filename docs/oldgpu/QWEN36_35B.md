@@ -5,7 +5,7 @@ An old-GPU build runs [Qwen3.6-35B-A3B](../models/qwen36-35b-a3b.md) (`qwen35moe
 a 24 GB card.
 
 **Status: the real model answers and matches llama.cpp, and one card has a speed table.** Unsloth's UD-IQ2_M file was converted, verified and run on
-an RTX 3060 ([On the real model](#on-the-real-model)). There is a [first speed table](#speed) from that card. Two cards, the drafter, the other file sizes and GTX 10 cards have not run.
+an RTX 3060 ([On the real model](#on-the-real-model)). There is a [first speed table](#speed) from that card. The [drafter](#drafting) ran on that card too. Two cards, the other file sizes and GTX 10 cards have not run.
 Numbers on this page that are not from that run or from the synthetic test are calculated from tensor sizes, and say so.
 
 ## Pack
@@ -29,8 +29,8 @@ bin/tegel serve models/Qwen3.6-35B-A3B-UD-IQ2_M.basalt
   gate and up rows differ in type is refused: the tier holds one type for both. None of the ten files whose headers were read does.
 - **Drafter.** A GGUF with the next-token layer as its last block (`nextn_predict_layers` 1) brings it along. For a file without it,
   `--mtp-source FILE` takes the layer from a GGUF that holds it alone. Its 256 experts become the layer behind the model's 40 in `experts`
-  and are placed like any other layer's. A pack without them does not draft. Conversion with `--mtp-source` was tested on synthetic files
-  only: the published drafter file has not been read by this converter.
+  and are placed like any other layer's. A pack without them does not draft. Conversion with `--mtp-source` has read bartowski's published file
+  ([Drafting](#drafting)).
 - `--mmproj` is refused: this runtime reads no pictures yet.
 - A pack made from the BF16 checkpoint for Blackwell cards (NVFP4 experts) is not read by this runtime's CPU path and has its drafter's
   experts in a section of their own: convert a GGUF.
@@ -88,6 +88,28 @@ conversation grows and takes the places of the least used experts when it does; 
 With the drafter in the pack, `--spec N` checks windows of up to 8 tokens; without `--spec` the window is 4, the dense model's measured
 choice, until this model's own is measured. `--spec 0` turns drafting off. A draft never changes the text. The drafter's layer routes through
 its own experts, which take places in the tier by their use like the others.
+
+The drafter is not in unsloth's files. bartowski publishes the model's own MTP layer as a file of its own
+(`mtp-Qwen_Qwen3.6-35B-A3B-Q4_0.gguf`, 1.19 GB, in `bartowski/Qwen_Qwen3.6-35B-A3B-GGUF`), and the converter adds it with
+`--mtp-source`; the pack of UD-IQ2_M grows from 11.53 to 12.01 GB and verifies against both files.
+
+Measured on the RTX 3060 12 GB (power limit 100 W), UD-IQ2_M with that layer, `--kv fp16 --max-context 16896`, the conversation cache off,
+each prompt read cold and 128 tokens written, `903d91354`, 29 December; loads in the order no drafts, `--spec 8`, `--spec 8`, no drafts,
+then `--spec 4`:
+
+| prompt tokens | written, no drafts | `--spec 8` | `--spec 4` | drafts kept (`--spec 8`) | steps for 128 tokens |
+|---|---|---|---|---|---|
+| 2,048 | 82.9 tok/s | 121.2 | 123.6 | 79 of 101 and 80 of 102 | 52 and 51 |
+| 8,192 | 82.0 | 127.5 | 128.2 | 84 of 99 and 85 of 101 | 45 and 44 |
+| 16,384 | 78.6 | 105.4 | 107.1 | 73 of 98 | 56 |
+
+- Writing is 46, 56 and 34 % faster with drafts. Reading a prompt is unchanged (within 1 %).
+- The text is the same with and without drafts at every length, over all five loads, and the scored rows of three conversations kept
+  their bytes with the drafter in the pack, at `--spec 0` and at `--spec 8`.
+- The policy asked for about two drafts a step whatever `--spec` allowed, and 75 to 85 % of them were kept. Whether a third and fourth
+  draft would pay has not been measured.
+- With the drafter the card holds 10,156 of 10,496 experts (the drafter's 256 included) at this context; without it, all 10,240.
+- One text a length: these figures say nothing about kinds of text. llama.cpp with the same layer has not been measured beside it.
 
 ## On the real model
 
