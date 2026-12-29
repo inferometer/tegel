@@ -23,7 +23,8 @@
 #                 `on` names the cards; the first one with the same number of cards, and with the card's arch where it names some, counts
 #   pictures      where its runtime reads pictures: the projector GGUF that is added to the finished pack for that, in files, and card-mib,
 #                 what a picture of 256 tokens and one of the most it can have (4,096) borrow of the main card while they are read
-#   chats         where its runtime writes several chats at once (`max-running`): the most, and card-mib, the card memory each further one takes
+#   chats         where its runtime writes several chats at once (`max-running`): the most, and card-mib, the card memory each further one takes;
+#                 measured, the only case the figure was measured in, where it is not known to hold elsewhere (setup says it)
 # A size:
 #   pack-bytes    of the finished .basalt; pack: its name, where it is not that of the first file
 #   note          what else to know before it is chosen, shown behind how it fits
@@ -179,7 +180,7 @@ licence = "mistral-5-ecosystem-open-weight-license"
 takes = { context-kib = 9, card-mib = 1280, lent-mib = 1380 }
 # card-mib: measured for the second chat on an RTX 3070 with an RTX 2070 SUPER, layers divided, 32,768 tokens, the same with fp16 and
 # fp8. It holds for that case only: one card, other contexts and a third or fourth chat are not measured.
-chats = { most = 4, card-mib = 338 }
+chats = { most = 4, card-mib = 338, measured = "on two 8 GB cards with chats of up to 32,768 tokens" }
 disk = { state-mib = 14 }
 convert = []
 two-cards = "auto"
