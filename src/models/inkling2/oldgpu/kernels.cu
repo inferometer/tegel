@@ -22,11 +22,6 @@ __device__ __forceinline__ float warp_sum(float x) {
     for (int o = WARP / 2; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o, WARP);
     return x;
 }
-__device__ __forceinline__ float warp_max(float x) {
-#pragma unroll
-    for (int o = WARP / 2; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o, WARP));
-    return x;
-}
 __device__ __forceinline__ float4 ld4(const float* p, size_t i) { return *reinterpret_cast<const float4*>(p + i); }
 // warp_sum's steps from M lanes apart on over a lane's LEN values, of which a lane keeps KEEP in the end: while it has more,
 // a step halves them (the lane whose bit M is set keeps the upper half and its partner the lower, each adding the other's

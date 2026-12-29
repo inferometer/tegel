@@ -22,7 +22,9 @@ public:
     cudaError_t open() {
         void* p = nullptr;
         const cudaError_t e = cudaHostAlloc(&p, sizeof(int32_t), cudaHostAllocMapped);
-        if (e == cudaSuccess) word_ = static_cast<int32_t*>(p), *word_ = 0;
+        if (e != cudaSuccess) return e;
+        word_ = static_cast<int32_t*>(p);
+        *word_ = 0;
         return e;
     }
     /// For the kernels, which write it only for an invalid row.
