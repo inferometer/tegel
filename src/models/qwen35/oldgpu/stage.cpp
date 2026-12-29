@@ -20,6 +20,8 @@ namespace attention_ops = basalt::oldgpu::attention;
 using basalt::oldgpu::add, basalt::oldgpu::add_norm, basalt::oldgpu::matrix_bytes, basalt::oldgpu::matrix_tail;
 
 constexpr uint32_t kF32 = 0;
+/// The types whose written rows meet activations of 8 bits: this model's gate admitted the K types and IQ4 too (docs/oldgpu/QWEN38_27B.md).
+constexpr uint64_t kFewTypes = basalt::oldgpu::kFewLow | basalt::oldgpu::kFewMore;
 
 bool good(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
@@ -118,6 +120,7 @@ bool Stage::matrix(std::initializer_list<std::string> names, int64_t n_out, int6
     if (card && !room(d, part * names.size() + out.tail, names.begin()->c_str(), err)) return false;
     out.w = card ? d : host;
     if (counting_) return true;
+    ++(card && basalt::oldgpu::few_takes(few_rows(), kFewTypes, out.type, n_in) ? in_8_bits_ : in_fp32_);
     std::vector<uint8_t> made;
     if (names.size() > 1 || stored != out.type) {
         made.resize(part * names.size());
@@ -232,8 +235,8 @@ bool Stage::buffers(std::string& err) {
         return false;
     attend_scratch_ = scratch;
     if (windows() && (!room(raw_log_, N * W * C, what, err) || !room(h_log_, N * W * C, what, err) || !room(ab_log_, N * W * 2 * HV, what, err))) return false;
-    dense_room_.rows = s_.chunk, dense_room_.few = s_.few_codes ? model::Conversation::kExactRows : 0;
-    dense_room_.few_types = basalt::oldgpu::kFewLow | basalt::oldgpu::kFewMore;   // this model's gate admitted the K types and IQ4 too (docs/oldgpu/QWEN38_27B.md)
+    dense_room_.rows = s_.chunk, dense_room_.few = few_rows();
+    dense_room_.few_types = kFewTypes;
     beside_ += dense_room_.bytes() + backend::WeightMemory::kBlock;
     dense_room_.half_cores = s_.half_cores;
     if (!counting_ && !dense_.open(dense_room_, err)) return false;

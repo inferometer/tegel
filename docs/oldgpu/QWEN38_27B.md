@@ -67,7 +67,8 @@ conversation; the server also stops at its checkpoints, so the last few tokens o
   every 32 values, and add up in integers ([40](TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)); all other
   products are FP32. With MLPs in host memory
   or a GeForce 10 or 16 card in the run, every product is FP32. Within either, the bits are the same on every card, wherever the
-  layers are cut, and with or without drafting.
+  layers are cut, and with or without drafting. Each card's log line says which it is: `written rows meet N matrices in 8 bits, M in
+  FP32`.
   UD-IQ3_XXS wholly on one RTX A4000 (140 W), context 16,896, FP16 keys and values, greedy, prompt read cold and ended where a reply
   starts, 128 tokens written, old new new old (75e4bce9df64 of 87c428d19 against 2c77c83bf262 with the switch): after 2,048 tokens
   55.67 and 56.00 ms a token before, 43.79 and 43.83 with it (-22 %); after 8,192 tokens 56.80 and 56.99 before, 44.75 and 44.78 with

@@ -59,6 +59,8 @@ constexpr uint64_t few_types(std::initializer_list<backend::QuantFormat> types) 
 /// With the others Muse's rows of long conversations missed the limits, so a model adds them only on its own gate's word.
 inline constexpr uint64_t kFewLow = few_types({backend::QuantFormat::IQ1_S, backend::QuantFormat::IQ1_M, backend::QuantFormat::IQ2_XXS, backend::QuantFormat::IQ2_XS,
                                                backend::QuantFormat::IQ2_S, backend::QuantFormat::IQ3_XXS, backend::QuantFormat::IQ3_S});
+/// Whether rows without tensor cores meet a matrix of this type and width in 8 bits, where `few` rows at a time go that way for `types`.
+bool few_takes(int few, uint64_t types, int type, int64_t n_in);
 /// The other types q8_rows.hpp has, but for Q8_0.
 inline constexpr uint64_t kFewMore = few_types({backend::QuantFormat::IQ4_XS, backend::QuantFormat::IQ4_NL, backend::QuantFormat::Q2_K, backend::QuantFormat::Q3_K,
                                                 backend::QuantFormat::Q4_K, backend::QuantFormat::Q5_K, backend::QuantFormat::Q6_K});

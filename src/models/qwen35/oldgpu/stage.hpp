@@ -98,6 +98,9 @@ public:
     int device() const { return s_.device; }
     int layers() const { return s_.last - s_.first; }
     uint64_t kv_bytes() const { return kv_bytes_; }
+    /// The matrices on the card whose written rows meet activations of 8 bits, and the others (FP32 rows).
+    int in_8_bits() const { return in_8_bits_; }
+    int in_fp32() const { return in_fp32_; }
     /// Of the MLPs in host memory.
     uint64_t hosted_bytes() const { return host_.held(); }
 
@@ -182,6 +185,8 @@ private:
     int now_ = 0;                            ///< which pair holds the state
     uint16_t *kv_k_ = nullptr, *kv_v_ = nullptr;
     uint64_t kv_bytes_ = 0;
+    int in_8_bits_ = 0, in_fp32_ = 0;
+    int few_rows() const { return s_.few_codes ? model::Conversation::kExactRows : 0; }   ///< Dense::Room::few
     float* carried_ = nullptr;               ///< the hidden row of the last position, for the drafter
 
     // rows

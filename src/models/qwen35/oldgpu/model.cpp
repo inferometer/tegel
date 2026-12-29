@@ -130,8 +130,9 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     for (const Stage::Setup& s : setups) {
         stages_.push_back(std::make_unique<Stage>());
         if (!stages_.back()->open(s, err_)) return fail(err_);
-        basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, fp16 KV %s%s", s.device, s.first, s.last - 1, s.hosted,
-                          static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.window > 1 && s.last == pack_.geo.n_layers ? ", the drafter" : "");
+        basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, fp16 KV %s%s; written rows meet %d matrices in 8 bits, %d in FP32",
+                          s.device, s.first, s.last - 1, s.hosted, static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(),
+                          s.window > 1 && s.last == pack_.geo.n_layers ? ", the drafter" : "", stages_.back()->in_8_bits(), stages_.back()->in_fp32());
     }
     if (split() && !behind_.open(static_cast<size_t>(chunk_) * row * (window_ > 1 ? 2 : 1), [this](const float* in, int rows, int64_t pos, std::string& err) { return read(in, rows, pos, err); }, err_))
         return fail(err_);

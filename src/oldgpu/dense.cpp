@@ -140,6 +140,10 @@ bool Dense::open(const Room& room, std::string& err) {
     return e == cudaSuccess;
 }
 
+bool few_takes(int few, uint64_t types, int type, int64_t n_in) {
+    return few > 0 && type >= 0 && type < 64 && ((types >> type) & 1) != 0 && q8_rows_take(static_cast<backend::QuantFormat>(type), n_in);
+}
+
 void Dense::load(Matrix& m) const {
     const bool codes = int8_ && !on_half(m.type);
     const bool taken = codes && mmq::supported(m.type) && (!on_wide(m.type) || codes_low_ != nullptr) && mmq::read_past_bytes(m.type, m.n_in) <= m.tail;
@@ -168,8 +172,7 @@ bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out
         if (e != cudaSuccess) err = std::string("a product by columns: ") + cudaGetErrorString(e);
         return e == cudaSuccess;
     }
-    if (!cores && few_rows_ > 0 && m.type >= 0 && m.type < 64 && ((few_types_ >> m.type) & 1) != 0 && q8_rows_take(static_cast<backend::QuantFormat>(m.type), m.n_in))
-        return few_codes(s, m, x, out, rows, err, same_x, ld_out);
+    if (!cores && few_takes(few_rows_, few_types_, m.type, m.n_in)) return few_codes(s, m, x, out, rows, err, same_x, ld_out);
     if ((m.on_cpu && !cores) || (!on_half(m.type) && !(cores && m.int8))) {
         if (m.type == kQ8 && !m.on_cpu && rows > 1) {   // one read of the weights for the rows
             const cudaError_t e = q8_window(s, m.w, m.n_out, m.n_in, x, out, ld, rows);
