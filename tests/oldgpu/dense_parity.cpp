@@ -455,9 +455,9 @@ int main(int argc, char** argv) {
             else if (divided)
                 for (const auto& [n_out, n_in] : {std::pair{17408, 5120}, {5120, 17408}, {5120, 5120}, {6144, 5120}}) halves(t, n_out, n_in);
             else
-                for (const int n_in : {1536, 1408})   // whole tiles, and half a one at the end
+                for (const int n_in : {1536, 1408, 2112})   // whole tiles, half a one at the end, and a quarter (Gemma 4's dense MLP)
                     for (const int n_out : {136, 256})   // the int8 tiles for any number of rows, and those for a multiple of 128, which a model's matrices take
-                        if (matrix_bytes(static_cast<int>(t.f), 1, n_in) > 0) parity(t, n_in, n_out);
+                        if (matrix_bytes(static_cast<int>(t.f), 1, n_in) > 0 && (t.f != MXFP8 || n_in % 128 == 0)) parity(t, n_in, n_out);   // MXFP8's blocks are 128 values
         }
     }
     if (failures) std::printf("%d failed\n", failures);

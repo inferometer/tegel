@@ -4,13 +4,19 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 #include "basalt/program/options.hpp"
 #include "models/gemma4/meta.hpp"
+#if defined(BASALT_TEGEL_OLDGPU)
+#include "models/gemma4/oldgpu/model.hpp"
+#else
 #include "models/gemma4/model.hpp"
+#endif
 
 #include <algorithm>
+#include <string_view>
 #include <cstdlib>
 
 namespace basalt::models::gemma4 {
@@ -28,8 +34,25 @@ public:
     const char* arch() const override { return kArch; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
+#if defined(BASALT_TEGEL_OLDGPU)
+    // cards without FP8 tensor cores: Tegel's runtime (src/models/gemma4/oldgpu)
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<oldgpu::Model>(); }
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { oldgpu::Model::plan_memory(ask, out); }
+    bool before_sm80() const override { return true; }
+    bool shares_prompt_experts() const override { return true; }
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id == model::Flag::prompt_attention) o.prompt_attention_fast = value.text != nullptr && std::string_view(value.text) == "fast";
+        else if (row.id == model::Flag::side_queues) o.side_queues = value.text != nullptr ? value.text : "auto";
+        else return false;
+        return true;
+    }
+    std::vector<model::Flag> unread_flags() const override {   // one conversation at a time
+        return {model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::draft_vocab};
+    }
+#else
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Gemma4Model>(); }
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { gemma4::plan_memory(ask, out); }
+#endif
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "gemma4"}; }
     // the 26B A4B's routing order (the experts the card keeps first); a dense pack routes nothing
     std::vector<std::string> shipped_profiles(const std::string& key) const override {
@@ -68,6 +91,18 @@ public:
         p.sentencepiece = true;
         return p;
     }
+#if defined(BASALT_TEGEL_OLDGPU)
+    // peer: the second card holds and computes experts; split: it runs the later layers; auto: by what fits (oldgpu/lay.hpp)
+    program::GpuModes gpu_modes() const override { return {2, 2, 0, true, false, true}; }
+    int max_slots() const override { return 1; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}}; }
+    std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt gemma4")) return code;
+        // the assistant drafter is not written for these cards: a window's rows come from the chat's own text (--suffix-draft)
+        if (!o.spec_given) o.spec = 0;
+        return std::nullopt;
+    }
+#else
     // one card holds every weight; a second card has nothing to take yet
     program::GpuModes gpu_modes() const override { return {0, 0, 0}; }
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
@@ -91,14 +126,18 @@ public:
         return std::nullopt;
     }
 
+#endif
+
     // <turn|> ends a reply (<eos> the text, <|tool_response> a tool call's turn), <|turn> opens a turn, runs of <|image|>
     // hold a picture's rows.
     model::TokenNames token_names() const override {
         return {{"<turn|>", "<eos>", "<|tool_response>"}, "<|turn>", "<|image|>", "<|video|>", "model", ""};
     }
 
+#if !defined(BASALT_TEGEL_OLDGPU)
 private:
     static constexpr int kMaxSlots = 64;
+#endif
 };
 
 }  // namespace

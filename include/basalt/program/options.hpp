@@ -139,6 +139,9 @@ struct CommonOptions {
     /// 0 = plain decode.  `spec_oracle` drafts from a token file (the expected continuation, for the exactness test).
     int spec = model::flag_default::spec;
     bool spec_given = false;           ///< --spec on the command line
+    bool prompt_attention_fast = false;    ///< --prompt-attention fast, where the model's adapter keeps it here
+    bool written_attention_cores = false;  ///< --written-attention cores
+    std::string side_queues = "auto";      ///< --side-queues, where the model's adapter keeps it here (Qwen4 has its own)
     bool suffix_draft_given = false;   ///< --suffix-draft on the command line
     /// The suffix drafter (prompt lookup): when the text being written repeats an earlier stretch of the context (code
     /// edits, quoted input, tool-call JSON) by at least this many tokens, a window may hold what followed it there instead
