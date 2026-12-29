@@ -1308,6 +1308,22 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
     prompt's arithmetic. So with the flag two runs of the same request can differ: here 1 of 126 replies did (one of four runs of one
     text; the other three and both runs without the flag wrote the same tokens). Setup may offer the flag to those who edit files, with
     these figures and the plain sentence that a reply can differ, also between two runs.
+  - **On a pair of cards, with the drafter beside it** (RTX 3070 + RTX 2070 SUPER, split, UD-IQ4_XS, the DFlash 2 list drafter and the
+    lookup in both arms, greedy, the server's own tokens a second, loads in the order without, 256, 256, without; e179a0cf5,
+    223199bcd795):
+
+    | Task | Without, two loads | 256, first load | 256, second load |
+    |---|---|---|---|
+    | A Python file of 7,600 characters returned with one name changed, first ask | 252.0 / 251.7 | 335.4 | 266.2 |
+    | the same, asked again | 254.6 / 254.6 | 377.6 | 260.4 |
+    | A C++ file of 9,600 characters returned with three changes, first ask | 252.2 / 252.7 | 499.5 | 465.7 |
+    | the same, asked again | 253.8 / 253.4 | 502.2 | 491.8 |
+
+    The Python file is unsteady: the same program gained a third in one load and a few percent in the other, because the width follows
+    round times that few rounds had measured. Twelve chat answers of 300 tokens (four of them behind 2,000 tokens of prompt) in the same
+    four loads: +0.13 % in the mean, the slowest -2.7 % inside its own spread of 4.9 % between two loads. In these runs no text changed:
+    0 of 48 replies written with the flag differed from the reply without it (24 chat answers timed, 12 untimed, 12 returns of the two
+    files). One pair of cards and one model; the default stays off.
 
 ### 23 Keep and replay recurrent state
 - **What:** a refused draft must leave no trace. K/V rows are written over, a recurrent state is not: keep the state before the window and run it
