@@ -346,7 +346,8 @@ static void windows() {
     check(s->copy_logits(2, row).ok() && row[0] == 2.0f && row[1] == 0.0f, "a middle row's logits");
     check(!s->copy_logits(4, row).ok(), "no logits past the window");
     const int kept = 2;
-    check(s->decode_kept(nullptr, &kept, 1).ok() && c.position() == 2, "the rows past the kept ones are dropped");
+    ModelSession* const self = s.get();
+    check(s->decode_kept(&self, &kept, 1).ok() && c.position() == 2, "the rows past the kept ones are dropped");
     d.pos = 1;
     d.n_tokens = 1;
     check(s->decode_window(d).ok() && c.position() == 2, "a request inside the last window drops what follows it");
@@ -370,7 +371,7 @@ static void windows() {
     check(s->off_card_expert_share() == 0.75, "the draft policy's first guess of a row's cost sees the experts in RAM");
     check(s->draft_begin(7, 3, 3).status == basalt::model::Status::NotImplemented && c.position() == 6,
           "no drafter: the window's rows stay until the engine says which it keeps");
-    check(s->decode_kept(nullptr, &kept, 1).ok() && c.position() == 4, "the refused proposals are dropped");
+    check(s->decode_kept(&self, &kept, 1).ok() && c.position() == 4, "the refused proposals are dropped");
 }
 
 /// Three tokens of 40, 35 and 25 %.
@@ -560,7 +561,8 @@ static void copies_end() {
         const uint32_t not_first = 0b1110;
         check(s->resample_row(5, &not_first, nullptr, token).ok() && token == 1, "a guard that refuses the pick draws from the single row again");
         const int three = 3;
-        check(s->decode_kept(nullptr, &three, 1).ok() && c.position() == 3, "a reply that ends inside the copy keeps fewer rows");
+        ModelSession* const self = s.get();
+        check(s->decode_kept(&self, &three, 1).ok() && c.position() == 3, "a reply that ends inside the copy keeps fewer rows");
         DecodeRequest d;
         const int32_t one = Copying::sure(2);
         d.tokens = &one, d.n_tokens = 1, d.pos = 3, d.next_token = &token;

@@ -272,7 +272,7 @@ RunBytes run_bytes(const backend_ext::Geometry& g, int64_t layers, int64_t conte
     const int64_t floats = rows * (g.hc * N + 4 * N + 2 * g.hc + g.n_expert) + std::min<int64_t>(rows * g.n_expert_used, 16384) * N +
                            backend_ext::kFewRows * N * (1 + g.n_expert_used) + rows * g.n_head * g.head_dim * 5 +
                            rows * (2 * g.n_head_kv * g.head_dim + (g.idx_q_heads + 1) * g.idx_key_dim + selected) + kLogitRows * g.n_vocab;
-    b.buffers = u(floats) * 4 + u(chunk * g.n_expert_used * kPair) + scratch + u(kExpertsAtOnce) * expert_bytes;
+    b.buffers = u(floats) * 4 + u(rows * (N + N / 8)) + u(chunk * g.n_expert_used * kPair) + scratch + u(kExpertsAtOnce) * expert_bytes;
     return b;
 }
 

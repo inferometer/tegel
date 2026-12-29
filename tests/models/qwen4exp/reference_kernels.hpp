@@ -29,7 +29,7 @@ struct AttentionReference {
 };
 void attention_reference(const AttentionReference& args, void* stream);
 
-/// out[i] = math::route_exp(a[i], b[i]): the exponential the routing kernel takes.
+/// out[i] = pair::exp_of_difference(a[i], b[i]): the exponential the routing kernel takes.
 void route_exp_reference(const float* a, const float* b, double* out, int count, void* stream);
 
 }  // namespace basalt::models::qwen4exp::backend_ext

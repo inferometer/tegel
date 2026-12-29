@@ -14,6 +14,7 @@
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
+#include "models/qwen4exp/backend_ext_pair.cuh"
 #include "models/qwen4exp/backend_ext_reduce.cuh"
 #include "oldgpu/load_kernels.hpp"
 
@@ -325,7 +326,7 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
     if (cores) {
         const bool injects = has_inject && args.inject_out != nullptr;
         cuda::hc_chunk_products(stream, {down.data, injects ? inject.data : nullptr, up.data, na.half, args.lo, injects ? args.inject_out : nullptr, args.mixed, upv,
-                                         static_cast<int>(rows), static_cast<int>(hc), static_cast<int>(N), static_cast<int>(LR)});
+                                         static_cast<int>(rows), static_cast<int>(hc), static_cast<int>(N), static_cast<int>(LR), cuda::prompt_hc_tall()});
         return launch_check("hc_read on the cores");
     }
     if (Result r = cuda::gemm(stream, down, xn, args.lo, rows, "hc_read down"); !r.ok()) return r;
@@ -778,7 +779,7 @@ Result shared_expert_gated_op(backend::Device&, const SharedExpertGatedPlan& pla
     cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
     float* h = static_cast<float*>(args.scratch.data);
     float* u = h + rows * F;
-    float* g = u + rows * F;
+    float* g = args.gate != nullptr ? args.gate : u + rows * F;
     unsigned act_blocks = 0, out_blocks = 0;
     if (!grid_blocks(rows * F, kThreads, act_blocks, e, "shared_expert_gated")) return e;
     if (!grid_blocks(rows * N, kThreads, out_blocks, e, "shared_expert_gated")) return e;
@@ -787,38 +788,43 @@ Result shared_expert_gated_op(backend::Device&, const SharedExpertGatedPlan& pla
     if (Result r = cuda::gemm(stream, gv, args.x, g, rows, "shared gate_vec"); !r.ok()) return r;
     swiglu_kernel<<<act_blocks, kThreads, 0, stream>>>(h, u, rows * F);
     if (Result r = cuda::gemm(stream, down, h, args.out, rows, "shared down"); !r.ok()) return r;
-    row_gate_kernel<<<out_blocks, kThreads, 0, stream>>>(args.out, g, N, rows * N);
+    if (args.gate == nullptr) row_gate_kernel<<<out_blocks, kThreads, 0, stream>>>(args.out, g, N, rows * N);
     return launch_check("shared_expert_gated");
 }
 
 // ---- a prompt's routes ---------------------------------------------------------------------------------------------
 //
 // The host took 4 ms a layer for 8,192 rows while the card waited.  A warp has a row: a lane keeps every 32nd logit.  The
-// result must be router_topk_rows()'s, whose exponentials are the host library's: the card's may differ from them in the last
-// bits (NVIDIA lists one ulp and guarantees none; the kernel test holds them to two of the host's), so a row is settled here
-// only where a difference of up to seven ulp cannot change a float, and left to the host otherwise.  That the card routes a
-// prompt's rows is Basalt's (route_kernel, src/models/qwen4exp/prefill/kernels_body_moe.inc, Basalt-Ampere 4aaccf2ab, MIT),
-// which does it in FP32; written new for the host's bits.
+// result must be router_topk_rows()'s, which takes the host library's FP64 exponentials.  FP64 took 0.56 ms for 8,192 rows on an
+// RTX A4000, so the card computes in pairs of FP32 values (backend_ext_pair.cuh) and settles a row only where their error cannot
+// change a float; the host gets the others.  That the card routes a prompt's rows is Basalt's (route_kernel,
+// src/models/qwen4exp/prefill/kernels_body_moe.inc, Basalt-Ampere 4aaccf2ab, MIT), which does it in FP32; written new for the
+// host's bits.
 
 constexpr int kRouteLane = 16;   // logits a lane: 512 experts, or 8 of them: 256
 constexpr int kRouteTop = 32;    // one chosen expert a lane
 constexpr float kRouteFinite = std::numeric_limits<float>::max();
 constexpr int kRouteNone = std::numeric_limits<int>::max();
 
-/// The margin of a chosen expert's chance: the card's exponential may be seven ulp from the host's, and the product's rounding
-/// takes the eighth.
-constexpr double kRouteExpError = 0x1p-49;
-/// The margin of the sum of a row's exponentials against the host's, which adds its own in order: 2^-42 where seven ulp an
-/// exponential and a rounding an expert in either order stay below 2^-49 + 512 * 2^-52.
-constexpr double kRouteSumError = 0x1p-42;
+/// The margin of a chosen expert's chance, for each unit its score lies below the best one, and one more: four times the bound
+/// of the pairs' exponential, whose worst error, with the product, was 0.6 of that bound.
+constexpr float kRouteExpError = 0x1p-44f;
+/// The margin of one over the sum of a row's exponentials and of a chance over the chosen ones' sum: four times the worst
+/// error of 360,000 rows of 256 and 512 random scores.
+constexpr float kRouteSumError = 0x1p-43f;
 
 template <class T>
 __device__ __forceinline__ T warp_from(T v, int lane) {
     return __shfl_sync(0xffffffffu, v, lane);
 }
 
-__device__ __forceinline__ double warp_sum(double v) {
-    for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+__device__ __forceinline__ pair::Pair warp_from(pair::Pair v, int lane) {
+    return {__shfl_sync(0xffffffffu, v.h, lane), __shfl_sync(0xffffffffu, v.l, lane)};
+}
+
+__device__ __forceinline__ pair::Pair warp_sum(pair::Pair v) {
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) v = pair::add(v, {__shfl_xor_sync(0xffffffffu, v.h, m), __shfl_xor_sync(0xffffffffu, v.l, m)});
     return v;
 }
 
@@ -829,7 +835,7 @@ __global__ void route_rows_kernel(RouteRowsArgs a) {
     const int lane = static_cast<int>(threadIdx.x) & 31, k = a.top_k;
     const float* const l = a.logits + static_cast<int64_t>(row) * a.n_expert;
     float v[REG];
-    double e[REG];
+    pair::Pair e[REG];
     bool host = lane == a.lone_lane;   // the row is left to the host: a lane's own word until the warp asks all of them
     float most = -INFINITY;
 #pragma unroll
@@ -840,16 +846,15 @@ __global__ void route_rows_kernel(RouteRowsArgs a) {
     }
 #pragma unroll
     for (int m = 16; m > 0; m >>= 1) most = fmaxf(most, __shfl_xor_sync(0xffffffffu, most, m));
-    const double top = most;
-    double sum = 0.0;
+    pair::Pair sum{0.0f, 0.0f};
 #pragma unroll
     for (int i = 0; i < REG; ++i) {
-        e[i] = math::route_exp(v[i], most);
-        sum += e[i];
+        e[i] = pair::exp_of_difference(v[i], most);
+        sum = pair::add(sum, e[i]);
     }
-    sum = warp_sum(sum);
-    const float inv = static_cast<float>(1.0 / (sum * (1.0 + kRouteSumError)));
-    host = host || inv != static_cast<float>(1.0 / (sum * (1.0 - kRouteSumError)));
+    float inv = 0.0f;
+    const bool scaled = pair::settles(pair::quotient(1.0f, warp_sum(sum)), kRouteSumError, inv);
+    host = host || !scaled;
 
     // the k highest logits, the lower expert first among equals: lane j keeps the j-th
     uint32_t taken = 0;
@@ -862,7 +867,7 @@ __global__ void route_rows_kernel(RouteRowsArgs a) {
         for (int i = 0; i < REG; ++i)
             if ((taken >> i & 1u) == 0 && (at < 0 || v[i] > best)) best = v[i], at = i;
         int ex = at < 0 ? kRouteNone : lane + at * 32;
-        const double mine = at < 0 ? 0.0 : e[at];
+        const pair::Pair mine = at < 0 ? pair::Pair{0.0f, 0.0f} : e[at];
 #pragma unroll
         for (int m = 16; m > 0; m >>= 1) {
             const float other = __shfl_xor_sync(0xffffffffu, best, m);
@@ -871,15 +876,16 @@ __global__ void route_rows_kernel(RouteRowsArgs a) {
         }
         const int owner = ex & 31;
         if (owner == lane) taken |= 1u << (ex >> 5);
-        const double chance = warp_from(mine, owner) * static_cast<double>(inv);
+        const pair::Pair chance = pair::times(warp_from(mine, owner), inv);
         if (rank == lane) {
-            score = best, expert = ex, p = static_cast<float>(chance * (1.0 - kRouteExpError));
-            host = host || p != static_cast<float>(chance * (1.0 + kRouteExpError));
+            score = best, expert = ex;
+            const bool certain = pair::settles(chance, kRouteExpError * (1.0f + (most - best)), p);
+            host = host || !certain;
         }
     }
     // the host looks again at experts whose scores are this close to the last one chosen, with a margin of half this one
-    const double least = warp_from(score, k - 1);
-    const float near = static_cast<float>(least - 2e-6 * (1.0 + fabs(least) + top - least));
+    const float least = warp_from(score, k - 1);
+    const float near = least - 2e-6f * (1.0f + fabsf(least) + (most - least));
     int close = 0;
 #pragma unroll
     for (int i = 0; i < REG; ++i) close += static_cast<int>(v[i] >= near);
@@ -889,7 +895,6 @@ __global__ void route_rows_kernel(RouteRowsArgs a) {
     // behind || is never answered: the kernel then stands still on cards from sm_70 on
     const float last = warp_from(p, k - 1);
     host = host || close > k || last < 1e-30f;
-    host = __any_sync(0xffffffffu, static_cast<int>(host)) != 0;
 
     // in the order of p, the lower expert first among equals
     int place = 0;
@@ -906,11 +911,12 @@ __global__ void route_rows_kernel(RouteRowsArgs a) {
         if (warp_from(place, j) == lane) w = pj, id = ej;
     }
     if (a.renorm) {
-        double s = 0.0;
-        for (int j = 0; j < k; ++j) s += static_cast<double>(warp_from(w, j));
-        s = fmax(s, 0x1p-14);
-        w = static_cast<float>(static_cast<double>(w) / s);
+        pair::Pair s{0.0f, 0.0f};
+        for (int j = 0; j < k; ++j) s = pair::add(s, {warp_from(w, j), 0.0f});
+        const bool certain = lane >= k || pair::settles(pair::quotient(w, s), kRouteSumError, w);
+        host = host || !certain || s.h < 0x1p-13f;   // the host's sum is at least 2^-14
     }
+    host = __any_sync(0xffffffffu, static_cast<int>(host)) != 0;
     // `host` is the whole warp's word from here on.  The row's logits go with the routes, while there is room.
     if (host && a.spill.count != nullptr) {
         int slot = lane == 0 ? atomicAdd(a.spill.count, 1) : 0;
@@ -977,6 +983,10 @@ __global__ void routed_add_kernel(RoutedAddArgs a, int32_t total) {
     float4* acc = reinterpret_cast<float4*>(a.acc) + static_cast<int64_t>(a.rows[j]) * width + d;
     const float4* const v = reinterpret_cast<const float4*>(a.v) + d;
     float4 sum = *acc;
+    if (a.gate != nullptr) {
+        const float g = math::sigmoid(a.gate[a.rows[j]]);
+        sum = make_float4(sum.x * g, sum.y * g, sum.z * g, sum.w * g);
+    }
     const int32_t end = a.bounds[j + 1];
     for (int32_t k = a.bounds[j]; k < end; ++k) {
         const float w = a.weights[k];
