@@ -122,6 +122,7 @@ public:
 
     int layers() const { return s_.last - s_.first; }
     int chunk() const { return s_.chunk; }
+    bool on_cores() const { return cores_; }   ///< the attention runs on FP16 tensor cores
     const RoutedExperts& experts() const { return experts_; }
     /// The full layers' caches, in layer order: V alone where the keys are the values.
     struct FullCells {

@@ -300,6 +300,7 @@ bool Stage::open(const Setup& s, std::string& err) {
         basalt::oldgpu::gqa::Cores c;
         const char* why = nullptr;
         c.sh.n_head = l.sh.n_head, c.sh.n_kv = l.sh.n_kv, c.sh.hd = l.sh.hd, c.sh.rot = l.sh.rot, c.sh.window = l.sh.window, c.kv = l.kv;
+        c.k_weight = l.k_norm, c.rope = l.rope;
         cores_ = cores_ && basalt::oldgpu::gqa::cores_can(c, why);
     }
     if (!dense_.open(mem_.room, err)) return false;

@@ -205,10 +205,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (const TensorRef* t = pack_.find("token_embd.weight")) trunk_host_ = t->bytes;
     if (!open_stages(first, split ? &later : nullptr, static_cast<size_t>(chunk_) * static_cast<size_t>(g.n_embd), err_)) return fail(err_);
     for (const Stage* t : stages_)
-        basalt::log::info("basalt gemma4", "card %d: %d layers, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, fp16 KV %.2f GiB now, %d tokens of a prompt at a time",
+        basalt::log::info("basalt gemma4", "card %d: %d layers, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, fp16 KV %.2f GiB now, %d tokens of a prompt at a time, attention %s",
                           t->device(), t->layers(), static_cast<long long>(t->experts().slots()), static_cast<long long>(t->experts().total()),
                           static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_),
-                          static_cast<double>(t->kv_bytes()) / kGiB, t->chunk());
+                          static_cast<double>(t->kv_bytes()) / kGiB, t->chunk(), t->on_cores() ? "on tensor cores" : "fp32");
     return {};
 }
 
