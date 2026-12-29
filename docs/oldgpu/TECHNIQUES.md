@@ -23,7 +23,7 @@ The last two are dense: they have no experts.
 | [5 Lend expert places to long chunks](#5-lend-expert-places-to-long-chunks) | yes | yes | yes | yes | yes | - | - |
 | [6 Longer chunks where the link is the limit](#6-longer-chunks-where-the-link-is-the-limit) | yes | yes | yes | **COULD** | yes | yes | yes |
 | [7 Adaptive expert swaps](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | yes | yes | - | - |
-| [7 A recorded start profile](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | **COULD** | yes | - | - |
+| [7 A recorded start profile](#7-expert-swaps-and-a-start-profile) | yes | yes | yes | tried | yes | - | - |
 | [8 Hosted MLP divided, one row](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | yes |
 | [8 Hosted MLP divided, draft windows](#8-divide-a-hosted-mlp-between-cpu-and-link) | - | - | - | - | - | yes | yes (b) |
 | [9 Second card as helper for experts](#9-a-second-card-as-helper) | **COULD** (c) | **COULD** (c) | yes | **COULD** | yes | - | - |
@@ -256,7 +256,13 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 ### 7 Expert swaps and a start profile
 - **What:** `core::ExpertHeat` counts uses, and hot experts replace cold ones. A profile in `data/profiles` says which start on the card.
 - **Where:** the shared tier; `src/oldgpu/expert_ranking.hpp` reads the profile. NemoChonk and Inkling have copies of that code.
-- **Gap, Nemotron:** no profile is recorded, so it starts with experts by number. That costs only the first answers.
+- **Try one start before you record a profile.** How much of other chats' expert uses a fixed set covers overstates what a profile gives,
+  because the tier moves its experts while it reads the first prompt. Nemotron starts with experts by number. A profile from 40 chats
+  (20,194 written tokens) covered 39 % of other chats' uses with its first 752 experts, against 25 % by number and 45 % at best, and
+  brought nothing: GTX 1080 alone (PCIe 3.0 x8), 861 of 2,944 experts on the card, each length on a fresh start, two runs a side.
+  Experts found on the card while 128 tokens are written, without and with it: 64.5 and 64.4 % after a first prompt of 200 tokens, 62.4
+  and 61.8 after 2,048, 59.8 and 59.8 after 16,384. The times were level, but for the read of the 200 tokens, 749 ms in place of 769.
+  So Nemotron has no profile.
 - **A prompt's use counts less (Inkling):** an expert off the card takes a place only with 1.5 times the use of the coldest one there,
   and after a read every resident has the prompt's rows behind it, so a reply's own experts hardly got on the card. `Setup::prompt_use`
   is what a prompt row's use counts beside a written token's; Inkling sets 0.3 and keeps the half-life of 300 tokens. Same bits: the
@@ -526,6 +532,11 @@ has the same bits beside any others, in any block and on any card of a run.
   Q8_0 in that shape, which had the window already: 4.73, 5.09, 5.86, 8.59, 9.78 and 19.52 ms. Q8_0's own kernel kept its time with the shared
   reader: 18,432 x 3,072, 2 to 16 rows, the program before against the one after in the order old new new old, -2.3 to +0.9 %, less than the
   two runs of one program differ.
+- **NemoChonk's output head** (Q8_0): replies that repeat code of the chat are written 6 to 8 % faster. The session asks for a window's logits
+  row by row, and each row read the whole matrix; now the first row asked for computes them all, as in Nemotron. RTX 3070 and RTX 2070 SUPER
+  as a split, FP16 K/V, `--max-context 262144`, lookup windows of 4, two runs a side, 44727e3ec against fe7f77f43, 256 tokens written: in a chat
+  of 22,500 tokens 2,678 and 2,679 ms in place of 2,976 and 2,824, of 23,756 tokens 2,891 and 2,899 in place of 3,113 and 3,026. Prose at
+  25,012, where hardly a draft is made, is level. Same bits: every logit of windows of 1 to 32 rows, also after rows were dropped.
 - **Short prompts through it (Qwen4).** A part of up to 64 tokens went through the chunk's exact products, a token's time for each row. It now
   goes through the rows' path a few tokens at a time (four, now eight). Same bits (logits after 64 + 16 tokens 5ae8b5f4fd08deb9, after 38 + 4 d27f415756fb2dd1).
   New chats in a server, UD-IQ4_XS, context 36,864, no drafts, old to new, two starts a side: RTX 3070 27 to 29 tokens 270 to 160 ms, 40 to 44
