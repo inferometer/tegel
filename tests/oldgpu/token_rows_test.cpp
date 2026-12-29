@@ -63,16 +63,42 @@ void same_as_decode(const char* name, QuantFormat f, std::mt19937& rng) {
     check(wrong_scaled == 0, std::string(name) + ": times the scale (" + std::to_string(wrong_scaled) + " differ)");
 }
 
+/// Every code beside every scale: a row for each of the 256 scale bytes, its value bytes counting through all 256 (for
+/// NVFP4 both 4-bit codes of a byte through all 16). The whole of the form, not a sample of it.
+void all_codes(const char* name, QuantFormat f) {
+    const int elems = lowbit::block_elems(f), bytes = lowbit::block_bytes(f), scales = 4, width = 2 * 256;
+    TokenRows rows{static_cast<int>(f), nullptr, 256, width};
+    const uint64_t row = rows.row_bytes();
+    std::vector<uint8_t> t(row * 256);
+    for (int s = 0; s < 256; ++s)
+        for (int b = 0; b < width / elems; ++b) {
+            uint8_t* blk = t.data() + static_cast<uint64_t>(s) * row + static_cast<size_t>(b) * static_cast<size_t>(bytes);
+            for (int g = 0; g < scales; ++g) blk[g] = static_cast<uint8_t>(s);
+            for (int i = scales; i < bytes; ++i) blk[i] = static_cast<uint8_t>(b * (bytes - scales) + i - scales);
+        }
+    rows.at = t.data();
+    std::vector<float> got(static_cast<size_t>(width));
+    int wrong = 0;
+    for (int s = 0; s < 256; ++s) {
+        rows.row(s, 1.0f, got.data());
+        for (int i = 0; i < width; ++i)
+            wrong += !same(lowbit::decode_elem(f, t.data() + static_cast<uint64_t>(s) * row + static_cast<size_t>(i / elems) * static_cast<size_t>(bytes), i % elems), got[static_cast<size_t>(i)]);
+    }
+    check(wrong == 0, std::string(name) + ": every code beside every scale has decode_elem's bits (" + std::to_string(wrong) + " differ)");
+}
+
 }  // namespace
 
 int main() {
     std::mt19937 rng(20261229);
 #define ROW(F) same_as_decode(#F, QuantFormat::F, rng);
     // the fast paths
-    ROW(F32) ROW(F16) ROW(BF16) ROW(Q8_0) ROW(Q4_K) ROW(Q5_K) ROW(Q6_K) ROW(Q3_K)
+    ROW(F32) ROW(F16) ROW(BF16) ROW(Q8_0) ROW(Q4_K) ROW(Q5_K) ROW(Q6_K) ROW(Q3_K) ROW(NVFP4) ROW(MXFP8)
     // through decode_elem itself: the row's bytes and block walk are what is checked
     ROW(Q2_K) ROW(Q4_0) ROW(Q5_0) ROW(IQ4_NL) ROW(IQ4_XS) ROW(IQ2_XXS) ROW(IQ2_S) ROW(IQ3_XXS) ROW(IQ3_S) ROW(I8) ROW(F8_E4M3)
 #undef ROW
+    all_codes("NVFP4", QuantFormat::NVFP4);
+    all_codes("MXFP8", QuantFormat::MXFP8);
     std::string err;
     const int q4k = static_cast<int>(QuantFormat::Q4_K), q8 = static_cast<int>(QuantFormat::Q8_0);
     check(TokenRows{q4k, nullptr, 4, 2816}.row_bytes() == 11 * 144 && TokenRows{q8, nullptr, 4, 2816}.row_bytes() == 88 * 34, "Gemma 4's rows of 2,816 values: 1,584 bytes in Q4_K, 2,992 in Q8_0");

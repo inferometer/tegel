@@ -1,5 +1,6 @@
-// src/models/qwen4exp/backend_ext_qsa.cuh - what the two QSA kernel files share: the launchers' checks and a block sum.
-// Included by backend_ext_qsa.cu (attention) and backend_ext_qsa_select.cu (the choice of cells) only; it holds no kernel.
+// src/models/qwen4exp/backend_ext_qsa.cuh - what the QSA kernel files share: the launchers' checks and a block sum.
+// Included by backend_ext_qsa.cu (attention), backend_ext_qsa_select.cu (the choice of cells) and
+// backend_ext_qsa_index.cu (its pooled keys) only; it holds no kernel.
 #pragma once
 
 #include "basalt/models/qwen4exp/backend_ext.hpp"
@@ -82,8 +83,9 @@ __device__ __forceinline__ float block_sum_256_qsa(float v, float* red) {
 
 namespace cuda {
 
-/// Loads the kernels of backend_ext_qsa_select.cu; load_qsa_kernels calls it.
+/// Load the kernels of backend_ext_qsa_select.cu and of backend_ext_qsa_index.cu; load_qsa_kernels calls them.
 void load_qsa_select_kernels();
+void load_qsa_index_kernels();
 
 }  // namespace cuda
 
