@@ -202,6 +202,16 @@ int run_conv_cache_test() {
         check(pool_checkpoints(4096 * mib, 128 * mib, 6, 0) == 6, "one chain: never past --prompt-cache");
         check(pool_checkpoints(4096 * mib, 128 * mib, 6, 1) == 9, "one slot: the solo chain and slot 0's three, no chain set aside");
         check(pool_checkpoints(4096 * mib, 128 * mib, 6, 2) == 18, "two slots: two chains of --prompt-cache, three per slot");
+        // what a start sets aside before its model takes RAM is the pool it reserves afterwards, whatever the slots
+        using basalt::program::conv_cache::held_before_load;
+        using basalt::program::conv_cache::share_ram;
+        for (const int slots : {0, 1, 2, 3}) {
+            const int share = share_ram(2048 * mib, 65536 * mib, 30 * mib, 32768, 0, -1).checkpoints;
+            check(held_before_load(4096 * mib, 30 * mib, 2048 * mib, 65536 * mib, 32768, -1, slots) == pool_checkpoints(4096 * mib, 30 * mib, share, slots),
+                  "set aside before the load: every chain's checkpoints");
+        }
+        check(held_before_load(4096 * mib, 30 * mib, 2048 * mib, 65536 * mib, 32768, 6, 0) == 6, "one chat without slots: as many as before");
+        check(held_before_load(4096 * mib, 30 * mib, 2048 * mib, 65536 * mib, 32768, 6, 2) == 18, "two chats: the 18 the pool holds, not 6");
         check(slot_checkpoints(1) == 3 && slot_checkpoints(6) == 6 && slot_checkpoints(12) == 12,
               "a slot keeps at least three checkpoints, and up to --prompt-cache");
         check(pool_most(6, 0) == 6 && pool_most(6, 1) == 9 && pool_most(6, 2) == 18 && pool_most(0, 1) == 0,
