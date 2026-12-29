@@ -420,6 +420,22 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   36.7. For Flash-Next's BF16 matrices it pays from four tokens on (67.7 to 64.6, eight 96.7 to 84.9). With it a window of
   4 rows takes 22.5 ms in place of 24.0, one of 8 34.8 in place of 37.3. Found by comparing traces with strata-relic, whose fused read of four tokens
   took 35 us on an RTX 3060 where these steps took 67; the kernel is Tegel's own. Not on GTX 10, which keeps the steps.
+- **A matrix's scale where the sums are stored** (NVFP4, `row_product_scales()` in `row_product.hpp`). A pack's NVFP4 matrix comes with one FP32
+  scale for all its outputs, which was a launch of its own after every product: 400 a written token of Qwen3.8-27B's NVFP4 pack, 1.8 us each on an
+  RTX A4000 (traced). The row kernels of that type now multiply each sum by it as they store it. Same bits (one FP32 product of the same sum).
+  Compiled in for NVFP4 only: of the 248 row kernels of a build for sm_75 and sm_86, the code of 236 is byte for byte what it was, the 12 others
+  are NVFP4's and keep their registers. NVFP4 at 1 to 8 rows on the 27B's five shapes, medians, the same tree without and with it: -1.6 to +1.0 %
+  with the card's own drift of 1 to 13 % between the two runs without it (RTX A4000, 98d56a6ac).
+- **Matrices that share their input read as one** (Qwen3.8-27B's NVFP4 pack, `Stage::as_one()` in `src/models/qwen35/oldgpu/stage.cpp`). A matrix of
+  few rows leaves most of the card idle: k and v are 32 blocks each on an RTX A4000's 48 SMs, and qkv is one wave of blocks and a small second one.
+  NVFP4 rows of 5,120 values lie back to back in the stage's memory, so k, v and q, and qkv and the gate of a recurrent layer, are also one matrix
+  with a scale a row, without a copy. A single written row takes it; its outputs are the same row of the work buffer the three launches wrote.
+  Prompts and draft windows keep the launches. Same bits. The kernel alone, RTX A4000, us, apart to as one (medians): q + k + v 182 to 153, qkv
+  and gate 193 to 173; gate and up of the MLP only 359 to 350, so they stay apart. Basalt's pack on two RTX A4000 as a split, no drafter, 128
+  tokens after 2,048 / 8,192 / 16,384, bundle (08c9365a6), with the scale above, with both, two runs each in A S J J S A: 60.39 / 61.56 / 63.08 ms
+  a token, 60.24 / 61.31 / 62.79, 58.79 / 59.87 / 61.35, that is 16.56 to 17.01, 16.25 to 16.70 and 15.85 to 16.30 tok/s; the same tokens in all
+  six runs. With the pack's drafter 29.6 and 29.7 tok/s, one run each: nothing that shows. For the GGUF types the exact rows gain 0 to 2 % on qkv
+  and gate at one row and a third to a half on k and v, but RTX cards write those types with other kernels: not built.
 - **One launch for runs of several lengths** (IQ1, IQ2 and IQ3 experts, `launch_together()` in `row_steps.cuh`). A window's experts ran in up to three
   launches for each product, for those that 4, 2 and 1 tokens share, and a few runs of a length leave most of the card idle. Runs of 4 go as two of
   2, together with the rest: a kernel for all three lengths needs 240 registers a thread, so that only two blocks find room on an SM, this one 128.
@@ -607,8 +623,10 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
 - **Where:** `rounds_once()`, `kItemsPerLongSum` and `fill_sums()` in Qwen4's runtime, `PromptExpertsArgs::rounded`, `RoutedAddArgs::gate`.
 - **Measured,** Qwen4 UD-IQ4_XS, RTX 3070, 8,192 tokens, read in tok/s, two arms each: 3,996 and 3,989 before, 4,075 and 4,057 rounded once, 4,111
   and 4,101 with three sums (trial build). Two sums brought 4,130 and 4,127 for 168 MB more: not taken. All of the same-bit
-  parts together (this one, 33's pairs, 31's tiles; b9dbe03a7 against ab6fe2ca8), RTX 3060 at 100 W, four cold processes each: 2,369 to 2,439 at 8,192
-  tokens (+2.9 %) and 2,256 to 2,322 at 16,384 (+3.0 %); writing the same.
+  parts together (this one, 33's pairs, 31's tiles), cold processes, before and after, writing the same in all. RTX 3070, two each (e62e794c7 against
+  ab6fe2ca8): 3,947 and 3,933 to 4,067 and 4,046 at 8,192 tokens (+3.0 %), 3,754 and 3,772 to 3,882 and 3,906 at 16,384 (+3.5 %). With an RTX 2070
+  SUPER beside it, layers split, 8,192 tokens: 4,604 to 4,724 and 4,721 (+2.6 %; a second run before had other expert places and read 4,447). RTX 3060
+  at 100 W, four each (b9dbe03a7): 2,369 to 2,439 (+2.9 %) and 2,256 to 2,322 (+3.0 %).
 - **Gap:** `RowExperts`, which NemoChonk, Nemotron and Inkling use, rounds in every launch (read in the code, not measured).
 
 ### 16 Recurrence beside the next products
@@ -901,6 +919,14 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   kernels' own constants), and a start ends at a multiple of it: at most 15 tokens are read again. The other models' kernels give a row the
   same bits wherever a prompt is divided, which their kernel tests check. `shared_start_bits_test` sends whole requests to a model whose rows
   are digests of all this. Tegel's own.
+- **A dropped reply is read ahead:** a client that sends replies back without their thinking makes each turn read the last one again: on NemoChonk
+  (two cards, a chat of 16K, a reply of 473 tokens) the turn's prompt takes 1,168 ms, without the reply 207. The idle engine reads it half a second after the
+  reply. The server renders how the next prompt will begin; the engine puts the cells past the turn's checkpoint and the running state aside, reads, and
+  either the next request goes on from there or all of it is put back. Bits: only a piece of more than 64 tokens is begun, so its arithmetic is
+  certain, and the part ends at a multiple of the kernels' block from the checkpoint. `read_ahead_test` compares cells, state and answers
+  with a server that does not read ahead. Another chat's short request that comes into the read had its first token after 309, 330 and 369 ms, against
+  304, 318 and 344 after a cancelled read: within the spread, but three runs do not rule out about 10 ms more. Who gains: the chat page, which drops the thinking; not opencode over chat completions,
+  which sends it back. Not on Qwen4: its server always has a batch slot. Tegel's own.
 - **Gap:** a chat read back from disk has its cells to itself, and so has one that read the same words on its own.
 
 ## Drafting

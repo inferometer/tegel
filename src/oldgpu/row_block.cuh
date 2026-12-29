@@ -6,6 +6,7 @@
 // row.  The lanes and their sums are those of backend/common/expert_math.hpp.
 #pragma once
 
+#include "oldgpu/row_product.hpp"
 #include "oldgpu/row_spans_k.cuh"
 
 namespace basalt::oldgpu::row {
@@ -201,10 +202,11 @@ ROW_FN void block_tile(BlockRoom<F, M, T>& room, const At& at, const float* cons
         }
 }
 
-/// Block (b, r) of T threads: T / 4 * M weight rows with the activation rows V r to V r + V - 1.
+/// Block (b, r) of T threads: T / 4 * M weight rows with the activation rows V r to V r + V - 1; out is `by` times the sums
+/// for a type of row_product_scales.
 template <QuantFormat F, int M, int V, int T>
 __global__ void __launch_bounds__(T) block_kernel(const uint8_t* __restrict__ w, int64_t row_bytes, int n_out, int n_in,
-                                                 const float* __restrict__ x, float* __restrict__ out, int64_t ld_out) {
+                                                 const float* __restrict__ x, float* __restrict__ out, int64_t ld_out, float by) {
     __shared__ BlockRoom<F, M, T> room;
     room.fill();
     __syncthreads();
@@ -221,7 +223,7 @@ __global__ void __launch_bounds__(T) block_kernel(const uint8_t* __restrict__ w,
 #pragma unroll
         for (int k = 0; k < V; ++k) {
             const int o = first + kBlockGroups * m + g;
-            if (o < n_out) out[(static_cast<int64_t>(blockIdx.y) * V + k) * ld_out + o] = sum[m][k];
+            if (o < n_out) out[(static_cast<int64_t>(blockIdx.y) * V + k) * ld_out + o] = kRowScaled<F> ? sum[m][k] * by : sum[m][k];
         }
 }
 

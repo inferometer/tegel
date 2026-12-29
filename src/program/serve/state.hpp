@@ -9,6 +9,7 @@
 #include "idle_expiry.hpp"
 #include "park_due.hpp"
 #include "park_route.hpp"
+#include "read_ahead.hpp"
 #include "stay_awake_sync.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
@@ -325,6 +326,10 @@ public:
     // pins it and rotates the rest LRU (conv_cache.hpp), so a new chat that shares that prefix mounts through it
     // instead of reading it again.
     std::vector<int32_t> live{};
+    ReadAhead ahead{};   ///< the start of the next prompt, read while no request is there
+    virtual void read_ahead() {}
+    virtual void put_back() {}   ///< before anything but a request's own read touches the live conversation
+    virtual void settle_ahead(const std::vector<int64_t>& ids, bool other) { (void) ids; (void) other; }
     std::vector<ImgKey> live_imgs{};
     std::vector<ImgKey> req_imgs{};
     bool live_ok{};
