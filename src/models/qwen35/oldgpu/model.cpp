@@ -1,6 +1,7 @@
 // src/models/qwen35/oldgpu/model.cpp - see model.hpp.
 #include "models/qwen35/oldgpu/model.hpp"
 
+#include "backend/common/cpu_expert_run.hpp"
 #include "backend/common/lowbit_decode.hpp"
 #include "backend/common/lowbit_geometry.hpp"
 #include "basalt/core/device.hpp"
@@ -38,6 +39,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     const int layers = pack_.geo.n_layers;
     const uint64_t reserve = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kQwen35Reserve.mib)) << 20;
     const std::vector<model::GpuCards::Card>& cards = req.gpus.cards;
+    backend::common::set_cpu_threads(req.pool_workers);   // of the experts that the CPU computes (--pool-workers)
     std::vector<int64_t> free;
     for (size_t i = 0; i < std::clamp<size_t>(cards.size(), 1, 2); ++i) {
         Stage::Setup s;
@@ -147,10 +149,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         if (!stages_.back()->open(s, err_)) return fail(err_);
         if (moe) {
             const Stage& t = *stages_.back();
-            basalt::log::info("basalt qwen35", "card %d: layers %d to %d, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, %s KV %s at the full context, %lld of the experts' places lent to prompt chunks over %d tokens%s%s",
+            basalt::log::info("basalt qwen35", "card %d: layers %d to %d, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, %s KV %s at the full context, %lld of the experts' places lent to prompt chunks over %d tokens, %d CPU workers%s%s",
                               s.device, s.first, s.last - 1, static_cast<long long>(t.experts().slots()), static_cast<long long>(t.experts().total()),
                               static_cast<double>(t.experts().bytes()) / kGiB, static_cast<double>(t.experts().held_bytes()) / kGiB, static_cast<long long>(context_),
-                              kv_name(), gib(t.kv_bytes()).c_str(), static_cast<long long>(t.lends() ? t.experts().lendable() : 0), Dense::kPiece,
+                              kv_name(), gib(t.kv_bytes()).c_str(), static_cast<long long>(t.lends() ? t.experts().lendable() : 0), Dense::kPiece, backend::common::cpu_task_threads(0),
                               s.helper >= 0 ? ", a helper card for experts" : "", s.window > 1 && s.last == pack_.geo.n_layers ? ", the drafter" : "");
             // the plan's promise against what the card gave: the free memory it was calculated from may have moved since
             if (auto_split_ && t.experts().slots() < t.experts().total())
