@@ -48,10 +48,22 @@ struct Call {
     int64_t ld_out;
     int device;
     bool tile;   ///< windows of kTileFrom rows and more on the int8 tensor cores
-    bool few;    ///< windows of kFewFrom rows and more by q8_few_kernel
+    bool few;    ///< windows of few_from<F>() rows and more by q8_few_kernel
 };
 
-constexpr int kTileFrom = 7, kFewFrom = 3;
+constexpr int kTileFrom = 7;
+/// The window from which q8_few_kernel is the faster way for a type and a shape, measured on an RTX A4000 (docs/oldgpu/TECHNIQUES.md,
+/// 41). Q8_0's chains decode nothing and hold out to 4 rows; the kernel's IQ1 decoding costs three chains of one row, so those
+/// types take it only where two launches of chains would be needed anyway; the other grid types gain at 3 rows only where the
+/// matrix has at least twice as many rows as columns, and with long rows the chains hold out to 4.
+template <QuantFormat F>
+constexpr int few_from(int n_out, int n_in) {
+    using Q = QuantFormat;
+    if (F == Q::IQ1_S || F == Q::IQ1_M) return 11;   // calculated from the times at 8 and 16 rows; no window of 9 to 12 rows is measured
+    if (F == Q::Q8_0) return 5;
+    if (F == Q::Q2_K || F == Q::Q3_K || F == Q::Q5_K || F == Q::Q6_K || n_out >= 2 * n_in) return 3;
+    return F == Q::Q4_K ? 4 : 5;
+}
 
 /// A type's table on a card, made at its first product there and kept; the types that read their grids in place have none.
 template <QuantFormat F>
@@ -91,14 +103,14 @@ bool pick(const Call& c) {
     for (int at = 0; at < c.rows;) {
         const int n = std::min(c.rows - at, row::kQ8TileRows);
         const Q8Codes x{c.x.codes + static_cast<int64_t>(at) * c.n_in, c.x.d + static_cast<int64_t>(at) * (c.n_in / kGroup), c.x.quarters + static_cast<int64_t>(at) * c.n_in};
-        if (c.few && n >= kFewFrom) {
+        if (c.few && n >= few_from<F>(c.n_out, c.n_in)) {
             const dim3 blocks(static_cast<unsigned>((c.n_out + 15) / 16));
             if (n > 8) row::q8_few_kernel<F, 2><<<blocks, 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
             else row::q8_few_kernel<F, 1><<<blocks, 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
             at += n;
             continue;
         }
-        if (c.tile && n >= kTileFrom) {
+        if (c.tile && !c.few && n >= kTileFrom) {   // with the few-row kernel on the card, what it leaves is the chains'
             row::q8_tile_kernel<F><<<dim3(static_cast<unsigned>((c.n_out + 31) / 32)), 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
             at += n;
             continue;
