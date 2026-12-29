@@ -212,7 +212,24 @@ void laying() {
     expect(run(ask, 1000000, out, a, b) && out.cards == Laid::Cards::split && a.helper == -1 && a.last == 2 && b.first == 2 && b.device == 1 && out.chunk == b.chunk,
            "lay: a main card too small for the helper's chunk divides the layers");
     expect(!out.told.empty() && out.told.front().find("gpu-mode auto: split") == 0, "lay: and says why");
+    // a main card with room for every expert leaves a helper nothing to compute: automatic divides the layers, a forced helper stays
+    bool every = true;
+    int asked = 0;
+    ask.helper_idle = [&](std::string& why, std::string&) {
+        ++asked;
+        if (every) why = "card 0 has room for every expert and a helper card none to compute";
+        return true;
+    };
+    expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::split && a.helper == -1 && b.device == 1 && asked == 1 && out.told.size() == 1 &&
+               out.told.front() == "gpu-mode auto: split, card 0 has room for every expert and a helper card none to compute",
+           "lay: a helper with nothing to compute gives way to the split, and the line says so without a context to shorten");
+    every = false;
+    expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::peer && a.helper == 1 && asked == 2, "lay: with experts left for the helper the pair stays main card and helper");
+    every = true;
+    expect(run(ask, 1000000, out, a, b) && out.cards == Laid::Cards::split && asked == 2, "lay: a helper that does not fit is not asked what it would compute");
     ask.mode = LayAsk::Mode::peer;
+    expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::peer && a.helper == 1 && asked == 2, "lay: a forced helper is not asked either");
+    ask.helper_idle = nullptr;
     expect(run(ask, 900000, out, a, b) && out.refusal.find("--gpu-mode peer:") == 0, "lay: a forced helper that does not fit is refused");
     ask.mode = LayAsk::Mode::split;
     expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::split, "lay: a forced split");
