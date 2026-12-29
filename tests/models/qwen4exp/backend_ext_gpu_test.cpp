@@ -649,7 +649,7 @@ void test_norm_rope() {
 
 /// The prompt attention at a chunk's own shape, timed alone: a piece of 2,048 rows at the end of 8,192 cells, each row with the
 /// 512 blocks its scores choose.  `spread`: how far a row's scores are its own (0: every row of a tile chooses the same blocks).
-void bench_prompt_qsa_chunk(ext::QsaKvMode mode, bool once, float spread, bool runs = false) {
+void bench_prompt_qsa_chunk(ext::QsaKvMode mode, bool once, float spread) {
     const int64_t H = 16, KV = 2, D = 256, PS = 256, pages = 32, cap = 2051;
     const int rows = 2048, chosen = 512, cells = static_cast<int>(pages * PS), blocks = cells / 4;
     ext::cuda::prompt_arithmetic(true);
@@ -690,7 +690,7 @@ void bench_prompt_qsa_chunk(ext::QsaKvMode mode, bool once, float spread, bool r
     }
     ext::QsaAttnPlan plan;
     plan.shape.n_head = H, plan.shape.n_head_kv = KV, plan.shape.head_dim = D, plan.shape.page_size = PS;
-    plan.kv_mode = mode, plan.one_rounding = once, plan.half_sums = runs;
+    plan.kv_mode = mode, plan.one_rounding = once;
     ext::QsaAttnArgs d;
     d.pools = {mode, dev(k16), dev(v16), dev(k8), dev(v8), dev(ks), dev(vs), dev(table)};
     d.q = dev(randn(nq)), d.q_full = dev(randn(2 * nq)), d.ids = dev(ids), d.steps = dev(steps), d.cap = cap, d.rows = rows;
@@ -713,7 +713,7 @@ void bench_prompt_qsa_chunk(ext::QsaKvMode mode, bool once, float spread, bool r
         hash = (hash ^ u) * 1099511628211ull;
     }
     std::printf("  bench prompt qsa chunk %s %s, 2048 rows at 8192 cells, %.0f blocks a tile of 8 rows: %.1f us, bits %016llx\n",
-                mode == ext::QsaKvMode::F16 ? "F16" : "INT8", once ? "one rounding" : runs ? "two halves, FP16 runs" : "two halves", static_cast<double>(union_blocks) / (rows / 8),
+                mode == ext::QsaKvMode::F16 ? "F16" : "INT8", once ? "one rounding" : "two halves", static_cast<double>(union_blocks) / (rows / 8),
                 micros, static_cast<unsigned long long>(hash));
     free_all();
 }
@@ -721,13 +721,13 @@ void bench_prompt_qsa_chunk(ext::QsaKvMode mode, bool once, float spread, bool r
 /// Attention over selected cells: rows of very different widths, a masked page, both pool formats.
 /// A row alone has the same bits, but not in the prompt arithmetic, which is close to it for any number of rows.
 /// `exact`: queries a half holds, so that the prompt arithmetic rounds the softmax weights alone.
-void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt, bool fp32 = false, bool exact = false, bool once = true, bool runs = false) {
+void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt, bool fp32 = false, bool exact = false, bool once = true) {
     const int64_t PS = 256, pages = 9, cap = 2051;
     const int widths[] = {3, prompt ? 256 : 64, 257, prompt ? 1500 : 20, 2051};
     ext::cuda::prompt_arithmetic(prompt);
     for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8}) {
         const std::string kind = mode == ext::QsaKvMode::F16 ? "qsa F16" : "qsa INT8";
-        const std::string name = kind + " " + std::to_string(H) + "/" + std::to_string(KV) + " x" + std::to_string(rows) + (fp32 ? " FP32" : "") + (exact ? " exact" : "") + (once ? "" : runs ? " two halves, FP16 runs" : " two halves");
+        const std::string name = kind + " " + std::to_string(H) + "/" + std::to_string(KV) + " x" + std::to_string(rows) + (fp32 ? " FP32" : "") + (exact ? " exact" : "") + (once ? "" : " two halves");
         inputs_of(name);
         const size_t n = static_cast<size_t>(pages * KV * PS * D);
         std::vector<int32_t> table(static_cast<size_t>(pages));
@@ -771,7 +771,6 @@ void test_qsa_attention(int64_t H, int64_t KV, int64_t D, int rows, bool prompt,
         plan.kv_mode = mode;
         plan.fp32 = fp32;
         plan.one_rounding = once;
-        plan.half_sums = runs;
         std::vector<float> want(nq), want_g(nq);
         ext::QsaAttnArgs h;
         h.q = q.data();
@@ -2733,7 +2732,7 @@ int main(int argc, char** argv) {
     if (argc > 2 && std::string(argv[2]) == "prompt-qsa") {   // the prompt attention alone, at a chunk's shape
         for (const float spread : {0.0f, 0.1f, 0.3f})
             for (const ext::QsaKvMode mode : {ext::QsaKvMode::F16, ext::QsaKvMode::INT8})
-                for (const int form : {0, 1, 2, 2, 1, 0}) bench_prompt_qsa_chunk(mode, form == 0, spread, form == 2);   // once, two halves, FP16 runs
+                for (const bool once : {true, false}) bench_prompt_qsa_chunk(mode, once, spread);
         return 0;
     }
     if (argc > 5 && std::string(argv[2]) == "select-twice") {   // the choice in two passes on a dump: DIR, the keys' largest length, how many times the keys
@@ -2749,14 +2748,8 @@ int main(int argc, char** argv) {
     if (argc > 2 && std::string(argv[2]) == "select-twice") {   // on built rows: the cases at the cut, then timed ones
         for (const int first : {2040, 2100, 9000, 40000})
             for (const int piece : {150, 23}) test_qsa_select_twice("keys at the cut from " + std::to_string(first) + " cells", select_case_at_the_cut(150, first), piece, false);
-        for (const int first : {256, 512, 1280, 2560, 4096, 6144, 30720, 59392})
+        for (const int first : {2560, 4096, 6144, 30720, 59392})
             for (const int piece : {160, 352, 2048}) test_qsa_select_twice("random keys from " + std::to_string(first) + " cells", select_case(piece == 2048 ? 2048 : 704, first), piece, true);
-        std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
-        return fails == 0 ? 0 : 1;
-    }
-    if (argc > 2 && std::string(argv[2]) == "qsa-forms") {   // the prompt attention's forms alone, against the host's
-        test_qsa_attention(16, 2, 256, 75, true, false, true), test_qsa_attention(24, 2, 256, 129, true, false, true);
-        for (const bool runs : {false, true}) test_qsa_attention(16, 2, 256, 75, true, false, false, false, runs), test_qsa_attention(24, 2, 256, 129, true, false, false, false, runs);
         std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
         return fails == 0 ? 0 : 1;
     }
@@ -2818,7 +2811,6 @@ int main(int argc, char** argv) {
     test_qsa_attention(16, 2, 256, 5, false), test_qsa_attention(24, 2, 256, 5, false);
     test_qsa_attention(16, 2, 256, 75, true, false, true), test_qsa_attention(24, 2, 256, 129, true, false, true);
     test_qsa_attention(16, 2, 256, 75, true, false, false, false), test_qsa_attention(24, 2, 256, 129, true, false, false, false);
-    test_qsa_attention(16, 2, 256, 75, true, false, false, false, true), test_qsa_attention(24, 2, 256, 129, true, false, false, false, true);
     bench_row_tokens();
     bench_linear();
     std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);

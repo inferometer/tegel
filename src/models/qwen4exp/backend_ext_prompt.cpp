@@ -104,7 +104,7 @@ void load_prompt(const Products& p) {
     if (p.gdn_chunks) basalt::oldgpu::load_gdn_chunk();
     if (p.bf16_cores) load_bf16_cores();
     load_qsa_kernels(a.kv_mode);
-    load_prompt_qsa(a.kv_mode, core::device_tensor_cores() && !a.fp32, a.one_rounding, a.half_sums);
+    load_prompt_qsa(a.kv_mode, core::device_tensor_cores() && !a.fp32, a.one_rounding);
 }
 
 }  // namespace

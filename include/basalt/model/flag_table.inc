@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 50a87c8974b60606c84b3345eb8da97576ac94ae12768cb57fb95bbfb481107e
+// table sha256 ce957bc5e776df366074079f003f9c7116351fd13ea692c971bc1e595848f08e
 // models sha256 248d349094d13d75208990c8a03f089c450f515d6bf522fecce85e1d7af1394f
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -121,7 +121,7 @@ BASALT_FLAG(prefill, "--prefill", Custom, false, false, 0xa01, 0x0, 0, "", "", "
 BASALT_FLAG(prefill_cpu_share, "--prefill-cpu-share", F64, false, false, 0xaa9, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(prefill_until, "--prefill-until", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(profile, "--profile", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(prompt_attention, "--prompt-attention", Choice, false, false, 0x81, 0x0, 0, "accurate|accurate-fp32|accurate-fp16|fast", "--prompt-attention: accurate, accurate-fp32, accurate-fp16 or fast, got '{value}'", "basalt")
+BASALT_FLAG(prompt_attention, "--prompt-attention", Choice, false, false, 0x81, 0x0, 0, "accurate|fast", "--prompt-attention: accurate or fast, got '{value}'", "basalt")
 BASALT_FLAG(prompt_cache, "--prompt-cache", Int, true, false, 0x0, 0xfff, 0, "", "", "basalt")
 BASALT_FLAG(prompt_cache_every, "--prompt-cache-every", I64, false, false, 0x1, 0xfff, 0, "", "", "basalt")
 BASALT_FLAG(prompt_cache_root, "--prompt-cache-root", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")

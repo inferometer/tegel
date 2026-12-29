@@ -198,20 +198,20 @@ void pushed_out_by_a_return() {
     CHECK(s.rt->conversations->take_spilled().empty() && s.stats().written == 1);
 }
 
-/// Servers whose K/V has another format, or whose state is of another form (a drafter's context, another arithmetic of the prompt attention), share a folder: neither finds,
+/// Servers whose K/V has another format, or whose state is of another form (a drafter's context), share a folder: neither finds,
 /// counts as stored or removes the other's.
 void two_formats() {
     const std::string dir = (std::filesystem::temp_directory_path() / ("spill_test_formats_" + std::to_string(basalt::platform::process_id()))).string();
     std::filesystem::create_directories(dir);
     { std::FILE* f = std::fopen((dir + "/model").c_str(), "wb"); CHECK(f != nullptr); if (f) std::fputs("a model", f), std::fclose(f); }
-    for (const int of : {0, 1, 2, 3}) {
-        Server f(64 << 20, 64, dir, of == 1, of == 2 ? "drafter 1" : of == 3 ? "attention-fp16-sums" : "");
+    for (const int of : {0, 1, 2}) {
+        Server f(64 << 20, 64, dir, of == 1, of == 2 ? "drafter 1" : "");
         CHECK(f.found(0) == 0 && f.found(1) == 0 && !f.stored(0) && !f.stored(1));
         CHECK(f.pause() == 2);
         CHECK(f.stats().written == 2 && f.stats().files == 2);
     }
-    for (const int of : {0, 1, 2, 3}) {
-        Server f(64 << 20, 64, dir, of == 1, of == 2 ? "drafter 1" : of == 3 ? "attention-fp16-sums" : "");
+    for (const int of : {0, 1, 2}) {
+        Server f(64 << 20, 64, dir, of == 1, of == 2 ? "drafter 1" : "");
         CHECK(f.found(0) == kTokens && f.found(1) == kTokens && f.stored(0) && f.stored(1));
         CHECK(f.stats().files == 2 && f.stats().read_bytes == 0);
     }

@@ -394,35 +394,6 @@ every model of this runtime with 256-wide heads, and the runtime says which form
 one rounding its KLD held (upper bound +0.0004 over eight reads) but its best token did not at 32,000 tokens (-0.67
 points, lower bound -1.11 over 597 rows, against a limit of -0.3).
 
-The two halves' second products can be summed in FP16 (`QsaAttnPlan::half_sums`, `--prompt-attention accurate-fp16` on
-Qwen4-35B-A3B). The tensor cores of some cards sum FP16 products in FP32 at half the rate at which they sum them in FP16:
-of the cards measured an RTX 3070 and an RTX 2070 SUPER do (22.7 against 44.6 T products a second on the RTX 3070), an
-RTX 3060 and an RTX A4000 do not (26.9 and 26.6, 44.9 and 45.5). A second half is at most 2^-11 of its value, so its
-products are small: they are summed in FP16 over a run of 64 values of a score, or of 32 keys of a value, and each run
-is added to the FP32 sum, while the first halves keep FP32 sums. Against the exact sum the scores are no further off
-than with FP32 sums throughout: on 37.6 M scores of a 60,000-token chat the rms error was 2.5e-7 of the scores' rms
-with the runs and 4.2e-7 without (FP32 sums round 32 times a score, the runs 17 times; rounding once gives 1.3e-4).
-No run can pass FP16's range: the runtime bounds a run from the file's norm weights at load
-(`shape::half_sums_in_range`; 0.77 against 65,504 for the UD-IQ4_XS file) and keeps FP32 sums otherwise. The kernel
-alone, 2,048 rows at 8,192 cells, three sizes of a tile's union, two runs a form: on the RTX 3070 10 to 27 % sooner
-with 16-bit K/V (5,370 to 4,330 us at 512 blocks a tile) and 7 to 20 % with INT8 K/V; on the RTX 2070 SUPER 9 to 18 %
-sooner in five of the six cases and level in one, its two runs of a form up to 15 % apart; on the RTX 3060 4 to 7 %
-later (medians of three runs), on the RTX A4000 1 to 7 % later. The form is Basalt's for its dense prompt attention (`src/models/deepseek41/kernels/prefill_attn.cu`, FP16
-sums gathered into FP32); here it serves the second halves alone. The rates are timed at each start
-(`core_sum_rates`, the median of five pairs), and the log names them.
-
-| `--prompt-attention` | Queries and softmax weights | Sums | Fastest where | Output from card to card |
-|---|---|---|---|---|
-| `accurate` (default) | two FP16 halves | FP32 | of the accurate forms: where FP32 sums run at the full rate (RTX 3060, RTX A4000) | the same bits on every RTX card |
-| `accurate-fp32` | two FP16 halves | FP32 | as `accurate` | the same bits on every RTX card |
-| `accurate-fp16` | two FP16 halves | first halves FP32, second halves FP16 runs | of the accurate forms: where FP32 sums run at half the rate (RTX 3070, RTX 2070 SUPER) | the same bits on every RTX card; other last bits than `accurate` |
-| `fast` | rounded to FP16 once | FP32 | everywhere | the same bits on every RTX card; outside the limits at 60,000 tokens |
-
-`accurate` does not take the FP16 runs by itself on any card (`shape::attention_sums_by_rate`): their output has not
-been measured against the exact arithmetic yet. In a split both cards take the form the flag names. A chat stored on
-disk with one form is not continued with another. GTX cards, and RTX cards beside one, compute this attention in FP32,
-and none of the values changes that.
-
 ### 44 One attention kernel on tensor cores for wide heads, written rows in two terms
 One kernel for grouped query heads of 128, 256 and 512 values on FP16 tensor cores (RTX 20 and later), shared by Gemma 4 and Muse
 Glimmer. The plan of a block is llama.cpp's (`fattn-mma-f16`): a warp holds 8 queries over the whole head width, with its scores, running
@@ -1573,3 +1544,4 @@ it. The CPU's experts in 3 use AVX2 at most.
 | Other shapes of the FP32 kernel for a window's dense products (15): fewer activations held, a read ahead of its use, three blocks an SM in place of two, three or four weight rows a read | RTX 3060 at 100 W, Q5_K, 12,288 x 2,048, us: 4 rows 93 to 99, the best of ten others 106; 8 rows 149 to 176, the best of six others 174 (kernel bench, not merged) | not looked at |
 | A window's dense products with activations in 8 bits (40) on today's 8-bit row kernels | RTX 3060 at 100 W, Q5_K, 12,288 x 2,048, us for 1, 4 and 8 rows: 96, 151 to 156, 176 to 184 against 61 to 80, 93 to 99, 149 to 176 in FP32; in Qwen4 a window of 4 rows 28.0 to 28.1 ms against 27.8 to 28.0, one of 8 45.0 against 46.2 (trial build, not merged; the text changes) | those kernels read one weight row a block and are made for the wide rows of a 27B |
 | Qwen4's block drafter asked for its whole block every step, not for one draft more than the last window used; and the same with the model's own prices of a step by its rows, every width up to 8 weighed | RTX 3060 at 100 W, UD-IQ4_XS, twelve texts of 2,048 tokens, 256 written, up and down, all tokens over all time: as it is 92.0 and 92.7 tok/s, whole block 90.8 and 91.9 (-1.0 %), with prices 91.9 and 92.3; all texts equal | the drafter's pass takes 0.3 to 0.5 ms longer for 7 drafts than for 2 or 3, on every drafted step, and the wider windows bring no more than that; the prices alone had shown +0.6 % in an earlier run, so 0.6 % is the run's noise. Timed plain rounds and widths tried for their price are 0.2 % of Qwen4's time, so prices save nothing there either |
+| Qwen4's long-chunk attention with two FP16 halves: the second halves' products summed in FP16 runs of 64 values (after Basalt's dense prompt attention, `src/models/deepseek41/kernels/prefill_attn.cu`, Basalt-Ampere 4aaccf2ab), a third value of `--prompt-attention` | kernel alone 7 to 27 % sooner on an RTX 3070 and about 10 % on an RTX 2070 SUPER, 1 to 7 % later on an RTX 3060 and an RTX A4000; a whole read on an RTX 2070 (UD-IQ4_XS, 16-bit K/V, cold, three forms in the order A B C C B A): 8,192 tokens 2,319 / 2,326 to 2,334 / 2,341 tok/s (+0.7 %), 16,384 tokens 2,229 / 2,251 to 2,228 / 2,272 (+0.4 %) | only cards whose tensor cores sum in FP32 at half the rate gain, and this kernel is a small part of their read; other last bits for under 1 % do not earn a value of the flag |

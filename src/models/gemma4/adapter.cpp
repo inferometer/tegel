@@ -40,16 +40,9 @@ public:
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { oldgpu::Model::plan_memory(ask, out); }
     bool before_sm80() const override { return true; }
     bool shares_prompt_experts() const override { return true; }
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int& code) const override {
-        if (row.id == model::Flag::prompt_attention) {
-            const std::string_view form = value.text != nullptr ? value.text : "";
-            if (form == "accurate-fp32" || form == "accurate-fp16") {
-                basalt::log::error("basalt", "--prompt-attention accurate-fp32 and accurate-fp16 are for Qwen4-35B-A3B: Gemma 4 takes accurate or fast");
-                code = 2;
-                return true;
-            }
-            o.prompt_attention_fast = form == "fast";
-        } else if (row.id == model::Flag::side_queues) o.side_queues = value.text != nullptr ? value.text : "auto";
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id == model::Flag::prompt_attention) o.prompt_attention_fast = value.text != nullptr && std::string_view(value.text) == "fast";
+        else if (row.id == model::Flag::side_queues) o.side_queues = value.text != nullptr ? value.text : "auto";
         else return false;
         return true;
     }

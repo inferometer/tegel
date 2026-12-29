@@ -697,7 +697,6 @@ private:
     bool rounded_ = false;     // in a long prompt's arithmetic
     int64_t read_from_ = 0;    // the position of the first of them, -1 before they start
     bool fp32_attention_ = false;   // another card of the run lacks the prompt attention's tensor cores
-    bool half_sums_ = false;        // the prompt attention's second halves are summed in FP16 runs, on every card of the run
     bool long_ = false;        // the chunk is of more than kCpuRows of them: prompt arithmetic, and no expert runs on the CPU
     int64_t chunk_rows_ = 1;   // the most a chunk may hold
     int64_t usual_rows_ = 1;   // what one takes of a longer prompt
@@ -1106,9 +1105,6 @@ private:
     double head_speed();
     double product_speed();
     double link_speed();
-    float largest_weight(const std::string& name, int64_t count) const;
-    double sums_ratio();
-    void choose_sums(OldGpuQwen4Runtime* next);
     double layer_speed(double products, double head_rows) const;
     int64_t split_head(OldGpuQwen4Runtime& next, double speed_here, double speed_there);
     bool find_best(const float* logits, int rows, int64_t cols);
@@ -1835,10 +1831,6 @@ bool OldGpuQwen4Runtime::validate_request() {
         err_ = "--prompt-attention fast is for Qwen4-35B-A3B: this model's best token did not hold with it at 32,000 tokens";
         return false;
     }
-    if (!o_.attention_sums.empty() && !shape::attention_half_sums_offered(gm_.ssm_v_heads)) {
-        err_ = "--prompt-attention accurate-fp32 and accurate-fp16 are for Qwen4-35B-A3B: this model's attention sums in FP32, and its outputs are not measured with FP16 sums";
-        return false;
-    }
     return true;
 }
 
@@ -2146,7 +2138,13 @@ bool OldGpuQwen4Runtime::setup_layers() {
             L.qsa_sel_plan = QsaSelectPlan{};
             L.qsa_sel_plan.shape = shape;
             // a pooled key is a row of RMS 1 times these weights, then turned: no longer than their largest times sqrt(dim)
-            L.qsa_sel_plan.key_norm = std::sqrt(static_cast<float>(gm_.idx_key_dim)) * largest_weight(b + "indexer.k_norm.weight", gm_.idx_key_dim) * 1.001f;
+            float most = 0.0f;
+            for (int64_t i = 0; i < gm_.idx_key_dim; ++i) {
+                float w;
+                std::memcpy(&w, dense_rows_.at(b + "indexer.k_norm.weight").data + i * 4, 4);
+                most = std::isfinite(w) ? std::max(most, std::fabs(w)) : INFINITY;
+            }
+            L.qsa_sel_plan.key_norm = std::sqrt(static_cast<float>(gm_.idx_key_dim)) * most * 1.001f;
             L.qsa_attn_plan = QsaAttnPlan{};
             L.qsa_attn_plan.shape = shape;
             L.qsa_attn_plan.kv_mode = o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16;
@@ -2154,7 +2152,6 @@ bool OldGpuQwen4Runtime::setup_layers() {
             L.qsa_attn_plan.eps = eps_;
             L.qsa_attn_plan.fp32 = fp32_attention_;
             L.qsa_attn_plan.one_rounding = o_.attention_once;
-            L.qsa_attn_plan.half_sums = half_sums_;
         } else {
             L.gdn_slot = n_gdn_++;
             GdnPlan& g = L.gdn;
@@ -2574,7 +2571,6 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         pa.kv_mode = o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16;
         pa.fp32 = fp32_attention_;
         pa.one_rounding = o_.attention_once;
-        pa.half_sums = half_sums_;
         pa.dense8 = shape::dense_rows_8bit(gm_.ssm_v_heads);
         pa.gdn_chunks = shape::gdn_in_chunks(gm_.ssm_v_heads);
         pa.hc_cores = shape::hc_on_cores(gm_.ssm_v_heads);
@@ -5286,64 +5282,6 @@ double OldGpuQwen4Runtime::product_speed() {
     return best;
 }
 
-/// The largest size among the `count` FP32 values of a dense vector of the file; infinite when one is not a number or
-/// the vector is not there.
-float OldGpuQwen4Runtime::largest_weight(const std::string& name, int64_t count) const {
-    const auto row = dense_rows_.find(name);
-    if (row == dense_rows_.end() || row->second.data == nullptr || row->second.dst_bytes != static_cast<uint64_t>(count) * 4) return INFINITY;
-    float most = 0.0f;
-    for (int64_t i = 0; i < count; ++i) {
-        float w;
-        std::memcpy(&w, row->second.data + i * 4, 4);
-        most = std::isfinite(w) ? std::max(most, std::fabs(w)) : INFINITY;
-    }
-    return most;
-}
-
-/// The rate of this card's tensor cores with FP32 sums over their rate with FP16 sums: the median of pairs timed in
-/// turn; 0 where it cannot tell.
-double OldGpuQwen4Runtime::sums_ratio() {
-    const core::OnDevice on(dev_index_);
-    std::vector<double> ratios;
-    for (int i = 0; i < 5; ++i)
-        if (const basalt::oldgpu::CoreSums r = basalt::oldgpu::core_sum_rates(stream_); r.wide > 0.0 && r.half > 0.0) ratios.push_back(r.wide / r.half);
-    if (ratios.size() < 5) return 0.0;
-    std::nth_element(ratios.begin(), ratios.begin() + 2, ratios.end());
-    return ratios[2];
-}
-
-/// Which sums the second halves of the prompt attention take (QsaAttnPlan::half_sums), for every card of the run: a
-/// split's cut moves from start to start, and the bits must not go by it. FP16 runs where the flag asks for them, or
-/// where the model takes them by the cards' rates and every card's tensor cores sum in FP32 at half the rate; never where
-/// the file's norm weights could take a run past FP16's range.
-void OldGpuQwen4Runtime::choose_sums(OldGpuQwen4Runtime* next) {
-    const bool asked = o_.attention_sums == "fp16", by_rate = o_.attention_sums.empty() && shape::attention_sums_by_rate(gm_.ssm_v_heads);
-    if (!half_cores_ || fp32_attention_ || o_.attention_once || !(asked || by_rate)) return;
-    float q = 0.0f, k = 0.0f;
-    for (const auto& [name, row] : dense_rows_) {
-        if (name.ends_with(".attn_q_norm.weight")) q = std::max(q, largest_weight(name, gm_.head_dim));
-        if (name.ends_with(".attn_k_norm.weight")) k = std::max(k, largest_weight(name, gm_.head_dim));
-    }
-    if (!shape::half_sums_in_range(q, k, gm_.head_dim)) {
-        basalt::log::info("basalt generate", "prompt attention: the second halves' products keep FP32 sums: FP16 sums could pass their range with this file's norm weights (%.3g and %.3g)",
-                          static_cast<double>(q), static_cast<double>(k));
-        return;
-    }
-    const double here = sums_ratio(), there = next != nullptr ? next->sums_ratio() : here;
-    const bool faster = shape::sums_at_half_rate({here}) && shape::sums_at_half_rate({there});
-    half_sums_ = asked || faster;
-    if (next != nullptr) next->half_sums_ = half_sums_;
-    char rates[120];
-    if (next == nullptr)
-        std::snprintf(rates, sizeof rates, "FP32 sums run at %.2f of their rate on CUDA%d", here, dev_index_);
-    else
-        std::snprintf(rates, sizeof rates, "FP32 sums run at %.2f of their rate on CUDA%d and at %.2f on CUDA%d", here, dev_index_, there, next->dev_index_);
-    basalt::log::info("basalt generate", "prompt attention: the second halves' products take %s (%s%s)", half_sums_ ? "FP16 sums in runs" : "FP32 sums", rates,
-                      !half_sums_ ? next != nullptr ? ", and both cards take one form" : ""
-                      : faster    ? ""
-                                  : ": --prompt-attention accurate-fp16 is level or slower here");
-}
-
 /// Bytes this card takes from page-locked memory in a microsecond; 0 where it cannot tell.
 double OldGpuQwen4Runtime::link_speed() {
     const core::OnDevice on(dev_index_);
@@ -6152,7 +6090,6 @@ std::string OldGpuQwen4Runtime::state_form() const {
     std::string form = last.block_ != nullptr ? "drafter " + std::to_string(core::conversation_store_hash_file(o_.mtp, 1)) : std::string();
     if (pictures_head() != 0) form += form.empty() ? "pictures" : " pictures";   // its head names the conversation's pictures
     if (o_.attention_once) form += form.empty() ? "attention-once" : " attention-once";   // its prompt rows are other bits
-    if (half_sums_) form += form.empty() ? "attention-fp16-sums" : " attention-fp16-sums";   // and so are these
     return form;
 }
 
@@ -6519,7 +6456,6 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     } else {
         cut_.here = one_card();
     }
-    choose_sums(next.get());
     if (o_.attention_once && !half_cores_)
         basalt::log::info("basalt generate", "--prompt-attention fast changes nothing in this run: a GTX card computes the prompt's attention in FP32, and so does an RTX card beside one");
     if (!place_history(next.get(), vram_context)) return fail(2, err_);

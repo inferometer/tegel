@@ -8,10 +8,6 @@
 // form that rounds them once, as there (Basalt-Ampere 4aaccf2ab).  The tensor-core kernel asks for a stage's keys and
 // values a stage before it uses them, after the staging of Basalt-Ampere's union_attn_kernel
 // (src/models/qwen4exp/kernels/qsa_prompt_union_tile.cuh, 4aaccf2ab), written new here with plain reads into registers.
-// A third form sums the second halves' products in FP16 over a run and adds each run to the FP32 sum, for cards whose
-// tensor cores sum in FP32 at half the rate: the runs of Basalt-Ampere's dense prefill attention
-// (src/models/deepseek41/kernels/prefill_attn.cu and mqa_tc_helpers.cuh, 4aaccf2ab: FP16 sums gathered into FP32 after
-// 32 values of a score and after 32 keys of a value), taken for the half whose products are 2^-11 of the whole.
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
 
 #include "basalt/core/device.hpp"
@@ -138,11 +134,6 @@ __device__ __forceinline__ uint32_t pack(float lo, float hi) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 __device__ __forceinline__ float2 unpack(uint32_t h) { return __half22float2(*reinterpret_cast<const __half2*>(&h)); }
-/// Adds a run's FP16 sums to the FP32 ones and empties them.
-__device__ __forceinline__ void gather(float (&c)[4], uint32_t (&h)[2]) {
-    const float2 x = unpack(h[0]), y = unpack(h[1]);
-    c[0] += x.x, c[1] += x.y, c[2] += y.x, c[3] += y.y, h[0] = h[1] = 0u;
-}
 /// What rounding x to a half leaves over.
 __device__ __forceinline__ float left(float x) { return x - __half2float(__float2half_rn(x)); }
 
@@ -165,16 +156,8 @@ __device__ __forceinline__ void product(float (&c)[4], const uint32_t (&a)[4], c
         asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[2 * k]), "r"(a[2 * k + 1]), "r"(b[k]));
 }
-/// The same with an FP16 sum.
-__device__ __forceinline__ void product_half(uint32_t (&c)[2], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
-#pragma unroll
-    for (int k = 0; k < 2; ++k)
-        asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
-                     : "+r"(c[0]), "+r"(c[1]) : "r"(a[2 * k]), "r"(a[2 * k + 1]), "r"(b[k]));
-}
 #else
 // never launched: these cards take qsa_union_fp32_kernel
-__device__ void product_half(uint32_t (&)[2], const uint32_t (&)[4], const uint32_t (&)[2]) { __trap(); }
 __device__ void load2(uint32_t (&)[2], uint32_t) { __trap(); }
 __device__ void load4(uint32_t (&)[4], uint32_t) { __trap(); }
 __device__ void load4_turned(uint32_t (&)[4], uint32_t) { __trap(); }
@@ -217,10 +200,8 @@ __device__ __forceinline__ float pool_scale(const uint16_t* scales, int64_t row,
 
 /// A tile's rows over its union for eight query heads of one KV head: a warp a row, with a softmax that follows the
 /// largest score so far.  Queries and softmax weights are FP16: rounded once (Once), as in Basalt's prompt attention, or
-/// each the sum of two halves, which holds them to 2e-5 at twice the products.  With Runs the second halves' products
-/// are summed in FP16, 64 values of a score and 32 keys of a value at a time, and each such sum is added to the FP32
-/// one: other bits, no further from the exact sum, and no FP32 sum for half of the products.
-template <bool Int8, bool Once, bool Runs>
+/// each the sum of two halves, which holds them to 2e-5 at twice the products.
+template <bool Int8, bool Once>
 __global__ void __launch_bounds__(256) qsa_union_attn_kernel(Args a) {
     __shared__ Smem s;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gid = lane >> 2, lid = lane & 3;
@@ -338,21 +319,14 @@ __global__ void __launch_bounds__(256) qsa_union_attn_kernel(Args a) {
             for (int n = 0; n < kKeys / 16; ++n) {
                 for (int part = 0; part < kParts; ++part) {
                     float some[4] = {};
-                    uint32_t rest[2] = {0u, 0u};
 #pragma unroll
                     for (int k = part * 4; k < part * 4 + 4; ++k) {
                         uint32_t key[4];
                         const int line = n * 16 + (lane & 15);
                         load4(key, shared_at(s.k + line * kDim + spread(line, k * 16 + (lane >> 4) * 8)));
-                        if constexpr (Runs) {
-                            product(some, key, q[0][k]);
-                            product_half(rest, key, q[1][k]);
-                        } else {
 #pragma unroll
-                            for (int half = 0; half < kHalves; ++half) product(some, key, q[half][k]);
-                        }
+                        for (int half = 0; half < kHalves; ++half) product(some, key, q[half][k]);
                     }
-                    if constexpr (Runs) gather(some, rest);
 #pragma unroll
                     for (int j = 0; j < 4; ++j)
                         score[n][j] = Int8 ? fmaf(some[j], s.k_scale[n * 16 + gid + (j / 2) * 8][part], score[n][j]) : score[n][j] + some[j];
@@ -415,21 +389,14 @@ __global__ void __launch_bounds__(256) qsa_union_attn_kernel(Args a) {
                     if (n % 4 == 0 && (Int8 || n == 0)) weigh(k, n / 4);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) acc[n][j] *= keep[j % 2];
-                uint32_t rest[2] = {0u, 0u};
 #pragma unroll
                 for (int k = 0; k < kKeys / 16; ++k) {
                     uint32_t value[4];
                     const int line = k * 16 + (lane & 7) + (lane >> 4) * 8;
                     load4_turned(value, shared_at(s.v + line * kDim + spread(line, n * 16 + ((lane >> 3) & 1) * 8)));
-                    if constexpr (Runs) {
-                        product(acc[n], value, weight[0][k]);
-                        product_half(rest, value, weight[1][k]);
-                    } else {
 #pragma unroll
-                        for (int half = 0; half < kHalves; ++half) product(acc[n], value, weight[half][k]);
-                    }
+                    for (int half = 0; half < kHalves; ++half) product(acc[n], value, weight[half][k]);
                 }
-                if constexpr (Runs) gather(acc[n], rest);
             }
         }
         if (more) put(keys, true);
@@ -678,11 +645,9 @@ Result prompt_qsa(const QsaAttnPlan& plan, const QsaAttnArgs& args) {
     qsa_union_kernel<<<tiles, 256, 0, stream>>>(a);
     const bool int8 = plan.kv_mode == QsaKvMode::INT8;
     if (tensor_cores && plan.one_rounding)
-        int8 ? qsa_union_attn_kernel<true, true, false><<<grid, 256, 0, stream>>>(a) : qsa_union_attn_kernel<false, true, false><<<grid, 256, 0, stream>>>(a);
-    else if (tensor_cores && plan.half_sums)
-        int8 ? qsa_union_attn_kernel<true, false, true><<<grid, 256, 0, stream>>>(a) : qsa_union_attn_kernel<false, false, true><<<grid, 256, 0, stream>>>(a);
+        int8 ? qsa_union_attn_kernel<true, true><<<grid, 256, 0, stream>>>(a) : qsa_union_attn_kernel<false, true><<<grid, 256, 0, stream>>>(a);
     else if (tensor_cores)
-        int8 ? qsa_union_attn_kernel<true, false, false><<<grid, 256, 0, stream>>>(a) : qsa_union_attn_kernel<false, false, false><<<grid, 256, 0, stream>>>(a);
+        int8 ? qsa_union_attn_kernel<true, false><<<grid, 256, 0, stream>>>(a) : qsa_union_attn_kernel<false, false><<<grid, 256, 0, stream>>>(a);
     else
         int8 ? qsa_union_fp32_kernel<true><<<grid, 256, 0, stream>>>(a) : qsa_union_fp32_kernel<false><<<grid, 256, 0, stream>>>(a);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -690,13 +655,12 @@ Result prompt_qsa(const QsaAttnPlan& plan, const QsaAttnArgs& args) {
     return {};
 }
 
-void load_prompt_qsa(QsaKvMode mode, bool cores, bool one_rounding, bool half_sums) {
+void load_prompt_qsa(QsaKvMode mode, bool cores, bool one_rounding) {
     const bool int8 = mode == QsaKvMode::INT8;
     oldgpu::load_kernels(qsa_union_kernel,
                          !cores         ? (int8 ? qsa_union_fp32_kernel<true> : qsa_union_fp32_kernel<false>)
-                         : one_rounding ? (int8 ? qsa_union_attn_kernel<true, true, false> : qsa_union_attn_kernel<false, true, false>)
-                         : half_sums    ? (int8 ? qsa_union_attn_kernel<true, false, true> : qsa_union_attn_kernel<false, false, true>)
-                                        : (int8 ? qsa_union_attn_kernel<true, false, false> : qsa_union_attn_kernel<false, false, false>));
+                         : one_rounding ? (int8 ? qsa_union_attn_kernel<true, true> : qsa_union_attn_kernel<false, true>)
+                                        : (int8 ? qsa_union_attn_kernel<true, false> : qsa_union_attn_kernel<false, false>));
 }
 
 }  // namespace basalt::models::qwen4exp::backend_ext::cuda
