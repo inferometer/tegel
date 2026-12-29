@@ -141,7 +141,7 @@ def with_family(model: dict, family: dict, facts: dict) -> dict:
     for key in {"context-kib", "history-kib"} & takes.keys():
         takes[key] *= (facts.get(f"{arch}.block_count") or layers) / layers
     out = {k: v for k, v in model.items() if k != "two-cards"}
-    shared = ["arch", "two-cards", "context", "pictures", *(["drafter"] if "source" in family.get("drafter", {}) else [])]
+    shared = ["arch", "two-cards", "context", "pictures", "rounding", *(["drafter"] if "source" in family.get("drafter", {}) else [])]
     return {**out, **{k: family[k] for k in shared if k in family}, "takes": takes, "convert": [*convert, "--name", model["name"]]}
 
 

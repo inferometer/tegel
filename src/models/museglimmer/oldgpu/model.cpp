@@ -63,6 +63,7 @@ std::vector<Stage::Setup> Model::stages_of(const Cut& cut, const model::LoadRequ
     s.chunk = static_cast<int>(std::min<int64_t>(cut.hosted > 0 ? kLongChunk : kChunk, context_));
     s.threads = req.pool_workers;
     s.half_cores = half_cores_;
+    s.few_cores = half_cores_ && req.written_attention_cores;
     s.few_codes = half_cores_ && cut.hosted == 0;   // the CPU's rows are FP32, and an MLP's arithmetic must not hang on where it lies
     s.window = cut.draft && req.spec > 1 ? std::max(std::min(req.spec, kRows), static_cast<int>(std::min<int64_t>(kLookup, s.chunk))) : 1;
     std::vector<Stage::Setup> v;
@@ -172,8 +173,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         stages_.push_back(std::make_unique<Stage>());
         if (!stages_.back()->open(s, err_)) return fail(err_);
         const std::string hosted = s.hosted > 0 ? ", " + std::to_string(s.hosted) + " of their MLPs in host memory" : "";
-        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s", s.device, s.first, s.last - 1, hosted.c_str(),
-                          s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str());
+        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s, written attention %s", s.device, s.first, s.last - 1, hosted.c_str(),
+                          s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.few_cores ? "cores" : "fp32");
     }
     if (stages_.size() > 1) two_cards_ = "split:" + std::to_string(cut.first) + "/" + std::to_string(g.n_layers);
     if (stages_.size() > 1)

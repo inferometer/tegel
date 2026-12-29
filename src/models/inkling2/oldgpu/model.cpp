@@ -291,7 +291,7 @@ bool Model::select(int slot) {
 }
 
 bool Model::feed_slots(std::span<const model::SlotRows> rows) {
-    if (second_ || chats_.empty()) return err_ = "this start feeds one conversation at a time", false;
+    if (chats_.empty()) return err_ = "this start feeds one conversation at a time", false;
     if (!end_pictures()) return false;
     pieces_.clear(), pieces_tokens_.clear();
     for (const model::SlotRows& r : rows) {
@@ -308,7 +308,19 @@ bool Model::feed_slots(std::span<const model::SlotRows> rows) {
     Part part{&streams_[parts_++ % (2 * kParts)], 0, n};
     Stage::Rows how;
     how.streams = part.streams, how.tokens = pieces_tokens_.data(), how.feed = n, how.pieces = pieces_;
-    if (!first_->forward(n, 0, how, err_)) return false;   // each piece has its own position
+    // each piece has its own position; with two cards each runs its layers for all rows, which cross in one transfer
+    if (second_ && !second_->settle(err_)) return false;
+    float* across = nullptr;
+    for (int run = 0; run < first_->runs(); ++run) {
+        how.run = run, how.across = nullptr;
+        if (run > 0 && !first_->take_rows(across, n, err_)) return false;
+        if (!first_->forward(n, 0, how, err_)) return false;
+        if (!second_) break;
+        Stage& second = second_->stage;
+        if ((across = second_->buffer(err_)) == nullptr || !first_->give_rows(across, how, n, err_)) return false;
+        if (run + 1 < first_->runs()) how.across = across;   // its streams come back in the buffer they went in
+        if (!second.take_rows(across, n, err_) || !second.forward(n, 0, how, err_) || !second.drain(err_)) return false;
+    }
     last_[0] = part, last_[1] = {};
     together_.assign(chats_.size(), {});
     for (int at = 0; const Stage::Piece& p : pieces_) {
@@ -452,7 +464,7 @@ bool Model::logits(int row, std::vector<float>& out) {
     if (!together_.empty()) {   // this conversation's rows among those of the feed of several
         const SlotsRow mine = together_[static_cast<size_t>(chat_)];
         if (row < 0 || row >= mine.rows) return err_ = "logits of a row that was not fed", false;
-        return first_->logits(*last_[0].streams, mine.at + row, out.data(), err_);
+        return stages_.back()->logits(*last_[0].streams, mine.at + row, out.data(), err_);
     }
     if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
     return stages_.back()->logits(*last_[row < last_[0].rows ? 0 : 1].streams, row, out.data(), err_);

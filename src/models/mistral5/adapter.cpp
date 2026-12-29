@@ -32,8 +32,8 @@ public:
 #if defined(BASALT_TEGEL_OLDGPU)
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<oldgpu::Model>(); }
     bool before_sm80() const override { return true; }
-    std::vector<model::Flag> unread_flags() const override {   // one conversation at a time, and the drafter takes no token list
-        return {model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::draft_vocab};
+    std::vector<model::Flag> unread_flags() const override {   // the drafter takes no token list
+        return {model::Flag::resident_budget_gib, model::Flag::draft_vocab};
     }
     bool shares_prompt_experts() const override { return true; }
 #else
@@ -80,7 +80,9 @@ public:
 #if defined(BASALT_TEGEL_OLDGPU)
     program::GpuModes gpu_modes() const override { return {2, 2, 0, true, false, true}; }   // peer: the second card holds and computes experts; split: the later blocks
     void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "mistral5: no dry run for this card's runtime"; }
-    int max_slots() const override { return 1; }
+    int max_slots() const override { return oldgpu::Model::kMostChats; }   // conversations side by side (oldgpu/model.hpp)
+    // a prompt is read on the engine's own thread while the other conversations wait: kernels load on first use, as with one
+    bool reads_beside(const program::CommonOptions&) const override { return false; }
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}}; }
 #else
     // one card, or the experts' blocks of layers on up to kMaxSecondCards peer cards
@@ -94,8 +96,9 @@ public:
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
 #endif
-    // --draft-vocab: the MTP head's tokens
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
+    // --draft-vocab: the MTP head's tokens; --prefill: the longest prompt chunk
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
+        if (row.id == model::Flag::prefill) return model::read_prompt_chunk(row, args, o.prompt_chunk, code);
         if (row.id != model::Flag::draft_vocab) return false;
         draft_vocab_file() = value.text;
         return true;
