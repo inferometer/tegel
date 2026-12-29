@@ -220,6 +220,7 @@ void SessionRequest::window_timing(int T, int a, bool from_sfx, Clock::time_poin
         timing_commit_draft_emit_ += msd(tw1, Clock::now());
     }
     if (draft_log_ == nullptr) return;
+    if (const char why = rt_.policy->probed(); why != 0 && ppl == nullptr) std::fprintf(draft_log_, "P %c\n", why);
     std::fprintf(draft_log_, "W %d %d %d %.3f %.3f %.3f", T, a, from_sfx ? 1 : 0, msd(round0, tw0), msd(tw0, tw1), msd(tw1, Clock::now()));
     for (float c : window_conf_) std::fprintf(draft_log_, " %.4f", (double) c);
     std::fputc('\n', draft_log_);
