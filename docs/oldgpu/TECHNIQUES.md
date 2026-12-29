@@ -800,10 +800,33 @@ has the same bits beside any others, in any block and on any card of a run.
 - **Output:** the integers are the same and the float scale is applied once a block instead of twice, so the bits change and
   the distance to the FP32 rows does not (5.348e-3 of a row before and after, random weights). The 27B's gate with this, 30 and
   the more types of 40 together: [figures](QWEN38_27B.md). GTX 1660 Ti: the same bits as before.
-- **Gap:** llama.cpp has the same step for Q2_K, IQ2_XS and IQ2_S (f863e4313, 18e1bd7e5, 9a618ae3f), which rounds their values
-  to the byte: 3.92 to 2.50, 3.23 to 2.68 and 3.09 to 2.67 ms at 19,968 x 6,656, and 1.34 to 1.38 times as far from the FP32 rows.
-  Not in the tree: it needs a switch a model and that model's gate. Muse's gate with this entry is not in yet, and Qwen4's files
-  with Q3_K experts have had no check.
+- **Q2_K, IQ2_XS and IQ2_S as bytes, `--prompt-weights bytes` (off unless asked for):** llama.cpp has the same step for these
+  three (f863e4313, 18e1bd7e5, 9a618ae3f; ggml-cuda `mmq-load-tiles.cuh`, MIT), and there it is not exact. Q2_K: every 32
+  values get a scale that is a power of two, under which the largest lands in 64 to 127, and each of the four values a group
+  of 16 can take is rounded to a byte. IQ2_XS and IQ2_S: the two groups of 16 share the larger one's scale; that group holds
+  16, 50 and 86 exactly, the other one those times the ratio of the two scales, rounded. Adapted: the loaders' arithmetic is
+  llama.cpp's, the tile types and the switch are ours. The three forms are tile types of their own (`MMQ_TYPE_*_BYTES`,
+  `mmq_common.cuh`), so a build holds both and `prefill::mmq` picks by the flag, for every model and for experts as for dense
+  matrices; they run on the byte dots of GTX 10 and GTX 16 as well. Written tokens and a dense model's layers in host
+  memory keep the exact weights. The CPU's products of prompt experts (`prompt_host`) repeat the exact tiles only, so while
+  the flag is on they do not cover IQ2_XS and IQ2_S and the card keeps those experts: a prompt's result does not hang on the
+  CPU's share.
+  Kernel alone, 19,968 x 6,656, 512 rows, exact to bytes (`oldgpu_types_bench`, old, new, new, old): GTX 1080 at 180 W Q2_K
+  18.2 and 18.4 to 8.9 and 9.0 ms, IQ2_XS 13.3 and 13.4 to 9.4, IQ2_S 13.5 to 9.4; RTX 2070 Q2_K 7.56 to 4.15, IQ2_XS 6.41 to
+  4.81, IQ2_S 6.37 to 5.19 (one exact run); RTX A4000 at 140 W Q2_K 3.86 to 2.68, IQ2_XS 3.36 to 2.84, IQ2_S 3.36 to 2.82.
+  Muse Glimmer 1.5 (GSQ-RCO-IQ3_S: 17 % of the weights in these types) on the RTX A4000, cold reads, 16-bit K/V, no drafting,
+  exact, bytes, bytes, exact: 2,048 tokens 2,702 and 2,677 to 2,572 and 2,565 ms (+4.7 %); 8,192 tokens 10,885 and 10,958 to
+  10,471 and 10,488 ms (+4.2 %); 16,384 tokens 22,388 to 21,486 and 21,504 ms (+4.2 %, one exact read).
+  The same model on the GTX 1080 (PCIe 3.0 x8, 24 of its 52 MLPs in host memory, which stay exact; 2,048 tokens, cold,
+  context 4,096; exact, bytes, bytes, exact): 9.88 and 9.98 s to 9.12 and 9.17 s (+8.6 %).
+  Output: it changes. On Muse's own weights (the first 4.2 million of three matrices a type) the weights move by 0.73 to
+  0.75 % of their size for Q2_K, 0.51 to 0.52 % for IQ2_S and 0.52 to 0.55 % for IQ2_XS (root mean square), a single weight
+  by up to 0.8 to 1.0 % of its block's largest, and about one block in nine of IQ2_XS and IQ2_S stays as it was. A chunk's
+  rows lie 1.34 to 1.38 times as far from the FP32 rows (random weights: Q2_K 6.04e-3 to 8.10e-3 of a row). No accuracy gate
+  has judged it yet. Qwen4's UD-IQ4_XS file has none of the three types; Flash-Next's GSQ-RCO-IQ3_XXS has IQ2_XS or IQ2_S as
+  gate and up of 20 of its 48 layers' experts.
+  Test: `prefill_mmq_tiles_test` runs the three once more as bytes, against llama.cpp's arithmetic written again on the host:
+  every launch shape, and weight by weight for 6,144 blocks of 32 a type.
 - **Q2_K's tile on GTX 10 and P100:** a block there has 48 KiB of shared memory, and the tile's 128 weight rows took 51,200
   bytes: 100 ints a row, of which 32 were kept for the scales and 16 used (a scale and a minimum per 16 values). At 84 ints a
   row they take 43,008 and the tile fits with up to 32 rows of activations, so a prompt chunk of Q2_K is an integer product

@@ -66,6 +66,10 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q2_K:
             return MMQ_Q8_1_DS_LAYOUT_D2S6;
+        case MMQ_TYPE_Q2_K_BYTES:   // the Q8_0 tile has no offsets, so no sums of activations
+        case MMQ_TYPE_IQ2_XS_BYTES:
+        case MMQ_TYPE_IQ2_S_BYTES:
+            return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q4_K:
@@ -331,9 +335,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_Q2_K:
+        case MMQ_TYPE_Q2_K_BYTES:
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_q2_K<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q2_K_q8_1_mma<type, J, fallback>,
+                ggml_cuda_mmq_get_sram_layout(type, J, fallback) == GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0
+                    ? ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>
+                    : ggml_cuda_mmq_vec_dot_q2_K_q8_1_mma<type, J, fallback>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_Q3_K:    // one scale per 16 values: the Q3_K-layout dot, or the Q8_0 one where the loader multiplied the scales in
             return ggml_cuda_mmq_util_funcs(
@@ -373,14 +380,20 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_IQ2_XS:
+        case MMQ_TYPE_IQ2_XS_BYTES:
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_iq2_xs<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
+                ggml_cuda_mmq_get_sram_layout(type, J, fallback) == GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0
+                    ? ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>
+                    : ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_IQ2_S:
+        case MMQ_TYPE_IQ2_S_BYTES:
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_iq2_s<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
+                ggml_cuda_mmq_get_sram_layout(type, J, fallback) == GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0
+                    ? ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>
+                    : ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_IQ3_XXS:
             return ggml_cuda_mmq_util_funcs(
@@ -1223,6 +1236,7 @@ MMQ_ELSEWHERE(GGML_TYPE_Q4_1);
 MMQ_ELSEWHERE(GGML_TYPE_Q5_0);
 MMQ_ELSEWHERE(GGML_TYPE_Q5_1);
 MMQ_ELSEWHERE(GGML_TYPE_Q2_K);
+MMQ_ELSEWHERE(MMQ_TYPE_Q2_K_BYTES);
 MMQ_ELSEWHERE(GGML_TYPE_Q3_K);
 MMQ_ELSEWHERE(GGML_TYPE_Q4_K);
 MMQ_ELSEWHERE(GGML_TYPE_Q5_K);
@@ -1231,7 +1245,9 @@ MMQ_ELSEWHERE(GGML_TYPE_IQ1_S);
 MMQ_ELSEWHERE(GGML_TYPE_IQ1_M);
 MMQ_ELSEWHERE(GGML_TYPE_IQ2_XXS);
 MMQ_ELSEWHERE(GGML_TYPE_IQ2_XS);
+MMQ_ELSEWHERE(MMQ_TYPE_IQ2_XS_BYTES);
 MMQ_ELSEWHERE(GGML_TYPE_IQ2_S);
+MMQ_ELSEWHERE(MMQ_TYPE_IQ2_S_BYTES);
 MMQ_ELSEWHERE(GGML_TYPE_IQ3_XXS);
 MMQ_ELSEWHERE(GGML_TYPE_IQ3_S);
 MMQ_ELSEWHERE(GGML_TYPE_IQ4_NL);

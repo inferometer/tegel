@@ -4,6 +4,7 @@
 
 #include "basalt/core/diag.hpp"
 #include "basalt/core/kv_floor.hpp"
+#include "basalt/core/prompt_weights.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
@@ -114,6 +115,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         o.prefill_cpu_share = v.real;
         o.prefill_cpu_share_given = true;
         break;
+    case Flag::prompt_weights: basalt::core::prompt_weights::bytes() = text == "bytes"; break;   // TEGEL: prefill/moe_mmq takes it
     case Flag::pool_affinity:
         o.pool_affinity_given = true;
         o.pool_affinity = text == "auto" ? basalt::kernels::cpu::PoolAffinity::Auto
