@@ -61,8 +61,9 @@ public:
         return has_drafter(o.model) ? default_spec(o.model) : 0;
     }
 
+    // the old cards' runtime: 8-bit cells are measured with the routed variant only (docs/oldgpu/QWEN36_35B.md)
     model::KvFormats kv_formats() const override {
-        if (own()) return {{"fp16"}, {"int8"}};
+        if (own()) return moe_ ? model::KvFormats{{"fp16"}, {"int8"}} : model::KvFormats{{"fp16"}};
         return {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v5", true}};
     }
 
