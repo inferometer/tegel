@@ -316,3 +316,11 @@ which is what two FP16 programs differ by (0.00241); against llama.cpp on the CP
 against 97.73 % and 97.34 %). Reading is slower, 2,572 / 2,349 / 2,100 tok/s against 2,605 / 2,415 / 2,196 at 2,048 / 8,192 / 16,384,
 and writing 82.1 / 81.0 / 76.6 against 82.6 / 81.4 / 78.4. That card holds every expert with either, so there it only costs; what it
 gains where the K/V takes experts' places has not been measured, and it stays off unless asked for.
+
+`--side-queues auto` (the default), `on` or `off`: the shared expert of a layer runs in a queue of its own beside the routed experts
+when a token is written, and the text does not change by it (the scored rows are the same bytes with `auto`, `on` and before). `auto`
+writes 24 single rows each way at the start, and 24 windows of 4 where a drafter is there, and takes the queue where it saves 1 % or
+more; a start line gives both medians (`--side-queues auto: a single row: one queue; ms a step, ...`). On the RTX 3060 the queue
+wrote 4.5 to 5 % faster without drafts and 2.4 to 3.3 % faster with windows of up to 4; on the GTX 1080 the two ways are within 1 %
+and `auto` mostly keeps one queue ([technique 44](TECHNIQUES.md#44-experts-of-a-few-tokens-in-several-queues)). The rows written for
+the timing count in the experts' use like any others.

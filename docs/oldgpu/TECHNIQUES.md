@@ -743,6 +743,13 @@ has the same bits beside any others, in any block and on any card of a run.
   tokens written after 2,048 / 8,192 / 16,384, same texts: RTX A4000 78.1 / 74.7 / 70.9 to 80.9 / 77.3 / 73.2 tok/s, RTX 3060 67.9 / 64.0 / 60.0
   to 70.5 / 66.2 / 62.2 (means of two; [GEMMA4.md](GEMMA4.md)). A bench of the kernels alone had the MLP beside the experts slower at one row on
   the RTX 3060 (187 against 165 us); in the engine, beside the router too, it gains there.
+- **Qwen3.6-35B-A3B:** the shared expert of a layer (three dense products) in a queue beside the routed experts, behind the router
+  (`Stage::routed()` in `src/models/qwen35/oldgpu`), for a single written row and for a window of up to 4, each chosen by the same timing at the
+  start. UD-IQ2_M, 128 tokens written after 2,048 / 8,192 / 16,384, loads old, new, new, old, same texts. RTX 3060 at 100 W, with the queue
+  started before the router and forced on: 83.3 / 82.6 / 78.9 to 87.4 / 86.3 / 82.5 tok/s without drafts, 129.5 / 127.3 / 106.2 to 133.7 /
+  131.0 / 108.7 with windows of up to 4. GTX 1080, as handed in: `on` 51.7 / 51.2 / 49.0 against `off` 51.7 / 50.8 / 48.9, and its timing has
+  the two ways within 1 % (18.2 to 18.3 against 18.3 to 18.4 ms), so `auto` took one queue in two starts of three. The RTX 3060 has not run
+  the handed-in order yet ([QWEN36_35B.md](QWEN36_35B.md#flags)).
 - **Gap:** no figure for an RTX 3070, an RTX 2070 SUPER or two cards yet. Models on `RowExperts` could pass the queues to `row_experts()` too.
 
 ### 16 Recurrence beside the next products
