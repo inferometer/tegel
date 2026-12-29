@@ -1,6 +1,7 @@
 // src/oldgpu/q8_rows.cu - see q8_rows.hpp.
 #include "oldgpu/q8_rows.hpp"
 
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "oldgpu/q8_block.cuh"
 
 #include <algorithm>
@@ -20,10 +21,11 @@ __global__ void q8_codes_kernel(const float* __restrict__ x, int n_in, Q8Codes t
     if (s >= n_in) return;
     const float4 a = reinterpret_cast<const float4*>(x + row + s)[2 * lane], b = reinterpret_cast<const float4*>(x + row + s)[2 * lane + 1];
     const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-    float most = 0.0f;
+    uint32_t bits = 0;   // infinity and NaN are the largest: the group's scale, and with it the row's products, is then no number either
 #pragma unroll
-    for (int i = 0; i < 8; ++i) most = fmaxf(most, fabsf(v[i]));
-    most = fmaxf(most, __shfl_xor_sync(0xFFFFFFFFu, most, 1)), most = fmaxf(most, __shfl_xor_sync(0xFFFFFFFFu, most, 2));
+    for (int i = 0; i < 8; ++i) bits = max(bits, kernels::magnitude_bits(v[i]));
+    bits = max(bits, __shfl_xor_sync(0xFFFFFFFFu, bits, 1)), bits = max(bits, __shfl_xor_sync(0xFFFFFFFFu, bits, 2));
+    const float most = __uint_as_float(bits);
     const float to_code = most > 0.0f ? 127.0f / most : 0.0f;
     uint32_t c[2] = {};
 #pragma unroll
@@ -108,8 +110,8 @@ bool pick(const Call& c) {
         const Q8Codes x{c.x.codes + static_cast<int64_t>(at) * c.n_in, c.x.d + static_cast<int64_t>(at) * (c.n_in / kGroup), c.x.quarters + static_cast<int64_t>(at) * c.n_in};
         if (c.few && n >= few_from<F>(c.n_out, c.n_in)) {
             const dim3 blocks(static_cast<unsigned>((c.n_out + 15) / 16));
-            if (n > 8) row::q8_few_kernel<F, 2><<<blocks, 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
-            else row::q8_few_kernel<F, 1><<<blocks, 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
+            if (n > 8) row::q8_few_kernel<F, 2, Q8Codes><<<blocks, 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
+            else row::q8_few_kernel<F, 1, Q8Codes><<<blocks, 128, 0, c.s>>>(c.w, c.row_bytes, c.n_out, c.n_in, x, t, c.out + at * c.ld_out, c.ld_out, n);
             at += n;
             continue;
         }
@@ -155,6 +157,10 @@ bool dispatch(QuantFormat f, const Call& c) {
 }
 
 }  // namespace
+
+const uint16_t* q8_table(QuantFormat f, int device) {
+    return f == QuantFormat::IQ1_S ? table<QuantFormat::IQ1_S>(device) : f == QuantFormat::IQ1_M ? table<QuantFormat::IQ1_M>(device) : table<QuantFormat::Q8_0>(device);
+}
 
 bool q8_rows_take(QuantFormat f, int64_t n_in) {
     using enum QuantFormat;

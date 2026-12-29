@@ -862,6 +862,10 @@ int memlock_limit_cases() {
     const Case cases[] = {{"soft 8 MiB, hard unlimited", 8 * MiB, ~0ull, true},
                           {"soft and hard 8 MiB", 8 * MiB, 8 * MiB, false}};
     for (const Case& c : cases) {
+        if (!c.want_ok && geteuid() == 0) {   // TEGEL: the kernel does not hold root to the limit, so nothing is refused
+            std::printf("memlock %-28s -> SKIPPED (run as root, whom the limit does not bind)\n", c.name);
+            continue;
+        }
         const pid_t pid = fork();
         if (pid == 0) {
             struct rlimit rl {};

@@ -6,7 +6,9 @@
 namespace basalt::program::serve {
 
 SessionRuntime::Spilled SessionRuntime::spill_to_disk(bool at_exit, size_t limit, bool yields) {
-    put_back();   // what is written is the conversation as its last request left it
+    // what is written is the conversation as its last request left it; a save in a pause leaves the read ahead to be made again
+    if (yields) put_back_for_now();
+    else put_back();
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     Spilled out;
     size_t& written = out.written;

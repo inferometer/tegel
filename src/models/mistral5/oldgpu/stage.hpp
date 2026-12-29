@@ -66,7 +66,7 @@ public:
     bool open(const Setup& s, std::string& err);
     /// Device bytes open() takes on the stage's card, and on the helper, without the experts it keeps there.
     struct Need {
-        uint64_t main = 0, helper = 0;     ///< with Setup::lends, what long chunks borrow and the server takes afterwards as well
+        uint64_t main = 0, helper = 0;     ///< with Setup::lends what long chunks borrow; with it or with several chats also what the server takes afterwards
     };
     static bool need(const Setup& s, Need& n, std::string& err);
     bool reset(std::string& err);
@@ -104,6 +104,8 @@ public:
     bool keep(int kept, std::string& err);
     /// The logits of row `row` of the last forward (the last stage); `rest` computes those past head_rows, if there are any.
     bool logits(int row, HeadPart* rest, float* host, std::string& err);
+    /// Rows the output head computes at most in one read of its matrix: a window's, or one of each conversation.
+    static int logit_rows(const Setup& s) { return std::max(s.window, s.chats); }
     /// Its `n` highest ones or a few more, with a `temperature` above 0 the sums too; an empty list where that takes the whole row.
     bool shortlist(int row, HeadPart* rest, int n, float temperature, model::ShortList& out, std::string& err);
 
@@ -291,7 +293,8 @@ private:
     int32_t* sel_ = nullptr;
     void *codes_ = nullptr, *top_scratch_ = nullptr, *attend_scratch_ = nullptr;
     float* logits_ = nullptr;
-    int logits_row_ = -1;   // the row of the last forward that logits_ holds, and the other card's part
+    int written_ = 0;                        // rows of the last forward if they were no prompt's, less those keep() dropped
+    int logit_first_ = 0, logit_rows_ = 0;   // the rows of the last forward whose logits logits_ holds, and the other card's part
     basalt::oldgpu::RowList list_;
     // host memory the card reads or writes
     uint8_t* emb_h_ = nullptr;           ///< as the pack stores them

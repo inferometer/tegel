@@ -13,7 +13,7 @@ target_link_libraries(artifact INTERFACE platform warnings)
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps
 # shared code from including src/models and models from including each other.
-add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/oldgpu_flags.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp src/model/host_sampler.cpp src/model/conversation_session.cpp src/model/conversation_slots.cpp)
+add_library(model STATIC src/model/registry.cpp src/model/window_prices.cpp src/model/flag_table.cpp src/model/oldgpu_flags.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp src/model/host_sampler.cpp src/model/conversation_session.cpp src/model/conversation_slots.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model PUBLIC core artifact warnings)
@@ -295,6 +295,10 @@ if(BUILD_TESTING)
   target_link_libraries(qwen4exp_oldgpu_prompt_rows_test PRIVATE model_qwen4exp_kernels kernels kernels_cpu core ${_gpu_runtime_target})
   basalt_embed_manifest(qwen4exp_oldgpu_prompt_rows_test)
   basalt_cpu_test(NAME qwen4exp_oldgpu_prompt_rows_test COMMAND qwen4exp_oldgpu_prompt_rows_test)
+  # rows of the n-gram table with other data in their place (host only)
+  add_executable(qwen4exp_oldgpu_table_check_test tests/models/qwen4exp/oldgpu_table_check_test.cpp)
+  target_include_directories(qwen4exp_oldgpu_table_check_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  basalt_cpu_test(NAME qwen4exp_oldgpu_table_check_test COMMAND qwen4exp_oldgpu_table_check_test)
   # host scalar reference for every implemented Qwen4 extension op (CPU-only; links the arch registries only in
   # old-GPU profiles, where backend_ext.cpp registers the Phase 1 CUDA table)
   add_executable(qwen4exp_backend_ext_host_test tests/models/qwen4exp/backend_ext_host_test.cpp
@@ -539,7 +543,7 @@ target_include_directories(model_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(model_inkling2 PUBLIC model tokenizer spec engine_session inkling2_kernels tiers session_core kernels kernels_cpu window_gemm mmq prefill_fp4 prefill_mxfp8 prefill_q8 core vision_cuda ${_gpu_runtime_target})
 if(BASALT_TEGEL_OLDGPU)   # the model on cards without FP8 tensor cores
   add_library(inkling2_oldgpu STATIC src/models/inkling2/oldgpu/kernels.cu src/models/inkling2/oldgpu/attend.cu)
-  target_include_directories(inkling2_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_include_directories(inkling2_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(inkling2_oldgpu PUBLIC ${_gpu_runtime_target})
   set_target_properties(inkling2_oldgpu PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
   target_sources(model_inkling2 PRIVATE src/models/inkling2/oldgpu/model.cpp src/models/inkling2/oldgpu/stage.cpp
@@ -649,6 +653,11 @@ if(BUILD_TESTING)
     add_executable(inkling2_pictures_limit_test src/models/inkling2/oldgpu/pictures_limit_test.cpp src/models/inkling2/vision.cpp)
     target_include_directories(inkling2_pictures_limit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(inkling2_pictures_limit_test PRIVATE tegel_oldgpu warnings)
+    # what a start with --kv zha says of int8 (host only)
+    add_executable(inkling2_zha_notice_test src/models/inkling2/oldgpu/zha_notice_test.cpp)
+    target_include_directories(inkling2_zha_notice_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(inkling2_zha_notice_test PRIVATE warnings)
+    basalt_cpu_test(NAME inkling2_zha_notice_test COMMAND inkling2_zha_notice_test)
   endif()
   # parked conversation round-trip: save_cells / restore_cells + running_state / running_restored + drafter window
   # (Inkling 2 pack: argument or BASALT_INKLING2_PACK; skipped without one)

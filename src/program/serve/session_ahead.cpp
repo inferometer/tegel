@@ -16,7 +16,7 @@ bool SessionRuntime::reads_ahead() const {
 }
 
 void SessionRuntime::read_ahead() {
-    const std::vector<int32_t> next = std::exchange(ahead.next, {});
+    std::vector<int32_t> next = std::exchange(ahead.next, {});
     if (next.empty() || ahead.held || !reads_ahead() || !live_ok || !live_imgs.empty()) return;
     ckd_finish();
     const AheadPlan plan = plan_ahead(next, live, checks, session().prompt_block_rows(), session().prompt_exact_tokens());
@@ -54,6 +54,7 @@ void SessionRuntime::read_ahead() {
     const auto past = std::stable_partition(checks.begin(), checks.end(), [&](const ConvCheckpoint& c) { return (int64_t) c.ids.size() <= plan.from; });
     ahead.later.assign(std::make_move_iterator(past), std::make_move_iterator(checks.end()));
     checks.erase(past, checks.end());
+    ahead.asked = std::move(next);
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     if (!r.ok() || read < plan.to - plan.from) {
         put_back();
@@ -82,6 +83,13 @@ void SessionRuntime::put_back() {
         live_ok = false;
     }
     ahead = {};
+}
+
+/// As put_back(), and what was read ahead is asked for once more: nothing has changed that would make the next prompt begin otherwise.
+void SessionRuntime::put_back_for_now() {
+    std::vector<int32_t> again = ahead.held ? std::move(ahead.asked) : std::vector<int32_t>();
+    put_back();
+    if (live_ok && !again.empty()) ahead.next = std::move(again);
 }
 
 /// A request for `ids` begins: it goes on from what was read ahead, or finds what was there before (`other`: it cannot go on).

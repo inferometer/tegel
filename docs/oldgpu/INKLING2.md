@@ -279,7 +279,8 @@ encoder borrows the room from the experts' last places only while the picture is
 up to 1.4 GiB more where the card holds every expert; the start's log line gives the limit, the room and the copies. A card whose
 experts have less room gets a lower limit, the most cells that fit, and a larger picture is scaled down to it in the way the
 release scales one over its own limit; the engine's log says so. `--image-full-size` reads such a picture at its own size on the
-CPU instead: 199 s for 4,480 cells, 17 minutes for 10,530 (Core i7-13700). Where no card can lend room at all the CPU encodes,
+CPU instead: 199 s for 4,480 cells, 17 minutes for 10,530 (Core i7-13700). Such a read cannot be stopped once it has begun,
+not when its request is given up either, and other requests wait until it ends. Where no card can lend room at all the CPU encodes,
 and a picture of more than 1,024 cells is scaled down.
 
 Measured on an RTX A4000 (commit 4edb0d3d1), the encoder alone: 1.35 s for 4,480 cells, 2.3 s for 6,400, 3.05 s for 7,500, 4.25 s

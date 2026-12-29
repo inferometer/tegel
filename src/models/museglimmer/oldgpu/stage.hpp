@@ -6,6 +6,7 @@
 #include "models/museglimmer/oldgpu/kernels.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "oldgpu/dense.hpp"
+#include "oldgpu/invalid_flag.hpp"
 #include "oldgpu/memory.hpp"
 #include "oldgpu/host_mlp.hpp"
 #include "oldgpu/read_stop.hpp"
@@ -55,6 +56,7 @@ public:
         bool half_cores = false;           ///< every card of the model has FP16 tensor cores: the prompt arithmetic uses them
         bool few_cores = false;            ///< --written-attention cores: the other rows' attention is on them too (gqa_cores.hpp)
         bool few_codes = false;            ///< the other rows meet weights of the types IQ1 to IQ3 in 8 bits (Dense::Room::few), on every card
+        bool few_fine = false;             ///< with few_codes: every type q16_rows.hpp has, in 16 bits instead (Dense::Room::few_fine)
     };
     ~Stage();
     /// Device bytes open() takes, and the server for its copy of the rings.
@@ -66,12 +68,15 @@ public:
     /// The rows' residual and their first layer's input: the tokens' embeddings, normed, or as the stage before left both
     /// (`from` in host memory, once `after` has happened, the first of `given` rows): one kernel makes a layer's input
     /// wherever the cards' cut is.
-    bool embed(const int32_t* tokens, int rows, std::string& err);
+    /// `picture`: a row's values where a picture's cell stands (they are the tower's, normed already), null for a token's.
+    using PictureRow = std::function<const float*(int row)>;
+    bool embed(const int32_t* tokens, int rows, std::string& err, const PictureRow& picture = {});
     bool take(const float* from, int rows, int given, cudaEvent_t after, std::string& err);
     /// The residual and the next layer's input to host memory, 2 * rows * n_embd values; `done` marks their end.
     bool give(float* to, int rows, cudaEvent_t done, std::string& err);
-    /// The layers over `rows` rows from position pos0; `cores`: in the prompt arithmetic.
-    bool forward(int rows, int64_t pos0, bool cores, const Tap& tap, std::string& err);
+    /// The layers over `rows` rows from position pos0; `cores`: in the prompt arithmetic. `unread`: neither head() nor `tap`
+    /// reads the rows after the model's last layer, which then leaves its keys and values alone.
+    bool forward(int rows, int64_t pos0, bool cores, const Tap& tap, bool unread, std::string& err);
     /// The logits of rows [row, row + n) of the last forward, at most `window`, and their best tokens (the last stage).
     bool head(int row, int n, std::string& err);
     /// The likeliest token of row i of the last head(), the lowest among equals; the row's logits.
@@ -107,6 +112,7 @@ private:
     };
     bool load(std::string& err);
     bool buffers(std::string& err);
+    /// `out` null: the layer's keys and values alone.
     bool attention(const Layer& l, const float* x, float* out, int rows, int64_t pos0, bool cores, std::string& err);
     bool mlp(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err);
 
@@ -115,6 +121,7 @@ private:
     basalt::oldgpu::Tensors pack_;
     Memory mem_;
     basalt::oldgpu::ReadStop stop_;
+    basalt::oldgpu::InvalidFlag invalid_;   ///< raised by a row of the residual
     cudaStream_t stream_ = nullptr;
     std::vector<Layer> layers_;
     basalt::oldgpu::HostMlps host_;

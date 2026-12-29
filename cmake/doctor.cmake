@@ -46,8 +46,14 @@ if(BUILD_TESTING)
     basalt_cpu_test(NAME runpath_cublas_test
                     COMMAND ${CMAKE_COMMAND} -E env --unset=LD_LIBRARY_PATH
                             ${BASALT_LD_SO} --inhibit-cache $<TARGET_FILE:basalt> doctor)
-    set_tests_properties(runpath_cublas_test PROPERTIES PASS_REGULAR_EXPRESSION
-      "tegel doctor: cuBLAS [0-9.]+ \\(${_cuda_lib_re}/libcublas\\.so\\.[0-9]+\\)")
+    # TEGEL: a toolkit folder without cuBLAS (the old-card runtimes need none) has nothing to find: the test is skipped
+    file(GLOB _toolkit_cublas "${CUDAToolkit_LIBRARY_DIR}/libcublas.so.*")
+    if(_toolkit_cublas)
+      set_tests_properties(runpath_cublas_test PROPERTIES PASS_REGULAR_EXPRESSION
+        "tegel doctor: cuBLAS [0-9.]+ \\(${_cuda_lib_re}/libcublas\\.so\\.[0-9]+\\)")
+    else()
+      set_tests_properties(runpath_cublas_test PROPERTIES SKIP_REGULAR_EXPRESSION "tegel doctor: warning: cuBLAS is not installed")
+    endif()
   endif()
 endif()
 if(BUILD_TESTING AND BASALT_TEGEL_OLDGPU AND BASALT_MODEL_QWEN4EXP)
@@ -60,4 +66,9 @@ if(BUILD_TESTING AND BASALT_TEGEL_OLDGPU AND BASALT_MODEL_QWEN4EXP)
   get_target_property(_program_libraries basalt LINK_LIBRARIES)
   target_link_libraries(qwen4exp_stopped_read_test PRIVATE ${_program_libraries})
   add_dependencies(qwen4exp_stopped_read_test git_stamp)
+  # the same with a copy window that is cut twice: qwen4exp_copy_cut_test --model PACK
+  add_executable(qwen4exp_copy_cut_test EXCLUDE_FROM_ALL tests/models/qwen4exp/oldgpu_copy_cut_test.cpp ${_program_sources})
+  target_include_directories(qwen4exp_copy_cut_test PRIVATE src src/program ${CMAKE_BINARY_DIR}/stamp ${_program_includes})
+  target_link_libraries(qwen4exp_copy_cut_test PRIVATE ${_program_libraries})
+  add_dependencies(qwen4exp_copy_cut_test git_stamp)
 endif()

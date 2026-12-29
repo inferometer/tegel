@@ -19,7 +19,12 @@
 // output.  --list: a line a launch with its hash (two builds that print the same lines compute the same bits).
 // --bench (in place of the checks): per format, one product of 16 experts with 1280 x 2560 weights (a gate/up pair's
 // shape) at 256 rows an expert and at 100, addressed both ways: microseconds a launch, the best of five runs of 20.
+// Then Q2_K, IQ2_XS and IQ2_S once more as --prompt-weights bytes reads them (core/prompt_weights.hpp): the same launches
+// against the weights as llama.cpp's loaders round them (f863e4313, 18e1bd7e5, 9a618ae3f; their arithmetic again on the
+// host, below), and a product with the identity as activations, which gives back every weight of 6,144 blocks of 32:
+// each must be the reference's byte times its block's scale.
 // Exit 77 without a CUDA device.
+#include "basalt/core/prompt_weights.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include "basalt/ggml/ggml.h"
@@ -119,6 +124,73 @@ void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt199
     }
 }
 
+float half(const uint8_t* p) {
+    ggml_fp16_t h;
+    std::memcpy(&h, p, 2);
+    return ggml_fp16_to_fp32(h);
+}
+
+// A block of 256 weights of Q2_K, IQ2_XS or IQ2_S as llama.cpp's loaders round it for the Q8_0 tile: `w` holds the exact
+// weights and takes, for each, its byte times the scale of its 32. The arithmetic of ggml-cuda/mmq-load-tiles.cuh at
+// llama.cpp 237d044, in the same float operations.
+void round_block(ggml_type t, const uint8_t* b, float* w) {
+    if (t == GGML_TYPE_Q2_K) {   // {scales[16], qs[64], d, dmin}: 16 values are w(q) = d_s q - m_s, q of 0 .. 3
+        const float d = half(b + 80), dmin = half(b + 82);
+        for (int k = 0; k < 8; ++k) {
+            float d_s[2], m_s[2], amax = 0.0f;
+            for (int h = 0; h < 2; ++h) {
+                const int sc = b[2 * k + h];
+                d_s[h] = d * (float) (sc & 0x0F), m_s[h] = dmin * (float) (sc >> 4);
+                amax = std::fmax(amax, std::fmax(std::fabs(m_s[h]), std::fabs(3.0f * d_s[h] - m_s[h])));
+            }
+            // the scale is a power of two, 2^(e - 6) for the exponent e of amax 128 / 127; id_256 = 256 / scale
+            uint32_t bits;
+            const float up = amax * (128.0f / 127.0f);
+            std::memcpy(&bits, &up, 4);
+            bits &= 0x7F800000u;
+            const uint32_t scale_bits = bits - (6u << 23), id_bits = (268u << 23) - bits;
+            float scale = 0.0f, id_256 = 0.0f;
+            if (amax != 0.0f) std::memcpy(&scale, &scale_bits, 4), std::memcpy(&id_256, &id_bits, 4);
+            for (int h = 0; h < 2; ++h) {
+                const int q0 = (int) std::nearbyintf(-m_s[h] * id_256) + 128, dq = (int) std::nearbyintf(d_s[h] * id_256);
+                for (int j = 0; j < 16; ++j) {
+                    float& v = w[32 * k + 16 * h + j];
+                    int q = 0;   // the code of this weight, from its exact value
+                    for (int c = 1; c < 4; ++c)
+                        if (std::fabs(d_s[h] * (float) c - m_s[h] - v) < std::fabs(d_s[h] * (float) q - m_s[h] - v)) q = c;
+                    v = (float) (int8_t) (uint8_t) ((q0 + q * dq) >> 8) * scale;   // Q8.8: the byte above the fraction
+                }
+            }
+        }
+        return;
+    }
+    // IQ2_XS {d, qs[32] of 16 bits, scales[8]}, IQ2_S {d, qs[64], qh[8], scales[8]}: 16 values are d s / 8 times 8, 25 or 43
+    // with a sign, s odd of 1 .. 31. The 32 share d max(s0, s1) / 16; the half of the larger s holds 16, 50, 86 and the
+    // other one those times min / max, rounded.
+    const float d = half(b);
+    const uint8_t* scales = b + (t == GGML_TYPE_IQ2_XS ? 66 : 74);
+    static const int kGrid[3] = {8, 25, 43}, kTwice[3] = {16, 50, 86};
+    for (int k = 0; k < 8; ++k) {
+        const int ls = scales[k], s[2] = {2 * (ls & 0x0F) + 1, 2 * (ls >> 4) + 1};
+        const bool first_is_max = s[0] >= s[1];
+        const int s_max = first_is_max ? s[0] : s[1], s_min = first_is_max ? s[1] : s[0];
+        const float scale = d * (float) s_max * (1.0f / 16.0f), r = (float) s_min / (float) s_max;
+        const int lesser[3] = {(int) std::nearbyintf(16.0f * r), (int) std::nearbyintf(50.0f * r), (int) std::nearbyintf(86.0f * r)};
+        for (int h = 0; h < 2; ++h) {
+            const bool is_max = (h == 0) == first_is_max;
+            for (int j = 0; j < 16; ++j) {
+                float& v = w[32 * k + 16 * h + j];
+                const float size = std::fabs(v) / (d * (float) s[h] * 0.125f);   // 8, 25 or 43
+                int g = 0;
+                for (int c = 1; c < 3; ++c)
+                    if (std::fabs(size - (float) kGrid[c]) < std::fabs(size - (float) kGrid[g])) g = c;
+                const int byte = is_max ? kTwice[g] : lesser[g];
+                v = (float) (std::signbit(v) ? -byte : byte) * scale;
+            }
+        }
+    }
+}
+
 uint64_t fnv(uint64_t h, const void* p, size_t n) {
     const uint8_t* b = (const uint8_t*) p;
     for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
@@ -133,7 +205,8 @@ struct Weights {
     size_t mb, slot;
     std::vector<float> f;   // [n][W][cols]
     Dev flat, apart, ptrs;
-    Weights(ggml_type t, int W, int n, std::mt19937& rng, int cols = C, bool floats = true)
+    /// `as_bytes`: the floats are the weights round_block gives (Q2_K, IQ2_XS, IQ2_S).
+    Weights(ggml_type t, int W, int n, std::mt19937& rng, int cols = C, bool floats = true, bool as_bytes = false)
         : t(t), W(W), n(n), mb(mmq::matrix_bytes((int) t, W, cols)), slot((mb + 255) / 256 * 256 + 4096),
           f(floats ? (size_t) n * W * cols : 0), flat((size_t) n * mb), apart((size_t) n * slot), ptrs((size_t) n * sizeof(void*)) {
         std::vector<uint8_t> h((size_t) n * mb);
@@ -145,7 +218,12 @@ struct Weights {
         }
         const auto* tr = ggml_get_type_traits(t);
         const size_t row = ggml_row_size(t, cols);
-        if (floats) parallel(n * W, [&](int r) { tr->to_float(h.data() + (size_t) r * row, f.data() + (size_t) r * cols, cols); });
+        if (floats)
+            parallel(n * W, [&](int r) {
+                tr->to_float(h.data() + (size_t) r * row, f.data() + (size_t) r * cols, cols);
+                for (int k = 0; as_bytes && k < cols / 256; ++k)
+                    round_block(t, h.data() + (size_t) r * row + (size_t) k * ggml_type_size(t), f.data() + (size_t) r * cols + (size_t) k * 256);
+            });
         for (float v : f)
             if (!std::isfinite(v)) throw std::runtime_error(std::string("a weight of ") + ggml_type_name(t) + " is not finite");
         ck(cudaMemcpy(flat.p, h.data(), h.size(), cudaMemcpyHostToDevice), "weights");
@@ -293,7 +371,8 @@ struct Rig {
     }
 };
 
-bool format(Rig& rig, ggml_type t, bool list) {
+/// `as_bytes`: with --prompt-weights bytes set, against the weights it rounds.
+bool format(Rig& rig, ggml_type t, bool list, bool as_bytes = false) {
     Stats st, second;
     std::mt19937 rng(1000 + (unsigned) t);
     for (int W : {256, 200}) {
@@ -304,7 +383,7 @@ bool format(Rig& rig, ggml_type t, bool list) {
             return expected;
         }
         const int many = std::max(rig.sms, FEW);
-        const Weights w(t, W, std::max(many, GROUP), rng);
+        const Weights w(t, W, std::max(many, GROUP), rng, C, true, as_bytes);
 #if defined(BASALT_TEGEL_OLDGPU)
         // the 16-bit tiles first: some need less shared memory than the 8-bit ones, whose limit must not follow theirs
         if (t != GGML_TYPE_Q2_K) mmq::load((int) t, W, false, true);
@@ -340,13 +419,64 @@ bool format(Rig& rig, ggml_type t, bool list) {
         rig.wide = false;
 #endif
     }
+    const std::string name = std::string(ggml_type_name(t)) + (as_bytes ? " as bytes" : "");
     std::printf("%s: %d launches, relative RMS at most %.2e (mean %.2e), worst row %.2e, worst value %.3f of its row's RMS, "
-                "hash %016llx  %s\n", ggml_type_name(t), st.launches, st.rms_max, st.rms_sum / st.launches, st.row_max,
+                "hash %016llx  %s\n", name.c_str(), st.launches, st.rms_max, st.rms_sum / st.launches, st.row_max,
                 st.val_max, (unsigned long long) st.hash, st.ok ? "ok" : "FAIL");
     if (second.launches > 0)
         std::printf("%s with 16-bit codes: %d launches, relative RMS at most %.2e, worst row %.2e, worst value %.5f  %s\n",
-                    ggml_type_name(t), second.launches, second.rms_max, second.row_max, second.val_max, second.ok ? "ok" : "FAIL");
+                    name.c_str(), second.launches, second.rms_max, second.row_max, second.val_max, second.ok ? "ok" : "FAIL");
     return st.ok && second.ok;
+}
+
+// --prompt-weights bytes, weight by weight: a product of 256 x 768 weights with the identity gives row c the weights of
+// column c, each the byte of round_block times its block's scale (a byte's step is 1 of the scale; allowed 1e-3 of it for
+// the float product with the activation's own scale of 1 / 127).
+bool bytes_equal(ggml_type t, cudaStream_t s) {
+    constexpr int W = 256;
+    std::mt19937 rng(7000 + (unsigned) t);
+    if (!mmq::fits((int) t, W)) {
+        std::printf("%s as bytes: MMQ has no tile for %d rows on this device  FAIL\n", ggml_type_name(t), W);
+        return false;
+    }
+    const Weights exact(t, W, 1, rng), w(t, W, 1, rng = std::mt19937(7000 + (unsigned) t), C, true, true);
+    std::vector<float> x((size_t) C * C, 0.0f), out((size_t) C * LD);
+    for (int c = 0; c < C; ++c) x[(size_t) c * C + c] = 1.0f;
+    Dev x_dev(x.size() * 4), xq(mmq::q8_bytes(C, C)), dst(out.size() * 4), bounds(8), ident((size_t) C * 4);
+    const int32_t b[2] = {0, C};
+    ck(cudaMemcpy(x_dev.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
+    ck(cudaMemcpy(bounds.p, b, 8, cudaMemcpyHostToDevice), "bounds");
+    mmq::iota(ident.as<int32_t>(), C, s);
+    mmq::Context ctx;
+    mmq::load((int) t, W);
+    mmq::quantize(x_dev.as<float>(), nullptr, xq.p, (int) t, C, C, C, s);
+    mmq::Product p;
+    p.w = w.flat.p; p.type = (int) t; p.w_rows = W; p.w_cols = C; p.expert_bytes = w.mb;
+    p.n = 1; p.xq = xq.p; p.bounds = bounds.as<int32_t>(); p.ids = ident.as<int32_t>();
+    p.total_rows = C; p.max_rows = C; p.dst = dst.as<float>(); p.ld_dst = LD;
+    ctx.run(p, s);
+    ck(cudaMemcpyAsync(out.data(), dst.p, out.size() * 4, cudaMemcpyDeviceToHost, s), "dst");
+    ck(cudaStreamSynchronize(s), "launch");
+    long long other = 0, moved = 0;
+    double worst = 0.0;
+    for (int i = 0; i < W; ++i)
+        for (int k = 0; k < C / 32; ++k) {
+            const float* ref = w.f.data() + (size_t) i * C + (size_t) k * 32;
+            float scale = 0.0f;   // the block's: its bytes are whole multiples, the largest of at least 64
+            for (int j = 0; j < 32; ++j) scale = std::max(scale, std::fabs(ref[j]) / 127.0f);
+            bool same = true, as_exact = true;
+            for (int j = 0; j < 32; ++j) {
+                const double off = std::fabs((double) out[(size_t) (k * 32 + j) * LD + i] - ref[j]);
+                worst = std::max(worst, scale > 0.0f ? off / scale : off);
+                same = same && off <= 1e-3 * scale;
+                as_exact = as_exact && ref[j] == exact.f[(size_t) i * C + (size_t) k * 32 + j];
+            }
+            other += !same, moved += !as_exact;
+        }
+    const long long blocks = (long long) W * (C / 32);
+    std::printf("%s as bytes, weight by weight: %lld blocks of 32, %lld that the rounding moves, %lld not llama.cpp's bytes "
+                "(furthest %.1e of a byte's step)  %s\n", ggml_type_name(t), blocks, moved, other, worst, other == 0 && moved > 0 ? "ok" : "FAIL");
+    return other == 0 && moved > 0;
 }
 
 // --bench: one product of 16 experts at a gate/up pair's shape, timed both ways to address the weights
@@ -424,6 +554,8 @@ int main(int argc, char** argv) {
         {
             Rig rig(sms, s);
             for (ggml_type t : kFormats) ok = format(rig, t, list) && ok;
+            basalt::core::prompt_weights::bytes() = true;
+            for (ggml_type t : {GGML_TYPE_Q2_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) ok = format(rig, t, list, true) && bytes_equal(t, s) && ok;
         }
         cudaStreamDestroy(s);
         std::printf("%s\n", ok ? "PASS" : "FAIL");

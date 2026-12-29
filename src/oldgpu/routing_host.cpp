@@ -4,6 +4,7 @@
 
 #include "backend/common/expert_math.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -19,6 +20,11 @@ void route_rows_host(const RouteRule& u, const float* logits, int rows, int32_t*
     std::vector<float> val(static_cast<size_t>(n)), key(static_cast<size_t>(n));
     for (int r = 0; r < rows; ++r) {
         const float* l = logits + static_cast<size_t>(r) * stride;
+        if (!std::all_of(l, l + n, [](float v) { return std::isfinite(v); })) {
+            std::fill_n(ids + static_cast<size_t>(r) * k, k, -1);
+            std::fill_n(weights + static_cast<size_t>(r) * k, k, NAN);
+            continue;
+        }
         float top = -std::numeric_limits<float>::infinity();
         for (int e = 0; e < n; ++e) {
             const size_t i = static_cast<size_t>(e);

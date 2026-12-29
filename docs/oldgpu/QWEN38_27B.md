@@ -3,8 +3,8 @@
 An old-GPU build runs the dense Qwen models (`qwen35`: Qwen3.8-27B, Qwen3.5) on a runtime of its own,
 `src/models/qwen35/oldgpu`, with the shared kernels of `src/oldgpu`. The upstream runtime needs FP8 and FP4 tensor cores.
 The routed-expert variant `qwen35moe` runs on the same runtime: unsloth's UD-IQ2_M file of Qwen3.6-35B-A3B was converted, verified
-and timed on an RTX 3060 12 GB and a GTX 1080 and answers as llama.cpp does; two cards together and the other file sizes are
-untested ([Qwen3.6-35B-A3B on old cards](QWEN36_35B.md)).
+and timed on an RTX 3060 12 GB, an RTX 2070, an RTX 3070 and a GTX 1080 and answers as llama.cpp does (compared on the RTX 3060); a split over two cards gave the
+same bytes, while the helper card, two cards' speeds and the other file sizes are untested ([Qwen3.6-35B-A3B on old cards](QWEN36_35B.md)).
 
 ## Pack
 
@@ -64,12 +64,36 @@ of the speed of IQ4_XS ([tensor types](TENSOR_TYPES.md)).
 The arithmetic goes by how many prompt tokens are read in one go, which is what a request adds after the cached beginning of its
 conversation; the server also stops at its checkpoints, so the last few tokens of a long prompt are often read by themselves.
 
-- Up to 64 tokens, and every generated token, have one of two arithmetics, fixed when the model loads. With every MLP on RTX 20 or
-  RTX 30 cards, the matrices of the types IQ1 to IQ4 and Q2_K to Q6_K, the head among them, meet activations of 8 bits, a scale
-  every 32 values, and add up in integers ([40](TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)); all other
-  products are FP32. With MLPs in host memory
-  or a GeForce 10 or 16 card in the run, every product is FP32. Within either, the bits are the same on every card, wherever the
-  layers are cut, and with or without drafting.
+- Up to 64 tokens, and every generated token, are computed with FP32 products unless their inputs are rounded (`--row-inputs`,
+  below, the default on RTX 30 cards that hold the whole model), and with FP32 products the bits are the same on every card,
+  wherever the layers are cut, and with or without drafting. `--row-inputs int8` is the faster form for a model that lies wholly
+  on RTX 20 or RTX 30 cards: the matrices of the types IQ1 to IQ4 and Q2_K to Q6_K, the head among them, meet activations of
+  8 bits, a scale every 32 values, and add up in integers
+  ([40](TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)). It **changes the output** and is not the default:
+  it passed on chats (below) and failed on long texts. `--row-inputs int16` rounds to 16 bits instead, every matrix of the layers and the
+  head: on an RTX A4000 it wrote 43.6 ms a token where FP32 rows take 54.3 and `int8` 40.6 (20.1, 31.6 and 18.0 with the drafter),
+  wrote FP32's text in every timed line, and lost nothing that was found on 72 chats and on six long texts after 16,000 and 32,000
+  tokens ([46](TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). It is the default (`auto`) where every card of the run is an RTX 30 and the whole model lies on the cards; it is not timed on
+  RTX 20, where `auto` stays FP32, and `--row-inputs fp32` is the way back. With MLPs in host memory or a GeForce 10 or 16 card in the run every product is FP32
+  whatever the flag says. Windows of 16 copied tokens need the rounded rows on RTX 30 cards; with FP32 rows a copy window has
+  the drafter's 8.
+
+  The depth test of `int8` (29 Dec; against a run that writes every row exactly from the 64th token on, `int8` minus FP32 rows,
+  nine texts of 995 rows, RTX A4000; the texts are not this model's own writing): **failed at both depths, under both readings**.
+
+  | tokens before | KLD | at most (95 %) | first choice, points | at least (95 %) | limits |
+  | --- | --- | --- | --- | --- | --- |
+  | 16,000 | +0.00078 | +0.00139 | -0.34 | -0.46 | +0.002 and -0.3 |
+  | 32,000 | +0.00153 | +0.00340 | -0.23 | -0.37 | +0.002 and -0.3 |
+
+  The first choice is outside the limit at both depths, in eight of nine texts below zero at 16,000. The worst are the manual
+  text (prose_bash_manual, -0.80 points at both depths) and the C++ source (code_cpp_model, -0.60 and -0.30). The KLD at
+  32,000 is outside by one row of one text (+11.4 nats, where the exact run is near a tie). The second reading, fixed before
+  the data (a row's KLD capped at 1 nat, that text left out), fails too: KLD +0.00077 (+0.00133) and +0.00032 (+0.00038),
+  first choice -0.34 (-0.49) and -0.24 (-0.39). Against the exact run the FP32 rows choose the same first token in 99.54 and
+  99.68 % of the rows, `int8` in 99.21 and 99.44 %. `tegel tune` offers `int8` with that price and keeps it only after a yes.
+
+  The figures below are those of `--row-inputs int8`.
   UD-IQ3_XXS wholly on one RTX A4000 (140 W), context 16,896, FP16 keys and values, greedy, prompt read cold and ended where a reply
   starts, 128 tokens written, old new new old (75e4bce9df64 of 87c428d19 against 2c77c83bf262 with the switch): after 2,048 tokens
   55.67 and 56.00 ms a token before, 43.79 and 43.83 with it (-22 %); after 8,192 tokens 56.80 and 56.99 before, 44.75 and 44.78 with
@@ -203,9 +227,38 @@ commit ebe81a749, tok/s, mean of two cold runs, 128 tokens written:
 With a context of 32,768 the two smaller packs still fit that card whole. All three start with 65,536, the 9B ones with 8 and 20 of their 32
 MLPs in host memory (not timed). With 131,072 none starts, and the error says how much memory is missing.
 
+### One card that holds it
+
+Qwen3.8-27B UD-IQ3_XXS (10.9 GB, the pack 13.1 GB) with every layer on one card, measured on 29 December 2026 on rented cards, commit
+103acc477, the legacy build (CUDA 12.9) on all three. `--max-context 16896 --kv fp16`, drafting by default, the prompt a page of this
+repository's docs with a request for a long summary, read cold through the engine without the server, 128 tokens written, two starts
+(both given where they differ by more than 1 %):
+
+| Card | Prompt tokens | Reading, tok/s | Writing, tok/s |
+| --- | --- | --- | --- |
+| RTX 2080 Ti 22 GB (250 W, at its limit; 1,690 to 1,760 of 2,100 MHz), driver 570 | 2,048 | 852, 836 | 38.6, 37.8 |
+| the same | 8,192 | 810, 801 | 34.9, 34.6 |
+| the same | 16,384 | 766, 759 | 36.4 |
+| Tesla V100 16 GB (300 W, 1,470 to 1,530 MHz) | 2,048 | 328, 324 | 38.1 |
+| the same | 8,192 | 311, 308 | 36.2 |
+| the same | 16,384 | 290, 288 | 38.7 |
+| Tesla P100 16 GB (300 W, 1,480 MHz) | 2,048 | 84 | 22.8 |
+
+The RTX card computes a prompt on its tensor cores with 8-bit activations. The Tesla V100 has no tensor cores for Tegel and computes
+it as a GTX 10 does, in integers with FP32 attention. The Tesla P100 has 48 KiB of shared memory a block, too little for the integer
+product of this file's Q2_K matrices, which it computes in FP32 (the start warns); its longer prompts were not run, below 100 tok/s.
+The longer the prompt, the more of a token's time is attention: on the RTX 2080 Ti a token cost 1.17 ms at 2,048 and 1.31 ms at
+16,384, so the part that grows with the length is about 12 % at 16,384 (computed from these three lengths, not timed apart).
+
+The logits of the three cards: the V100 and the P100 agree after 64 prompt tokens and differ after 2,048 (the Q2_K matrices). On RTX
+cards the rows also meet IQ1 to IQ3 weights with 8-bit activations while the model writes, so the RTX 2080 Ti's logits differ from
+those of a card without tensor cores from the first token. That card ran the legacy build because its driver, 570, is older than the
+CUDA 13 builds need: the build's 13 kernel test programs pass there, tensor-core chunks included, and with Qwen4-35B-A3B it gives the logits
+measured on other RTX cards. With this file its logits were not compared with a CUDA 13 build.
+
 ## Not there yet
 
-One conversation at a time, no images, `--kv fp16` only, no `--kv-resident`, no rope scaling, and at most two cards.
+One conversation at a time, `--kv fp16` only, no `--kv-resident`, no rope scaling, and at most two cards.
 
 `--kv int8` is refused for this model on these cards. The attention it shares with Qwen3.6-35B-A3B has 8-bit cells (codes with a scale
 for each 32 values, 272 bytes a cell instead of 512), and there they are measured
@@ -215,3 +268,28 @@ A long prompt read in one piece and the same prompt cut by the conversation cach
 the rest) have different last digits, because a long piece's rounding depends on the rows it holds. That is the server's and this runtime's
 shared code; it was measured with Qwen3.6-35B-A3B ([there](QWEN36_35B.md#on-the-real-model): mean KLD 0.00133 between the two, both level
 against llama.cpp), not with this model.
+
+## Pictures and video
+
+**Pictures: tested; video: not tested.**
+
+`--vision` with a pack that holds the model's projector (`mmproj-BF16.gguf` of the GGUF's repository,
+0.93 GB; `tools/convert/convert.py --mmproj FILE --into PACK --undo-dir DIR`). The tower's weights wait in RAM. A request's pictures are
+encoded on the first card, on every card family and without cuBLAS: in its free memory when 256 MiB more than the encoder needs are
+free, else in the end of the KV cache, whose cells of the conversation wait in RAM meanwhile and come back before the model runs; a KV
+cache smaller than the encoder's need leaves the CPU encoder. The tower's layers stream through the region, so the need follows the
+picture (about 245 MiB for 250 to 300 cells, measured below). Picture cells take the three-axis rotary positions of the release, and a saved
+conversation names its pictures, so states of a start with `--vision` and of one without do not mix. Video comes as groups of two frames
+through the same encoder.
+
+Measured on an RTX A4000 (UD-IQ3_XXS, context 32,768): three drawn pictures with known answers (counted shapes, a number and a word
+to read, the tallest of four bars) answered right in three placements each, a picture of 250 to 300 cells encoded on the card in 93 to
+95 ms with 240 to 249 MiB borrowed, and the text's logits the same bits with and without `--vision` at 4,000 and at 64 tokens. Before
+the tower's layers streamed the same pictures took 166 to 186 ms and 1,105 MiB. Not run yet: video, a saved conversation with
+pictures, the loan from the KV cache (the card had the memory free), a GTX 10 card.
+
+What the model itself misreads: a drawing of four lines of capitals and digits 64 pixels high (TEGEL / 4172 / code word: / WALNUT) in
+pictures of 400 to 640 cells was read with a digit lost and the word changed, on each of seven grids. llama.cpp (b13040, UD-Q3_K_XL,
+the same projector, on the CPU) misread the pictures of 400, 512 and 640 cells in the same way. The same drawing with letters of 128
+pixels in 800 cells, and one line with the same number in 250 cells, were read right (the second by llama.cpp too). Tegel's encoder rows for these pictures
+differ from llama.cpp's by 0.004 in the median cell and 0.10 in the worst (relative), so this is the model's reading, not the engine's.

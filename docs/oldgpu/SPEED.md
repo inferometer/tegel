@@ -21,6 +21,26 @@ Tokens per second for one conversation, the prompt read cold, then 128 tokens wr
 | the same | Inkling 2 Mini IQ4_NL | 1,984 | 363 | 28.3 | d7e754749 |
 | Tesla P100 16 GB (300 W, PCIe 3.0 x16), 2x Xeon Gold 6134 | Qwen4-35B-A3B UD-IQ4_XS | 2,047 | 446 | 56.9 | 2ee63efab |
 | the same | the same | 15,999 | 469 | 54.6 | 2ee63efab |
+| Tesla P100 16 GB (300 W, 1,480 MHz, PCIe 3.0 x8), 2x Xeon Gold 6134 | Qwen4-35B-A3B UD-IQ4_XS | 2,048 | 528 | 61.7 | 103acc477 |
+| the same | the same | 16,000 | 570 | 61.5 | 103acc477 |
+| the same | Qwen3.8-27B UD-IQ3_XXS | 2,048 | 84 | 22.8 | 103acc477 |
+| the same | Muse Glimmer 1.5 GSQ-RCO-IQ3_S | 2,048 | 81 | 17.1 | 103acc477 |
+| Tesla V100 16 GB (300 W, 1,530 MHz, PCIe 3.0 x16), 2x Xeon Gold 6138 | Qwen4-35B-A3B UD-IQ4_XS | 2,048 | 2,160 | 95.8 | 103acc477 |
+| the same | the same | 16,000 | 2,198 | 82.8 | 103acc477 |
+| the same | Qwen3.8-27B UD-IQ3_XXS | 2,048 | 326 | 38.1 | 103acc477 |
+| the same | the same | 8,192 | 309 | 36.2 | 103acc477 |
+| the same | the same | 16,384 | 289 | 38.7 | 103acc477 |
+| the same | Muse Glimmer 1.5 GSQ-RCO-IQ3_S | 2,048 | 199 | 32.5 | 103acc477 |
+| the same | the same | 8,192 | 194 | 36.6 (with copies) | 103acc477 |
+| the same | the same | 16,384 | 189 | 32.0 (with copies) | 103acc477 |
+| RTX 2080 Ti 22 GB (250 W, at its limit; PCIe 3.0 x16), driver 570, 2x Xeon E5-2682 v4 | Qwen3.8-27B UD-IQ3_XXS | 2,048 | 844 | 38.2 | 103acc477 |
+| the same | the same | 8,192 | 805 | 34.7 | 103acc477 |
+| the same | the same | 16,384 | 762 | 36.4 | 103acc477 |
+| the same | Muse Glimmer 1.5 GSQ-RCO-IQ3_S | 2,048 | 779 | 30.7 | 103acc477 |
+| the same | the same | 8,192 | 753 | 37.8 (with copies) | 103acc477 |
+| the same | the same | 16,384 | 731 | 29.8 (with copies) | 103acc477 |
+| the same | Qwen4-35B-A3B UD-IQ4_XS, every expert in VRAM | 2,048 | 4,047 | 90.2 | 103acc477 |
+| the same | the same | 16,000 | 3,947 | 99.7 | 103acc477 |
 | GTX 1660 SUPER 6 GB (130 W, PCIe 3.0 x16), Xeon E5-2673 v4 | the same | 2,047 | 627 | 49.7 | b1aa53c65 |
 | the same | the same | 15,999 | 625 | 49.7 | b1aa53c65 |
 | the same | Qwen4-35B-A3B UD-IQ1_S | 2,047 | 590 | 58.2 | b1aa53c65 |
@@ -64,5 +84,30 @@ e3696ee09: context 36,864, no drafting, 128 tokens written, the mean of two runs
 versions. v0.10.0-tegel.1 read the same prompts at 1,736 and 1,678 tok/s (RTX 2070 SUPER), 2,336 and 2,323 (RTX 3070) and 2,804 and 2,969
 (both). fe9596796 rounded the attention once and read them 0 to 8 % faster, but missed the accuracy limits at 60,000 tokens
 ([techniques](TECHNIQUES.md)).
+
+The rows of 103acc477 on the Tesla P100 and the Tesla V100 (29 December 2026, rented, in containers): the legacy build for sm_60 to
+sm_86, prompts read cold through the engine without the server, two starts each. The clock in the row is the card's highest; the
+V100 ran at 1,472 to 1,530 MHz and up to 79 C under load, the P100 at 1,480 MHz, its link at x8 of 16 lanes. Qwen4: context 17,000,
+the pack of the README's steps, 7,947 (V100) and 8,068 (P100) of 10,240 experts in VRAM, drafting as the pack decides. Its rows are
+with `--pool-workers 12` on the V100 (a container with 19.2 CPUs of 2x 20 cores) and `--pool-workers 4` on the P100 (7.68 CPUs of
+2x 8 cores). With the automatic count the P100 wrote the same (62.3 and 60.8 tok/s, 6 workers), but the V100's container was
+throttled in most requests and wrote at 45 to 94 tok/s over four starts: no result. Reading was the same either way. Qwen3.8-27B and
+Muse Glimmer 1.5: context 16,896, every layer on the card, drafting by default (Muse with its DFlash 2 drafter), the prompt a page of
+this repository's docs and a request for a long summary. On the V100, Muse began its answer after 8,192 and 16,384 tokens with the
+page's own words, so those two writing speeds hold copies. On the P100 only 2,048 tokens were read: under 100 tok/s the longer
+prompts were not started. Both files hold Q2_K matrices, which a card with 48 KiB of shared memory a block reads in FP32
+([tensor types](TENSOR_TYPES.md#kernels-any-model-can-call)); the V100 has the integer tile for them. The two cards have no tensor
+cores for Tegel: both compute attention in FP32, and Qwen4's logits are those of a GTX 1080 on both.
+
+The RTX 2080 Ti with 22 GB of the same day (rented, a container with 15.4 CPUs): its driver, 570, is older than the CUDA 13 build
+needs, so it ran the legacy build (CUDA 12.9), whose code for RTX 20 has the tensor-core kernels. Same prompts, flags and method as the
+two Tesla cards; the figures of the 27B and of Muse are the mean of two starts, which differ by 1 to 2 %. With them the card drew 244
+to 250 W of its 250 W limit and ran at 1,690 to 1,760 MHz of 2,100 (memory clock 6,800 MHz), so these are the figures of that limit.
+Muse's answers after 8,192 and 16,384 tokens begin with the page's own words here too. Qwen4 with `--pool-workers 12`: one start. The
+start before it, the first after the pack was made, read the 16,000 tokens at 2,035 tok/s with the card 45 % busy; its log counts
+264 MB of n-gram rows read from the drive for that prompt, against 4 MB in the later starts, so it is left out. With
+`--prompt-attention fast` two starts read 16,000 tokens at 4,125 and 4,138 tok/s and 2,048 at 3,888 and 4,083, and wrote 101 to 103
+tok/s. Qwen4's logits there are those of the other RTX cards: after 64, 4,000 and 8,192 prompt tokens the same as measured before on
+an RTX 3070 and an RTX 2070 SUPER.
 
 The single RTX 3060 read the 2,047 tokens at 1,104 and at 1,364 tok/s. The runs on the RTX 3060 used 20 threads of the Xeons.

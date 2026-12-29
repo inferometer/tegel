@@ -64,6 +64,9 @@ PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affini
     const int cores = (int) topo.worker_cores.size();
     const double quota = cgroup_cpu_quota();
     const int n = auto_pool_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota, pick);
+    if (n < auto_pool_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, 0, pick))
+        basalt::log::info("basalt", "expert pool: %d workers, as many as fit beside the host thread: this group may use %.2f CPUs (--pool-workers sets another number)",
+                          n, quota);
     if (affinity_given) return {n};
     return {n, auto_pool_low_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota)};
 }

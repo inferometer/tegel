@@ -142,6 +142,7 @@ private:
     void* scratch_ = nullptr;
     gqa::TopPart *top_ = nullptr, *top_h_ = nullptr;
     float *emb_h_ = nullptr, *sel_h_ = nullptr;
+    bool told_invalid_ = false;   ///< an invalid number in its logits has been logged
     float* masks_ = nullptr;              ///< the rows after the anchor's, the same in every block
 };
 

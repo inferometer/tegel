@@ -46,6 +46,7 @@ def kind(device: str, sys: Path = Path("/sys")) -> str:
         rotating = (block / "queue/rotational").read_text().strip() == "1"
     except OSError:
         return OTHER
+    rotating = rotating and not wsl()           # its drives are virtual disks that all say so, whatever lies below them
     if "/usb" in str(block):
         return USB
     return HARD if rotating else NVME if block.name.startswith("nvme") else SATA if "/ata" in str(block) else OTHER
@@ -53,6 +54,14 @@ def kind(device: str, sys: Path = Path("/sys")) -> str:
 
 def windows() -> bool:
     return os.name == "nt"
+
+
+def wsl() -> bool:
+    try:
+        release = Path("/proc/sys/kernel/osrelease").read_text().lower()
+    except OSError:
+        return False
+    return "microsoft" in release or "wsl" in release
 
 
 def folders(models_dir: Path) -> list[Path]:

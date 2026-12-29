@@ -57,8 +57,9 @@ bool Model::choose_queues(const std::string& setting, std::vector<std::string>& 
     // Timed at the start only where every expert is on a card: there a step is the same work whatever its tokens. With
     // experts in RAM the list's tokens use far more of those than a text does (docs/oldgpu/GEMMA4.md), so the ways take
     // turns on the replies' own tokens (try_side_ways). What they must overturn by a margin is what texts measured: the
-    // side queue gained in single rows on RTX 20 and RTX 30 cards; no GTX card and no windows were measured. A GTX 16 has
-    // an RTX 20's capability and no tensor cores.
+    // side queue gained in single rows on RTX 20 and RTX 30 cards; no GTX card was measured. A GTX 16 has an RTX 20's
+    // capability and no tensor cores. Windows keep one queue without a trial: the draft policy times the widths itself and
+    // almost never feeds the full one, so their trial did not end in 28,080 written tokens and only disturbed that timing.
     int64_t off = 0, all = 0;
     int least = std::numeric_limits<int>::max();
     bool cores = true;
@@ -68,11 +69,11 @@ bool Model::choose_queues(const std::string& setting, std::vector<std::string>& 
     }
     if (setting == "auto" && pack_.geo.moe() && off > 0) {
         const bool rtx = least >= kQueueLeastCc && cores;
-        try_side_ways(true, true, rtx ? 1 : 0, 0);
+        try_side_ways(true, false, rtx ? 1 : 0, 0);
         told.push_back("--side-queues auto: " + std::to_string(off) + " of " + std::to_string(all) +
                        " experts are off the cards: the two ways take turns on the first written tokens; unless those show the other way by a margin, a single row keeps " +
                        (rtx ? "the MLP beside (by texts measured on RTX 20 and RTX 30 cards)" : "one queue (no GTX card was measured)") +
-                       (window_ > 1 ? ", windows keep one queue (not measured)" : ""));
+                       (window_ > 1 ? "; windows: one queue, not timed (not measured)" : ""));
     } else if (setting == "auto" && pack_.geo.moe() && context_ >= int64_t{kQueueWarm + kQueueRows} * window) {
         static constexpr std::string_view names[] = {"one queue", "the MLP beside"};
         // The whole model at once: a token crosses both cards of a split. Step i writes the list's tokens from i * rows on at
@@ -170,6 +171,18 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
                   std::to_string(s.context) + " tokens and " + std::to_string(s.chunk) + " tokens of a prompt at a time, and " + gib(free_of(s.device)) + " are free";
         return true;
     };
+    // a helper is worth it by the experts it holds: where the main card has room for every one, the helper computes nothing
+    // and the pair runs as one card; dividing the layers was the faster then (docs/oldgpu/GEMMA4.md)
+    if (g.moe())
+        ask.helper_idle = [&](std::string& why, std::string& e) {
+            Stage::Need n;
+            Stage::Residents r;
+            if (!Stage::need(first, n, e)) return false;
+            const uint64_t room = n.all() + kDriverRounding + first.keep_free;
+            if (!Stage::residents(first, free_of(first.device) - room, free_of(first.helper), r, e)) return false;
+            if (r.helper_n == 0) why = "card " + std::to_string(first.device) + " has room for every expert and a helper card none to compute";
+            return true;
+        };
     const auto cut = [&](Stage::Setup& a, Stage::Setup& b) {
         // the layers divide as the shares do, or as the cards' free memory
         const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(free.front()) / static_cast<double>(free.front() + free[1]);

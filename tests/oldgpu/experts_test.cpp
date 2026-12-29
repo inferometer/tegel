@@ -169,8 +169,8 @@ private:
 class Bench {
 public:
     /// `lent`: bytes the stage borrows for chunks over kOwn rows; 0: no chunk borrows. `kv_positions`: of a K/V that grows, 0: none;
-    /// `two`: and of a second conversation's beside it.
-    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0, bool two = false, uint64_t pictures = 0, double prompt_use = 1.0)
+    /// `two`: and of a second conversation's beside it. `tight`: a start that may be refused; `opened` says how it went.
+    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0, bool two = false, uint64_t pictures = 0, bool tight = false, double prompt_use = 1.0)
         : model_(model), section_(section), lent_(lent) {
         cudaSetDevice(main_card);
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
@@ -203,7 +203,8 @@ public:
             least = std::min(least, there);
             cudaSetDevice(main_card);
         }
-        ok = ok && least > want && tier.fill(least - want, err) && tier.hold(err);
+        opened = ok = ok && least > want && tier.fill(least - want, err) && tier.hold(err);
+        if (tight) return;
         check(ok && (tier.slots() > 0 || resident < 3.0) && (lent > 0 || tier.slots() < tier.total()), "opened with " + std::to_string(tier.slots()) + " of " + std::to_string(tier.total()) + " experts on the cards" + (lent > 0 ? ", " + std::to_string(tier.lendable()) + " places to lend " : " ") + err);
     }
     ~Bench() {
@@ -255,6 +256,7 @@ public:
     int64_t again = 0;   ///< pairs that hit on the second visit and missed on the first
     int64_t first_hits = 0;   ///< pairs of the last forward that hit on the first visit of their layer: their experts had places before it
     const Traffic* traffic = nullptr;
+    bool opened = false;
     bool late = false;   ///< `traffic` was still on at the last second visit
 
 private:
@@ -433,7 +435,7 @@ void uncounted(const Named& model, const std::vector<uint8_t>& section, const st
 /// of a prompt use (eight visits), and keep their places where a prompt row counts 0.3 of a written one.
 void prompt_use(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
     for (const double use : {1.0, 0.3}) {
-        Bench b(0, -1, model, section, path, 27.0, UINT64_MAX, 0, 0, 0, false, 0, use);
+        Bench b(0, -1, model, section, path, 27.0, UINT64_MAX, 0, 0, 0, false, 0, false, use);
         const auto cold = [](int j) { return kExperts - 1 - j; };
         bool ok = true;
         for (int twice = 0; twice < 2; ++twice)
@@ -555,6 +557,20 @@ void two_kvs(int helper, const Named& model, const std::vector<uint8_t>& section
     check(ok, "a conversation that left the card gave its step back, and the other one grew to the whole context " + b.err);
 }
 
+/// A card whose free memory beside the reserve is less than the K/V of the whole context: one conversation starts with its
+/// K/V whole, on the reserve and without a place for an expert, as it did before conversations could be several; two are refused.
+void tight_start(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
+    constexpr int64_t kMost = 12 * kKvStep;
+    {
+        Bench b(0, -1, model, section, path, 40.0, UINT64_MAX, 0, 0, kMost, false, 0, true);
+        const auto any = [&](int) { return static_cast<int>(b.rng() % kExperts); };
+        const bool ok = b.opened && b.kv.backed() == kMost && b.tier.slots() == 0 && b.forward(kRows, true, true, any) && b.forward(1, false, false, any);
+        check(ok, "one conversation starts with its whole K/V on a card that lacks room for it beside the reserve " + b.err);
+    }
+    Bench b(0, -1, model, section, path, 40.0, UINT64_MAX, 0, 0, kMost, true, 0, true);
+    check(!b.opened && b.err.find("2 conversations") != std::string::npos, "two are refused: " + b.err);
+}
+
 /// Experts of a chunk stay in places whose own experts are still on their way to RAM when the layer runs again.
 void late_place(const std::vector<uint8_t>& section, const std::string& path) {
     const Named model(1);
@@ -613,6 +629,7 @@ int main() {
     if (cards > 1) growing(1, large, section, path.string(), kLent);
     two_kvs(-1, large, section, path.string(), 0), two_kvs(-1, large, section, path.string(), kLent);
     if (cards > 1) two_kvs(1, large, section, path.string(), kLent);
+    tight_start(large, section, path.string());
     std::printf("a form in RAM\n");
     const Named formed(3, true);
     moving(cards > 1 ? 1 : -1, formed, section, path.string(), UINT64_MAX);

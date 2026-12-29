@@ -105,6 +105,15 @@ bool devices_tensor_cores(const std::vector<int>& ordinals) {
     return all_have_tensor_cores(chips);
 }
 
+int devices_least_cc(const std::vector<int>& ordinals) {
+    int least = 0;
+    for (size_t i = 0; i < ordinals.size(); ++i) {
+        const int cc = chip_of(ordinals[i]).cc;
+        least = i == 0 ? cc : std::min(least, cc);
+    }
+    return least;
+}
+
 int device_count() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess) {

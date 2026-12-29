@@ -65,6 +65,8 @@ public:
 
     /// Device bytes on card `i`, the main card, then the helper: open()'s, and what long chunks borrow, which fill() finds room for.
     static uint64_t bytes(const Setup& s, size_t i);
+    /// What long chunks borrow of the experts' places on card `i`.
+    static uint64_t borrowed(const Setup& s, size_t i);
     /// How many experts of the ranking, from the `first` on, have places in `room` bytes of a card, and what those take.
     static void places(const Setup& s, int64_t first, int64_t room, int64_t& n, uint64_t& bytes);
     /// The staging buffers; the resident experts come after everything else has its memory (fill).
@@ -160,8 +162,6 @@ private:
     /// A side for each card.
     static std::vector<ExpertSide::Setup> sides_of(const Setup& s);
     using Group = ExpertSide::Group;
-    /// What long chunks borrow on card `i`.
-    static uint64_t borrowed(const Setup& s, size_t i);
     uint8_t* set_apart(int device, uint64_t bytes, std::string& err);
     /// The place after side i's last.
     int64_t end_of(size_t i) const { return i + 1 < sides_.size() ? sides_[i + 1]->first : slots_; }

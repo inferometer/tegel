@@ -4,12 +4,15 @@ An old-GPU build has a runtime of its own for Gemma 4, `src/models/gemma4/oldgpu
 The upstream runtime needs FP8 and FP4 tensor cores.
 
 **State: the 26B A4B runs and answers as llama.cpp does; it is slower than llama.cpp except for reading short prompts.**
-Run so far on one kind of card only: two RTX A4000 (sm_86, 16 GB) with unsloth's UD-IQ2_XXS file. The exact path (up to
+Run with one file, unsloth's UD-IQ2_XXS. The comparison with the reference and with llama.cpp was made on one kind of card only, two
+RTX A4000 (sm_86, 16 GB); speed was also measured on an RTX 3060, and on an RTX 2070 and an RTX 3070 with part of the experts in RAM (42 to 48 %),
+where the trial of the two ways of a written token also ran ([Measured](#measured)). The exact path (up to
 64 rows, and every written token) agrees with an independent reference layer by layer and writes llama.cpp's tokens; the
 rounded path for long prompts is inside llama.cpp's own spread between two batch sizes on the texts tried, which is a
-wide yardstick for a 2-bit file ([Measured](#measured)). No Gemma 4 has run on an RTX 20 or a GTX card: the code
-compiles for sm_61 and sm_75 and its kernel test passed there before the first real run found two faults, so those
-cards are owed. The 31B, the dense sizes, a file larger than UD-IQ2_XXS and experts in RAM have not run either.
+wide yardstick for a 2-bit file. No Gemma 4 has run on a GTX card, and on the RTX 2070 its answers were compared only among
+its own settings, not with the reference: the code compiles for sm_61 and sm_75 and its kernel test passed there before the first real
+run found two faults, so the accuracy check on sm_75 and the first run on sm_61 are owed. The 31B, the dense sizes and a file larger
+than UD-IQ2_XXS have not run either.
 
 ## Pack
 
@@ -61,8 +64,11 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
   expert is ever left out. The router's result goes to the host first and the dense MLP of the same layer is computed while
   the host divides the experts.
 - **Cards.** One card; a second as the experts' helper (`--gpu 0,1 --gpu-mode peer`); or the layers divided over two
-  (`--gpu-mode split`); `--gpu-mode auto` chooses by what fits. A dense Gemma 4 has no experts for a helper: its second card
-  takes layers.
+  (`--gpu-mode split`). `--gpu-mode auto` chooses by what fits: the helper where it would hold experts that the main card
+  has no room for and the main card reads a prompt in chunks of 1,024 tokens or more, else the split. Where the main card
+  holds every expert a helper computes nothing; on two RTX A4000 the split then read and wrote faster (the table of both
+  cards below). On two cards of unequal speed that is not measured, and `--gpu-mode peer` or one card stays a flag away.
+  A dense Gemma 4 has no experts for a helper: its second card takes layers.
 - **A written token's launches.** A single row's q, k and v are one launch and its gate and up another (the matrices lie one
   behind the other; each output is the sum its own matrix gives). With `--side-queues` the dense MLP of a layer runs in a
   queue of its own beside that layer's router and experts, which need nothing of it; the sums and their order stay, so the
@@ -85,9 +91,14 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
   further apart than their standard errors say. If 256 steps a way show neither, the way that texts measured stays:
   the side queue for single rows on RTX 20 and RTX 30 cards, one queue on GTX cards (none was measured) and for windows
   (not measured). So a gain near the line gives the same way at every start. A trial costs half of its steps in the
-  slower way, once a start: 128 of the first 256 written tokens where the gain is clear, 256 of 512 where it is not. Single rows and windows of the full `--spec` width are
-  decided apart; narrower windows run in one queue until the windows are decided. A step in which an expert took a place
-  on a card or a K/V block was backed counts for neither way. The counts last over replies and chats. One line names
+  slower way, once a start: 128 of the first 256 written tokens where the gain is clear, 256 of 512 where it is not. Only single
+  rows are tried. Windows of drafted rows keep one queue, untimed, and the start line says so: the draft policy times
+  the windows' widths itself and hardly ever fed the full width, so a trial of the windows had not ended after 45 replies
+  (28,080 tokens) on an RTX 2070 and would only have disturbed that timing; the shared driver can still try windows for
+  a model whose windows are measured. A step in which an expert took a place
+  on a card or a K/V block was backed counts for neither way, but every step counts towards the end: after 512 written steps
+  the trial closes on the clean ones it has, and with fewer than 128 a way it keeps the way measured on cards of that kind and
+  says that too few were clean. The counts last over replies and chats. One line names
   the outcome (`--side-queues auto: a single row: the MLP beside after 128 steps a way of the replies: one queue 13.58 ms,
   the MLP beside 13.06 (...), gain +3.8 % +- 0.4 (standard error)`). While the ways take turns, a run's speed is a mix of
   both: a timed comparison sets `on` or `off`. The start timing is `time_side_ways()` and the trial `SideTrial` in
@@ -142,10 +153,23 @@ experts in VRAM (7.67 GiB), K/V in FP16. llama.cpp is its public release build f
   Rounded against exact, both scored on llama.cpp's rows, paired over the 40 texts: KLD difference -0.0002, standard
   error 0.0014, one-sided 95 % upper bound +0.0021; first choice +0.20 points, lower bound -0.14. The bar of the other
   models is +0.002 and -0.3, so the KLD bound is not under the bar with 40 texts.
+- **The scale at depth.** llama.cpp against itself (b13708, its usual batches against 8 tokens at a time), 8 replies of
+  160 tokens after prompts of 8,031 and of 16,031 tokens of one manual, the last 128 rows of each (1,024 rows a depth):
+
+  | Prompt tokens | KLD | Same first choice | Mean NLL of the two |
+  |---|---|---|---|
+  | 450 to 680 (the table above) | 0.0130 | 97.48 % | |
+  | 8,031 | 0.0081 | 97.27 % | 0.1175 / 0.1143 |
+  | 16,031 | 0.0099 | 96.78 % | 0.1322 / 0.1283 |
+
+  So two correct programs are about 0.01 KLD and 97 % apart for this file at every depth tried, and a verdict on a Tegel
+  path, which is a paired difference against the exact FP32 path with the bars above, is read beside these figures and
+  not against zero. No error bar was computed for the two deep rows, and their prompts overlap, so whether 0.0081 and
+  0.0099 differ is not known. For 80 more short texts llama.cpp's rows are there (10,240 rows); Tegel's are owed.
 - **What this gate cannot see.** Two arithmetics of the same file are 0.01 KLD apart here on text the model wrote
   itself, and 0.23 to 0.30 on five conversations it would not have written (NLL 1 to 7), llama.cpp against itself
   included. The other models' gates resolve 0.001. So a gross fault of the rounded path is excluded, a small cost is
-  not, and nothing is known beyond 700 tokens of prompt except one text of 8,526 tokens.
+  not, and of Tegel's own paths nothing is known beyond 700 tokens of prompt except one text of 8,526 tokens.
 - One card, the layers divided over two cards (`--gpu-mode split`), the second card as the experts' helper (`peer`) and
   the other card alone write the same 64 and the same 1,785 tokens (the model ended its text there); windows of drafted
   rows (`--spec 8`, `--spec 16`: 188 of 401 and 191 of 407 drafts kept) write them too.
@@ -161,6 +185,36 @@ of each engine in turns (Tegel, llama.cpp, llama.cpp, Tegel); commit 17d37ee1e a
 | 2,048 | 2,613 / 2,611 | 2,426 / 2,427 | 68.0 / 67.9 | 93.8 / 94.4 |
 | 8,192 | 2,053 / 2,045 | 2,572 / 2,573 | 61.6 / 61.4 | 90.9 / 90.7 |
 | 16,384 | 1,590 / 1,587 | 2,463 / 2,462 | 52.3 / 52.2 | 87.7 / 86.8 |
+
+Both cards, same file and flags, in the order split, peer, llama.cpp, llama.cpp, peer, split (commit 17d37ee1e):
+
+| Prompt tokens | Tegel `split` reads | Tegel `peer` reads | llama.cpp reads | `split` writes | `peer` writes | llama.cpp writes |
+|---|---|---|---|---|---|---|
+| 2,048 | 2,631 / 2,627 | 2,505 / 2,483 | 3,007 / 3,010 | 72.9 / 72.4 | 68.2 / 68.0 | 99.8 / 99.2 |
+| 8,192 | 2,690 / 2,651 | 1,983 / 1,972 | 4,234 / 4,207 | 66.7 / 66.6 | 61.7 / 61.6 | 95.6 / 95.5 |
+| 16,384 | 2,519 / 2,493 | 1,552 / 1,548 | 4,371 / 4,365 | 55.8 / 55.8 | 52.5 / 52.4 | 91.3 / 91.2 |
+
+`peer` is one card's speed here: every expert of this file is on the first card already. Both engines read faster on
+two cards than on one although the layers run one card after the other. That is odd; the suspected cause, not tested,
+is the 140 W limit of these cards (one card alone read at 133 to 137 W with its clock held down, two cards each work
+half the time), and the other card ran somebody else's job during the one-card runs. So compare engine with engine in
+one table, not one table with the other.
+
+What `--gpu-mode auto` takes there, old rule against new, same two cards and flags (`--spec 0 --max-context 16896`), in
+the order old, new, new, old; the old rule took the helper, the new one the split ("gpu-mode auto: split, card 0 has
+room for every expert and a helper card none to compute"), and both wrote the same texts:
+
+| `--gpu-mode auto` | Reads 2,048 | Reads 8,192 | Writes after 2,048 | Writes after 8,192 |
+|---|---|---|---|---|
+| old: the helper | 2,533 / 2,492 | 2,008 / 1,980 | 68.9 / 68.1 | 62.1 / 61.6 |
+| new: the split | 2,612 / 2,597 | 2,653 / 2,642 | 72.7 / 72.4 | 66.5 / 66.4 |
+
+Tokens a second, prompts read cold, 128 written, two loads each. These figures are from the first form of the rule,
+in Gemma 4's own fit. The rule is now asked through the shared layout (`LayAsk::helper_idle` in `src/oldgpu/lay.hpp`),
+which Gemma 4 alone answers so far; a forced `--gpu-mode peer` is not asked. With that form the split case was not
+started on a card again (the rented cards were returned): the layout's host test covers it (`oldgpu_staged_test`). On
+the home pair of 8 GB cards, where the main card has no room for every expert, `auto` still takes the helper (one
+start, measured with the new form).
 
 **Where the time goes.** A kernel trace of 8,192 read and 128 written, before the ring grew (microseconds a token on
 the card, Tegel against llama.cpp): reading: attention of the window layers 171 against 16, of the full layers 145
@@ -201,7 +255,7 @@ same cards (the A4000's as means of two). Both reference texts (64 and 2,119 tok
 with `off`, `on` and `auto`, with `--spec 0` and with `--spec 4`. In windows, one run each on the A4000: the 2,119 tokens
 took 24.98 s with `off`, 24.04 s with `on` and 24.01 s with `auto` (which timed a window of 4 rows at 16.13 against
 17.16 ms); the windows' widths are timed too, so the three runs did not draft alike (232 of 523, 242 of 576, 243 of 572
-drafts kept). Not measured: RTX 20 and GTX cards, two cards, experts in RAM. llama.cpp still writes 9 to 19 % faster on
+drafts kept). Not measured in this job: RTX 20 and GTX cards, two cards, experts in RAM (the next table has 8 GB cards). llama.cpp still writes 9 to 19 % faster on
 these two cards, more the longer the context.
 
 **With experts in RAM** (8 GB cards, the same file, `--spec 0 --max-context 8704`, FP16 K/V, prompts read cold, 128 tokens
@@ -225,7 +279,8 @@ time of every written token taken as its line arrived):
 | 500 tokens after 8,192 (94 %) | 14.235 | 13.855 | 13.888 | 14.293 | 2.8 % less |
 
 By the medians of the steps it is 3.7 to 4.0 % and 3.0 to 3.3 %; two runs of the same way were 0.0 to 0.4 % apart. Windows
-were not measured there, nor any GTX card; `auto` finds out on the card it runs on.
+were not measured there and keep one queue under `auto`; no GTX card was measured either, and there `auto` finds out for single rows
+on the card it runs on.
 
 A timing at the start does not answer for these cards. With one fixed token (the first form, which found the experts of
 that token all on the card) it promised 7 to 10 % on both. With the 24 spread tokens it said the side queue was slower:
@@ -237,9 +292,20 @@ without a text route unlike a text, and as the timing must not move experts, non
 Measured with the trial on the RTX 2070 (8 GB, about 1,810 to 1,860 of 3,840 experts in RAM, `--prompt-attention fast`,
 cold, 624 tokens written after 2,048 and 500 after 8,192): ten starts, each decided for the side queue at the first
 check, 128 steps a way, with gains of +3.7 to +5.4 % (standard errors 0.3 to 0.5) and medians such as 12.74 ms in one
-queue against 12.17 beside it. `auto`, `on` and `off` wrote the same text in each job. Three of the starts had `--spec 4`:
-their 33 to 53 windows of mixed widths were too few for the windows' own trial, which was therefore not seen to decide
-on a card. Whole replies cannot be compared from these jobs: one arm ran 6 % slower than its neighbour in both ways.
+queue against 12.17 beside it. `auto`, `on` and `off` wrote the same text in each job. Three of the starts had `--spec 4`;
+the windows' own trial, which that program still had, did not decide in them, nor in 45 replies of one load (41 to 45
+drafted tokens a reply), and was taken out. Whole replies cannot be compared from these jobs: one arm ran 6 % slower
+than its neighbour in both ways.
+
+On the RTX 3070 (8 GB, 2,216 of 3,840 experts on the card, the same flags and text, 624 written after 2,048): two
+starts, both decided for the side queue at the first check, +2.8 % +- 0.3 (10.55 ms against 10.26) and +3.0 % +- 0.2
+(10.43 against 10.11); `auto`, `off` and `auto` wrote the same text. That is more than the 1.5 to 1.7 % of the 128-token
+arms above, which compared whole arms.
+
+The gain depends on how many experts are in RAM. One start on the same card with `--vram-reserve-mib 2048`, which left
+about 1,220 experts on the card instead of about 2,000, overturned the family's rule: one queue, after 256 steps a way,
+14.10 ms against 14.25 beside (90th percentiles 15.44 and 15.88), gain -1.0 % +- 0.7. That is the case the trial is
+for; it is one start, and no second share of experts between the two was measured.
 
 The trial's figures come from the step times above (simulated before it was written: ways in the order one, beside, beside, one, medians, the standard error of a median from the MAD): 64 steps
 a way give a standard error of 0.5 to 0.6 % of a step, 128 give 0.4 %, 256 give 0.3 %, and the spread of the simulated
@@ -247,11 +313,11 @@ decisions fits those figures; a step's MAD is 1.1 to 2.3 % of its median.
 
 ## Owed before it is called working
 
-1. The kernel test and a first run on an RTX 20 card (sm_75) and a GTX 10 card (sm_61) with the shared Q8_0 repair;
-   logits of short prompts equal on the three card families, and with every expert forced to the CPU.
+1. The kernel test on an RTX 20 card (sm_75) and a GTX 10 card (sm_61) with the shared Q8_0 repair, and a first run on the GTX 10
+   card; logits of short prompts equal on the three card families, and with every expert forced to the CPU.
 2. The accuracy gate with more texts until its bound decides, and with prompts of 8,000 and 16,000 tokens; if the
    rounded prompt path does not stay inside llama.cpp's own spread there, it goes behind a flag.
-3. A file larger than UD-IQ2_XXS, experts in RAM, the 31B and a dense size.
+3. A file larger than UD-IQ2_XXS, the 31B and a dense size.
 4. Rewind and prefix reuse across the window layers' rings; park and restore.
 5. `--gpu-plan` against the peak of a long prompt.
 6. `verify_pack.py` does not know this pack's form (experts fused as gate and up, the folded router, rows left out): it
