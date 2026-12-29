@@ -102,29 +102,35 @@ Q5_K and Q6_K), converted to a pack of the same size whose every section verifie
 
 | compared | first choice equal | mean KLD | NLL difference |
 |---|---|---|---|
-| llama.cpp with itself, batches of 8 against its default | 97.58 % | 0.00622 | +0.0017 |
-| llama.cpp and this runtime, all but 64 prompt tokens decoded (FP32) | 97.73 % | 0.00607 | +0.0020 |
-| llama.cpp and this runtime, the prompt read as a long prompt | 97.42 % | 0.00620 | +0.0012 |
+| llama.cpp on the card with itself, batches of 8 against its default | 98.59 % | 0.00350 | -0.0012 |
+| llama.cpp on the card and this runtime, all but 64 prompt tokens decoded (FP32) | 98.36 % | 0.00326 | -0.0010 |
+| llama.cpp on the card and this runtime, the prompt read as a long prompt | 97.97 % | 0.00328 | -0.0017 |
+| llama.cpp on the CPU and llama.cpp on the card | 97.03 % | 0.00668 | +0.0029 |
+| llama.cpp on the CPU with itself, batches of 8 | 97.58 % | 0.00622 | +0.0017 |
+| llama.cpp on the CPU and this runtime, decoded | 97.73 % | 0.00607 | +0.0020 |
+| llama.cpp on the CPU and this runtime, long prompt | 97.42 % | 0.00620 | +0.0012 |
 | this runtime, decoded against long prompt | 98.36 % | 0.00245 | -0.0007 |
 
-  A file of this size is that sensitive to rounding: llama.cpp differs from itself as much as this runtime differs from llama.cpp.
+  This runtime is as near to llama.cpp on the card as llama.cpp on the card is to itself at another batch size, and llama.cpp's CPU and
+  card backends are twice as far from each other as either is from this runtime on the card's side. A file of this size is that sensitive
+  to rounding.
 - With room for 4,717 of the 10,240 experts on the card, the rest in RAM, all 1,280 rows had the same bytes as with every expert on the
   card, decoded and with the long prompt. Tokens decoded in windows of 1 and of 16 from the first token on had the bytes of the decoded
   rows (three conversations).
 - With the conversation cache on (the default), a long prompt is read up to a state the server keeps and the rest in a second pass, and
   a long piece's rounding depends on the rows it holds. So a prompt read in one piece (`--prompt-cache 0`) and the same prompt cut by the
   cache differ in their last digits: mean KLD 0.00133 between them, first choice equal in 98.83 % of the rows, a fifth of what llama.cpp
-  differs from itself. Against llama.cpp the two are level: 97.42 % and 0.00620 in one piece, 97.58 % and 0.00627 cut by the cache. That
+  differs from itself. Against llama.cpp on the CPU the two are level: 97.42 % and 0.00620 in one piece, 97.58 % and 0.00627 cut by the cache. That
   the cache is the cause was tested on four conversations: with only the cache switched on they differ from `--prompt-cache 0` (0 of 4 the
   same bytes) and repeat exactly in a second load (4 of 4), and the server's log shows one kept state inside each prompt.
 - Since the gated delta net reads long prompts in chunks (commit `903d91354`), a long prompt's rows have other last digits again (mean KLD
-  0.00241 against before); against llama.cpp they are level with before, 97.34 % and 0.00657. Decoded rows kept their bytes (3 of 3).
+  0.00241 against before); against llama.cpp on the card they are level with before, 98.05 % and 0.00335 (before 97.97 % and 0.00328). Decoded rows kept their bytes (3 of 3).
 - The kernel tests passed on that card: `oldgpu_kernels_test` 176 checks, `oldgpu_dense_parity` 532, `oldgpu_hybrid_parity` 60,
   `oldgpu_experts_test` 120, `qwen35_oldgpu_moe_test` 25, `oldgpu_routing_parity`.
 
-llama.cpp ran on the CPU in that run: its CUDA libraries were not on the library path, and it then falls back without a message (read
-from its log afterwards: 65 tokens a second read, no line of a CUDA device). Its answers and rows are a valid reference, and "llama.cpp with
-itself" above is the CPU against the CPU; the same rows computed on the card have not come back.
+llama.cpp ran on the CPU in the first run: its CUDA libraries were not on the library path, and it then falls back without a message (read
+from its log afterwards: 65 tokens a second read, no line of a CUDA device). The five answers are from that run. Its rows were computed again
+on the card (10,957 MiB of it in use), same GGUF and token ids; both references are in the table.
 
 The speeds in that run's log come from prompts of a few dozen tokens and are not benchmarks.
 
