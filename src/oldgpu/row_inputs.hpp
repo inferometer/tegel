@@ -67,11 +67,13 @@ constexpr RowChoice choose_row_inputs(std::string_view flag, RowCards cards, int
     return {asked, own ? "auto: every card is an RTX 30, every MLP lies on the cards and the file is led by IQ1 to IQ3" : "asked for"};
 }
 constexpr const char* name(RowInputs r) { return r == RowInputs::Int16 ? "int16" : r == RowInputs::Int8 ? "int8" : "fp32"; }
-/// A card's start line: the form, how many of the card's `all` matrices it reaches (Dense::Room::rounded), and why.
-inline std::string row_inputs_text(RowInputs form, int reached, int all, const char* why) {
+/// A card's start line: the form, how many of the card's `all` matrices it reaches (Dense::Room::rounded), the types its rows read
+/// (few_names) where it does not reach them all, and why.
+inline std::string row_inputs_text(RowInputs form, int reached, int all, const std::string& types, const char* why) {
     if (form == RowInputs::Fp32) return std::string("fp32 (") + why + ")";
     const std::string n = std::to_string(all);
-    return std::string(name(form)) + (reached == all ? " for all " + n + " matrices" : " for " + std::to_string(reached) + " of " + n + " matrices, the rest FP32") + " (" + why + ")";
+    if (reached == all) return std::string(name(form)) + " for all " + n + " matrices (" + why + ")";
+    return std::string(name(form)) + " for " + std::to_string(reached) + " of " + n + " matrices, the rest FP32: its rows read " + types + " (" + why + ")";
 }
 
 }  // namespace basalt::oldgpu

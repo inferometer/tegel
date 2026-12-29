@@ -62,9 +62,9 @@ int main() {
         check(c.why[0] != 0, "every choice says why");
     check(std::string_view(choose_row_inputs("auto", rtx30, 1, muse).why).find("host memory") != std::string_view::npos, "a hosted MLP is named as the reason");
     check(std::string_view(choose_row_inputs("auto", rtx20, 0, muse).why).find("RTX 30") != std::string_view::npos, "an older card is named as the reason");
-    check(basalt::oldgpu::row_inputs_text(RowInputs::Int16, 12, 412, "asked for") == "int16 for 12 of 412 matrices, the rest FP32 (asked for)", "a start line counts what the form reaches");
-    check(basalt::oldgpu::row_inputs_text(RowInputs::Int8, 412, 412, "asked for") == "int8 for all 412 matrices (asked for)" &&
-              basalt::oldgpu::row_inputs_text(RowInputs::Fp32, 0, 412, "asked for") == "fp32 (asked for)", "and names no rest where there is none");
+    check(basalt::oldgpu::row_inputs_text(RowInputs::Int16, 12, 412, "IQ1 to IQ3", "asked for") == "int16 for 12 of 412 matrices, the rest FP32: its rows read IQ1 to IQ3 (asked for)", "a start line counts what the form reaches");
+    check(basalt::oldgpu::row_inputs_text(RowInputs::Int8, 412, 412, "IQ1 to IQ3", "asked for") == "int8 for all 412 matrices (asked for)" &&
+              basalt::oldgpu::row_inputs_text(RowInputs::Fp32, 0, 412, "", "asked for") == "fp32 (asked for)", "and names no rest where there is none");
     // the four runs of the 27B: its two GGUF files, the NVFP4 pack (no matrix with 16-bit rows) and an RTX 20 card
     constexpr RowFile nvfp4{};
     const auto is = [](const RowChoice& c, RowInputs form, std::string_view part) { return c.form == form && std::string_view(c.why).find(part) != std::string_view::npos; };

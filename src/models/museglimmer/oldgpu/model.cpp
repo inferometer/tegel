@@ -190,7 +190,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         const std::string hosted = s.hosted > 0 ? ", " + std::to_string(s.hosted) + " of their MLPs in host memory" : "";
         basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s, written attention %s, row inputs %s", s.device, s.first, s.last - 1, hosted.c_str(),
                           s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.few_cores ? "cores" : "fp32",
-                          basalt::oldgpu::row_inputs_text(rows.form, stages_.back()->dense_room().rounded(), stages_.back()->dense_room().matrices, rows.why).c_str());
+                          basalt::oldgpu::row_inputs_text(rows.form, stages_.back()->dense_room().rounded(), stages_.back()->dense_room().matrices, basalt::oldgpu::few_names(stages_.back()->dense_room().few_types), rows.why).c_str());
     }
     if (stages_.size() > 1) two_cards_ = "split:" + std::to_string(cut.first) + "/" + std::to_string(g.n_layers);
     if (half_cores_ && req.written_attention_cores) { rounding_ = "written-attention"; }   // as the stages take it (stages_of)

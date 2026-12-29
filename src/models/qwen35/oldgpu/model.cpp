@@ -229,7 +229,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, %s KV %s, row inputs %s%s", s.device, s.first, s.last - 1, s.hosted,
                           static_cast<long long>(context_), kv_name(), gib(stages_.back()->kv_bytes()).c_str(),
                           basalt::oldgpu::row_inputs_text(!s.few_codes ? basalt::oldgpu::RowInputs::Fp32 : s.few_fine ? basalt::oldgpu::RowInputs::Int16 : basalt::oldgpu::RowInputs::Int8, stages_.back()->dense_room().rounded(),
-                                                          stages_.back()->dense_room().matrices, rows_why_).c_str(),
+                                                          stages_.back()->dense_room().matrices, basalt::oldgpu::few_names(stages_.back()->dense_room().few_types), rows_why_).c_str(),
                           s.mtp && s.last == pack_.geo.n_layers ? ", the drafter" : "");
     }
     if (split()) {

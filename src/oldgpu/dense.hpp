@@ -68,6 +68,8 @@ inline constexpr uint64_t kFewMore = few_types({backend::QuantFormat::IQ4_XS, ba
 
 /// Every type with such rows, for Dense::Room::few_fine.
 inline constexpr uint64_t kFewAll = kFewLow | kFewMore | few_types({backend::QuantFormat::Q8_0});
+/// The types of `types` in words, for a start line: "IQ1 to IQ3, IQ4, Q2_K to Q6_K and Q8_0".
+std::string few_names(uint64_t types);
 
 /// Counts a matrix of `type` (as Matrix::type: a block type, or below 0) and `bytes` for `--row-inputs auto`.
 inline void add_matrix(RowFile& file, int type, uint64_t bytes) {

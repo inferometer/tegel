@@ -130,7 +130,8 @@ conversation; the server also stops at its checkpoints, so the last few tokens o
   points (5 rows of 640, each near a tie). The same first token as the FP32 rows in 99.44 % of the rows. It has no depth test:
   the file needs two cards of 16 GB. `--row-inputs int16`, the default on RTX 30 cards, has no rows for NVFP4 matrices: no
   run measured them in 16 bits. With this file the written rows are therefore FP32 by default, and each card's start line says
-  for how many of its matrices a form holds (`row inputs int8 for N of M matrices, the rest FP32`).
+  for how many of its matrices a form holds and which types its rows read (`row inputs int8 for N of M matrices, the rest FP32:
+  its rows read IQ1 to IQ3, IQ4, Q2_K to Q6_K and NVFP4`). `int8` has no rows for Q8_0, `int16` has.
 - More than 64 tokens round the activations to 8 bits for the integer products, and use FP16 tensor cores for attention and for BF16 and
   MXFP8 matrices. This holds for all of them, whatever the chunk size and wherever an MLP sits. When a GTX 10 or GTX 16 card takes part, no
   card uses the FP16 cores.
