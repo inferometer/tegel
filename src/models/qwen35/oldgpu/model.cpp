@@ -42,7 +42,6 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     const int layers = pack_.geo.n_layers;
     const uint64_t reserve = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kQwen35Reserve.mib)) << 20;
     const std::vector<model::GpuCards::Card>& cards = req.gpus.cards;
-    backend::common::set_cpu_threads(req.pool_workers);   // of the experts that the CPU computes (--pool-workers)
     std::vector<int64_t> free;
     for (size_t i = 0; i < std::clamp<size_t>(cards.size(), 1, 2); ++i) {
         Stage::Setup s;

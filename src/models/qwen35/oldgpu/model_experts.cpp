@@ -7,6 +7,7 @@
 // crosses the link, and a pass hands its rows over once), else the helper. That rule is calculated from the tier's places
 // (Stage::holds_all), not measured; the
 // shortest chunk a helper is still taken with (1,024 rows) is NemoChonk's measured one, borrowed. --gpu-mode decides otherwise.
+#include "backend/common/cpu_expert_run.hpp"
 #include "models/qwen35/oldgpu/model.hpp"
 
 #include "basalt/core/device.hpp"
@@ -96,6 +97,7 @@ bool Model::lay_experts(const model::LoadRequest& req, std::vector<Stage::Setup>
     first.last = layers;
     first.context = context_, first.window = window_, first.mtp = mtp_;
     first.threads = req.pool_workers;
+    backend::common::set_cpu_threads(req.pool_workers);   // of the experts that the CPU computes
     first.cpu_share = req.prefill_cpu_share;
     first.int8_kv = int8_kv_;
     // the routed variant's entry of the one table of reserves, raised where the driver pages device memory (Windows, WSL2)
