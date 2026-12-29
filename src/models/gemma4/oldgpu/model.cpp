@@ -275,6 +275,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (split) two_cards_ = "split:" + std::to_string(first.last) + "/" + std::to_string(g.n_layers);
     if (const TensorRef* t = pack_.find("token_embd.weight")) trunk_host_ = t->bytes;
     if (!open_stages(first, split ? &later : nullptr, static_cast<size_t>(chunk_) * static_cast<size_t>(g.n_embd), err_)) return fail(err_);
+    // the status word of an option that rounds more than the exact form: only where it took effect, on every card
+    if (req.prompt_attention_fast && std::all_of(stages_.begin(), stages_.end(), [](const Stage* t) { return t->on_cores(); })) rounding_ = "prompt-attention";
     std::vector<std::string> queues;
     if (!choose_queues(req.side_queues, queues)) return fail(err_);
     for (const std::string& line : queues) basalt::log::info("basalt gemma4", "%s", line.c_str());
