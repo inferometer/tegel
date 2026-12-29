@@ -461,8 +461,12 @@ def test_what_rounds_more_is_kept_only_after_a_yes(pc, monkeypatch, capsys):
 def test_a_file_of_another_size_is_told_what_the_accuracy_was_measured_with(capsys):
     r = {"title": "Output matrix", "arms": (("a", {}), ("b", {})), "runs": ([{"read": 1, "write": 2, "turns": [{}]}] * 2, [{"read": 1, "write": 1.5, "turns": [{}]}] * 2)}
     tuning = tune.Tuning.__new__(tune.Tuning)
-    tuning.rounding, tuning.model = {"Output matrix": MATRIX}, {"quant": "GSQ-RCO-IQ3_XXS"}
-    assert not tuning.keeps(r, False) and r["price"].endswith("That was measured with UD-IQ4_XS, not with this file.")
+    tuning.rounding, tuning.model = {"Output matrix": MATRIX}, QWEN
+    assert not tuning.keeps(r, False) and r["price"] == MATRIX["price"]
+    for other in (next(m for m in table.load() if m["id"] == "qwen4/UD-Q4_K_XL"),
+                  {**QWEN, "id": "pack/someone--tuned-UD-IQ4_XS.basalt", "model": "pack/someone--tuned-UD-IQ4_XS.basalt"}):      # the same size's name
+        tuning.model = other
+        assert not tuning.keeps(r, False) and r["price"].endswith("That was measured with UD-IQ4_XS, not with this file.")
     assert "Scoring only the likeliest words is faster here: a turn took 2.50 s instead of 3.00 (reading the same, writing 1.50 instead of 2.00)." in " ".join(
         capsys.readouterr().out.split())
 

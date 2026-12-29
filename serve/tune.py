@@ -661,7 +661,9 @@ class Tuning:
     def keeps(self, r: dict, allow: bool) -> bool:
         """Shows a faster choice that rounds more with its price, and asks. Nobody to ask: it is left off, unless `allow` said yes before."""
         option = self.rounding[r["title"]]
-        other = "" if self.model.get("quant") == option["file"] else f" That was measured with {option['file']}, not with this file."
+        # the table's own entry with that file; a file from a link has the family's rows but an id of its own
+        tested = any(m["id"] == self.model["id"] and m["quant"] == option["file"] and option in m.get("rounding", ()) for m in table.load())
+        other = "" if tested else f" That was measured with {option['file']}, not with this file."
         r["price"] = option["price"] + other
         say(offer_text(r, option["faster"], option["speeds"] == "reading"), indent=2)
         say(r["price"], indent=2)
