@@ -405,9 +405,11 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     // over the KV pool, any other its solo session; a model of one slot has no slot flags
     if (adapter != nullptr && adapter->max_slots() > 1) {
         o.batch = resolve_batch_slots(o.max_running, o.serve, adapter->pooled_slots(o), adapter->max_slots());
-        // TEGEL: a count above the model's most is lowered, not refused: a start that ran with it before still runs
+        // TEGEL-BEGIN: a count above the model's most is lowered, not refused: a start that ran with it before still runs.
+        // This stands in the place of upstream's refusal ("batches at most N slots", after finish_flags): keep it out at a pick
         if (o.max_running > adapter->max_slots())
             basalt::log::warn("basalt", "--max-running %d: %s runs at most %d conversations at a time, and runs %d", o.max_running, adapter->arch(), adapter->max_slots(), o.batch);
+        // TEGEL-END
     }
     if (adapter != nullptr)
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
