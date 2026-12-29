@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
         cudaDeviceProp p;
         cudaGetDeviceProperties(&p, g);
         std::printf("%s (sm_%d%d)\n", p.name, p.major, p.minor);
-        for (const Shape m : {Shape{18432, 3072}, Shape{4096, 3072}, Shape{3072, 768}, Shape{768, 3072}, Shape{97, 128}, Shape{2816, 2112}, Shape{66, 96}})
+        for (const Shape m : {Shape{18432, 3072}, Shape{4096, 3072}, Shape{3072, 768}, Shape{768, 3072}, Shape{97, 128}, Shape{2816, 2112}, Shape{66, 96}, Shape{130, 160}})
             if (!one<Q8>(m, bench, rng)) return 1;
         for (const Shape m : {Shape{18432, 3072}, Shape{4096, 3072}, Shape{3072, 768}, Shape{768, 3072}, Shape{97, 128}, Shape{2816, 2048}})
             if (!one<Mxfp8>(m, bench, rng)) return 1;
