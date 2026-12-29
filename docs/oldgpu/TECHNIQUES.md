@@ -498,8 +498,16 @@ has the same bits beside any others, in any block and on any card of a run.
 
 ### 15 One read of the weights for a few rows
 - **What:** a few rows of a draft window, or of a short turn, are multiplied in one pass over the weights: two to four, in Qwen4 and Flash-Next up to eight.
-- **Where:** `src/oldgpu/q8_window.*` for Q8_0, `row_product` for the other types. `Dense` calls both. Qwen4 has its own.
+- **Where:** `src/oldgpu/q8_window.*` for Q8_0 and MXFP8, `row_product` for the other types. `Dense` calls both. Qwen4 has its own.
 - **Measured:** 18,432 x 3,072 in Q8_0, 4 rows: RTX 3070 577 to 213 us, RTX 2070 659 to 251 (106beb148). Same bits.
+- **MXFP8:** the output head of an NVFP4 pack is MXFP8 and was read once for every row of a window: in a trace of Qwen3.8-27B QUASAR NVFP4 on
+  two RTX A4000 a window's head took 3.9, 7.7, 11.6 and 15.4 ms with 1, 2, 3 and 4 rows, 13.5 ms of a drafted step of 66.7. It now takes the
+  Q8_0 kernel with its own reader (`mx::Mxfp8Four`). Same bits as a row alone (`oldgpu_q8_window_parity`).
+  The kernel alone on one RTX A4000 (134 W), 248,320 x 5,120, a launch a row against one read, ms, means of 100 launches, two runs within
+  1.5 %: 2 rows 7.73 to 4.91, 3 rows 11.59 to 5.59, 4 rows 15.45 to 6.81, 6 rows 23.17 to 7.59, 8 rows 30.90 to 9.63, 16 rows 61.79 to 19.28.
+  Q8_0 in that shape, which had the window already: 4.73, 5.09, 5.86, 8.59, 9.78 and 19.52 ms. Q8_0's own kernel kept its time with the shared
+  reader: 18,432 x 3,072, 2 to 16 rows, the program before against the one after in the order old new new old, -2.3 to +0.9 %, less than the
+  two runs of one program differ.
 - **Short prompts through it (Qwen4).** A part of up to 64 tokens went through the chunk's exact products, a token's time for each row. It now
   goes through the rows' path a few tokens at a time (four, now eight). Same bits (logits after 64 + 16 tokens 5ae8b5f4fd08deb9, after 38 + 4 d27f415756fb2dd1).
   New chats in a server, UD-IQ4_XS, context 36,864, no drafts, old to new, two starts a side: RTX 3070 27 to 29 tokens 270 to 160 ms, 40 to 44
