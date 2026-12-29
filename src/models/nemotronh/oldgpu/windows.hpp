@@ -7,7 +7,7 @@ namespace basalt::models::nemotronh::oldgpu {
 
 inline constexpr int kWindow = 8;    ///< rows a drafted window has at most
 /// And one of copies: they widen as they hold; a match of 8 tokens starts at 8 rows, a periodic series at 16 (spec::WideCopy).
-/// The room for all of them is taken at the start, used or not: 1.4 MiB a row, 17 MiB more than for 4 (calculated).
+/// They take room for their logits alone: what the recurrence read of them lies in a prompt's buffers (Stage::buffers).
 inline constexpr int kCopies = 16;
 
 /// For `--spec` `spec`.
