@@ -15,7 +15,8 @@ browser, as long as there is no `basalt_config.json` in Tegel's folder; with one
    straight to step 5, or to step 3 if it has a drafter or can read pictures. A `.basalt` file you made yourself is listed too, if its model family is one that setup knows. Below that, each
    model comes in one or more sizes, called quants, with the Hugging Face account that made the file. Each size shows its download, what it
    takes of this PC's VRAM and RAM for a chat of up to 128K tokens, and whether it fits. [Which one is recommended](#which-size-is-recommended).
-   A model that Tegel cannot run on your cards is not in the list.
+   A model that Tegel cannot run on your cards is not in the list. A model that still owes a test stands behind all the others that
+   run, and its line says which: now [Qwen3.6-35B-A3B](oldgpu/QWEN36_35B.md#ud-iq3_xxs), not measured in chats past 6,000 tokens.
 3. **What it is for,** only for a model with a drafter: coding, chat, writing stories or a mix. The answer sets whether the
    [drafter](#the-drafter) is recommended; the next question lets you change that. For Qwen4-35B-A3B and Qwen3.8-Flash-Next this step
    also asks whether the model is to read [pictures](#pictures).
@@ -187,7 +188,7 @@ runs, and the turn may not get longer by more than its runs differ. Tune never s
 - A model has such a setting only with an accuracy test that passed on chats (`rounding` in `data/setup-models.toml`). With a file of
   another size or maker the speed is still measured on your file, and tune says that the accuracy was measured with another.
 
-What the tests measured, Qwen4-35B-A3B `UD-IQ4_XS`: the option minus the exact form, both against FP32 arithmetic, bound at 95 % on one side (limits: KLD +0.002, best token -0.3 points):
+What the tests measured, Qwen4-35B-A3B `UD-IQ4_XS`: the option minus the exact form, both against FP32 arithmetic (the conversations of the second table against the BF16 model), bound at 95 % on one side (limits: KLD +0.002, best token -0.3 points):
 
 | One rounding, on | KLD | at most | best token, points | at least |
 |---|---:|---:|---:|---:|
@@ -196,7 +197,16 @@ What the tests measured, Qwen4-35B-A3B `UD-IQ4_XS`: the option minus the exact f
 | 9 texts at 32,000 tokens | -0.0008 | +0.0006 | +0.16 | -0.21 |
 | 8 texts at 60,000 tokens | +0.0016 | **+0.0030** | -0.04 | **-0.38** |
 
-So at 60,000 tokens a small loss is not ruled out ([how it was measured](precision/qwen4-35b-a3b.md)). The likeliest words only: in the
+So at 60,000 tokens a small loss is not ruled out ([how it was measured](precision/qwen4-35b-a3b.md)).
+
+| Inputs in 16 bits, on | KLD | at most | best token, points | at least |
+|---|---:|---:|---:|---:|
+| 136 conversations | -0.0003 | +0.0001 | +0.01 | -0.04 |
+| 9 texts at 16,000 tokens | +0.0004 | +0.0009 | +0.03 | -0.06 |
+| 9 texts at 32,000 tokens | -0.0000 | +0.0000 | +0.17 | +0.05 |
+| 8 texts at 60,000 tokens | -0.0017 | +0.0010 | +0.05 | -0.02 |
+
+All four are inside the limits ([more](oldgpu/TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). The likeliest words only: in the
 17,408 positions of 136 conversations none of the 20 likeliest tokens was missed with the margin of 4. A miss in fewer than one
 position of 5,800 would not have shown; KLD was not measured ([more](oldgpu/TECHNIQUES.md#34-an-estimate-before-the-output-matrix)).
 

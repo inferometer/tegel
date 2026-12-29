@@ -10,6 +10,7 @@
 #include "basalt/model/flags.hpp"
 
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,10 @@ bool read_number(const char* name, const char* text, FlagKind kind, FlagValue& v
 /// Reads the value the row's kind asks for (a flag without its value ends the program, FlagArgs::next). False when
 /// the value is refused: the error is logged and `code` is the exit code.
 bool read_flag(const FlagRow& row, const char* arch, FlagArgs& args, FlagValue& value, int& code);
+
+/// A Choice whose words are not the same for every model: `has` are this model's, its default first. An empty `value` (the flag was
+/// not given) becomes the default. False where the model lacks the word: the error names those it has, and the exit code is 2.
+bool own_choice(Flag id, std::initializer_list<const char*> has, std::string& value, const char* area);
 
 /// The names of the flags this build can take, in the order of their names: the ones every model takes and the ones
 /// of the models built in.

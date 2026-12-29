@@ -699,7 +699,7 @@ class Setup:
 
     def _rows(self) -> list[dict]:
         """What there is to choose from: the packs that are here, then the models, each with its sizes; of both the ones that fit best
-        first, the model behind the link last."""
+        first, a model that still owes a test (`unproven`) behind the others that run, the model behind the link last."""
         packs = self._packs()
         models, found = self._models(packs), self.found[0]["model"] if self.found else None
         here = [self._row(m["id"], [m], packs) | {"about": m["pack"] if self._pack(m).exists() else words.unchecked(m["pack"]),
@@ -717,7 +717,9 @@ class Setup:
         good = next((r for r in [*out, *here] if r["fit"] == table.GOOD), None)
         for s in (s for r in [*here, *out] for s in r["sizes"] if good and s["ask"]):
             s["ask"] += words.better(good["name"])
-        return [*sorted(here, key=lambda m: rank.index(m["fit"])), *sorted(out, key=lambda m: len(rank) if m["id"] == found else rank.index(m["fit"]))]
+        late = {m["model"] for m in models if m.get("unproven")}          # behind every other model that runs: a test of it is owed
+        return [*sorted(here, key=lambda m: rank.index(m["fit"])),
+                *sorted(out, key=lambda m: len(rank) if m["id"] == found else max(rank.index(m["fit"]), len(rank) - 1.5 if m["id"] in late else 0))]
 
     def _row(self, name: str, entries: list[dict], packs: dict[str, dict]) -> dict:
         fits = [self._fit(m) for m in entries]

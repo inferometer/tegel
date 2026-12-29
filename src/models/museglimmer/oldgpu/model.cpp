@@ -72,7 +72,9 @@ std::vector<Stage::Setup> Model::stages_of(const Cut& cut, const model::LoadRequ
     s.threads = req.pool_workers;
     s.half_cores = half_cores_;
     s.few_cores = half_cores_ && req.written_attention_cores;
-    s.few_codes = half_cores_ && cut.hosted == 0;   // the CPU's rows are FP32, and an MLP's arithmetic must not hang on where it lies
+    // --row-inputs; the CPU's rows are FP32, and an MLP's arithmetic must not hang on where it lies
+    const std::string_view inputs = req.row_inputs.empty() || req.row_inputs == "auto" ? kRowInputs : std::string_view(req.row_inputs);
+    s.few_codes = half_cores_ && cut.hosted == 0 && inputs != "fp32", s.few_fine = inputs == "int16";
     s.window = cut.draft && req.spec > 1 ? std::max(std::min(req.spec, kRows), static_cast<int>(std::min<int64_t>(kLookup, s.chunk))) : 1;
     std::vector<Stage::Setup> v;
     for (int first = 0; first < pack_.geo.n_layers; first = s.last) {
@@ -176,15 +178,19 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (req.vision && !open_pictures(req, devices.front())) return fail(err_);
     Cut cut;
     if (!choose(req, cut)) return fail(err_);
+    const char* inputs = "fp32";
     for (const Stage::Setup& s : stages_of(cut, req)) {
+        inputs = !s.few_codes ? "fp32" : s.few_fine ? "int16" : "int8";
         chunk_ = s.chunk, lookup_ = s.window, window_ = std::clamp(req.spec, 1, std::min(kRows, lookup_));
         stages_.push_back(std::make_unique<Stage>());
         if (!stages_.back()->open(s, err_)) return fail(err_);
         const std::string hosted = s.hosted > 0 ? ", " + std::to_string(s.hosted) + " of their MLPs in host memory" : "";
-        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s, written attention %s", s.device, s.first, s.last - 1, hosted.c_str(),
-                          s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.few_cores ? "cores" : "fp32");
+        basalt::log::info("basalt museglimmer", "card %d: layers %d-%d%s%s, context %lld, fp16 KV %s, written attention %s, row inputs %s", s.device, s.first, s.last - 1, hosted.c_str(),
+                          s.last == g.n_layers ? " and the head" : "", static_cast<long long>(context_), gib(stages_.back()->kv_bytes()).c_str(), s.few_cores ? "cores" : "fp32", inputs);
     }
     if (stages_.size() > 1) two_cards_ = "split:" + std::to_string(cut.first) + "/" + std::to_string(g.n_layers);
+    if (half_cores_ && req.written_attention_cores) { rounding_ = "written-attention"; }   // as the stages take it (stages_of)
+    if (inputs != std::string_view("fp32")) { rounding_ += rounding_.empty() ? "row-inputs" : ",row-inputs"; }
     if (stages_.size() > 1)
         for (Crossing& c : crossing_) {
             if (!good(cudaHostAlloc(reinterpret_cast<void**>(&c.rows), static_cast<size_t>(chunk_) * static_cast<size_t>(g.n_embd) * 8, cudaHostAllocPortable), "the cards' exchange", err_)) return fail(err_);
@@ -248,7 +254,7 @@ bool Model::first_part(const int32_t* tokens, int n, int64_t pos, bool cores, in
     if (!a.embed(tokens, n, err_, pictures ? Stage::PictureRow([this, pos](int row) { return picture_row(pos + row); }) : Stage::PictureRow()) || !good(cudaEventSynchronize(c.taken), "the second card's work", err_)) return false;
     const core::OnDevice on(a.device());
     if (timed && !good(clocks_[0].begin(a.stream()), "a window's time", err_)) return false;
-    if (!a.forward(n, pos, cores, taps(a, cores, slot), err_)) return false;
+    if (!a.forward(n, pos, cores, taps(a, cores, slot), false, err_)) return false;
     return (!timed || good(clocks_[0].end(a.stream(), 0, n), "a window's time", err_)) && a.give(c.rows, n, c.given, err_);
 }
 
@@ -259,6 +265,9 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     const bool cores = prompt && long_, window = works_ahead_ && !prompt && n <= basalt::oldgpu::WorkAhead::kRows;
     end_region();   // a request's pictures are read: the tower's memory is the model's again
     const bool seen = prompt && !spans_.empty();
+    // the drafter's taps end before the last layer, or its rows are read
+    const bool unread = std::exchange(no_logits_, false) && prompt &&
+                        (!drafter_ || std::find(std::begin(kTapLayers), std::end(kTapLayers), pack_.geo.n_layers - 1) == std::end(kTapLayers));
     if (window) judge(tokens[0]);
     const Ahead ready = std::exchange(ahead_, {});
     const bool done = window && ready.pos == pos_ && static_cast<size_t>(n) <= ready.tokens.size() && std::equal(tokens, tokens + n, ready.tokens.begin());
@@ -274,11 +283,11 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     } else if (!a.embed(tokens, n, err_, seen ? Stage::PictureRow([&](int row) { return picture_row(pos_ + row); }) : Stage::PictureRow()) || (drafter_ && !drafter_->begin(n, cores, nullptr, nullptr, slot, err_))) {
         return false;
     }
-    if (!b.forward(n, pos_, cores, taps(b, cores, slot), err_) || (drafter_ && !drafter_->commit(n, pos_, cores, err_))) return false;
+    if (!b.forward(n, pos_, cores, taps(b, cores, slot), unread, err_) || (drafter_ && !drafter_->commit(n, pos_, cores, err_))) return false;
     const bool from_block = window && block_.has(tokens, n, pos_);
     if (!from_block) block_ = {};
     pos_ += n;
-    last_rows_ = n;
+    last_rows_ = n, unread_ = unread;
     head_row_ = head_rows_ = 0;
     if (prompt) return true;
     head_rows_ = n;
@@ -315,6 +324,7 @@ void Model::judge(int32_t token) {
 
 bool Model::have_head(int row) {
     if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
+    if (unread_) return err_ = "logits of a prompt's rows that were read without them", false;
     if (row >= head_row_ && row < head_row_ + head_rows_) return true;
     head_row_ = row, head_rows_ = 1;
     return stages_.back()->head(row, 1, err_);

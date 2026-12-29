@@ -413,6 +413,10 @@ def test_what_rounds_more_is_tried_where_the_cards_and_the_file_can_run_it(tmp_p
     assert "already" in found(ATTENTION, {**entry, "prompt-attention": "accurate"}, R3070)
     assert "already" in found(ATTENTION, entry, R3070, shared={"prompt-attention": "fast"})
     assert "does not have it" in found({**ATTENTION, "flag": "no-such-flag"}, entry, R3070)
+    newer = {**ATTENTION, "arch-min": 8.0, "cards": "it is slower there"}
+    assert found(newer, entry, R3070) == [("one rounding", {"prompt-attention": "fast"})]
+    for cards in ((G1080,), (R2070,), (R3070, R2070)):
+        assert "slower" in found(newer, {**entry, "gpu": ",".join(str(c["index"]) for c in cards)}, *cards)
     assert "Q6_K" in found(MATRIX, entry, G1080)                # the file does not say
     monkeypatch.setattr(tune, "tensor_type", lambda _pack, name: {"output.weight": "Q6_K"}[name])
     assert found(MATRIX, entry, G1080) == [("the likeliest words only", {"head-shortlist": True})]
@@ -420,7 +424,9 @@ def test_what_rounds_more_is_tried_where_the_cards_and_the_file_can_run_it(tmp_p
 
 def test_only_a_model_with_an_accuracy_test_has_what_rounds_more():
     have = {m["model"] for m in table.load() if m.get("rounding")}
-    assert have == {"qwen4"} and all(o["price"] and o["figures"] and o["file"] == "UD-IQ4_XS" for o in QWEN["rounding"])
+    assert have == {"qwen4", "muse", "qwen38-27b"} and all(o["price"] and o["figures"] and o["file"] == "UD-IQ4_XS" for o in QWEN["rounding"])
+    rows8, = next(m for m in table.load() if m["model"] == "muse")["rounding"]      # it missed a depth: the price has to say so
+    assert (rows8["flag"], rows8["value"]) == ("row-inputs", "int8") and "outside Tegel's limit" in rows8["price"] and "-0.40 (-0.57)" in rows8["figures"]
     assert "60,000 tokens +0.0016 (+0.0030)" in ATTENTION["figures"] and "17,408 test positions" in MATRIX["price"]
 
 

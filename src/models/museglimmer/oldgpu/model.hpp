@@ -43,6 +43,7 @@ private:
     void stop_when(std::function<bool()> stop) override {
         if (stages_.size() == 1) stages_.front()->stop_when(stop);
     }
+    void no_logits() override { no_logits_ = true; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
     bool logits(int row, std::vector<float>& out) override;
@@ -97,6 +98,8 @@ private:
     const float* picture_row(int64_t position) const;
 
     static constexpr int kChunk = 512, kLongChunk = 2048;   ///< a prompt's rows at a time; more where matrices cross the bus for each
+    /// --row-inputs auto. int8 missed the depth gate here (first choice -0.40 points after 16,000 tokens), int16 has no gate yet.
+    static constexpr std::string_view kRowInputs = "fp32";
     static constexpr int kLookup = 32;                      ///< a window of copies: the widest the server's draft policy prices, exact rows as every window
 
     /// What the drafter takes from a stage's layers; from the first of two cards by way of `slot`.
@@ -127,6 +130,7 @@ private:
     int64_t crossed_ = 0;
     int64_t pos_ = 0;
     int last_rows_ = 0;
+    bool no_logits_ = false, unread_ = false;     ///< of the next prompt feed(); the last feed() left its last layer's rows out
     int head_row_ = 0, head_rows_ = 0;            ///< the rows of the last feed() whose logits are there
     basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
     std::unique_ptr<GgufFile> tower_file_;     // the pack's projector, mapped: the CPU encoder reads its matrices there
