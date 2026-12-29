@@ -145,6 +145,13 @@ inline size_t pool_checkpoints(uint64_t pool_bytes, uint64_t checkpoint_bytes, i
     return fit < 2 ? 0 : (size_t) std::min(fit - 1, most);
 }
 
+/// The checkpoints a start sets aside page-locked before its model sizes the RAM it takes: those the pool will hold for
+/// every chain (pool_checkpoints), so that none of them is locked after that RAM is given out. `usable`, `machine`,
+/// `context` and `given` as share_ram() takes them.
+inline size_t held_before_load(uint64_t pool_bytes, uint64_t state, uint64_t usable, uint64_t machine, int64_t context, int64_t given, int64_t slots) {
+    return pool_checkpoints(pool_bytes, state, share_ram(usable, machine, state, context, 0, given).checkpoints, slots);
+}
+
 /// One root per slot can fill the reserved pool, leaving no room for a later turn.
 inline bool pool_only_fits_roots(size_t pool, int64_t slots) {
     return pool >= 2 && slots > 1 && pool <= (size_t) slots;

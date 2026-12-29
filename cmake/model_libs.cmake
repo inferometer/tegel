@@ -492,6 +492,9 @@ if(BUILD_TESTING)
   target_include_directories(gemma4_vision_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gemma4_vision_parity PRIVATE vision_cuda)
 endif()
+if(BASALT_TEGEL_OLDGPU)   # the model on cards without FP8 tensor cores: Basalt's runtime above is left out (cmake/oldgpu_kept.cmake)
+  include(src/models/gemma4/oldgpu/gemma4_oldgpu.cmake)
+endif()
 endif()
 
 if(BASALT_TEGEL_OLDGPU)
@@ -509,6 +512,10 @@ endif()
 
 if(BASALT_MODEL_MUSEGLIMMER)
   include(src/models/museglimmer/museglimmer.cmake)
+endif()
+if(BASALT_TEGEL_OLDGPU AND BUILD_TESTING AND TARGET gemma4_oldgpu AND TARGET museglimmer_oldgpu)   # the attention kernels alone, with both models' shapes
+  add_executable(oldgpu_attention_bench EXCLUDE_FROM_ALL tests/oldgpu/attention_bench.cpp)
+  target_link_libraries(oldgpu_attention_bench PRIVATE gemma4_oldgpu museglimmer_oldgpu tegel_oldgpu)
 endif()
 
 if(BASALT_MODEL_INKLING2)

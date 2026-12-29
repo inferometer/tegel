@@ -106,7 +106,14 @@ public:
     /// Before a layer runs a second time in one forward: waits for the experts that took places or went back to RAM since.
     bool settle(std::string& err) { return !moved_ || settle_arrivals(err); }
     /// After its layers.
-    void end(int rows) { heat_.advance(rows); }
+    void end(int rows) {
+        if (!uncounted_) heat_.advance(rows);
+    }
+    /// While on, decoded rows run as ever and leave nothing behind them: no use of an expert is counted (the heat, lookups()
+    /// and hits()), no expert they missed is noted, so none changes its place, and the tokens' clock stands. For rows that are
+    /// no part of a conversation: a timing at the start (side_ways.hpp). What the cards and the CPU took still corrects the
+    /// measured rates, which are the machine's and no conversation's. Prompts are not for it.
+    void uncounted(bool on) { uncounted_ = on; }
 
     /// A long prompt chunk uses most of a layer's experts: the likeliest of those off the card start on their way up while
     /// the layer's other work runs. The next run() is this layer's.
@@ -248,6 +255,7 @@ private:
     std::vector<const uint8_t*> blobs_;          ///< by expert: its bytes in host memory
     std::vector<uint8_t> arriving_;              ///< by expert: a copy into its RAM place is queued, an upload's `keep` (kByUpload) or another
     bool moved_ = false;                         ///< experts are on their way into places or RAM
+    bool uncounted_ = false;                     ///< uncounted()
     std::vector<size_t> owner_;                  ///< by slot
     struct Landing {
         int32_t slot;

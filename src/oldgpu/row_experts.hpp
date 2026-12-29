@@ -7,6 +7,7 @@
 #include "oldgpu/down_by_column.hpp"
 #include "oldgpu/expert_product.hpp"
 #include "oldgpu/row_types.hpp"
+#include "oldgpu/side_queues.hpp"
 
 namespace basalt::oldgpu {
 
@@ -49,8 +50,11 @@ size_t scale_tail(int up_type, int down_type);
 /// One layer's experts in FP32: h[i] = the activation of items[i].blob's gate and up rows times x[items[i].row], then
 /// out[items[i].dst] = its down rows times h[i]. Runs of 4, 2 and 1. h holds items * n_ff floats. Up to kItemsInLaunch items
 /// travel with the launches; more are copied to `on_card`, from page-locked memory that stays as it is until then.
+/// With `side`, whose first two queues must be free, runs of different lengths that need a launch each go side by side; s waits for them.
 bool row_experts(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const backend::mx::Item* items,
-                 backend::mx::Item* on_card, const backend::mx::Runs& runs, const float* x, float* h, float* out, std::string& err);
+                 backend::mx::Item* on_card, const backend::mx::Runs& runs, const float* x, float* h, float* out, std::string& err, const SideQueues* side = nullptr);
+/// Whether one of the layer's types is read through a table in shared memory (IQ1, IQ2, IQ3): runs of 1 and longer ones share a launch.
+bool runs_share_launch(const ExpertLayer& l);
 /// Its first half alone: h[i], for a second product of another kind (q4_by_column.hpp).
 bool row_hidden(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const backend::mx::Item* items, backend::mx::Item* on_card,
                 const backend::mx::Runs& runs, const float* x, float* h, std::string& err);

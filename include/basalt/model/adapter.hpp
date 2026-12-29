@@ -110,6 +110,9 @@ struct LoadRequest {
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
     double prefill_cpu_share = -1.0;  ///< --prefill-cpu-share, 0 to 1 (below 0: not given)
+    bool prompt_attention_fast = false;    ///< --prompt-attention fast, for the models whose runtime reads it here
+    bool written_attention_cores = false;  ///< --written-attention cores
+    std::string side_queues = "auto";      ///< --side-queues: auto, on or off, for the models whose runtime reads it here
     int prompt_chunk = 0;             ///< program::CommonOptions::prompt_chunk
     int pool_workers = 0;             ///< CPU pool workers (0: the start-up pick, program::auto_pool_workers)
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;

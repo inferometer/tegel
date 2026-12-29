@@ -11,6 +11,7 @@
 #include "models/qwen35/meta.hpp"
 #include "models/qwen35/sizing.hpp"
 #include "oldgpu/cells.hpp"
+#include "oldgpu/token_rows.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -64,6 +65,9 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         int major = 0;
         few_rows_ = few_rows_ && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, s.device) == cudaSuccess && major >= 8;
     }
+    // a window of copies needs no drafter and may be wider than a drafted one where the few-row kernel takes 16 rows in a pass
+    lookup_ = few_rows_ && window_ > 1 && !mtp_ ? std::max(window_, static_cast<int>(std::min<int64_t>(kLookup, setups.front().chunk))) : window_;
+    for (Stage::Setup& s : setups) s.window = lookup_;
     for (Stage::Setup& s : setups) s.half_cores = s.few_codes = half_cores_;   // few_codes: unless an MLP goes to host memory, below
     if (block_.present) {   // beside the last stage
         uint64_t bytes = 0;
@@ -93,6 +97,18 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         }
         two_cards_ = "split:" + std::to_string(setups[0].last) + "/" + std::to_string(layers);
     }
+    if (lookup_ > window_) {   // the wider buffers only where they push no MLP off its card
+        bool fits = true;
+        for (size_t i = 0; i < setups.size(); ++i) {
+            int64_t room = 0;
+            if (!left(i, room)) return false;
+            fits = fits && room >= 0;
+        }
+        if (!fits) {
+            lookup_ = window_;
+            for (Stage::Setup& s : setups) s.window = window_;
+        }
+    }
     // the fewest MLPs in host memory with which each card holds the rest
     for (size_t i = 0; i < setups.size(); ++i) {
         Stage::Setup& s = setups[i];
@@ -115,8 +131,8 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     }
     // the CPU's rows are FP32, and an MLP's arithmetic must not hang on where it lies
     if (std::any_of(setups.begin(), setups.end(), [](const Stage::Setup& s) { return s.hosted > 0; })) {
-        for (Stage::Setup& s : setups) s.few_codes = false;
-        few_rows_ = false;
+        for (Stage::Setup& s : setups) s.few_codes = false, s.window = window_;
+        few_rows_ = false, lookup_ = window_;
     }
     return true;
 }
@@ -155,6 +171,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         mtp_ = true, window_ = std::min(req.spec, moe ? Stage::kWindow : Stage::kLayerWindow);
     }
 
+    lookup_ = window_;   // place() widens it where the few-row kernel runs
     int8_kv_ = req.kv == "int8";
 
     std::vector<Stage::Setup> setups;
@@ -229,16 +246,10 @@ bool Model::embed(const int32_t* tokens, int n, float* out) {
     int elems = 0, bytes = 0;
     if (t == nullptr || !lowbit::geometry(type, elems, bytes) || E % elems != 0 || t->elements() != static_cast<uint64_t>(E) * static_cast<uint64_t>(pack_.geo.n_vocab))
         return err_ = "token_embd.weight is missing or of a type this runtime does not read", false;
-    const uint8_t* base = pack_.file->tensor_data(*t);
-    const size_t row = static_cast<size_t>(E / elems) * static_cast<size_t>(bytes);
+    const basalt::oldgpu::TokenRows table{static_cast<int>(t->type), pack_.file->tensor_data(*t), pack_.geo.n_vocab, E};
     for (int r = 0; r < n; ++r) {
         if (tokens[r] < 0 || tokens[r] >= pack_.geo.n_vocab) return err_ = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
-        const uint8_t* from = base + static_cast<size_t>(tokens[r]) * row;
-        float* to = out + static_cast<size_t>(r) * static_cast<size_t>(E);
-        if (type == backend::QuantFormat::BF16)
-            for (int i = 0; i < E; ++i) to[i] = lowbit::bf16_to_f32(lowbit::ld16(from + 2 * i));
-        else
-            for (int i = 0; i < E; ++i) to[i] = lowbit::decode_elem(type, from + i / elems * bytes, i % elems);
+        table.row(tokens[r], 1.0f, out + static_cast<size_t>(r) * static_cast<size_t>(E));
     }
     return true;
 }
@@ -271,11 +282,13 @@ basalt::oldgpu::Dflash2::Setup Model::drafter(const Stage* last) {
 
 // A step's price by the rows it checks, with every MLP on cards that have q8_few_kernel: one row and two take the chains, and
 // from the few-row kernel on a further row costs about a fortieth of the first. Measured on an RTX A4000 with the UD-IQ3_XXS file at a
-// depth of 8,192 (docs/oldgpu/QWEN38_27B.md); the server's own times replace them as rounds are timed.
+// depth of 8,192 (docs/oldgpu/QWEN38_27B.md); the server's own times replace them as rounds are timed. From 9 rows on the kernel
+// holds two rows a thread, so the price steps there and is nearly level to 16: measured the same way after 2,048 tokens (82 windows of
+// 16 rows, 20 of 9 to 15) and raised by the ratio of the two depths' prices of 8 rows.
 int Model::window_shape(double* check, double* rest, int n) const {
     if (!few_rows_ || mtp_) return 0;   // the layer drafter's steps are not in the table
-    static constexpr double kCheck[] = {40.0, 47.0, 56.0, 59.0, 62.0, 63.0, 64.0, 65.0};
-    const int rows = std::min({n, window_, static_cast<int>(std::size(kCheck))});
+    static constexpr double kCheck[] = {40.0, 47.0, 56.0, 59.0, 62.0, 63.0, 64.0, 65.0, 82.0, 83.0, 84.0, 86.0, 87.0, 88.0, 88.0, 88.0};
+    const int rows = std::min({n, lookup_, static_cast<int>(std::size(kCheck))});
     for (int t = 0; t < rows; ++t) check[t] = kCheck[t], rest[t] = !drafter_ ? 0.0 : t == 0 ? 8.0 : 10.5;   // the drafter's pass, head and taps
     return rows;
 }
@@ -320,7 +333,7 @@ bool Model::catch_up(int32_t token) {
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     err_.clear();
-    if (n < 1 || n > (prompt ? chunk_ : window_) || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
+    if (n < 1 || n > (prompt ? chunk_ : lookup_) || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     if (!prompt && !settle()) return false;
     const basalt::oldgpu::FeedRoom room = basalt::oldgpu::feed_room(pos_, n, prompt, context_, read_to_, written_);
     if (!hold_kv(room.positions, room.give_back)) return false;
