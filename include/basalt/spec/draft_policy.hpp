@@ -64,6 +64,7 @@ public:
     /// it: a width not timed yet costs what the nearest timed one does times the shape between them, no width is tried only to
     /// learn its price, and plain rounds are not timed apart, as the shape says what one costs beside a drafted step.
     void shape(std::span<const double> check, std::span<const double> rest);
+    bool priced() const { return shaped_; }   // whether shape() gave it a model's prices
     /// For a log of the steps: why the last window() or choose_window() took a width that was not its best by price ('w': one row
     /// past it, to learn its price; 'f': a lookup's whole proposal, for the same; 'o': old prices are tried again; 0: by price),
     /// and why draft_next() last said no ('p': plain rounds are timed; 'r': drafting was behind them and rests).
