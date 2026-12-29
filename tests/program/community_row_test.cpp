@@ -36,6 +36,7 @@ CommunityRow plain_row() {
     r.ram_gib = 64; r.ram_gbps = 78.2; r.os = "Linux"; r.quant = "NVFP4";
     r.prefill_16k_tps = 1234.5; r.prefill_64k_tps = 2345.6; r.decode_tps = 345.7;
     r.tests[0] = {400.1, 62.5, 3.2}; r.tests[1] = {500.3, 80.0, 4.1}; r.tests[2] = {300.2, 0, 0};   // prose did not draft
+    r.rounding = "prompt-attention,row-inputs";
     r.engine_args = "--gpu 0,1 --max-context 8192 --kv int8";
     return r;
 }
@@ -47,7 +48,7 @@ CommunityRow odd_row() {
     r.gpus = {{"Card \"X\"\tTi", 24, 300, "", 0}};   // no link figures: the optional keys are left out
     r.cpu.clear(); r.ram_gbps = 0;
     for (CommunityTest& t : r.tests) t = CommunityTest();   // no per-test figures, no engine arguments
-    r.engine_args.clear();
+    r.rounding.clear(), r.engine_args.clear();
     r.notes = "line\nbreak \xE2\x82\xAC \x01\x7f";
     return r;
 }
@@ -133,6 +134,7 @@ int main(int argc, char** argv) {
         "  \"prefill_64k_tps\": 2345.6,\n  \"decode_tps\": 345.7,\n"
         "  \"decode_conv_tps\": 400.1,\n  \"decode_struct_tps\": 500.3,\n  \"decode_prose_tps\": 300.2,\n"
         "  \"accept_conv_pct\": 62.5,\n  \"accept_struct_pct\": 80.0,\n  \"draft_len_conv\": 3.2,\n  \"draft_len_struct\": 4.1,\n"
+        "  \"rounding\": \"prompt-attention,row-inputs\",\n"
         "  \"engine_args\": \"--gpu 0,1 --max-context 8192 --kv int8\"\n}";
     std::string out, err;
     check(community_row_text(plain_row()) == one, "the row text", community_row_text(plain_row()));

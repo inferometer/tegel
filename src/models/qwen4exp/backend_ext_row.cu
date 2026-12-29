@@ -291,7 +291,7 @@ RowProduct tokens_of(RowProduct p, bool rest) {
     p.out += static_cast<int64_t>(kNarrowTokens) * p.out_stride;
     if (p.raw != nullptr) p.raw += static_cast<int64_t>(kNarrowTokens) * p.out_stride;
     if (p.post == RowPost::HcMix || p.post == RowPost::SwiGlu) p.aux += static_cast<int64_t>(kNarrowTokens) * p.aux_stride;
-    if (p.post == RowPost::Copy || p.post == RowPost::SwiGlu) p.x += static_cast<int64_t>(kNarrowTokens) * p.x_stride;
+    if (p.post == RowPost::Copy || p.post == RowPost::SwiGlu || p.data == nullptr) p.x += static_cast<int64_t>(kNarrowTokens) * p.x_stride;   // the others find their rows by token[]
     if (p.state_out != nullptr) p.state = p.state_out;   // the history goes on from the tokens before
     return p;
 }
@@ -328,7 +328,7 @@ Result row_products_op(backend::Device& device, const RowProductsArgs& args) {
         if (p.post == RowPost::HcMix && p.rows % 4 != 0)
             return err("row_products: rows do not divide");
         lanes[i] = false;
-        if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy) {
+        if (p.post == RowPost::SwiGlu || p.post == RowPost::Copy || (p.post == RowPost::GdnConv && p.data == nullptr)) {
             blocks += (p.rows + kProductThreads - 1) / kProductThreads;
         } else {
             if (!linear_format_supported(p.fmt) || (p.as_bf16 && !rounds_to_bf16(p.fmt)))

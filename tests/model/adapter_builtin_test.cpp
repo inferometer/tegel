@@ -233,6 +233,14 @@ int main(int argc, char** argv) {
         check(q->planned_spec(*o) == 6, "qwen4exp keeps --spec with a separate MTP cap");
 
         check(lossy_of(*q, {}).empty(), "qwen4exp with no flag is not lossy");
+        const auto rows = lossy_of(*q, {"--row-inputs", "int16"});
+        check(rows.size() == 1 && rows[0].flag == "--row-inputs int16" && lossy_of(*q, {"--row-inputs", "fp32"}).empty(),
+              "qwen4exp --row-inputs int16 is lossy, fp32 is not");
+        std::string value;
+        check(model::own_choice(model::Flag::row_inputs, {"int16", "fp32"}, value, "test") && value == "int16" &&
+                  model::own_choice(model::Flag::row_inputs, {"int16", "fp32"}, value = "fp32", "test") && value == "fp32" &&
+                  !model::own_choice(model::Flag::row_inputs, {"int16", "fp32"}, value = "auto", "test"),
+              "a choice of the model's own: its first word is the default, a word it lacks is refused");
         const auto one = lossy_of(*q, {"--route-tail-skip", "7"});
         check(one.size() == 1 && one[0].flag == "--route-tail-skip" &&
                   one[0].effect == "--route-tail-skip 7 drops low-ranked missed experts",
