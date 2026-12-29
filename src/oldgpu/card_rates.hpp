@@ -42,6 +42,15 @@ double link_rate(cudaStream_t s);
 /// that was idle raises its clock only after some work (kClockWait), and a prompt runs at the raised one.
 double product_rate(cudaStream_t s, int type, const uint8_t* host, int n_out, int n_in, bool cores, bool half_cores, double warm = 0.0);
 
+/// Multiply-adds a second of the current card's FP16 tensor cores with FP32 sums (`wide`) and with FP16 sums (`half`),
+/// products of eight terms on registers; zeros without the cores. Some cards sum in FP32 at half the rate of FP16 sums
+/// (an RTX 3070 and an RTX 2070 SUPER did, an RTX 3060 and an RTX A4000 did not): a kernel that may take either form
+/// chooses by these, never by a card's name.
+struct CoreSums {
+    double wide = 0.0, half = 0.0;
+};
+CoreSums core_sum_rates(cudaStream_t s, double warm = 0.0);
+
 /// Work after which an idle card's clock has risen.  Timed in groups of 27 to 43 ms, an RTX 3070 gave 12,780 G weights a
 /// second for 136 ms and 14,080 from 163 ms on (1,725 to 1,950 MHz), an RTX 2070 SUPER 8,080 for 173 ms and 9,660 from
 /// 211 ms on (1,605 to 1,995 MHz).
