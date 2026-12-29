@@ -198,8 +198,9 @@ double DraftPolicy::line(int t, bool lately) const {
 }
 
 // Where every round has a match (a long copy) no round of one row is timed, the scale follows the windows alone, and a
-// row that costs more than a token is never noticed: after kStale rounds without one, a round stays plain
-bool DraftPolicy::plain_due() const { return timed_ && round_ > 0 && !recent(1); }
+// row that costs more than a token is never noticed: after kStale rounds without one, a round stays plain. Not with a
+// model's prices, which say what a row costs beside the windows.
+bool DraftPolicy::plain_due() const { return timed_ && !shaped_ && round_ > 0 && !recent(1); }
 
 bool DraftPolicy::retry_due() const { return timed_ && windows_at_ > 0 && round_ - windows_at_ > retry_wait_; }
 
