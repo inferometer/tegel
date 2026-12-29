@@ -75,6 +75,23 @@ DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_s
     }
 }
 
+void DraftPolicy::shape(std::span<const double> check, std::span<const double> rest) {
+    const int n = static_cast<int>(std::min<size_t>({check.size(), rest.size(), kMaxT}));
+    if (n < 1 || check[0] + rest[0] <= 0.0) return;
+    const std::array<double, kMaxT + 1> prior = shape_;
+    for (int t = 1; t <= kMaxT; ++t) {
+        const int u = std::min(t, n);   // past the model's table: its last width, and on from there as the prior grows
+        shape_[t] = (check[u - 1] + rest[u - 1]) / (check[0] + rest[0]) * prior[t] / prior[u];
+    }
+    plain_share_ = check[0] / (check[0] + rest[0]);
+    shaped_ = true;
+}
+
+double DraftPolicy::plain_rate() const {
+    if (p_ms_ > 0) return 1.0 / p_ms_;
+    return shaped_ && scale_ > 0 ? 1.0 / (cost_ms(1) * plain_share_) : 0.0;
+}
+
 int DraftPolicy::bucket(int match) {
     return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3;
 }
@@ -122,7 +139,15 @@ bool DraftPolicy::dear_tile(int t) const {
 }
 
 int DraftPolicy::drafts(int n, int most) {
-    if (every_ >= kMaxT || most < every_) return n;
+    if (every_ >= kMaxT || most < every_) {
+        if (!shaped_) return n;
+        // every draft that a window can pay for at the model's prices if all of them hold, whatever the last window took
+        int widest = 1;
+        double best = 1.0 / cost_ms(1);
+        for (int t = 2; t <= std::min(most + 1, max_t_); ++t)
+            if (const double r = t / cost_ms(t); r > best * (1.0 + margin_)) best = r, widest = t;
+        return std::max(n, widest - 1);
+    }
     int tile = every_;
     while (2 * tile <= std::min(most + 1, max_t_)) tile *= 2;
     asked_next_ = n + 1 >= every_ && tile > every_ && whole_ >= kWholeRuns && !dear_tile(tile);
@@ -133,6 +158,15 @@ bool DraftPolicy::recent(int t) const { return base_n_[t] > 0 && round_ - seen_[
 
 double DraftPolicy::base(int t) const {
     if (recent(t)) return base_[t];
+    if (shaped_) {   // the nearest timed width and the model's shape from there: a step is no line
+        for (const bool lately : {true, false}) {
+            if (!lately && base_n_[t] > 0) return base_[t];
+            for (int d = 1; d < kMaxT; ++d)
+                for (const int u : {t - d, t + d})
+                    if (u >= 1 && u <= kMaxT && base_n_[u] > 0 && (!lately || recent(u))) return base_[u] * shape_[t] / shape_[u];
+        }
+        return shape_[t];
+    }
     // what stands in for t, best first: the line through sizes measured lately (the cost of a row now), t's own old
     // measurement, the line through any measured sizes, and only then one measured size scaled by the prior shape
     if (const double b = line(t, true); b > 0) return b;
@@ -198,6 +232,7 @@ void DraftPolicy::new_reply() {
 
 DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, bool sampled) const {
     const int t = std::clamp(t_mtp, 1, max_t_);
+    probed_ = 0;
     if (lookup_k <= 0) {
         Pick p;
         p.t = t;
@@ -246,15 +281,17 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     // need a size not measured yet (or not for long), it is tried (verification keeps the output; only the one
     // round's speed is at stake)
     const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
-    if (t_full > p.t && t_full <= every_ && unmeasured(t_full) && q >= 0.85) {
+    if (!shaped_ && t_full > p.t && t_full <= every_ && unmeasured(t_full) && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
+        probed_ = 'f';
         return p;
     }
     // prices that are old are tested again with one window of two rows, whatever q is, if it would pay at today's price
     if (p.t < 2 && max_t_ >= 2 && retry_due() && (1.0 + q) / fresh_pair_ms() > base * (1.0 + margin_)) {
         p.lookup = true;
         p.t = 2;
+        probed_ = 'o';
     }
     return p;
 }
@@ -276,12 +313,13 @@ int DraftPolicy::window(const float* chance, int n) const {
     }
     // as for lookup windows: a size whose cost is only guessed (or old) is tried a few times when its drafts are
     // likely accepted, so a guessed or stale cost cannot keep the window from ever growing
-    if (best_t < std::min(most, every_) && unmeasured(best_t + 1)) {
+    probed_ = 0;
+    if (!shaped_ && best_t < std::min(most, every_) && unmeasured(best_t + 1)) {
         double joint = 1.0;
         for (int i = 0; i < best_t; ++i) joint *= chance_rate(chance[i]);
-        if (joint >= kProbeChance) ++best_t;
+        if (joint >= kProbeChance) ++best_t, probed_ = 'w';
     }
-    if (best_t == 1 && most >= 2 && retry_pays(chance[0])) best_t = 2;   // old prices: see kRetryMost
+    if (best_t == 1 && most >= 2 && retry_pays(chance[0])) best_t = 2, probed_ = 'o';   // old prices: see kRetryMost
     return best_t;
 }
 
@@ -306,7 +344,7 @@ bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
         e += all;
         if (offered(t, most, e) && e / cost_ms(t) > best) return true;
     }
-    if (best_t == j + 1 && j + 2 <= every_ && unmeasured(j + 2) && joint >= kProbeChance) return true;
+    if (!shaped_ && best_t == j + 1 && j + 2 <= every_ && unmeasured(j + 2) && joint >= kProbeChance) return true;
     return j == 0 && best_t == 1 && retry_pays(chance[0]);
 }
 
@@ -407,7 +445,7 @@ bool DraftPolicy::draft_next() {
         return drafting_;
     }
     // a phase ended: judge it
-    const bool d_known = d_n_ >= kProbeRounds / 2, p_known = p_n_ >= kProbeRounds / 2;
+    const bool d_known = d_n_ >= kProbeRounds / 2, p_known = p_n_ >= kProbeRounds / 2 || shaped_;
     // With a gain asked for, a drafting phase is judged by all its rounds: the last few, which the running rate is made
     // of, say on a text whose drafts nearly pay that it gains about every other time.
     const double d = gain_ > 0.0 && drafting_ && probe_n_ >= kProbeRounds / 2 ? probe_tok_ / probe_ms_ : drafting_rate();
@@ -428,7 +466,7 @@ bool DraftPolicy::draft_next() {
     } else if (!d_known) {
         drafting_ = true;
         left_ = kProbeRounds;
-    } else if (!p_known || (regime_round_ - p_at_ > kPlainStale && (gain_ > 0.0 || d < kPlainSure * pl))) {   // measure plain rounds
+    } else if (!p_known || (!shaped_ && regime_round_ - p_at_ > kPlainStale && (gain_ > 0.0 || d < kPlainSure * pl))) {   // measure plain rounds
         drafting_ = false;
         probing_plain_ = true;
         p_n_ = 0;
@@ -511,7 +549,7 @@ double HeldCopy::cost_ms(int rows) const {
 }
 
 int HeldCopy::width(int regular, int widest) const {
-    if (widest <= regular || streak_ < 2 * regular || ms_ <= 0.0) return regular;
+    if (widest <= regular || streak_ < std::max(2 * regular, wait_) || ms_ <= 0.0) return regular;
     if (n_ <= 0.0) return (4 * streak_) >> std::min(tried_, 8) >= widest ? std::min(widest, streak_) : regular;
     const double s = streak_;
     double best = 1.03 * tok_ / ms_;
@@ -529,6 +567,8 @@ void HeldCopy::observe(bool copied, int regular, int t, int accepted, double rou
     constexpr double kDecay = 0.9;
     if (accepted < t - 1 || (!copied && t < 2)) {
         if (copied && t > regular && n_ <= 0.0) ++tried_;
+        // a text whose copies keep breaking: a wide window that broke off behind another doubles the copy the next waits for
+        if (copied && t > regular && ++cut_ > 1) wait_ = std::min(2 * std::max(wait_, streak_), kMostWait);
         streak_ = 0;
         return;
     }
@@ -540,6 +580,7 @@ void HeldCopy::observe(bool copied, int regular, int t, int accepted, double rou
         ms_ = kDecay * ms_ + round_ms;
         return;
     }
+    cut_ = wait_ = 0;
     n_ = kDecay * n_ + 1.0;
     w_ = kDecay * w_ + t;
     t_ = kDecay * t_ + round_ms;

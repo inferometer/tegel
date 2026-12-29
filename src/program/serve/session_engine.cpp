@@ -15,6 +15,9 @@ int SessionRuntime::init_before_input() {
     policy.emplace(session().policy_window(), 0.03, session().timed_windows() && !o.reproducible, off_card, session().draft_gain());
     bpolicy.emplace(session().policy_window(), 0.03, session().timed_windows() && !o.reproducible, off_card, session().draft_gain());
     if (const int all = session().every_window_to(); all > 0) policy->whole_tiles_above(all), bpolicy->whole_tiles_above(all);
+    double check[basalt::spec::DraftPolicy::kMaxT], rest[basalt::spec::DraftPolicy::kMaxT];
+    if (const int n = session().window_shape(check, rest, basalt::spec::DraftPolicy::kMaxT); n > 0)   // a batch's rounds cost otherwise
+        policy->shape({check, static_cast<size_t>(n)}, {rest, static_cast<size_t>(n)});
     if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);
@@ -148,8 +151,11 @@ int SessionRuntime::init_after_input() {
     start_guard();
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own
     if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
-    std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
+    std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words() + (reads_ahead() ? " read_ahead=1" : "")).c_str(),
                 sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
+    if (o.read_ahead == CommonOptions::ReadAhead::on && !reads_ahead())
+        basalt::log::warn("basalt serve", "--read-ahead on: nothing is read ahead here: it needs a card before Blackwell and one chat on it without a batch slot "
+                                          "(Qwen4 always has one), --prompt-cache above 0 and no --conversation-idle-seconds");
     kv_ceiling_note();
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);

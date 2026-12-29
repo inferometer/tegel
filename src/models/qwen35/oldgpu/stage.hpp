@@ -11,6 +11,7 @@
 #include "oldgpu/attend.hpp"
 #include "oldgpu/dense.hpp"
 #include "oldgpu/gdn.hpp"
+#include "oldgpu/gdn_chunk.hpp"
 #include "oldgpu/host_mlp.hpp"
 #include "oldgpu/read_stop.hpp"
 
@@ -112,9 +113,11 @@ private:
         int hosted = -1;                     ///< its place in host_
         // gated delta net
         Matrix qkv, z, ab, out;              ///< ab: alpha's rows, then beta's
+        Matrix qkv_z;                        ///< qkv's rows, then z's, as one (as_one())
         basalt::oldgpu::gdn::Weights gdn;
         // attention
         Matrix q, k, v, o;
+        Matrix kvq;                          ///< k's rows, then v's and q's, as one (as_one())
         const float *q_norm = nullptr, *k_norm = nullptr;
     };
 
@@ -123,9 +126,14 @@ private:
     template <class T>
     bool host_room(T*& p, size_t count, std::string& err);
     bool floats(const std::string& name, int64_t n, const float*& out, std::string& err);
-    bool scales(const std::string& matrix, Matrix& out, std::string& err);
+    bool row_scales(std::initializer_list<std::string> names, std::vector<float>& out, std::string& err);
+    bool scales(std::initializer_list<std::string> names, Matrix& out, std::string& err);
     /// The rows of `names`' matrices of n_in columns, one below another; without `card` where the pack is mapped.
     bool matrix(std::initializer_list<std::string> names, int64_t n_out, int64_t n_in, Matrix& out, std::string& err, bool card = true);
+    /// `parts` (the matrices of `names`, just loaded one after the other, their rows where they stay) as one matrix with
+    /// a scale a row: a written row then takes one launch for them. Only NVFP4, where the small launches left the card
+    /// half idle; `out` keeps n_out 0 otherwise.
+    bool as_one(std::initializer_list<std::string> names, std::initializer_list<const Matrix*> parts, Matrix& out, std::string& err);
     bool attention_weights(const std::string& p, Layer& l, std::string& err);
     bool mlp_weights(const std::string& p, Layer& l, bool card, std::string& err);
     bool load(std::string& err);
@@ -182,6 +190,7 @@ private:
     float *raw_log_ = nullptr, *h_log_ = nullptr, *ab_log_ = nullptr;   ///< [recurrent layers][window rows]
     float *turns_ = nullptr;
     void* attend_scratch_ = nullptr;
+    uint8_t* gdn_chunks_ = nullptr;   ///< the scratch of gdn_chunk.hpp for a piece; null: the row form reads prompts too
     float* hidden_ = nullptr;                ///< the last forward's rows through the output norm, the last stage's
     int64_t forward_pos_ = 0;
     int forward_rows_ = 0;                   ///< 0: hidden_ holds none
