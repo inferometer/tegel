@@ -38,10 +38,10 @@ struct RowChoice {
 constexpr RowChoice choose_row_inputs(std::string_view flag, RowCards cards, int hosted) {
     const bool own = flag.empty() || flag == "auto";
     const RowInputs asked = row_inputs_of(flag, own_row_inputs(cards));
-    if (asked == RowInputs::Fp32) return {asked, own ? "auto: 16-bit inputs are the default only where every card is an RTX 30 or newer" : "asked for"};
+    if (asked == RowInputs::Fp32) return {asked, own ? "auto: 16-bit inputs are the default only where every card is an RTX 30" : "asked for"};
     if (row_inputs(asked, cards.cores, 0) == RowInputs::Fp32) return {RowInputs::Fp32, "a card of the run has no tensor cores"};
     if (row_inputs(asked, cards.cores, hosted) == RowInputs::Fp32) return {RowInputs::Fp32, "an MLP lies in host memory, and the CPU has FP32 rows only"};
-    return {asked, own ? "auto: every card is an RTX 30 or newer and every MLP lies on the cards" : "asked for"};
+    return {asked, own ? "auto: every card is an RTX 30 and every MLP lies on the cards" : "asked for"};
 }
 constexpr const char* name(RowInputs r) { return r == RowInputs::Int16 ? "int16" : r == RowInputs::Int8 ? "int8" : "fp32"; }
 
