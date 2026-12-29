@@ -393,16 +393,29 @@ has the same bits beside any others, in any block and on any card of a run.
   heads it is 0.17 to 0.51 % of the largest value off, as the kernel before it (0.19 to 0.81 %).
 - **A long prompt in two terms** (Gemma 4's default; `--prompt-attention fast` takes the one rounding above): the written rows'
   two terms in one pass over the keys, 3e-6 to 4.3e-5 of the largest value off the reference. A block then holds half the queries,
-  and on an RTX 20 card, with 64 KB of shared memory a block, 16 for heads of 512. Kernels alone, 512 rows of a full layer over
-  8,192 keys, one rounding to two terms: RTX 3070 5.3 to 13.2 ms, RTX A4000 5.3 to 12.2, RTX 2070 14.4 to 56.2; a window layer 0.39 to
-  0.59 ms (RTX 3070). In whole reads of the 26B A4B the two terms cost 6 % of the speed at 2,048 tokens and 15 % at 8,192 on an RTX
-  3070, and 17 % and 34 % on an RTX 2070, which the five full layers' kernel times explain (calculated for 8,192 tokens on the RTX
-  2070: 1.8 to 2.3 s, measured 2.13 s). Against the FP32 attention, scored on llama.cpp's output, limits of +0.002 for the KLD's
+  where the queries lie in shared memory. Kernels alone, 512 rows of a full layer over 8,192 keys, one rounding to two terms: RTX
+  3070 5.3 to 13.2 ms, RTX A4000 5.3 to 12.2, RTX 2070 12.3 to 22.6; a window layer 0.39 to 0.59 ms (RTX 3070). In whole reads of the
+  26B A4B the two terms cost 6 % of the speed at 2,048 tokens and 15 % at 8,192 on an RTX 3070, and 4 % and 11 % on an RTX 2070. Against the FP32 attention, scored on llama.cpp's output, limits of +0.002 for the KLD's
   bound and -0.3 points for the best token's: on 120 short conversations one rounding -0.0005 (at most +0.0006) and +0.12 (at least
   -0.06), two terms +0.0002 (+0.0014) and 0.00 (-0.19); on 39 conversations of 8,000 and 16,000 tokens one rounding -0.0002
   (+0.0008) and -0.04 (-0.40), two terms -0.0003 (+0.0006) and +0.20 (-0.14). One rounding missed the best token's limit at depth
   by the width of the bound, so it is the flag and two terms the default; the written rows' form below passed both (at most +0.0002,
   at least -0.21). Figures by model and card: [prompt attention](PROMPT_ATTENTION.md).
+- **Queries in the output's place** (heads of 512 on a card with 64 KB of shared memory a block: RTX 20): with the queries in
+  shared memory such a block holds 4 warps of them with one rounding and 2 with two terms, 32 and 16 queries, and one block fills a
+  multiprocessor. The block writes its queries, both terms, into the queries' own place of the output instead, in the order the
+  cores' registers take them (one load of 16 bytes a thread and 32 values), reads them from there at every step and writes its sums
+  over them at the end; shared memory holds a step's keys and values, and a block has 8 warps, 64 queries or 8 written rows. A
+  query's sums keep their order, so no bit changes (the bench's output hashed before and after: equal for a prompt in both forms at
+  three depths and for 1, 2, 4 and 8 written rows, and equal to the RTX 3070's). It needs an output apart from the queries and no
+  gate. Kernels alone, RTX 2070, a full layer of the 26B: 512 rows in two terms over 2,048 / 8,192 / 16,384 keys 12.4 / 56.3 / 114.6
+  to 4.9 / 22.6 / 45.8 ms, with one rounding at 8,192 14.3 to 12.3 ms; 1 / 2 / 4 / 8 written rows at 8,192 keys 287 / 294 / 566 /
+  1,119 to 187 / 190 / 234 / 390 us. Whole reads there (UD-IQ2_XXS, cold, two starts each in both orders): two terms 1,893 to 2,058
+  tok/s at 2,048 tokens and 1,383 to 1,783 at 8,192, one rounding 2,147 to 2,152 and 1,960 to 2,005; a written token 13.7 to 12.5 ms
+  after 2,048 tokens and 14.7 to 13.4 after 8,192, which is more than the kernels' times explain (0.5 ms): not looked into. On an RTX
+  3070, with 100 KB a block, the same plan is slower than queries in shared memory (two terms 25.6 to 42.1 us a row, one rounding
+  10.3 to 11.8), so those cards keep them there. Tried and dropped: the second terms made again from the FP32 rows at every step (58
+  % slower on the RTX 2070), first terms in shared memory and second ones in the output (RTX 3070: 32.1 us), 3 warps.
 - **Written rows and short prompt parts:** a row's keys are divided into parts on the grid, every part a block of its own, and the
   parts are joined in one order. These rows wait for memory, not for products, so queries, softmax weights and derived keys are two FP16
   terms each (the value and what its rounding left) with a product for each: 3e-6 to 4.3e-5 of the largest value off the reference,
