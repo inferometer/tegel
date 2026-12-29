@@ -1076,7 +1076,22 @@ has the same bits beside any others, in any block and on any card of a run.
     fp32's text in all eight lines, and each drafted text is its plain one. Of the 27B's drafted gain after 2,048 (31.6 to 20.1 ms),
     9.1 ms is the wider window that rounded rows open (45 steps become 31; the window of up to 16 rows runs on the int8 tensor cores of
     RTX 30 only) and 2.4 ms the cheaper step. Under the power limit the card clocked lower with int16 than with int8 or fp32 (the 27B:
-    1,230 to 1,243 MHz against 1,304), which is part of why int8 stays ahead. Not timed on RTX 20; on a GTX card it does nothing.
+    1,230 to 1,243 MHz against 1,304), which is part of why int8 stays ahead. On a GTX card it does nothing.
+  - **With an RTX 20 card in the run,** Muse GSQ-RCO-IQ3_S split over an RTX 3070 (220 W) and an RTX 2070 SUPER (240 W), layers 0 to 36
+    and 37 to 51 with the head, no MLP in host memory, FP16 keys and values, cold prompt, 128 tokens written, fp32 / int16 / int16 / fp32
+    (33c524152154), ms a token, in brackets the drafts kept of those tried:
+
+    | | fp32 | int16 | |
+    |---|---|---|---|
+    | after 2,048 | 44.90, 44.98 | 43.85, 43.83 | 2.4 % faster |
+    | after 8,192 | 45.58, 45.45 | 44.18, 44.24 | 2.9 % faster |
+    | with the drafter, after 2,048 | 26.28, 26.25 (104 of 157) | 27.23, 27.68 (100, 99 of 117) | 4.5 % slower |
+    | with the drafter, after 8,192 | 36.29, 37.20 (90, 91 of 194, 195) | 41.50, 36.98 (83, 82 of 152, 120) | undecided |
+
+    int16 wrote fp32's text in every line. So `auto` stays FP32 with an RTX 20 card in the run, and `--row-inputs int16` is a fair choice
+    there for a run without a drafter. The two int16 runs of the last line differ by 12 %, with other numbers of drafts tried, so that
+    line decides nothing. Why the drafter loses with int16 here is not measured; the reading is that the window of up to 16 rounded
+    rows exists only where every card is an RTX 30, so a drafted window pays for 16-bit rows without it. The 27B is not timed on RTX 20.
   - **Accuracy,** the same program on RTX A4000 cards, int16 minus FP32 written rows; conversations against the BF16 model, long texts
     (six of 995 rows) against exact FP32 arithmetic; the 27B's replies in the conversations are Muse's words. Limits +0.002 and -0.3 points:
 

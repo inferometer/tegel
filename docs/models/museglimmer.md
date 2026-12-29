@@ -199,8 +199,10 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
   that was found on 72 chats and on six texts after 16,000 and 32,000 tokens
   ([techniques, 46](../oldgpu/TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). That run used GSQ-RCO IQ3_S alone, a file
   with 67 % of its matrices' bytes in the types IQ1 to IQ3. It is the default (`auto`) for a file led by those types where every card
-  of the run is an RTX 30 and the whole model lies on the cards; a file led by higher types would keep exact rows until it has a run; on RTX 20 it is not timed, so `auto` stays exact there, and
-  `--row-inputs fp32` is the way back.
+  of the run is an RTX 30 and the whole model lies on the cards; a file led by higher types would keep exact rows until it has a run.
+  `--row-inputs fp32` is the way back. With an RTX 20 card in the run `auto` stays exact: split over an RTX 3070 and an RTX 2070 SUPER,
+  `int16` wrote 43.8 ms a token where exact rows take 44.9 without the drafter (2 to 3 % faster, also after 8,192 tokens) and 27.5
+  where they take 26.3 with it, so there it is a fair choice only for a run without a drafter.
   Version 1.3 wrote the types IQ1 to IQ3 with 16-bit activations in another order of sums.
   A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
   which stays FP32 when one of the cards has no tensor cores.
