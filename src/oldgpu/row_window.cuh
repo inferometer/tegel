@@ -8,10 +8,11 @@
 
 namespace basalt::oldgpu::row {
 
-/// Block (b, r) of T threads: T / 8 * M weight rows with the activation rows V r to V r + V - 1, those past `rows` left out.
+/// Block (b, r) of T threads: T / 8 * M weight rows with the activation rows V r to V r + V - 1, those past `rows` left out;
+/// out is `by` times the sums for a type of row_product_scales.
 template <QuantFormat F, int M, int V, int T>
 __global__ void window_kernel(const uint8_t* __restrict__ w, int64_t row_bytes, int n_out, int n_in, const float* __restrict__ x,
-                              float* __restrict__ out, int64_t ld_out, int rows) {
+                              float* __restrict__ out, int64_t ld_out, int rows, float by) {
     constexpr int kFours = kSpan / 4, kMine = V * kFours / T;
     __shared__ float4 held[2][V][kFours];
     const int t = threadIdx.x % kRowThreads, o = (blockIdx.x * (T / kRowThreads) + threadIdx.x / kRowThreads) * M, first = blockIdx.y * V;
@@ -73,7 +74,7 @@ __global__ void window_kernel(const uint8_t* __restrict__ w, int64_t row_bytes, 
 #pragma unroll
                 for (int i = 0; i < 4; ++i) l[i] += __shfl_down_sync(0xFFFFFFFFu, l[i], off);
             l[0] += l[2], l[1] += l[3];
-            if (t == 0 && o + m < n_out && first + k < rows) out[(first + k) * ld_out + o + m] = l[0] + l[1];
+            if (t == 0 && o + m < n_out && first + k < rows) out[(first + k) * ld_out + o + m] = kRowScaled<F> ? (l[0] + l[1]) * by : l[0] + l[1];
         }
 }
 
@@ -84,7 +85,7 @@ int launch_window(const RowCall& c) {
     if (groups == 0 || c.n_in % kSpan != 0) return 0;
     constexpr int kRows = T / kRowThreads * M;
     window_kernel<F, M, V, T><<<dim3(static_cast<unsigned>((c.n_out + kRows - 1) / kRows), static_cast<unsigned>(groups)), T, 0, c.stream>>>(
-        c.w, c.row_bytes, c.n_out, c.n_in, c.x, c.out, c.ld_out, c.rows);
+        c.w, c.row_bytes, c.n_out, c.n_in, c.x, c.out, c.ld_out, c.rows, c.by);
     return min(groups * V, c.rows);
 }
 

@@ -57,14 +57,16 @@ std::vector<float> reference(QuantFormat f, const std::vector<uint8_t>& w, int n
     return out;
 }
 
-bool check(QuantFormat f, int n_out, int n_in) {
+/// `by`: a scale that row_product is to give its sums as it stores them.
+bool check(QuantFormat f, int n_out, int n_in, float by = 1.0f) {
     constexpr int kRows = 64;
     const std::vector<uint8_t> w = random_rows(f, n_out, n_in, 7u * static_cast<unsigned>(f) + static_cast<unsigned>(n_in));
     std::vector<float> x(static_cast<size_t>(kRows) * n_in);
     std::mt19937 rng(11);
     std::normal_distribution<float> normal(0.0f, 1.0f);
     for (float& v : x) v = normal(rng);
-    const std::vector<float> want = reference(f, w, n_out, n_in, x, kRows);
+    std::vector<float> want = reference(f, w, n_out, n_in, x, kRows);
+    for (float& v : want) v *= by;
     const size_t ld = static_cast<size_t>(n_out) + 3;   // the rows of out stand apart
     const Dev dw(w.size(), w.data()), dx(x.size() * 4, x.data()), dy(ld * kRows * 4);
     size_t wrong = 0, values = 0;
@@ -74,7 +76,7 @@ bool check(QuantFormat f, int n_out, int n_in) {
             std::string err;
             cudaMemset(dy.p, 0xff, ld * kRows * 4);
             const bool ran = basalt::oldgpu::row_product(nullptr, f, static_cast<const uint8_t*>(dw.p), n_out, n_in, static_cast<const float*>(dx.p) + static_cast<size_t>(first) * n_in,
-                                                         static_cast<float*>(dy.p), static_cast<int64_t>(ld), rows, err);
+                                                         static_cast<float*>(dy.p), static_cast<int64_t>(ld), rows, err, by);
             const cudaError_t e = cudaMemcpy(got.data(), dy.p, got.size() * 4, cudaMemcpyDeviceToHost);
             if (!ran || e != cudaSuccess) {
                 std::printf("%s: %s\n", quant_format_name(f), ran ? cudaGetErrorString(e) : err.c_str());
@@ -104,6 +106,7 @@ int main() {
                                 QuantFormat::IQ4_NL, QuantFormat::IQ4_XS, QuantFormat::IQ1_S, QuantFormat::IQ1_M,
                                 QuantFormat::NVFP4, QuantFormat::MXFP4, QuantFormat::MXFP8}) {
         for (const int n_in : {256, 768, 5120}) ok = check(f, 77, n_in) && ok;
+        if (basalt::oldgpu::row_product_scales(f)) ok = check(f, 4101, 768, 0.0371f) && ok;
         ok = check(f, 4101, 256) && ok;   // some kernels take another shape for many rows
         if (lowbit::block_elems(f) <= 32)   // an odd number of blocks: every other row may begin half a word late
             for (const int n_in : {288, 1120}) ok = check(f, 77, n_in) && ok;
