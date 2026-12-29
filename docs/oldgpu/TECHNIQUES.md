@@ -36,9 +36,9 @@ The last two are dense: they have no experts.
 | [14 Prompt attention on tensor cores](#14-prompt-attention-on-tensor-cores) (RTX) | yes | yes | yes | yes | yes | yes | yes |
 | [15 One read of the weights for a few rows](#15-one-read-of-the-weights-for-a-few-rows) | yes | yes | yes | yes | yes | yes | yes |
 | [16 Recurrence beside the next products](#16-recurrence-beside-the-next-products) | **COULD** | **COULD** | yes | **COULD** | - | **COULD** | - |
-| [30 Recurrence in chunks on tensor cores](#30-recurrence-in-chunks-on-tensor-cores) (RTX) | yes | **COULD** | **COULD** | - | - | **COULD** | - |
-| [31 Hyper-connection products on tensor cores](#31-hyper-connection-products-on-tensor-cores) (RTX) | yes | **COULD** | - | - | - | - | - |
-| [32 BF16 products on tensor cores](#32-bf16-products-on-tensor-cores) (RTX) | yes | **COULD** | - | - | - | - | - |
+| [30 Recurrence in chunks on tensor cores](#30-recurrence-in-chunks-on-tensor-cores) (RTX) | yes | tried | **COULD** | - | - | **COULD** | - |
+| [31 Hyper-connection products on tensor cores](#31-hyper-connection-products-on-tensor-cores) (RTX) | yes | yes (s) | - | - | - | - | - |
+| [32 BF16 products on tensor cores](#32-bf16-products-on-tensor-cores) (RTX) | yes | yes (s) | - | - | - | - | - |
 | [17 Short list of logits from the card](#17-short-list-of-logits-from-the-card) | yes | yes | yes | yes | **COULD** | **COULD** (e) | **COULD** (e) |
 | [34 An estimate before the output matrix](#34-an-estimate-before-the-output-matrix) (option) | yes | COULD | - | - | - | COULD | - |
 | [18 Routes written straight to host memory](#18-routes-written-straight-to-host-memory) | yes | yes | **COULD** | **COULD** | yes | - | - |
@@ -65,7 +65,7 @@ The last two are dense: they have no experts.
 | [40 Written rows in 8 bits, read where the weights lie](#40-written-rows-in-8-bits-read-where-the-weights-lie) | (m) | (m) | (m) | (m) | (m) | yes | yes |
 | [43 A chunk's rows rounded once for its experts](#43-a-chunks-rows-rounded-once-for-its-experts) | yes | yes | **COULD** | **COULD** | **COULD** | - | - |
 | [44 Experts of a few tokens in several queues](#44-experts-of-a-few-tokens-in-several-queues) | yes | yes (f) | **COULD** | **COULD** | **COULD** | - | - |
-| [46 Written tokens with inputs in 16 bits](#46-written-tokens-with-inputs-in-16-bits) (option) | yes | **COULD** | **COULD** | **COULD** | **COULD** | - | - |
+| [46 Written tokens with inputs in 16 bits](#46-written-tokens-with-inputs-in-16-bits) (option) | yes | yes (t) | **COULD** | **COULD** | **COULD** | - | - |
 | [47 A prompt's last layer stops at the keys and values](#47-a-prompts-last-layer-stops-at-the-keys-and-values) | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** | yes | yes |
 | [48 An invalid number ends the run](#48-an-invalid-number-ends-the-run) | yes | yes | yes | yes | yes | yes | yes |
 | [44 One attention kernel on tensor cores for wide heads, written rows in two terms](#44-one-attention-kernel-on-tensor-cores-for-wide-heads-written-rows-in-two-terms) (RTX) | (n) | (n) | (n) | (n) | (n) | (n) | (r) |
@@ -73,7 +73,7 @@ The last two are dense: they have no experts.
 - (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
 - (b) Windows of up to 64 rows. From 8 or 9 rows the CPU was too slow on the two machines measured, and the window crosses the link whole.
 - (c) `--gpu-mode peer` is refused. The second card helps only inside a split, see 10.
-- (d) Not the hyper-connections, which stay in FP32: see "Tried, no gain".
+- (d) Not the hyper-connections, which stay in FP32 without (s): see "Tried, no gain".
 - (e) A greedy token is found on the card already. A sampled one copies every logit.
 - (f) Never timed with this model.
 - (g) On by default with two cards. One card was not measured, so there it is off by default.
@@ -88,6 +88,8 @@ The last two are dense: they have no experts.
 - (p) `--kv zha`, off by default. It is 1.5 to 2.7 times as far from FP16 as INT8 up to 38,000 tokens, and 3 (a coding agent) to 15 times (a dialogue) from 92,000 on, with a loss of likelihood; on an RTX A4000 it wrote 11 to 20 % faster than INT8 after 100,000 tokens and 2 to 13 % slower after 8,000, on an RTX 2070 SUPER 4 to 6 % faster and level.
 - (q) The same runtime and the same flag. Never run with this model.
 - (r) Written rows only, behind `--written-attention cores`, off until its accuracy gate has run. Gemma 4, which has no column here, takes both forms by default.
+- (s) `--prompt-products fast`, off by default: 20 to 27% faster reads, and not shown to keep the output at 60,000 tokens. [Speed and price](../precision/qwen38-flash-next.md#old-gpu-prompts).
+- (t) With `--row-inputs int16` only: neither its accuracy nor its speed is measured with this model.
 
 ## Experts and the link
 
@@ -379,9 +381,9 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 ### 13 Integer products for prompts
 - **What:** above 64 new tokens activations are rounded to 8 bits (16 against Q8_0 weights). RTX cards multiply on tensor cores, GTX 10 and GTX 16
   with byte dot products (dp4a). Up to 64 tokens and all written ones stay exact FP32. Qwen4's runtime rounded to 16 bits for every dense product,
-  which is two passes; the 35B-A3B now takes 8 bits for all of them, the hyper-connections and the n-gram embedding included. One product of
+  which is two passes; the 35B-A3B now takes 8 bits for all of them, the hyper-connections and the n-gram embedding included. Flash-Next keeps
+  16 bits, and takes 8 with `--prompt-products fast` ([measured](../precision/qwen38-flash-next.md#old-gpu-prompts)). One product of
   8192 x 2048 Q5_K values with 512 rows, RTX 2070 SUPER: 1,140 us with 16 bits, 740 us with 8; a read of the hyper-connections 848 and 717 us.
-  Flash-Next keeps 16 bits until its own outputs are measured with 8 (`shape::dense_rows_8bit`).
   RTX 20 turns a block's integer sum into a float by a subtraction in place of a conversion, whose units are few there. Same bits. 4096 x 4096 values
   with 512 rows in 8 bits, RTX 2070 SUPER: Q3_K 0.744 to 0.584 ms, IQ4_XS 0.506 to 0.433, IQ3_S 0.588 to 0.538, Q4_K 0.542 to 0.517. RTX 30
   gains nothing by it and keeps the conversion.
@@ -1057,11 +1059,11 @@ has the same bits beside any others, in any block and on any card of a run.
   lies, by the card, or by the rows of a window. The kernel tests compare every type on the card with the CPU's rows. In the model, 63 tokens read and
   200 written gave the same logits on a GTX 1080, an RTX 2070 and an RTX 3070, plain and in windows, with 70 to 92 % of the experts found on the card. A CPU
   without AVX2 keeps the experts in FP32, on the cards too; the start says so.
-- **When:** Qwen4's `auto`, the default, takes it where every card of the run is an RTX 30, else FP32 (`rows_in_int16()`), so a pair with
-  an older card stays in FP32. The flag works on every card, but older ones lose by it. The server's status
+- **When:** the 35B-A3B's `auto`, the default, takes it where every card of the run is an RTX 30, else FP32 (`shape::rows_in_int16()`), so a
+  pair with an older card stays in FP32. Flash-Next's `auto` is FP32 on every card, for its accuracy with 16 bits is not measured. The flag works on every card, but older ones lose by it. The server's status
   and a community run's record name it (`rounding`: `row-inputs`).
 - **Where:** `src/oldgpu/q16_rows.*` with the kernels of 40 (`q8_block.cuh`), `row_experts_int16.*`, `src/backend/common/cpu_expert_rows_int16.cpp`;
-  `fine()` and `experts_int16()` in Qwen4's runtime. Qwen4-35B-A3B has it; Muse and the 27B take it on request (`Room::few_fine`), on the card only
+  `fine()` and `experts_int16()` in Qwen4's runtime. Qwen4-35B-A3B has it, Flash-Next on request; Muse and the 27B take it on request (`Room::few_fine`), on the card only
   (below).
 - **What it costs in accuracy:** nothing was found, Qwen4-35B-A3B-UD-IQ4_XS on an RTX A4000, every scored row by the written tokens' path, 16 bits minus FP32.
   The conversations are scored against the BF16 model, the long texts against exact FP32 arithmetic. The bounds hold at 95 % on one side; the limits, set
@@ -1194,8 +1196,9 @@ has the same bits beside any others, in any block and on any card of a run.
   gates in one row, which the kernel's arguments name), on runs whose cards all have FP16 tensor cores. Kernels alone, its layer
   of 512 rows on an RTX A4000 at 140 W: 224.9 us in chunks against 185.7 (inputs) + 585.5 (scan) of the row form. In the engine
   and its gate it was measured together with 42 and the 27B's more types of 40: [figures](QWEN38_27B.md).
-- **Gap:** Flash-Next has the kernels (3 value heads a key head are tested) and keeps the row form until its outputs are measured.
-  NemoChonk's recurrence has another form.
+- **Not for Flash-Next:** it has the kernels (3 value heads a key head are tested) and keeps the row form: together with 31, 32 and
+  8-bit rows the chunks moved two conversations away from FP32, see [qwen38-flash-next.md](../precision/qwen38-flash-next.md#old-gpu-prompts).
+- **Gap:** NemoChonk's recurrence has another form.
 
 ### 31 Hyper-connection products on tensor cores
 - **What:** a read of Qwen4's hyper-connections multiplies the normalized residual (8,192 wide) by two matrices of few outputs
@@ -1203,7 +1206,7 @@ has the same bits beside any others, in any block and on any card of a run.
   the products to the FP16 tensor cores with FP32 sums. The matrix of few outputs has its inputs divided among blocks, which leave
   their sums to be added in order; the second product applies the gate and mixes the streams where its sums are.
 - **When:** RTX cards, feeds in the prompt arithmetic. Not with a GTX card in the run. Changes the output, as 13 does.
-- **Where:** `src/models/qwen4exp/backend_ext_hc_chunk.*`, chosen by `shape::hc_on_cores`.
+- **Where:** `src/models/qwen4exp/backend_ext_hc_chunk.*`, with Q8_0 and Q6_K matrices (the 35B-A3B) or BF16 ones (Flash-Next).
 - **Measured:** a read of 512 rows, kernels alone, RTX 2070 SUPER: 722 us with 8-bit rows, 475 us; against FP32 the error is 5.7e-4
   of the rms, 1.3e-2 with 8-bit rows. Outputs: [qwen4-35b-a3b.md](../precision/qwen4-35b-a3b.md).
 - **The norm before them:** the kernel that takes the pending write, norms the streams and rounds them had a block for each
@@ -1216,10 +1219,18 @@ has the same bits beside any others, in any block and on any card of a run.
   (`hc_tall_tiles()`); RTX 30 keeps 128. Same bits. The norm and both products alone, 2,048 rows, us, before, with the injection along, and with tall
   tiles too: RTX 2070 SUPER 1,901 to 2,206, 1,816 to 1,825, 1,670 to 1,711; RTX 3070 1,253 to 1,344, 1,240 to 1,270, 1,324 to 1,423; RTX 3060 at 100 W
   2,004 to 2,015, 1,974, 1,937 (there only the first product's tile was tall).
+- **Without tensor cores** (GTX cards) the two matrices of few outputs lie one behind the other in VRAM, and one launch of 13's product reads
+  both (`resolve_joined()`, `prompt_hc_in_one()`). The injection's four outputs had a launch of their own: 131 us on a GTX 1080 however few the
+  rows, 80 times a chunk; the one launch takes 141 at 40 new tokens, the matrix before it alone 135. Same bits. GTX 1080 (PCIe 3.0 x8), UD-IQ4_XS,
+  chats of 5,400 to 8,300 tokens, 12 additions of real text a size, old old new new old without the first: 100 new tokens are read in 427.2 ms in
+  place of 439.9; 40 and 64, in builds that read them as chunks, in 261.3 and 332.0 in place of 272.9 and 342.9; prompts of 5,412 and 6,980 tokens
+  0.2 to 0.3 % faster.
 - **Tried:** asking for the normalized rows the mix reads before the product runs: no gain. The codes exact in FP16 with their scales on the
   FP32 sums: 553 us, error 4.2e-4. The card's fast exponential in the gate:
   no gain.
-- **Gap:** Flash-Next keeps the integer products until its outputs are measured.
+- **Flash-Next:** its matrices are BF16 and run in FP32, on the cores with `--prompt-products fast`. A read of 512 rows of 2,560, kernels alone: RTX 3070 1,444 to
+  398 us, RTX 2070 SUPER 2,048 to 544 us. The BF16 form keeps tiles of 128
+  rows; taller ones were not tried with it.
 
 ### 32 BF16 products on tensor cores
 - **What:** the matrices a pack keeps in BF16 (router, the recurrence's gates, the n-gram embedding's keys, and others of
@@ -1229,11 +1240,10 @@ has the same bits beside any others, in any block and on any card of a run.
   unused.
 - **When:** RTX cards, feeds in the prompt arithmetic, matrices whose inputs are a multiple of 256. Not with a GTX card in
   the run. Changes the output.
-- **Where:** `src/models/qwen4exp/backend_ext_bf16_cores.*`, chosen by `shape::bf16_on_cores`.
+- **Where:** `src/models/qwen4exp/backend_ext_bf16_cores.*`.
 - **Measured:** 512 rows, kernels alone, RTX 2070 SUPER, us in FP32 and on the cores: 32x2048 32 and 19, 256x2048 130
   and 54, 500x2048 220 and 90, 2048x2048 977 and 303; error 2.1e-4 of the rms.
   Outputs: [qwen4-35b-a3b.md](../precision/qwen4-35b-a3b.md).
-- **Gap:** Flash-Next keeps FP32 until its outputs are measured.
 
 ### 17 Short list of logits from the card
 - **What:** the card finds the highest logits. The host copies and searches these, not the whole vocabulary.
@@ -1956,6 +1966,7 @@ it. The CPU's experts in 3 use AVX2 at most.
 
 | What | Result | Why |
 |---|---|---|
+| Qwen4: experts read ahead (4) for chunks under 128 rows too: those off the card that the chat's use makes at least as likely as not to be needed, four at a time (64053c980, not merged) | GTX 1080 (PCIe 3.0 x8), UD-IQ4_XS, chats of 5,400 to 8,300 tokens, 12 additions of real text a size, two runs each: 40 / 64 / 100 new tokens read 12.7 / 15.7 / 58.4 ms later (of 276 / 347 / 446) | many were not needed (236 of 372 in a read of 40 tokens, 192 of 480 in one of 100) and held the link up: the use so far does not tell which experts a few rows take |
 | A shorter chunk borrows fewer of the upload ring's parts (5): none beside the side's own at 1,024 rows, one at 2,560, in place of five | Inkling 2 Mini, RTX 2070, the turns of (5), old new new old: whole turns 4,593 / 3,540 / 4,470 / 3,540 ms before, 4,612 / 3,532 / 4,545 / 3,548 with it; the replies found 1.4 to 2.5 points fewer experts on the card | the reads of the short turns were about 50 ms faster with fewer experts off the card, and the replies lost as much: fewer emptied places are fewer places for a reply's own experts |
 | When a chunk's loan ends, every place a loan can take given out anew, to the experts the reply misses first (972d2cf6e; replaced by the prompt's use at 0.3, see 7) | Inkling 2 Mini, RTX 2070, 5457efcff against it: a reply's first 32 tokens found 64 to 69 % of their experts on the card in place of 61 to 66, turns with 64 written 0.7 to 2.4 % shorter | a gain, but only for turns whose read is long enough to borrow, and the weight gives more: against it 1.3 % on the same turns and 6.6 % where the questions are short |
 | All uses so far scaled under one new use at the first written token after every read | same card, against 972d2cf6e: 74 to 84 % of a reply's experts on the card in place of 67 to 71; turns with 128 written 4.8 % shorter, with 64 level; the read of a short addition 90 to 110 ms later; after a question of 20 tokens the turn 6 to 8 % longer | the places change hands again after every read, and the next read wants the prompt's experts back |

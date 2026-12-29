@@ -13,7 +13,6 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <string_view>
 
 namespace basalt::oldgpu {
 
@@ -26,13 +25,6 @@ struct Q16Codes {
     int8_t* quarters = nullptr;
     float* d = nullptr;
 };
-
-/// Whether a run reads its rows' inputs in 16 bits, for all of its cards and the CPU alike: the bits are then the same wherever a product
-/// is computed. `setting` (--row-inputs): int16, fp32 or auto. auto is by what was measured (docs/oldgpu/TECHNIQUES.md, 46): with every card
-/// an RTX 30. least_cc_major: the oldest card's compute capability.
-constexpr bool rows_in_int16(std::string_view setting, int least_cc_major) {
-    return setting == "int16" || (setting == "auto" && least_cc_major >= 8);
-}
 
 /// Whether q16_product has this type at this width: the types of q8_rows.hpp.
 bool q16_rows_take(backend::QuantFormat f, int64_t n_in);

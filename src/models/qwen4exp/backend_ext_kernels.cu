@@ -257,6 +257,15 @@ __global__ void hc_lo_kernel(float* lo, float inv_hc, int64_t total) {
     if (i < total) lo[i] = math::silu(lo[i] * inv_hc);
 }
 
+/// The same for rows that hold the inject product's values behind lo's: both go to their own places.
+__global__ void hc_lo_split_kernel(const float* both, float* lo, float* inject, int64_t lr, int64_t hc, float inv_hc, int64_t total) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t t = i / (lr + hc), c = i - t * (lr + hc);
+    if (c < lr) lo[t * lr + c] = math::silu(both[i] * inv_hc);
+    else inject[t * hc + c - lr] = both[i];
+}
+
 /// mixed[t][d] = sum_c xn[t][c][d] * sigmoid(up[t][c][d]) / hc.
 __global__ void hc_mix_kernel(const float* xn, const float* up, float* mixed, int64_t hc, int64_t n_embd, float inv_hc,
                               int64_t total) {
@@ -313,9 +322,11 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
     if (!grid_blocks(rows * N, kThreads, mix_blocks, e, "hc_read mix")) return e;
 
     cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
-    // a long prompt on FP16 tensor cores: the normalized rows in FP16, the weights' own codes
-    const bool cores = cuda::prompt_hc_cores() && cuda::hc_chunk_covers(hc, N, LR) && down.fmt == QuantFormat::Q8_0 && up.fmt == QuantFormat::Q6_K &&
-                       (!has_inject || inject.fmt == QuantFormat::Q8_0) && down.row_bytes == math::row_bytes(down.fmt, D) &&
+    // a long prompt on FP16 tensor cores: the normalized rows in FP16, the weights as they lie
+    const bool bf16 = down.fmt == QuantFormat::BF16 && up.fmt == QuantFormat::BF16 &&
+                      (reinterpret_cast<uintptr_t>(down.data) | reinterpret_cast<uintptr_t>(up.data) | reinterpret_cast<uintptr_t>(has_inject ? inject.data : nullptr)) % 16 == 0;
+    const bool cores = cuda::prompt_hc_cores() && cuda::hc_chunk_covers(hc, N, LR, bf16) && (bf16 || (down.fmt == QuantFormat::Q8_0 && up.fmt == QuantFormat::Q6_K)) &&
+                       (!has_inject || inject.fmt == down.fmt) && down.row_bytes == math::row_bytes(down.fmt, D) &&
                        up.row_bytes == math::row_bytes(up.fmt, LR) && (!has_inject || inject.row_bytes == down.row_bytes);
     HcNormKernelArgs na{norm, args.R, args.bo_prev, args.inj_prev, args.apply, args.rs, xn, cores ? reinterpret_cast<uint16_t*>(xn) : nullptr, hc, N, D, plan.eps};
     if (cuda::prompt_arithmetic() && hc == 4 && N == 256 * kHcNormPer && norm.fmt == QuantFormat::F32)
@@ -327,13 +338,22 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
     if (cores) {
         const bool injects = has_inject && args.inject_out != nullptr;
         cuda::hc_chunk_products(stream, {down.data, injects ? inject.data : nullptr, up.data, na.half, args.lo, injects ? args.inject_out : nullptr, args.mixed, upv,
-                                         static_cast<int>(rows), static_cast<int>(hc), static_cast<int>(N), static_cast<int>(LR), cuda::prompt_hc_tall()});
+                                         static_cast<int>(rows), static_cast<int>(hc), static_cast<int>(N), static_cast<int>(LR), cuda::prompt_hc_tall(), bf16});
         return launch_check("hc_read on the cores");
     }
-    if (Result r = cuda::gemm(stream, down, xn, args.lo, rows, "hc_read down"); !r.ok()) return r;
-    if (has_inject && args.inject_out != nullptr)
-        if (Result r = cuda::gemm(stream, inject, xn, args.inject_out, rows, "hc_read inject", &down); !r.ok()) return r;
-    hc_lo_kernel<<<lo_blocks, kThreads, 0, stream>>>(args.lo, inv_hc, rows * LR);
+    if (has_inject && args.inject_out != nullptr && cuda::prompt_hc_in_one(down, inject, rows)) {
+        MatView both = down;
+        both.rows = LR + hc;
+        if (Result r = cuda::prompt_product(stream, both, xn, upv, rows, nullptr); !r.ok()) return r;
+        unsigned split_blocks = 0;
+        if (!grid_blocks(rows * both.rows, kThreads, split_blocks, e, "hc_read split")) return e;
+        hc_lo_split_kernel<<<split_blocks, kThreads, 0, stream>>>(upv, args.lo, args.inject_out, LR, hc, inv_hc, rows * both.rows);
+    } else {
+        if (Result r = cuda::gemm(stream, down, xn, args.lo, rows, "hc_read down"); !r.ok()) return r;
+        if (has_inject && args.inject_out != nullptr)
+            if (Result r = cuda::gemm(stream, inject, xn, args.inject_out, rows, "hc_read inject", &down); !r.ok()) return r;
+        hc_lo_kernel<<<lo_blocks, kThreads, 0, stream>>>(args.lo, inv_hc, rows * LR);
+    }
     if (Result r = cuda::gemm(stream, up, args.lo, upv, rows, "hc_read up"); !r.ok()) return r;
     hc_mix_kernel<<<mix_blocks, kThreads, 0, stream>>>(xn, upv, args.mixed, hc, N, inv_hc, rows * N);
     return launch_check("hc_read mix");
