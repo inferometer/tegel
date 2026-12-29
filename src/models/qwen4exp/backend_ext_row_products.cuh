@@ -104,6 +104,27 @@ __device__ __forceinline__ void run_product(const RowProduct& p, int block, bool
         }
         return;
     }
+    if (p.post == RowPost::GdnConv && p.data == nullptr) {   // x holds the sums
+        const int r = block * kProductThreads + tid;
+        if (r >= p.rows) return;
+        const float *w = p.aux + r * kConvTaps, *h = p.state + r * (kConvTaps - 1);
+        float h0 = h[0], h1 = h[1], h2 = h[2];
+#pragma unroll
+        for (int k = 0; k < V; ++k) {
+            if (k >= n) break;
+            const float of = p.x[k * p.x_stride + r];
+            float sum = fmaf(h0, w[0], 0.0f);
+            sum = fmaf(h1, w[1], sum);
+            sum = fmaf(h2, w[2], sum);
+            sum = fmaf(of, w[3], sum);
+            h0 = h1, h1 = h2, h2 = of;
+            p.out[k * p.out_stride + r] = math::silu(sum);
+            if (p.raw != nullptr) p.raw[k * p.out_stride + r] = of;
+        }
+        float* to = (p.state_out != nullptr ? p.state_out : p.state) + r * (kConvTaps - 1);
+        to[0] = h0, to[1] = h1, to[2] = h2;
+        return;
+    }
     const float* x[V];
 #pragma unroll
     for (int k = 0; k < V; ++k) x[k] = p.x + p.token[k < n ? k : n - 1] * static_cast<int64_t>(p.x_stride);

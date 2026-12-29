@@ -28,6 +28,14 @@ constexpr int64_t kContext = 16384;      // without --max-context
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 /// What the driver takes beside the stage's own memory: the kernels at their first launch.
 constexpr uint64_t kKernels = 192ull << 20;
+/// --side-queues auto: the rows written each way after the warm ones, the widest window timed, the token they write, and the share
+/// a queue of its own must save to be taken (Gemma 4's figures, oldgpu/side_ways.hpp).
+constexpr int kQueueRows = 24, kQueueWarm = 4, kQueueWindow = 4;
+/// The timing's text: 24 ordinary tokens spread evenly over the first 140,000 of the vocabulary (all of the ordinary type in
+/// the 35B-A3B's file). No meaning is needed, only tokens as different as a text's.
+constexpr int32_t kQueueTokens[kQueueRows] = {1000,  7000,  13000, 19000, 25000, 31000, 37000, 43000,  49000,  55000,  61000,  67000,
+                                              73000, 79000, 85000, 91000, 97000, 103000, 109000, 115000, 121000, 127000, 133000, 139000};
+constexpr double kQueueGain = 0.01, kQueueClear = 0.03;
 
 std::string gib(uint64_t b) {
     char t[32];
@@ -60,7 +68,9 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         free.push_back(static_cast<int64_t>(f) - static_cast<int64_t>(reserve + kKernels));
     }
     half_cores_ = core::devices_tensor_cores({setups.front().device, setups.back().device});
-    few_rows_ = half_cores_;
+    const std::string_view inputs = req.row_inputs.empty() || req.row_inputs == "auto" ? kRowInputs : std::string_view(req.row_inputs);   // --row-inputs
+    const bool rounded = half_cores_ && inputs != "fp32";
+    few_rows_ = rounded;
     for (const Stage::Setup& s : setups) {   // q8_few_kernel's copies to shared memory: sm_80 and newer
         int major = 0;
         few_rows_ = few_rows_ && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, s.device) == cudaSuccess && major >= 8;
@@ -68,7 +78,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     // a window of copies needs no drafter and may be wider than a drafted one where the few-row kernel takes 16 rows in a pass
     lookup_ = few_rows_ && window_ > 1 && !mtp_ ? std::max(window_, static_cast<int>(std::min<int64_t>(kLookup, setups.front().chunk))) : window_;
     for (Stage::Setup& s : setups) s.window = lookup_;
-    for (Stage::Setup& s : setups) s.half_cores = s.few_codes = half_cores_;   // few_codes: unless an MLP goes to host memory, below
+    for (Stage::Setup& s : setups) s.half_cores = half_cores_, s.few_codes = rounded, s.few_fine = inputs == "int16";   // few_codes: unless an MLP goes to host memory, below
     if (block_.present) {   // beside the last stage
         uint64_t bytes = 0;
         if (!basalt::oldgpu::Dflash2::need(drafter(nullptr), bytes, err_)) return false;
@@ -134,6 +144,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         for (Stage::Setup& s : setups) s.few_codes = false, s.window = window_;
         few_rows_ = false, lookup_ = window_;
     }
+    if (setups.front().few_codes) { rounding_ = "row-inputs"; }
     return true;
 }
 
@@ -203,8 +214,9 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                                   s.device, static_cast<long long>(t.experts().slots()), static_cast<long long>(t.experts().total()));
             continue;
         }
-        basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, %s KV %s%s", s.device, s.first, s.last - 1, s.hosted,
-                          static_cast<long long>(context_), kv_name(), gib(stages_.back()->kv_bytes()).c_str(), s.mtp && s.last == pack_.geo.n_layers ? ", the drafter" : "");
+        basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, %s KV %s, row inputs %s%s", s.device, s.first, s.last - 1, s.hosted,
+                          static_cast<long long>(context_), kv_name(), gib(stages_.back()->kv_bytes()).c_str(), !s.few_codes ? "fp32" : s.few_fine ? "int16" : "int8",
+                          s.mtp && s.last == pack_.geo.n_layers ? ", the drafter" : "");
     }
     if (split()) {
         if (!behind_.open(static_cast<size_t>(chunk_) * row * (mtp_ ? 2 : 1), [this](const float* in, int rows, int64_t pos, std::string& err) { return read(in, rows, pos, err); }, err_))
@@ -217,6 +229,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         basalt::log::info("basalt qwen35", "drafter: DFlash 2 on card %d, %d layers, blocks of %d, %s", last().device(), static_cast<int>(block_.layers.size()), block_.block,
                           gib(drafter_->bytes()).c_str());
     }
+    if (moe) {
+        std::vector<std::string> queues;
+        if (!choose_queues(req.side_queues, queues)) return fail(err_);
+        for (const std::string& line : queues) basalt::log::info("basalt qwen35", "%s", line.c_str());
+    }
     return {};
 } catch (const std::exception& e) {
     return {model::Status::Error, std::string("qwen35: ") + e.what()};
@@ -226,6 +243,64 @@ model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_p
     if (stages_.empty()) return {model::Status::Error, "qwen35: the model is not planned"};
     sessions.push_back(model::make_conversation_session(*this, kv_name()));
     return {};
+}
+
+bool Model::choose_queues(const std::string& setting, std::vector<std::string>& told) {
+    bool one = setting == "on", few = setting == "on";
+    const auto use = [&](bool a, bool b) {
+        for (const auto& s : stages_) s->beside(a, b);
+    };
+    const int window = std::min(window_, kQueueWindow);
+    // Timed at the start only where every expert is on a card: there a step is the same work whatever its tokens. With
+    // experts in RAM the list's tokens use far more of those than a text does (docs/oldgpu/GEMMA4.md), so the ways take
+    // turns on the replies' own tokens (feed()).
+    int64_t off = 0, all = 0;
+    for (const auto& s : stages_) off += s->experts().total() - s->experts().slots(), all += s->experts().total();
+    if (setting == "auto" && off > 0) {
+        // What the replies' steps must overturn by a margin is what texts measured (docs/oldgpu/QWEN36_35B.md): one RTX 2070
+        // gained with single rows and with windows, a GTX 1080 under 1 %; no other card and no two cards were measured.
+        const bool rtx20 = stages_.size() == 1 && stages_.front()->one_rtx20();
+        side_.set(true, window_ > 1, rtx20 ? 1 : 0, rtx20 ? 1 : 0);
+        told.push_back("--side-queues auto: " + std::to_string(off) + " of " + std::to_string(all) +
+                       " experts are off the cards: the two ways take turns on the first written tokens; unless those show the other way by a margin, single rows" +
+                       (window_ > 1 ? " and windows" : "") +
+                       (rtx20 ? " keep the shared expert beside (by texts measured on an RTX 20 card)" : " keep one queue (texts gained with the side queue on one RTX 20 card and under 1 % on a GTX 10 card; nothing else was measured)"));
+    } else if (setting == "auto" && context_ >= int64_t{2} * (kQueueWarm + kQueueRows) * window) {
+        static constexpr std::string_view names[] = {"one queue", "the shared expert beside"};
+        // The whole model at once: a token crosses both cards of a split. Step i writes the list's tokens from i * rows on,
+        // in one way and then again in the other (oldgpu/side_ways.hpp). The recurrence keeps its state, so the second
+        // writes them behind the first, not in its place: a row more of context, the same work with every expert on a
+        // card. The tier counts nothing meanwhile, and reset() empties the conversation.
+        struct Uncounted {
+            const std::vector<std::unique_ptr<Stage>>& stages;
+            explicit Uncounted(const std::vector<std::unique_ptr<Stage>>& s) : stages(s) {
+                for (const auto& t : stages) t->uncounted(true);
+            }
+            ~Uncounted() {
+                for (const auto& t : stages) t->uncounted(false);
+            }
+        } uncounted(stages_);
+        const auto time = [&](int rows, const std::string& what, bool& beside) {
+            const auto step = [&](int way, int i) {
+                int32_t ids[kQueueWindow];
+                for (int j = 0; j < rows; ++j) ids[j] = static_cast<int32_t>(kQueueTokens[(i * rows + j) % kQueueRows] % pack_.geo.n_vocab);
+                use(way == 1, way == 1);
+                if (!feed(ids, rows, false)) return false;
+                for (const auto& s : stages_)
+                    if (!s->drain(err_)) return false;
+                return true;
+            };
+            basalt::oldgpu::SideTimes t;
+            if (!reset() || !basalt::oldgpu::time_side_ways(2, kQueueWarm, kQueueRows, kQueueGain, kQueueClear, step, t)) return false;
+            beside = t.best == 1;
+            told.push_back(basalt::oldgpu::side_line(what, names, t));
+            return true;
+        };
+        if (!time(1, "a single row", one) || (window > 1 && !time(window, "a window of " + std::to_string(window) + " rows", few)) || !reset()) return false;
+    }
+    use(one, few);
+    beside_one_ = one, beside_few_ = few;
+    return true;
 }
 
 bool Model::reset() {
@@ -306,7 +381,7 @@ bool Model::last_part(const float* in, int rows, int64_t pos, Stage::Rows how, s
     const bool cores = how == Stage::Rows::long_prompt;
     // the taps of the first card's layers lie in host memory since its give()
     return s.take(in, rows, err) && (!drafter_ || drafter_->begin(rows, cores, nullptr, s.spare_rows(), slot(in), err)) &&
-           s.forward(rows, pos, how, taps(s, how, slot(in)), err) && (!drafter_ || drafter_->commit(rows, pos, cores, err));
+           s.forward(rows, pos, how, taps(s, how, slot(in)), unread_[slot(in)], err) && (!drafter_ || drafter_->commit(rows, pos, cores, err));
 }
 
 bool Model::read(const float* in, int rows, int64_t pos, std::string& err) {
@@ -334,19 +409,33 @@ bool Model::catch_up(int32_t token) {
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     err_.clear();
     if (n < 1 || n > (prompt ? chunk_ : lookup_) || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
+    side_.drop();
     if (!prompt && !settle()) return false;
     const basalt::oldgpu::FeedRoom room = basalt::oldgpu::feed_room(pos_, n, prompt, context_, read_to_, written_);
+    bool grows = false;   // a K/V block backed in this step is not a token's work
+    if (!prompt && side_.on())
+        for (const auto& t : stages_) grows = grows || t->moves_kv(room.positions, room.give_back);
     if (!hold_kv(room.positions, room.give_back)) return false;
+    if (!prompt) {
+        // a written step runs from here to its tokens at the end of this feed
+        if (const int way = side_.begin(n, window_); way >= 0) {
+            (n > 1 ? beside_few_ : beside_one_) = way == 1;
+            for (const auto& t : stages_) t->beside(beside_one_, beside_few_);
+        }
+    }
     const size_t E = static_cast<size_t>(pack_.geo.n_embd), values = static_cast<size_t>(n) * E;
     const Stage::Rows how = prompt ? how_ : Stage::Rows::window;
     // a prompt's later chunks leave one cell open, which read() fills
     if (mtp_ && !(prompt && fed_prompt_) && (!settle() || !catch_up(tokens[0]))) return false;
     Stage& s = *stages_.front();
+    const bool unread = std::exchange(no_logits_, false) && prompt;
     if (!s.drain(err_) || !embed(tokens, n, rows_h_)) return false;   // the last chunk may still read rows_h_
+    if (!split()) unread_[slot(rows_h_)] = unread;
     if (split()) {
         // the buffer before the forward: until it is free the chunk two back may read the block drafter's slot that goes with it
         float* across = behind_.buffer(err_);
-        if (across == nullptr || !s.take(rows_h_, n, err_) || !s.forward(n, pos_, how, taps(s, how, slot(across)), err_) || !s.give(across, n, err_)) return false;
+        if (across == nullptr || !s.take(rows_h_, n, err_) || !s.forward(n, pos_, how, taps(s, how, slot(across)), false, err_) || !s.give(across, n, err_)) return false;
+        unread_[slot(across)] = unread;
         if (prompt) {
             if (mtp_) std::copy_n(rows_h_, values, across + values);
             behind_.queue(n, pos_);
@@ -362,6 +451,13 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (!prompt) {
         std::copy_n(tokens, n, window_tokens_);
         if (!last().heads(best_, err_)) return false;
+        bool window = false;
+        // Clean unless the K/V grew. An expert that takes a place on the card is no exception here: three written steps in
+        // four bring one (RTX 2070, 47 % of the experts in RAM), so both ways meet them alike and the medians carry them.
+        if (const basalt::oldgpu::SideTrial* decided = side_.end(!grows, window)) {
+            static constexpr std::string_view names[] = {"one queue", "the shared expert beside"};
+            basalt::log::info("basalt qwen35", "%s", decided->line(window ? "a window of " + std::to_string(window_) + " rows" : std::string("a single row"), names).c_str());
+        }
     }
     fed_pos_ = pos_, fed_rows_ = n, fed_prompt_ = prompt;
     pos_ += n;

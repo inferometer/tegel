@@ -221,6 +221,7 @@ bool Stage::buffers(std::string& err) {
     if (windows() && (!room(raw_log_, N * W * C, what, err) || !room(h_log_, N * W * C, what, err) || !room(ab_log_, N * W * 2 * HV, what, err))) return false;
     dense_room_.rows = s_.chunk, dense_room_.few = s_.few_codes ? model::Conversation::kExactRows : 0;
     dense_room_.few_types = basalt::oldgpu::kFewLow | basalt::oldgpu::kFewMore;   // this model's gate admitted the K types and IQ4 too (docs/oldgpu/QWEN38_27B.md)
+    if (s_.few_fine) dense_room_.few_fine = true, dense_room_.few_types = basalt::oldgpu::kFewAll;
     beside_ += dense_room_.bytes() + backend::WeightMemory::kBlock;
     dense_room_.half_cores = s_.half_cores;
     if (!counting_ && !dense_.open(dense_room_, err)) return false;
@@ -292,7 +293,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     if (!host_.open(dense_, host_place_, err)) return false;
     if (!moe()) return reset(err);
     // the experts take what the card has left: after everything else has its memory
-    return good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) && experts_.open(experts_setup(), err) && reset(err) &&
+    return good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) && good(side_.open(), "the side queues", err) && experts_.open(experts_setup(), err) && reset(err) &&
            experts_.fill(s.keep_free, err) && experts_.hold(err);
 }
 
@@ -420,7 +421,7 @@ bool Stage::mlp(const Layer& l, float* out, int rows, bool cores, std::string& e
     return dense_.run(stream_, m.down, up, out, rows, cores, err) && (l.hosted < 0 || host_.used(l.hosted, stream_, err));
 }
 
-bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, std::string& err) try {
+bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, bool unread, std::string& err) try {
     const core::OnDevice on(s_.device);
     const dense::Geometry& g = s_.pack->geo;
     if (rows < 1 || rows > s_.chunk || (how == Rows::window && rows > s_.window) || pos0 + rows > s_.context)
@@ -430,6 +431,8 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, std::strin
     const size_t E = static_cast<size_t>(g.n_embd);
     // the experts that decoded tokens missed take their places now, and a prompt's first layer sends its experts ahead
     if (routes && (!drain(err) || !ready(rows, err) || !experts_.begin(prompt, cores, err) || (prompt && !experts_.read_ahead(0, rows, err)))) return false;
+    // nothing reads the rows after the model's last layer: it leaves what later tokens read, its mixer's cells or state
+    const bool cells = unread && last() && !routes && !s_.mtp && std::find(s_.taps.begin(), s_.taps.end(), s_.last - 1) == s_.taps.end();
     bool owed = false;   // update_ holds a sublayer's rows that x_ lacks
     for (size_t i = 0; i < layers_.size(); ++i) {
         const Layer& l = layers_[i];
@@ -439,8 +442,9 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, std::strin
             const int n = std::min(kPiece, rows - r);
             float *x = x_ + static_cast<size_t>(r) * E, *update = update_ + static_cast<size_t>(r) * E;
             add_norm(x, owed ? update : nullptr, l.attn_norm, n, g.n_embd, g.eps, normed_, stream_);
-            if (!(l.recurrent ? recurrent(l, update, n, window, cores, err) : attention(l, update, n, pos0 + r, cores, err))) return false;
-            if (routes) continue;
+            const bool ends = cells && i + 1 == layers_.size();
+            if (!(l.recurrent ? recurrent(l, update, n, window, cores, err) : attention(l, ends ? nullptr : update, n, pos0 + r, cores, err))) return false;
+            if (routes || ends) continue;
             add_norm(x, update, l.ffn_norm, n, g.n_embd, g.eps, normed_, stream_);
             if (!mlp(l, update, n, cores, err)) return false;
         }
@@ -462,6 +466,7 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, std::strin
         if (owed) add(x_, update_, static_cast<int64_t>(rows) * g.n_embd, stream_);
         return true;
     }
+    if (cells) return forward_rows_ = 0, true;
     add_norm(x_, owed ? update_ : nullptr, output_norm_, rows, g.n_embd, g.eps, hidden_, stream_);
     forward_pos_ = pos0, forward_rows_ = rows;
     return carried_ == nullptr || good(cudaMemcpyAsync(carried_, hidden_ + static_cast<size_t>(rows - 1) * E, E * 4, cudaMemcpyDeviceToDevice, stream_), "the last row", err);
@@ -505,6 +510,7 @@ bool Stage::heads(int32_t* best, std::string& err) try {
 bool Stage::logits(int row, bool prompt, float* host, std::string& err) {
     const core::OnDevice on(s_.device);
     const size_t vocab = static_cast<size_t>(head_.n_out);
+    if (prompt && forward_rows_ == 0) return err = "logits of a prompt's rows that were read without them", false;
     if (prompt && !dense_.run(stream_, head_, hidden_ + static_cast<size_t>(row) * static_cast<size_t>(head_.n_in), logits_, 1, false, err)) return false;
     if (!good(cudaMemcpyAsync(logits_h_, logits_ + (prompt ? 0 : static_cast<size_t>(row) * vocab), vocab * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) || !drain(err))
         return false;

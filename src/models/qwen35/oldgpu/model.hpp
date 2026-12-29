@@ -9,6 +9,7 @@
 #include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
 #include "models/qwen35/oldgpu/stage.hpp"
+#include "oldgpu/side_ways.hpp"
 #include "oldgpu/behind.hpp"
 #include "oldgpu/cell_copies.hpp"
 #include "oldgpu/dflash2.hpp"
@@ -49,6 +50,7 @@ private:
     void stop_when(std::function<bool()> stop) override {
         for (const auto& s : stages_) s->stop_when(stop);
     }
+    void no_logits() override { no_logits_ = true; }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override { return !split() || behind_.settle(err_); }
     bool logits(int row, std::vector<float>& out) override;
@@ -79,6 +81,8 @@ private:
     /// A prompt's rows at a time; the longer where MLPs stream to the card, once a chunk, and where a layer's experts do.
     static constexpr int kChunk = 512, kLongChunk = 2048;
     static constexpr int kLookup = 16;   ///< a window of copies where the few-row kernel runs: the rows it takes in one pass, exact rows as every window
+    /// --row-inputs auto. int8 passed on chats and failed at depth (first choice -0.34 points after 16,000 tokens); int16 has no gate yet.
+    static constexpr std::string_view kRowInputs = "fp32";
     static_assert(kLookup >= Stage::kWindow);
 
     bool split() const { return stages_.size() > 1; }
@@ -106,6 +110,10 @@ private:
     bool read(const float* in, int rows, int64_t pos, std::string& err);
     /// Fills the one-layer drafter's cells below position(), where `token` is.
     bool catch_up(int32_t token);
+    /// --side-queues: on, off, or auto; `told` gets auto's start lines. auto, where every expert is on a card: rows are written
+    /// each way at the start and the faster is taken. auto with experts in RAM: the ways take turns on the replies' own
+    /// tokens (oldgpu::SideSteps), from feed().
+    bool choose_queues(const std::string& setting, std::vector<std::string>& told);
 
     Pack pack_;
     platform::MappedFile map_;           ///< the pack, where the experts are read from
@@ -118,6 +126,8 @@ private:
     int block_ff_ = 0;                   ///< its MLPs' width
     std::vector<std::unique_ptr<Stage>> stages_;
     std::unique_ptr<basalt::oldgpu::Dflash2> drafter_;
+    basalt::oldgpu::SideSteps side_;     ///< --side-queues auto with experts in RAM: the trial of the two ways
+    bool beside_one_ = false, beside_few_ = false;   ///< the stages' ways for single rows and for windows, while the trial runs
     bool few_rows_ = false;   ///< every card checks a window by q8_few_kernel: window_shape() is that kernel's
     basalt::oldgpu::Behind behind_;      ///< the last stage on a prompt's chunks, of a split
     const float* crossing_ = nullptr;    ///< the first of its buffers
@@ -132,6 +142,8 @@ private:
     bool auto_split_ = false;            ///< --gpu-mode auto divided the layers because the plan gave every expert a place
     Stage::Rows how_ = Stage::Rows::prompt;   ///< the prompt being read, by its length alone
     int64_t fed_pos_ = 0;                ///< of the last feed()
+    bool no_logits_ = false;             ///< of the next prompt feed()
+    bool unread_[2] = {};                ///< by slot(): logits() is asked of none of the rows that crossed there
     int fed_rows_ = 0;
     bool fed_prompt_ = false;
     int32_t window_tokens_[kLookup] = {}, best_[kLookup] = {};

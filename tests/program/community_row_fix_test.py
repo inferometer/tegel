@@ -38,11 +38,11 @@ def row(odd=False):
          "prefill_16k_tps": 1234.5, "prefill_64k_tps": 2345.6, "decode_tps": 345.7,
          "decode_conv_tps": 400.1, "decode_struct_tps": 500.3, "decode_prose_tps": 300.2,
          "accept_conv_pct": 62.5, "accept_struct_pct": 80.0, "draft_len_conv": 3.2, "draft_len_struct": 4.1,
-         "engine_args": "--gpu 0,1 --max-context 8192 --kv int8"}
+         "rounding": "prompt-attention,row-inputs", "engine_args": "--gpu 0,1 --max-context 8192 --kv int8"}
     if odd:
         r["submitter"] = "Ünï\"q\"\\☃日本"
         r["gpus"] = [{"name": "Card \"X\"\tTi", "vram_gib": 24, "power_w": 300}]
-        for key in [k for k in r if k.startswith(("decode_", "accept_", "draft_len_")) and k != "decode_tps"] + ["cpu", "ram_gbps", "engine_args"]:
+        for key in [k for k in r if k.startswith(("decode_", "accept_", "draft_len_")) and k != "decode_tps"] + ["cpu", "ram_gbps", "rounding", "engine_args"]:
             del r[key]
         r["notes"] = "line\nbreak € \x01\x7f"
     return r
@@ -201,7 +201,8 @@ with tempfile.TemporaryDirectory() as d:
     for key, value, valid in (("decode_conv_tps", 400.1, True), ("decode_prose_tps", 0, False), ("decode_struct_tps", "400", False),
                               ("accept_conv_pct", 0, True), ("accept_prose_pct", 100.0, True), ("accept_struct_pct", 100.5, False),
                               ("accept_conv_pct", -1, False), ("draft_len_conv", 3.2, True), ("draft_len_prose", 0, False),
-                              ("draft_len_struct", True, False), ("engine_args", "--kv int8", True), ("engine_args", "", False),
+                              ("rounding", "row-inputs", True), ("rounding", "prompt-attention,row-inputs", True), ("rounding", "", False),
+                              ("rounding", "a b", False), ("draft_len_struct", True, False), ("engine_args", "--kv int8", True), ("engine_args", "", False),
                               ("engine_args", 5, False), ("engine_args", "x" * 301, False), ("engine_args", "a\nb", False),
                               ("decode_other_tps", 1.5, False)):
         r = row()

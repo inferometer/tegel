@@ -55,6 +55,7 @@ struct CpuExpertPlan {
     /// clamp(up, -up_limit, up_limit) with both limits above 0, or gelu_tanh(gate) * up. Either stands in for `flags`' activation.
     float gate_max = 0.0f, up_limit = 0.0f;
     bool gelu_tanh = false;
+    bool int16_inputs = false;   ///< both products read their inputs in 16 bits (backend/common/cpu_int16_rows.hpp), by rows and without a tail of scales
     QuantFormat gate() const { return gate_fmt == QuantFormat::Unknown ? gate_up_fmt : gate_fmt; }
 };
 

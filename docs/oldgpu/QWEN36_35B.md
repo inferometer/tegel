@@ -4,8 +4,9 @@ An old-GPU build has [Qwen3.6-35B-A3B](../models/qwen36-35b-a3b.md) (`qwen35moe`
 files, with the routed experts in the shared expert tier of `src/oldgpu`. Upstream needs FP4 tensor cores and 24 GB.
 
 **Status:** unsloth's UD-IQ2_M file was converted and verified, answers as llama.cpp does and has speed tables from an RTX 3060 12 GB
-and a GTX 1080 ([On the real file](#on-the-real-model), [Speed](#speed)), with the [drafter](#drafting) on the RTX 3060. Two GPUs
-together and the other file sizes are untested. Numbers on this page that are not from those tests or from the synthetic one are
+and a GTX 1080, and from an RTX 2070 and an RTX 3070 with part of the experts in RAM ([On the real file](#on-the-real-model),
+[Speed](#speed)), with the [drafter](#drafting) on the RTX 3060. Two cards: a split over an RTX 3070 and an RTX 2070 SUPER read and wrote
+the same bytes; the helper card, `--gpu-mode auto` and two cards' speeds are owed. The other file sizes are untested. Numbers on this page that are not from those tests or from the synthetic one are
 calculated from tensor sizes, and say so.
 
 ## Pack
@@ -22,6 +23,9 @@ experts and the token embedding keep the type and the bytes the GGUF has; the ro
 bin/tegel serve models/Qwen3.6-35B-A3B-UD-IQ2_M.basalt
 ```
 
+- The files of this page are in [unsloth/Qwen3.6-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) at revision
+  `a483e9e6cbd5`. `tegel setup` lists UD-IQ3_XXS ([its test](#ud-iq3_xxs)) and downloads, converts and verifies it; while its accuracy
+  in long chats is not measured, it stands behind every other model that runs on the PC, and its line says so.
 - The pack has the GGUF's size, so twice that on disk while both are there.
 - `--compat-bf16` is needed only where a file stores the 32-row a and b projections of the GDN layers in F16 (Unsloth's UD files do for the
   27B); they are then rounded to BF16. Without the flag such a file is refused with the tensors' names. Nothing else is rounded.
@@ -51,6 +55,9 @@ share is of the experts' bytes; the rest stays in RAM, page-locked, and the CPU 
 
 The shares count the K/V at its full size for the context. A conversation starts with less of it backed, so a short one has more experts on the
 card than the table says.
+
+Measured of this table: UD-IQ2_M on 12 GB and on 8 GB ([below](#on-the-real-model)), and UD-IQ3_XXS on an RTX A4000 with 16 GB, which held
+all 10,240 experts (10.35 GiB) at a context of 8,192. Calculated for 16 GB at 128K: about 94 % of that file's experts.
 
 ## Cards
 
@@ -196,6 +203,13 @@ Q5_K and Q6_K), converted to a pack of the same size whose every section verifie
   same bytes) and repeat exactly in a second load (4 of 4), and the server's log shows one kept state inside each prompt.
 - Since the gated delta net reads long prompts in chunks (commit `903d91354`), a long prompt's rows have other last digits again (mean KLD
   0.00241 against before); against llama.cpp on the card they are level with before, 98.05 % and 0.00335 (before 97.97 % and 0.00328). Decoded rows kept their bytes (3 of 3).
+  The rows since that commit are the reference; the first build's read rows are not comparable any more.
+- Between RTX cards nothing changes a bit: an RTX 3070 with 8 GB (5,940 of the 10,240 experts on the card, PCIe 4.0 x8, `b3ce540ed`)
+  read and wrote the first three conversations with the bytes of the RTX 3060 that holds every expert (3 of 3 each).
+  The same card with an RTX 2070 SUPER in `--gpu-mode split` (20 layers each, every expert on its card, `b3ce540ed`): the same bytes,
+  written and read (3 of 3 each).
+  An RTX 2070 with 8 GB (sm_75, 5,524 of 10,240 on the card) did the same with `b3ce540ed`, with `--prefill-cpu-share` 0, 1 and
+  not set (`9e56b6f0b`, all ten conversations read), with `--side-queues on` (`2e4268d8c`) and with `auto` taking the queue (`2f1be369a`).
 - The kernel tests passed on that card: `oldgpu_kernels_test` 176 checks, `oldgpu_dense_parity` 532, `oldgpu_hybrid_parity` 60,
   `oldgpu_experts_test` 120, `qwen35_oldgpu_moe_test` 25, `oldgpu_routing_parity`.
 
@@ -204,6 +218,38 @@ from its log afterwards: 65 tokens a second read, no line of a CUDA device). The
 on the card (10,957 MiB of it in use), same GGUF and token ids; both references are in the table.
 
 The speeds in that run's log come from prompts of a few dozen tokens and are not benchmarks.
+
+### UD-IQ3_XXS
+
+Unsloth's `Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf` (13.21 GB, the same revision; experts IQ2_S with IQ3_XXS in 37 layers and IQ4_XS in 3, every
+other matrix Q6_K) on one RTX A4000 with 16 GB (Ampere, sm_86; power limit 140 W, Core i7-13700, a rented PC), `--kv fp16 --spec 0`,
+commit `903d91354`, llama.cpp b13759 on the card, 29 December. All of it measured. The pack has 13,222,256,082 bytes and every section
+verified. At a context of 8,192 all 10,240 experts were on the card (10.35 GiB).
+
+- The five questions: three answers are llama.cpp's text token for token (85, 24 and 13 tokens). The sky answer is the same for 45 of 74
+  tokens, and 17 times 23 for 16 of 96, then worked out by the same method in other words.
+- Per-token log probabilities as above: the same ten conversations of 255 to 6,111 tokens, the last 128 written tokens of each, 1,280 rows.
+
+| compared | first choice equal | mean KLD | NLL difference |
+|---|---|---|---|
+| llama.cpp on the card with itself, batches of 8 against its default | 98.52 % | 0.00275 | +0.0004 |
+| llama.cpp on the card and this runtime, all but 64 prompt tokens decoded (FP32) | 98.91 % | 0.00272 | +0.0005 |
+| llama.cpp on the card and this runtime, the prompt read as a long prompt | 99.06 % | 0.00249 | +0.0029 |
+| this runtime, decoded against long prompt | 98.75 % | 0.00222 | +0.0024 |
+| this runtime, long prompt in one piece against read in pieces of 512, 1,536 and 3,072 tokens | 99.30 % | 0.00102 | -0.0020 |
+
+  So this file too is as near to llama.cpp as llama.cpp is to itself at another batch size. The long prompt's NLL is 0.0029 above
+  llama.cpp's on these rows, the decoded rows' 0.0005; the KLD and the first choices do not show a loss, and 1,280 rows do not tell
+  whether that is more than chance.
+- With 6,500 MiB of the card left to the runtime (`--vram-reserve-mib`), about what an 8 GB card has, 3,756 of the 10,240 experts were on
+  the card and the rest in RAM: all 1,280 rows had the same bytes as with every expert on the card, decoded and with the long prompt
+  (10 of 10 conversations each). Tokens decoded in windows of 1 and of 16 had the bytes of the decoded rows (3 of 3 each).
+- The kernel tests passed on the card: `oldgpu_kernels_test` 176 checks, `oldgpu_dense_parity` 532, `oldgpu_hybrid_parity` 64,
+  `oldgpu_experts_test` 120, `qwen35_oldgpu_moe_test` 25, `oldgpu_routing_parity`.
+
+Not measured with this file: any speed, prompts longer than 6,111 tokens, 8-bit K/V, the drafter, two cards, a GTX card and a real card
+of 8 or 12 GB. The speed table against llama.cpp on that card and the
+long prompts are a job that has not run yet.
 
 ## Speed
 
@@ -270,12 +316,39 @@ drafter, cold, two loads; 6,273 of 10,240 experts on the card, 9.10 GiB in RAM, 
 | 16,384 | 788 / 781 | 49.3 / 48.9 |
 
 - 93 to 95 % of a written token's experts were on the card. llama.cpp has not run this file on that PC.
-- Its written rows of three conversations are the RTX 3060's, byte for byte. Its read rows are computed without tensor cores and differ
-  as two programs do: first choice equal in 98.96 % of 384 rows, KLD 0.00137.
+- Its written rows of three conversations are the RTX 3060's, byte for byte. Its read rows repeat exactly from load to load but are
+  not an RTX card's: a GTX card has no FP16 tensor cores, so it takes a prompt's recurrence row by row in FP32 where an RTX card
+  solves 16 rows at once with FP16 products ([technique 30](TECHNIQUES.md)), and it computes a long piece's attention in FP32 too.
+  The two were not separated. Against the RTX 3060's rows of the same code (`32933aaad`, 384 rows): first choice equal in 98.44 %,
+  mean KLD 0.00199, the same NLL (0.2026).
 - CPU workers there (`--pool-workers`, 39 % of the experts in RAM, six cores; loads in the order all, 2, 4, 4, 2, all; `e5597727d`):
   four workers read and write within 1 % of all six (written 51.5 / 50.8 / 48.7 tok/s against 51.8 / 51.1 / 49.0) with 2.7 threads
   busy over a load in place of 3.7; two workers write 2 to 4 % slower (50.0 / 48.9 / 47.7) and read 1 to 3 % slower, with 2.0 busy.
-- No 6 GB card and no RTX card of 8 GB has run this model.
+- No 6 GB card has run this model.
+
+**An RTX card of 8 GB: RTX 2070** (Turing, sm_75; PCIe 3.0 x16, 175 W, Ryzen 7 5800X, 31 GB of RAM; UD-IQ2_M, FP16 K/V, cold;
+about 5,500 of 10,240 experts on the card, 9.10 GiB in RAM, 8 CPU workers). The PC ran other work beside (load average 5 to 8),
+and whole loads differ by up to 6 % there, so pairs in the order off, auto, auto, off carry the comparison (`2f1be369a`):
+
+| Prompt | Read, tok/s | Written, one queue (`--side-queues off`) | Written, `auto` | With drafts (`--spec 4`), one queue | With drafts, `auto` |
+|---|---|---|---|---|---|
+| 2,048 | 2,541 / 2,684 / 2,551 / 2,536 | 83.4 / 83.9 tok/s | 92.7 / 87.8 | 107.7 / 131.7 | 135.6 / 137.6 |
+| 8,192 | 2,303 / 2,453 / 2,322 / 2,309 | 82.4 / 82.7 | 90.9 / 85.7 | 112.5 / 126.7 | 129.5 / 130.8 |
+| 16,384 | 2,038 / 2,159 / 2,041 / 2,035 | 74.1 / 80.7 | 89.4 / 84.8 | 101.9 / 111.3 | 110.0 / 114.6 |
+
+- The first `auto` load read 6 % faster too, so it ran while the PC was quieter; the second pair (87.8 / 85.7 / 84.8 against
+  83.9 / 82.7 / 80.7) is the fair one: 4 to 5 % for single rows. With drafts the first one-queue load is odd: it wrote the same
+  text with fewer and shorter windows accepted (81 of 100, 62 of 69, 58 of 71 drafts against 85 of 106, 84 of 108, 73 of 97 in
+  the other loads) and was 10 to 18 % slower; the cause is not found. Against the second, `auto` wrote 1 to 4 % faster.
+- The handed-in program (`5d34fac00`, one load each): read 2,528 / 2,323 / 2,036 tok/s and wrote 87.6 / 86.5 / 84.6; with
+  `--spec 4` read 2,661 / 2,413 / 2,138 and wrote 143.8 / 137.2 / 120.1. Every load of this block wrote the same three texts.
+- The written and the read rows of three conversations are the RTX 3060's, byte for byte ([Checked](#checked)).
+- llama.cpp has not run this file on that PC.
+
+**RTX 3070** with 8 GB (Ampere; PCIe 4.0 x8, 220 W, Ryzen 5 3600XT; `b3ce540ed`, before the side queue's rule, one load, no
+drafter; 5,933 of 10,240 experts on the card): read 4,170 / 3,884 / 3,479 tok/s at 2,048 / 8,192 / 16,384 and wrote 95.3 / 96.2 /
+94.4; with `--spec 4`, one load, 180.0 / 180.0 / 151.1 (84 of 104, 85 of 105 and 75 of 109 drafts accepted). Its rows are the
+RTX 3060's too.
 
 ## Checked
 
@@ -305,11 +378,11 @@ this runtime (the shared tier's code for it is tested with Nemotron Cascade 3 an
 `oldgpu_hybrid_parity` that K/V heads reserved apart give the bits of heads end to end; both passed on an RTX 3070 and an RTX 2070 SUPER.
 The converter's test (`tools/convert/test_convert_qwen35moe.py`) compares every byte of a pack with its synthetic GGUF.
 
-Not checked: the real model beyond [the run above](#on-the-real-model); an RTX 20 card since that change; a GTX 10 card (the sm_61 build compiles, no test of this page ran on one); two cards in either mode;
-expert types other than Q8_0 in this model's layers (the tier's own tests cover the types); conversations longer than 6,200 tokens; the server.
+Not checked: the real model beyond [the runs above](#on-the-real-model); two cards with a helper card (`--gpu-mode peer`) or as `auto` lays them out;
+expert types other than those of the two files above in this model's layers (the tier's own tests cover the types); conversations longer than 6,200 tokens; the server.
 
-**Still owed:** the same output hashes on a GTX 1080, an RTX 2070 SUPER and an RTX 3070 for a short prompt and written tokens; the same
-text with `--spec 0` and `--spec 8`; the rows above again since the gated delta net reads long prompts in chunks (a later commit).
+**Still owed:** the rows of two cards with a helper card and as `auto` lays them out; two cards' speeds; an RTX 3070's speeds
+with the side queue; a trial of the two ways on an RTX 30 card, and one with drafts that decides; the same text with `--spec 0` and `--spec 8`.
 
 ## Flags
 
@@ -322,3 +395,33 @@ which is what two FP16 programs differ by (0.00241); against llama.cpp on the CP
 against 97.73 % and 97.34 %). Reading is slower, 2,572 / 2,349 / 2,100 tok/s against 2,605 / 2,415 / 2,196 at 2,048 / 8,192 / 16,384,
 and writing 82.1 / 81.0 / 76.6 against 82.6 / 81.4 / 78.4. That card holds every expert with either, so there it only costs; what it
 gains where the K/V takes experts' places has not been measured, and it stays off unless asked for.
+
+`--prefill-cpu-share` 0 to 1 sets the CPU's share of a prompt's experts that are in RAM; not set, each layer goes by the measured
+times of the CPU, the card and its link. The rows do not change with it (RTX 2070, `9e56b6f0b`: 0, 1 and not set gave the same
+bytes in ten conversations read and three written). What it moves, measured on that card while reading (`2e4268d8c`): with 0 one
+core is busy and 3.3 to 5.1 GB/s go to the card; with 1, 8.0 to 8.7 cores and 0.8 to 1.5 GB/s; not set, 7.7 to 8.6 cores and 1.3
+to 2.0 GB/s. The reading speeds lay within that PC's spread from load to load (1,888 to 2,000 tok/s at 16,384), so none is
+called faster. The dense Qwen3.8-27B has no experts and refuses the flag.
+
+`--side-queues auto` (the default), `on` or `off`: the shared expert of a layer runs in a queue of its own beside the routed experts
+when a token is written, and the text does not change by it (the scored rows are the same bytes with `auto`, `on` and before). `auto`
+times only where every expert is on a card: there it writes 24 different tokens in both ways at the start, and as many windows of 4
+where a drafter is there (half of them where the answer is plain), and takes the queue where it saves 1 % or more step by step; a
+start line gives the times (`--side-queues auto: a single row: one queue; ms a step, ...`). With experts in RAM it does not time at the start,
+because the start's tokens use far more experts off the card than a text does ([GEMMA4.md](GEMMA4.md)): there the two ways take
+turns on the first written tokens of the replies (128 or 256 steps a way, single rows and full windows apart; half of them run the
+slower way, once a start: at most 256 single rows and 256 full windows), and a line then names the way kept. A window narrower
+than the full one is not timed, counts towards no end and runs the way kept so far, so with a drafter the windows' trial can stay open for long. Only a step in which the K/V grows is left out; a step that brings an expert onto the card counts, because three written steps in four do (535 of 700 on an RTX 2070). Unless the steps show the other way by a margin, that is the way
+texts measured for the placement: the side queue on one RTX 20 card, one queue everywhere else. Until the line a run's speed is
+a mix of both, so a timed comparison sets `on` or `off`. On the RTX 3060, which holds every
+expert, `auto` took the queue in every start and wrote 3 to 5 % faster without drafts (83.5 / 82.5 / 78.8 to 87.8 / 86.7 / 82.8 tok/s
+after 2,048 / 8,192 / 16,384 in its second load) and 1 to 4 % faster with windows of up to 4 (the timing of `ebe2b05dd`). With experts
+in RAM: an RTX 2070 (8 GB, 175 W, 47 % of the experts in RAM, `2e4268d8c`, 600 tokens written behind 2,048, loads off, on, on, off
+after two that do not count, the same tokens in all) wrote a token in 10.97 and 10.97 ms with `off` and 10.35 and 10.36 with `on`
+(5.6 %), and with windows of up to 4 in 7.19 and 7.61 against 7.01 and 7.30 (3.3 %), so on one RTX 20 card the queue is the way kept; on the GTX 1080
+`on` and `off` are within 1 %, so there it is one queue
+([technique 44](TECHNIQUES.md#44-experts-of-a-few-tokens-in-several-queues)), and so it is on RTX 30 and GTX 16 cards and on two
+cards with experts in RAM, which have not been measured. The trial on that RTX 2070 (`e9b7f0dd4`): five starts
+without drafts each decided at the first check, after 128 steps a way, for the shared expert beside, with gains of +4.2 % +- 0.9,
++4.8 +- 0.8, +5.1 +- 0.8, +4.9 +- 0.8 and +6.0 +- 0.8 (standard errors). A drafted start of 706 written tokens held too few single
+rows and full windows to decide; no trial has ended by its bound on a card, and no other card has run one. The rows written for the timing leave nothing in the experts' counts.

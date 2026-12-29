@@ -12,6 +12,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 using namespace basalt::model;
@@ -36,7 +37,11 @@ public:
     void coming(std::span<const int32_t> tokens) override { coming_ = tokens; }
     std::span<const int32_t> coming_;
     bool fed_as_told = true;
+    void no_logits() override { told_ = true; }
+    int unasked = 0;   // prompt feeds that came with no_logits()
     bool feed(const int32_t* t, int n, bool prompt) override {
+        unasked_ = std::exchange(told_, false) && prompt;   // the word holds for one feed
+        unasked += unasked_;
         fed_.assign(t, t + n);
         if (prompt) left_ -= n;
         if (prompt) fed_as_told &= t >= coming_.data() && t + n <= coming_.data() + coming_.size();
@@ -46,7 +51,7 @@ public:
     }
     bool settle() override { return settled_ = true; }
     bool logits(int row, std::vector<float>& out) override {
-        if (!settled_ || row < 0 || row >= (int) fed_.size()) return false;
+        if (!settled_ || unasked_ || row < 0 || row >= (int) fed_.size()) return false;
         out = {(float) (pos_ - (int64_t) fed_.size() + row), (float) fed_[(size_t) row]};
         return true;
     }
@@ -76,7 +81,7 @@ public:
 
 protected:
     int64_t pos_ = 0, left_ = 0;
-    bool settled_ = false;
+    bool settled_ = false, told_ = false, unasked_ = false;
     std::vector<int32_t> fed_;
     std::string error_ = "counting";
 };
@@ -1155,6 +1160,7 @@ int main() {
     for (int from = 0; from <= 8; ++from) {
         std::vector<int> rows;
         bool right = true;
+        c.unasked = 0;
         PrefillRequest r;
         r.tokens = tokens.data();
         r.n_tokens = (int) tokens.size();
@@ -1168,6 +1174,8 @@ int main() {
         bool order = rows.size() == (size_t) (8 - from);
         for (size_t i = 0; i < rows.size(); ++i) order &= rows[i] == from + (int) i;
         check(order, "the rows from logits_from on, once each and in order");
+        // chunks of 3, 3 and 2 rows: the conversation refuses the logits of a chunk it was told nobody asks
+        check(c.unasked == (from < 3 ? 0 : from < 6 ? 1 : from < 8 ? 2 : 3), "only the chunks that end before logits_from are read without logits");
         check(c.unread() == 0, "the conversation hears how much is read together");
         check(c.fed_as_told && c.coming_.empty(), "and which tokens, until the read ends");
     }
@@ -1181,6 +1189,8 @@ int main() {
     r.progress = [&](int n) { fed = n; };
     r.stop = [&] { return fed > 0; };
     check(s->prefill_chunk(r).ok() && fed == 3 && c.coming_.empty(), "a read that is stopped has no tokens to come");
+    c.unasked = 0, r.stop = nullptr;
+    check(s->prefill_chunk(r).ok() && c.unasked == 3, "a read that asks no logits says so before each chunk");
     parked_cells();
     shared_start();
     windows();

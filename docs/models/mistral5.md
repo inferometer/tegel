@@ -44,7 +44,8 @@ a GTX 10 card.
 - **No drafter:** the pack holds none. The server verifies up to 4 tokens a pass where a
   reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain
   decoding. `--spec N` sets the window (2 to 8), `--spec 0` or `--suffix-draft 0` turns it off.
-- **Several chats at once:** one request runs at a time unless `--max-running N` (2 to 4, with `--serve`) asks for more. Each
+- **Several chats at once:** one request runs at a time unless `--max-running N` (2 to 4, with `--serve`) asks for more; a
+  larger N runs 4, with a warning. Each
   chat then has its own recurrent state on the cards (30 MiB), and as much is kept free for its checkpoint; the start line says
   the size. Each chat's K/V grows with it, and all of them together have one context's room on the cards: past that a chat that
   is not running waits in RAM. Chats that write at the same time go through the blocks together, a token of each a pass: the

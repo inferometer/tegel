@@ -14,8 +14,9 @@ because most of a token's work is there.
 | NemoChonk / Mistral 5 Nano (`mistral5`) | MXFP4, or the types of the next table | Q8_0, MXFP8 and BF16, or the types of the next table | tuned for MXFP4 with Q8_0; not run on GTX 10 |
 | Nemotron Cascade 3 (`nemotronh`) | run with Q4_0 | run with Q8_0 | runs, not tuned |
 | Inkling 2 Mini (`inkling2`) | IQ4_NL, Q8_0, and NVFP4 with MXFP8 of the public pack; the others of the shared tier have not been run | Q8_0; output head also BF16 | runs on one card, or with a second one for experts; not tuned, no drafter: [its page](INKLING2.md) |
-| Gemma 4 (`gemma4`) | as the GGUF stores them (unsloth: IQ2_XXS, IQ2_S, IQ3_S, IQ4_XS gate/up with IQ4_NL or Q8_0 down); run with unsloth's UD-IQ2_XXS file of the 26B A4B only | as the GGUF stores them: Q8_0 of any width, the other row types in widths of 256s; token table Q4_K, Q8_0 | the 26B A4B in UD-IQ2_XXS runs on two RTX A4000 and answers as llama.cpp does, slower than llama.cpp except on short prompts; no RTX 20 or GTX card, no other size or file yet: [its page](GEMMA4.md) |
+| Gemma 4 (`gemma4`) | as the GGUF stores them (unsloth: IQ2_XXS, IQ2_S, IQ3_S, IQ4_XS gate/up with IQ4_NL or Q8_0 down); run with unsloth's UD-IQ2_XXS file of the 26B A4B only | as the GGUF stores them: Q8_0 of any width, the other row types in widths of 256s; token table Q4_K, Q8_0 | the 26B A4B in UD-IQ2_XXS runs on two RTX A4000 and answers as llama.cpp does, slower than llama.cpp except on short prompts; speed also measured on RTX 2070, 3060 and 3070; no GTX card, no other size or file yet: [its page](GEMMA4.md) |
 | Qwen3.8-27B, Qwen3.5 (`qwen35`) | none (dense) | Q2_K to Q6_K, Q4_0 to Q5_1, Q8_0, IQ1 to IQ4; the converter refuses Q2_0 | run with IQ1_S to IQ4_XS and Q3_K to Q6_K, on 8 GB alone and split over two; the public NVFP4 pack tried once: [its page](QWEN38_27B.md) |
+| Qwen3.6-35B-A3B (`qwen35moe`) | as the GGUF stores them, gate and up of one type; run with unsloth's UD-IQ2_M (IQ2_XXS with IQ3_XXS or IQ4_XS down) and UD-IQ3_XXS (IQ2_S with IQ3_XXS or IQ4_XS down) | as the 27B's; run with Q5_K and Q6_K, the head also Q4_K | UD-IQ2_M runs on an RTX 3060 12 GB, an RTX 3070, an RTX 2070 and a GTX 1080 with experts in RAM, and split over an RTX 3070 with an RTX 2070 SUPER; UD-IQ3_XXS was run on an RTX A4000 16 GB only, for accuracy, not for speed: [its page](QWEN36_35B.md#ud-iq3_xxs) |
 | Muse Glimmer 1.5 (`museglimmer`) | none (dense) | the GGUF's own types; run with GSQ-RCO-IQ3_S, and the public NVFP4 pack tried on one card | runs on one card with MLPs in host memory, or split over two; not tuned: [its page](../models/museglimmer.md#cards-without-fp4-tensor-cores) |
 | Every other model | | | not brought up on old GPUs yet |
 
@@ -53,7 +54,7 @@ FP32 attention, and says so in the log ("CUDA0 has no tensor cores"). Measured o
 |---|---|---|
 | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 | yes, any width in blocks | yes |
 | Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, Q2_0 | yes | yes |
-| Q2_K | yes | RTX 20, RTX 30 and GTX 16, with 8-bit activations only |
+| Q2_K | yes | yes, with 8-bit activations only |
 | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S | yes, through shared memory (`row_block.cuh`, `row_grid.cuh`) | yes |
 | NVFP4, MXFP4 | yes, through shared memory (`row_fp4.cuh`) | yes |
 | MXFP8 | yes | on the FP16 tensor cores of RTX 20 and RTX 30, in NemoChonk's dense layers and in routed experts; else FP32 rows |
@@ -132,7 +133,7 @@ decoder.
 | Q5_K | fast | fast | fast | yes |
 | Q6_K, Q8_0 | fast | fast | fast | dense only |
 | Q3_K | fast | fast | fast | experts, one question of 36 tokens |
-| Q2_K | fast; prompts over 64 tokens on GTX 10 in FP32 rows, which is slow | fast | refused | yes, one question of 36 tokens |
+| Q2_K | fast | fast | refused | yes, one question of 36 tokens |
 | Q4_0, Q4_1, Q5_0, Q5_1 | fast | fast | fast | not run |
 | MXFP4 | fast | fast | refused | not run |
 | F32, F16, BF16 | FP32 rows: slow in prompts over 64 tokens (the 35B-A3B's BF16 matrices: FP16 on the tensor cores of RTX cards) | one value at a time: slow | fast | BF16, dense only |
@@ -199,7 +200,7 @@ its own size only.
 
 The prompt chunks of NemoChonk and Nemotron over 512 tokens borrow the last places of each card for their buffers. The experts there leave the
 card, keep their copies in RAM, and generation fills the places again as it uses experts. The start line says how many places
-are lent. Inkling does not lend yet: its prompt buffers stay on the card.
+are lent. Inkling 2 Mini, Gemma 4 and Qwen3.6-35B-A3B lend in the same way.
 
 ## What was run
 
@@ -228,9 +229,15 @@ the texts are was not measured. In a split of such a card and an RTX both cards 
 the output does not depend on which card has which layer.
 
 GTX 10 and GTX 16 agree with each other: with the Qwen4 pack of the README's steps a GTX 1660 SUPER and a GTX 1080 Ti give the same
-logits after 4,000 prompt tokens (measured on 25 December 2026, not since). To check a GTX 16, compare it with a GTX 10, not with an RTX card. A pack with Q2_K matrices is
-the exception: those round their activations on a GTX 16 and stay in FP32 on a GTX 10, whose blocks have too little shared
-memory for that tile (read from the code, not run).
+logits after 4,000 prompt tokens (measured on 25 December 2026, not since). To check a GTX 16, compare it with a GTX 10, not with an RTX card. Q2_K matrices round their
+activations to 8 bits on every card: the kernel test's chunks of Q2_K have the same bits on a GTX 1080, an RTX 2070 and an RTX 3070.
+Up to v0.10.0-tegel.3 a GTX 10 or a Tesla P100, whose blocks have 48 KiB of shared memory, read them in FP32 rows, so its older
+logits of a pack with Q2_K matrices after a prompt of more than 64 tokens are void. The prompt arithmetic of these matrices is now
+the one RTX cards have had in every release. Muse Glimmer 1.5 GSQ-RCO-IQ3_S on a GTX 1080 (K/V FP16, context 16,896, no drafting,
+32 tokens written, 26 MLPs in host memory): 64 tokens 4a72fefb6a786b34 (unchanged), 2,048 tokens 5e49feaa8dbcc23b (was
+b8147fc252128cfc), both the Tesla V100's; the same pack at context 4,096 after another 2,048 tokens 58e2238f181b05b8 (was
+1f33b8a07c14ed3b). With Qwen4-35B-A3B UD-IQ4_XS, which has no Q2_K, a Tesla V100, a Tesla P100 and a GTX 1080 give the same logits
+after 64, 4,000 and 8,192 prompt tokens.
 
 ## NVFP4 and FP8
 

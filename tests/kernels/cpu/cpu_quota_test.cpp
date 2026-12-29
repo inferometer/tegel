@@ -62,6 +62,20 @@ int main() {
     require(is(probe("12:cpu,cpuacct:/docker/abc\n4:memory:/docker/abc\n"), 3), "v1 quota");
     put("fs/cpu,cpuacct/docker/abc/cpu.cfs_quota_us", "-1\n");
     require(is(probe("12:cpu,cpuacct:/docker/abc\n"), 0), "v1 unlimited");
+    // v1 text that is no number, an empty file, a period of 0: no quota
+    for (const char* bad : {"many\n", "", "300000 us\n"}) {
+        put("fs/cpu,cpuacct/docker/abc/cpu.cfs_quota_us", bad);
+        require(is(probe("12:cpu,cpuacct:/docker/abc\n"), *bad == '3' ? 3 : 0), "v1 malformed quota");
+    }
+    put("fs/cpu,cpuacct/docker/abc/cpu.cfs_quota_us", "300000\n");
+    put("fs/cpu,cpuacct/docker/abc/cpu.cfs_period_us", "0\n");
+    require(is(probe("12:cpu,cpuacct:/docker/abc\n"), 0), "v1 period of 0");
+    put("fs/cpu,cpuacct/docker/abc/cpu.cfs_period_us", "100000\n");
+    // v1: the tightest of the group and its ancestors
+    put("fs/cpu,cpuacct/docker/cpu.cfs_quota_us", "150000\n");
+    put("fs/cpu,cpuacct/docker/cpu.cfs_period_us", "100000\n");
+    require(is(probe("12:cpu,cpuacct:/docker/abc\n"), 1.5), "v1 ancestor quota");
+    fs::remove(dir / "fs/cpu,cpuacct/docker/cpu.cfs_quota_us");
     // hybrid: the v1 cpu controller wins over the unified line
     put("fs/cpu,cpuacct/docker/abc/cpu.cfs_quota_us", "200000\n");
     require(is(probe("12:cpu,cpuacct:/docker/abc\n0::/docker/abc\n"), 2), "hybrid layout");
@@ -72,8 +86,10 @@ int main() {
     require(is(probe("12:cpu,cpuacct:/docker/4f3c2a\n0::/docker/4f3c2a\n"), 32), "v1 hidden path, 32 CPUs");
 
     require(threads_in_quota(20, 0) == 20 && threads_in_quota(0, 0) == 1, "no quota: every thread, at least one");
-    require(threads_in_quota(20, 7.68) == 6 && threads_in_quota(4, 7.68) == 4, "a quota carries the threads and the caller");
-    require(threads_in_quota(20, 1.5) == 1 && threads_in_quota(20, 0.5) == 1, "a small quota: one thread");
+    require(threads_in_quota(20, 7.68) == 5 && threads_in_quota(4, 7.68) == 4, "a quota carries the threads and the caller");
+    require(threads_in_quota(80, 19.2) == 15 && threads_in_quota(64, 15.36) == 12 && threads_in_quota(64, 8) == 5, "and keeps a share of it free");
+    require(threads_in_quota(20, 1.5) == 1 && threads_in_quota(20, 0.5) == 1 && threads_in_quota(20, 2) == 1, "a small quota: one thread");
+    require(threads_in_quota(20, -1) == 20, "no quota by another name");
 
     fs::remove_all(dir);
     if (g_fail == 0) std::printf("cpu_quota_test: ok\n");
