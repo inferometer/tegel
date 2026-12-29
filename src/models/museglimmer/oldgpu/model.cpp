@@ -205,6 +205,13 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         works_ahead_ = stages_.size() > 1 && cut.hosted == 0;   // the CPU's part of a forward would hold up the window
         basalt::log::info("basalt museglimmer", "drafter: DFlash 2 on card %d, %d layers, blocks of %d, %s", stages_.back()->device(), g.draft.layers, g.draft.block, gib(drafter_->bytes()).c_str());
     }
+    // What a window costs depends on the file's types, the cards, where they divide the layers and the form of a row's inputs:
+    // it is timed, not written down.
+    if (drafter_ && window_ > 1 && !req.reproducible) {
+        if (!model::time_windows(*this, window_, prices_)) return fail(err_);
+        basalt::log::info("basalt museglimmer", "window prices: a step with 1 to %d rows and the drafter's pass timed in %.2f s, two times of a width at most %.1f %% apart",
+                          window_, prices_.seconds, prices_.apart * 100.0);
+    }
     return {};
 }
 
