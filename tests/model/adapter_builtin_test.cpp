@@ -418,7 +418,11 @@ int main(int argc, char** argv) {
         {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
 #endif
         {"deepseek41", {"fp8", "fp16"}, {}},
+#if defined(BASALT_TEGEL_OLDGPU)
+        {"hy4flash", {"fp16", "fp8"}, {}},
+#else
         {"hy4flash", {"fp16", "fp8", "f32"}, {}},
+#endif
 #if defined(BASALT_TEGEL_OLDGPU)
         {"inkling2", {"fp16", "int8", "zha"}, {"zha"}},
 #else
@@ -567,8 +571,8 @@ int main(int argc, char** argv) {
         for (const auto& [arch, supported] : kv_declared) {
 #if defined(BASALT_TEGEL_OLDGPU)
             // the row lists the upstream build's formats, its text this one's
-            if (arch == "mistral5" || arch == "qwen35" || arch == "qwen35moe" || arch == "museglimmer" || arch == "inkling2" || arch == "gemma4") {
-                const char* text = arch == "mistral5" ? "takes `fp16` (its default) or `fp8` for Mistral 5 Nano"
+            if (arch == "mistral5" || arch == "qwen35" || arch == "qwen35moe" || arch == "museglimmer" || arch == "inkling2" || arch == "gemma4" || arch == "hy4flash") {
+                const char* text = arch == "mistral5" || arch == "hy4flash" ? "takes `fp16` (its default) or `fp8` for Mistral 5 Nano and Hy4-flash"
                                    : arch == "inkling2" ? "and `fp16` or `int8` for Flash-Next, Qwen4-35B-A3B and Inkling 2 Mini"
                                                         : "An old-GPU build keeps Qwen3.8-27B, Qwen3.6-35B-A3B, Muse Glimmer 1.5 and Gemma 4 in `fp16` alone";
                 check(row.find(text) != std::string::npos, (std::string("docs: the `kv` row names the format of ") + arch + " on an old-GPU build").c_str());
