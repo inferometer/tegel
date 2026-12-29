@@ -113,6 +113,15 @@ conversation; the server also stops at its checkpoints, so the last few tokens o
   newer cards reads prompts that way and writes with 16-bit activations. These cards have no product for 4-bit activations: a prompt
   of more than 64 tokens meets the NVFP4 matrices with activations of 8 bits, a scale every 32 values (the integer products below),
   and up to 64 tokens and every written token meet them in FP32. Both are finer than what the file was trained with.
+  `--row-inputs int8` sends the written tokens to the NVFP4 matrices in 8 bits as well (400 matrices, 49 stay FP32). It
+  **changes the output** and is off by default. Measured on two RTX A4000 at 140 W, layers split, FP16 keys and values, prompts
+  read cold, 128 tokens written, against the FP32 rows (b993340c9a02 and 5cd6b08a5833): 58.84 to 47.94 ms a token after 2,048
+  tokens, 61.42 to 50.47 after 16,384 (-18 %); with the drafter after 2,048 tokens 33.66 to 27.54 (one prompt). Its price, on 72
+  conversations whose replies are Muse's words, 9,216 rows, KL divergence to the BF16 model against the FP32 rows: 0.01342
+  against 0.01330, bound of the difference +0.00019 (limit +0.002); first choice right 95.15 and 95.27 %, bound -0.26 points
+  (limit -0.3). The 5 conversations of 16,000 tokens and more missed the limit: first choice 95.78 against 96.56 %, bound -1.14
+  points (5 rows of 640, each near a tie). The same first token as the FP32 rows in 99.44 % of the rows. It has no depth test:
+  the file needs two cards of 16 GB.
 - More than 64 tokens round the activations to 8 bits for the integer products, and use FP16 tensor cores for attention and for BF16 and
   MXFP8 matrices. This holds for all of them, whatever the chunk size and wherever an MLP sits. When a GTX 10 or GTX 16 card takes part, no
   card uses the FP16 cores.

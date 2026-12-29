@@ -761,7 +761,8 @@ has the same bits beside any others, in any block and on any card of a run.
   224; 681, 612 and 282. 10,240 x 5,120: 127, 85 and 129; 142, 87 and 135; 157, 111 and 140; 196, 135 and 135; 197, 193 and 135;
   421, 385 and 180. 1,024 x 5,120: 23.7, 10.9 and 22.6; 31.8, 11.1 and 22.9; 39.7, 14.5 and 24.0; 40.2, 16.4 and 23.3; 40.7,
   20.9 and 24.5; 47.6, 44.8 and 28.8. A row of chains reads 351 GB/s of packed weights at the first shape; the card's plain reads
-  are 369. Against the FP32 product the 8-bit one differs by 0.0054 of its size (random weights and rows). No model takes it yet.
+  are 369. Against the FP32 product the 8-bit one differs by 0.0054 of its size (random weights and rows). Qwen3.8-27B's NVFP4
+  pack takes it with `--row-inputs int8` ([its figures](QWEN38_27B.md)).
 - **Gap:** GTX 10 could take the rows (byte dot products) and has no gate run. The 13 k/v matrices of a
   layer in Q8_0 keep their own FP32 kernel (1.2 ms a token).
 
