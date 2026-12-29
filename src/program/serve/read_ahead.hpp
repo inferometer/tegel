@@ -40,6 +40,7 @@ inline AheadPlan plan_ahead(const std::vector<int32_t>& next, const std::vector<
 struct ReadAhead {
     std::vector<int32_t> next;   ///< asked for and not read yet
     bool held = false;           ///< the card holds [0, to) of the next prompt, and here is what it held before
+    std::vector<int32_t> asked;  ///< the start that was asked for: a save between requests asks for it again
     std::vector<int32_t> live;
     std::vector<core::ConversationCheckpoint> later;   ///< its checkpoints past `from`
     core::CheckpointBytes state;
