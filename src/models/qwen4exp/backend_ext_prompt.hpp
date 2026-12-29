@@ -33,6 +33,8 @@ bool prompt_arithmetic();
 bool prompt_gdn_chunks();
 /// The same for the hyper-connections' products on the FP16 tensor cores (backend_ext_hc_chunk.hpp, PromptProductsArgs::hc_cores).
 bool prompt_hc_cores();
+/// Whether those take tall tiles on this card (HcChunkArgs::tall).
+bool prompt_hc_tall();
 /// Whether a product of `rows` rows with the BF16 matrix runs on the FP16 tensor cores (backend_ext_bf16_cores.hpp,
 /// PromptProductsArgs::bf16_cores), and that product, a pure enqueue.
 bool prompt_bf16_cores(const detail::MatView& w, const float* x, int64_t rows);
