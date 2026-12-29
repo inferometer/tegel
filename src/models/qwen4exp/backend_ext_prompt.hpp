@@ -44,6 +44,9 @@ void prompt_bf16_product(cudaStream_t stream, const detail::MatView& w, const fl
 /// and the format, the matrix and the row count suit it.
 bool prompt_covers(const detail::MatView& w, int64_t rows);
 
+/// Whether hc_read's two products of the normed rows run as one: the inject matrix lies behind the down matrix in the same form.
+bool prompt_hc_in_one(const detail::MatView& down, const detail::MatView& inject, int64_t rows);
+
 /// out[rows][w.rows] = x[rows][w.cols] * W^T for a product prompt_covers() names.  A pure enqueue on `stream`.
 /// `before` as gemm()'s.
 backend::Result prompt_product(cudaStream_t stream, const detail::MatView& w, const float* x, float* out, int64_t rows,
