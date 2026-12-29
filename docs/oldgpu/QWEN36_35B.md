@@ -151,7 +151,13 @@ text llama.cpp first wrote a reply without drafts, and all three loads then cont
 - The replies differ: after the same 32 tokens only chat_a's is the same text in all three loads, so the others compare kinds of text,
   not one text. llama.cpp's two drafted loads differ from each other as well (its windows are computed as batches, and this quant's
   first choices are close); Tegel's text does not depend on its drafts.
-- Tegel is behind on the legal text (86 of 185 drafts kept there). Why its steps cost more there has not been looked at.
+- Tegel is behind on the legal text (86 of 185 drafts kept there): fewer than half of its drafts are kept, and at most 2 drafts a
+  step waste less on such a text than windows of up to 8.
+- The same twelve texts and starts again, Tegel alone, with the window a load takes without `--spec` (4) beside `--spec 8` (29 Dec,
+  `e5597727d`, one run a text, the same replies under both limits): the ten full texts by the time for a token 122.8 tok/s with a
+  limit of 4 and 122.6 with 8; all twelve (2,821 tokens) 124.5 and 123.8. By text 4 against 8: within 3 % on nine, chat_a 168.7
+  against 178.4, prose_docs 124.0 against 130.1, chat_b (121 tokens) 149.8 against 135.9. The legal text writes 90.0 and 89.1, the
+  novel 110.3 and 108.0; without drafts this pack writes about 84 after 2,048.
 - Reading the 2,048 tokens: 2,531 tok/s against 1,515 (llama.cpp with two layers' experts on the CPU).
 
 ## On the real model
