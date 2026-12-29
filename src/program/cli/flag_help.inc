@@ -154,6 +154,8 @@
 "                       Qwen4-35B-A3B: auto is int16 where every card of the run is an RTX 30, else fp32; no int8\n"
 "                       The dense models (docs/configuration): auto is int16 where every card of the run is an RTX 30\n"
 "                       and the whole model lies on the cards, else fp32\n"
+"                       Qwen3.8-27B's NVFP4 file: int16 leaves its NVFP4 matrices in fp32; int8 rounds them, missed\n"
+"                       the limit on long chats and has no depth test (docs/oldgpu/QWEN38_27B.md)\n"
 "                       (docs/oldgpu/TECHNIQUES.md, 40 and 46)\n"
 "  --prompt-attention accurate|fast  Qwen4-35B-A3B on RTX 20 and RTX 30 cards: how the attention of a prompt part of more than\n"
 "                       64 tokens rounds its queries and softmax weights. accurate (default): two FP16 halves,\n"

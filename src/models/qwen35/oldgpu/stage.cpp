@@ -222,7 +222,7 @@ bool Stage::buffers(std::string& err) {
     dense_room_.rows = s_.chunk, dense_room_.few = s_.few_codes ? model::Conversation::kExactRows : 0;
     // the K types, IQ4 and NVFP4 too: this model's files were measured with them (docs/oldgpu/QWEN38_27B.md)
     dense_room_.few_types = basalt::oldgpu::kFewLow | basalt::oldgpu::kFewMore | basalt::oldgpu::few_types({backend::QuantFormat::NVFP4});
-    if (s_.few_fine) dense_room_.few_fine = true, dense_room_.few_types = basalt::oldgpu::kFewAll;
+    if (s_.few_fine) dense_room_.few_fine = true, dense_room_.few_types = basalt::oldgpu::kFewAll;   // without NVFP4: no run measured it in 16 bits
     beside_ += dense_room_.bytes() + backend::WeightMemory::kBlock;
     dense_room_.half_cores = s_.half_cores;
     if (!counting_ && !dense_.open(dense_room_, err)) return false;
