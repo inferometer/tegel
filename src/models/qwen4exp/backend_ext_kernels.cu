@@ -8,7 +8,7 @@
 #include "basalt/models/qwen4exp/backend_ext.hpp"
 
 #include "backend/common/expert_math.hpp"
-#include "models/qwen4exp/backend_ext_gdn_chunk.hpp"
+#include "oldgpu/gdn_chunk.hpp"
 #include "models/qwen4exp/backend_ext_gemm.hpp"
 #include "models/qwen4exp/backend_ext_hc_chunk.hpp"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
@@ -545,14 +545,14 @@ Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
     if (!grid_blocks(C, kThreads, conv_blocks, e, "gdn conv")) return e;
     if (!grid_blocks(rows * 2 * HK, kWarps, norm_blocks, e, "gdn norm")) return e;
     if (!grid_blocks(rows * HV, kWarps, close_blocks, e, "gdn close")) return e;
-    if (cuda::prompt_gdn_chunks() && cuda::gdn_chunk_covers(static_cast<int>(S), static_cast<int>(HK), static_cast<int>(HV)) && K == 4) {
+    if (cuda::prompt_gdn_chunks() && basalt::oldgpu::gdn_chunk_covers(static_cast<int>(S), static_cast<int>(HK), static_cast<int>(HV)) && K == 4) {
         static_assert(gdn_scratch_bytes(16, 64 * 128, 32, 128) - gdn_scratch_bytes(0, 64 * 128, 32, 128) ==
-                          16 * (64 * 128 + 2 * 32 * 128 + 2 * 32) * 4 + cuda::gdn_chunk_bytes(16, 16, 32),
+                          16 * (64 * 128 + 2 * 32 * 128 + 2 * 32) * 4 + basalt::oldgpu::gdn_chunk_bytes(16, 16, 32),
                       "the scratch holds the chunks' packets");
         uint8_t* work = reinterpret_cast<uint8_t*>(beta_buf + rows * HV);
         work += (256 - reinterpret_cast<uintptr_t>(work) % 256) % 256;
         // the convolution and the norm of q and k run inside
-        cuda::gdn_chunk_solve(stream, {qkv_buf, conv, args.state + S * HV * S, plan.eps, alpha_buf, beta_buf, plan.dt_bias, plan.ssm_a, args.state, y_buf, work,
+        basalt::oldgpu::gdn_chunk_solve(stream, {qkv_buf, conv.data, conv.fmt, conv.row_bytes, args.state + S * HV * S, plan.eps, alpha_buf, beta_buf, plan.dt_bias, plan.ssm_a, args.state, y_buf, work,
                                        static_cast<int>(rows), static_cast<int>(HK), static_cast<int>(HV)});
     } else {
         gdn_conv_kernel<<<conv_blocks, kThreads, 0, stream>>>(conv, qkv_buf, args.state + S * HV * S, rows, C);

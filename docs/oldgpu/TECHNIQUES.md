@@ -519,7 +519,8 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   alone, among up to 8 rows in one pass, and in the tile: from 7 rows on, 16 rows take one pass on the int8 tensor cores, a span's
   weights, codes and scales staged in shared memory as in 39, the spans taken in the chains' order, one product a group.
 - **When:** as 37: every MLP on RTX 20 or RTX 30 cards, the types IQ1_S to IQ3_S. The kernels have K types, IQ4 and Q8_0 too (tested),
-  and `Dense` leaves those FP32: see the output below.
+  and `Dense` leaves those FP32 unless a model names them (`Room::few_types`): the 27B does, on its own gate's word; with them
+  Muse missed the limits: see the output below.
 - **Where:** `src/oldgpu/q8_rows.*`, `q8_block.cuh` (`row::q8_chain_kernel`, `row::q8_tile_kernel`), through `Dense` (`Room::few`). Muse and the 27B have it.
 - **Kernel alone,** ms a product under steady load (32 products back to back, median of 9 batches), IQ3_S 19,968 x 6,656, FP32 rows,
   16-bit rows of 37 and 39, 8 bits. RTX 3070: 1 row 0.165, 0.165 and 0.143; 2 rows 0.212, 0.217 and 0.169; 4 rows 0.308, 0.315 and
@@ -576,6 +577,23 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   5,120 x 17,408 (long rows, few of them) 3 and 4 rows of the IQ types are 3 to 15 % slower than the chains on the RTX A4000 and
   faster from 5; Q4_K and Q6_K from 4. A third place for the copies was slower at 4 to 8 rows.
 
+### 42 Q3_K's prompt tile in the layout of Q8_0
+- **What:** a Q3_K value is d sc (q - 4) with sc in -32 to 31 and q in 0 to 7, so sc (4 - q) is a byte, exactly. The loader
+  stores that byte and the tile is Q8_0's: one product a group of 32 values where the type's own layout took two, with a float
+  scale a block. From llama.cpp ca6e2e460 (ggml-cuda `mmq-load-tiles.cuh`, MIT).
+- **When:** every prompt product of a Q3_K matrix on cards with int8 tensor cores. The legacy profile and the byte-dot instances
+  of GTX 16 keep the type's layout (`MMQ_KEEP_LAYOUTS`, `MMQ_DOTS`).
+- **Where:** `src/prefill/mmq/mmq_load_tiles.cuh`, `mmq_config.cuh` (`MMQ_BYTES_OR`), `mmq.cuh`.
+- **Kernel alone,** 512 rows, RTX A4000 at 140 W, base and this, twice each (`oldgpu_types_bench`): 17,408 x 5,120 2.303 and
+  2.308 to 2.001 and 2.009 ms; 19,968 x 6,656 3.242 and 3.328 to 2.66 and 2.91 ms.
+- **Output:** the integers are the same and the float scale is applied once a block instead of twice, so the bits change and
+  the distance to the FP32 rows does not (5.348e-3 of a row before and after, random weights). The 27B's gate with this, 30 and
+  the more types of 40 together: [figures](QWEN38_27B.md). GTX 1660 Ti: the same bits as before.
+- **Gap:** llama.cpp has the same step for Q2_K, IQ2_XS and IQ2_S (f863e4313, 18e1bd7e5, 9a618ae3f), which rounds their values
+  to the byte: 3.92 to 2.50, 3.23 to 2.68 and 3.09 to 2.67 ms at 19,968 x 6,656, and 1.34 to 1.38 times as far from the FP32 rows.
+  Not in the tree: it needs a switch a model and that model's gate. Muse's gate with this entry is not in yet, and Qwen4's files
+  with Q3_K experts have had no check.
+
 ### 16 Recurrence beside the next products
 - **What:** a recurrence has few threads and long waits. On a second stream the next piece's products fill the card.
 - **When:** the model has a recurrent layer, and a trace shows the card nearly idle in it.
@@ -589,7 +607,7 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   Those products run on the FP16 tensor cores with FP32 sums; the state stays FP32.
 - **When:** RTX cards, feeds in the prompt arithmetic (over 64 tokens). Not with a GTX card in the run, which keeps the row form on
   every card. Changes the output, as 13 does: the rounding differs, and it depends on where the 16s begin.
-- **Where:** `src/models/qwen4exp/backend_ext_gdn_chunk.*`, chosen by `shape::gdn_in_chunks`. The chunked form is the one of
+- **Where:** `src/oldgpu/gdn_chunk.*`, chosen by `shape::gdn_in_chunks`. The chunked form is the one of
   `src/kernels/cuda/gdn_prompt.cu` for newer cards, here with FP16 products of 8 values a step, which RTX 20 has.
 - **Measured:** the 35B-A3B's GDN of 512 rows, kernels alone: RTX 2070 SUPER 2,795 to 2,493 us, RTX 3070 1,807 to 1,459 us; against
   the row form 2.9e-4 of the output's rms. Outputs: [qwen4-35b-a3b.md](../precision/qwen4-35b-a3b.md).
@@ -600,8 +618,12 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   arithmetic of the kernels it replaces, so the bits are the same. Measured, RTX 3070, 8,192 tokens, synced stages: GDN 0.058 to
   0.052 ms a token, the read 3,241 to 3,279 and 3,304 tok/s. The row form of GTX cards keeps its passes: it reads the projections
   while it writes its output, so there is no second buffer for convolved rows.
+- **The 27B** reads prompts with it too (`src/models/qwen35/oldgpu/stage.cpp`; its buffers hold the history by row and the two
+  gates in one row, which the kernel's arguments name), on runs whose cards all have FP16 tensor cores. Kernels alone, its layer
+  of 512 rows on an RTX A4000 at 140 W: 224.9 us in chunks against 185.7 (inputs) + 585.5 (scan) of the row form. In the engine
+  and its gate it was measured together with 42 and the 27B's more types of 40: [figures](QWEN38_27B.md).
 - **Gap:** Flash-Next has the kernels (3 value heads a key head are tested) and keeps the row form until its outputs are measured.
-  NemoChonk's and 27B's recurrences have other forms.
+  NemoChonk's recurrence has another form.
 
 ### 31 Hyper-connection products on tensor cores
 - **What:** a read of Qwen4's hyper-connections multiplies the normalized residual (8,192 wide) by two matrices of few outputs
@@ -936,6 +958,33 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 
     3 of the 42 replies part from the one written without the flag (one at the row behind a copy, two elsewhere); before the rows were read
     again 6 of 42 did. So the flag stays off by default: it is for those who take a reply that may differ in a token for the speed.
+  - **Where it pays, beside exact windows of 8 rows** (RTX 3060 at 100 W, UD-IQ4_XS, greedy, the engine's own time, each arm twice in the
+    order A B B A, a35559c17; the same tokens in every arm of every text):
+
+    | Texts | Tokens | Without | `--copy-window 256` |
+    |---|---|---|---|
+    | 21 texts to return with small changes | 33,093 | 135.5 / 135.7 | 190.9 / 190.8 |
+    | of them 16 code files with one name changed | | 150 to 164 | 220 to 307: 1.45 to 1.94 times |
+    | of them 5 licences quoted in pieces | | 66 to 85 | 0.92 to 1.00 times: the worst 80 to 74 |
+    | 16 ordinary answers (prose, questions, new code, chats) | 8,930 | 67.9 / 68.0 | 67.8 / 67.8 |
+
+    A text quoted in pieces lost because each copy held just long enough to be tried wide and then ended: every wide window of such a
+    reply broke off. So from the second wide window that breaks off in a row within a reply, the next waits for a copy twice as long as
+    the one that just broke (at most 256 tokens), and a wide window that holds clears the wait. The same card, the five licences, 5,422
+    tokens, each arm twice (the arm without the flag is a35559c17's, the two others 98d56a6ac's parent 40553aa94 without and with the wait):
+
+    | | Without the flag | 256, before the wait | 256, with the wait |
+    |---|---|---|---|
+    | The five licences | 79.8 | 76.2 (0.956 times) | 80.1 (1.004 times) |
+    | The worst of them | 79.6 / 80.0 | 72.9 / 73.7 | 80.4 / 79.6 |
+    | All 21 texts | 135.5 / 135.7 | 192.7 / 191.6 | 196.0 / 194.1 |
+
+    The 16 code files together are level with the wait (0.991 times, inside the spread of two runs); single files moved by up to a tenth
+    either way. An ordinary answer copies nothing long and loses nothing.
+  - **Not the same from run to run.** How wide a window is follows the times the server measures, and what is read wide is read in a
+    prompt's arithmetic. So with the flag two runs of the same request can differ: here 1 of 126 replies did (one of four runs of one
+    text; the other three and both runs without the flag wrote the same tokens). Setup may offer the flag to those who edit files, with
+    these figures and the plain sentence that a reply can differ, also between two runs.
 
 ### 23 Keep and replay recurrent state
 - **What:** a refused draft must leave no trace. K/V rows are written over, a recurrent state is not: keep the state before the window and run it
