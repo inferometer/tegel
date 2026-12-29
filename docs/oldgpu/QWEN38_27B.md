@@ -287,5 +287,5 @@ pictures, the loan from the KV cache (the card had the memory free), a GTX 10 ca
 What the model itself misreads: a drawing of four lines of capitals and digits 64 pixels high (TEGEL / 4172 / code word: / WALNUT) in
 pictures of 400 to 640 cells was read with a digit lost and the word changed, on each of seven grids. llama.cpp (b13040, UD-Q3_K_XL,
 the same projector, on the CPU) misread the pictures of 400, 512 and 640 cells in the same way. The same drawing with letters of 128
-pixels in 800 cells, and one line with the same number in 250 cells, were read right by both. Tegel's encoder rows for these pictures
+pixels in 800 cells, and one line with the same number in 250 cells, were read right (the second by llama.cpp too). Tegel's encoder rows for these pictures
 differ from llama.cpp's by 0.004 in the median cell and 0.10 in the worst (relative), so this is the model's reading, not the engine's.
