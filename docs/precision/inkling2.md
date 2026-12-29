@@ -99,7 +99,7 @@ over 16,000, 32,000 and 60,000 tokens. The +- is the standard error over the rep
 | Four plain texts | 6,144 | 0.0037 ± 0.0006 | 98.41% | +0.0002 ± 0.0013 |
 
 These are distances from FP16, not from exact arithmetic, for three chats whose replies another model or people wrote. They do not change the
-default: [against exact arithmetic](../oldgpu/INKLING2.md#kv) INT8 was measured on plain texts only.
+default: [against exact arithmetic](../oldgpu/INKLING2_KV.md#kv) INT8 was measured on plain texts only.
 
 ### Cost of the tensor-core INT8 reader
 

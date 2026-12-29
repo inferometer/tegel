@@ -24,7 +24,7 @@ browser, as long as there is no `basalt_config.json` in Tegel's folder; with one
 5. **Settings.** Three choices, and a fourth to set the values yourself. *Recommended* gives a chat up to 128K tokens (131,072), *Longer
    context* up to 256K (262,144) where the model and the memory allow it. *Leave room for other programs* keeps the 128K, but leaves 1 GB of
    each card free where it can, and unloads the model after 10 minutes without a question. By hand you can change the context, the cards,
-   the memory left free, the port and, for Inkling 2 Mini, [how many chats write at the same time](oldgpu/INKLING2.md) (more than one was
+   the memory left free, the port and, for Inkling 2 Mini, [how many chats write at the same time](oldgpu/INKLING2_KV.md#several-chats-at-once) (more than one was
    run with chats up to 32K only). The settings are written to `basalt_config.json`. A file that is there already is never replaced without
    asking, and the old one is kept beside it.
 6. **Start.** Setup shows the command to start Tegel later, and starts it now if you like. Before that it offers to [tune](#tune), where there
@@ -70,7 +70,7 @@ The numbers are calculated from the sizes of the model's parts, for a chat of 12
   is free now, so closing other programs can change the answer.
 - **Slower: ... read from the SSD:** the experts do not all fit in RAM, and the missing ones are read when they are needed.
 - **Slower: ... leaves no room for experts:** a chat that fills `max-context` takes the VRAM that would hold them, and the CPU computes them.
-  In [Inkling 2 Mini](oldgpu/INKLING2.md#kv) the chat grows into that VRAM, so a short one still has them.
+  In [Inkling 2 Mini](oldgpu/INKLING2_KV.md#kv) the chat grows into that VRAM, so a short one still has them.
 - **Slower: ... run from RAM:** a model without experts does not fit in VRAM, and a part of its layers is computed from RAM.
 - **Very slow here:** more than a third of such a model runs from RAM. Setup advises against it, names a model that fits, and sets it up if you
   say so. The speed stands there if it was measured on such a card: Muse Glimmer 1.5 GSQ-RCO-IQ3_S on a GTX 1080 wrote 3.1 to 3.7 tok/s and read
