@@ -228,7 +228,7 @@
 "                       what the expert cache can lend (with --resident-experts the lent slots the\n"
 "                       RAM copy backs, else 8192); auto:N (8192, 16384, 32768 or 65536; another N is\n"
 "                       rounded down to one of them, at least 8192) sets the ceiling.\n"
-"                       NemoChonk and Nemotron Cascade 3 on GTX 10 to RTX 30 cards: auto or the longest\n"
+"                       On GTX 10 to RTX 30 cards, for the models that take it there: auto or the longest\n"
 "                       chunk, 512 or more, rounded down to a multiple of 512; the start shortens one that\n"
 "                       does not fit and says so\n"
 "  --no-pool            skip the CPU expert pool (the GPU-only floor)\n"

@@ -99,29 +99,24 @@ bool fits(const Stage::Setup& s, std::string& why, std::string& err) {
     return true;
 }
 
-/// Gives the stages the longest prompt chunk with which each fits its card and says whether it borrows: whole pieces down to
-/// `least`, beside a helper halves of `chunk`. A `chunk` that was `given` is taken wherever it fits. `why` is empty when there is one.
-bool fit_chunk(const std::vector<Stage::Setup*>& stages, int chunk, bool given, int least, std::string& why, std::string& err) {
+/// Gives the stages the longest prompt chunk with which each fits its card, halves of `chunk` down to `least`. `why` is empty
+/// when there is one. A chunk borrows where its card has room for that, too, which takes a little more; a shorter one would
+/// borrow sooner, but every chunk uploads the experts off the card again, and that costs a prompt more than they bring.
+bool fit_chunk(const std::vector<Stage::Setup*>& stages, int chunk, int least, std::string& why, std::string& err) {
     bool read = true;
-    const auto fit = [&](int rows, bool lends) {
+    (void) basalt::oldgpu::halve_to_fit(chunk, least, [&](int rows) {
         why.clear();
         for (Stage::Setup* s : stages) {
-            s->chunk = rows, s->lends = lends;
+            s->chunk = rows, s->lends = false;
             read = read && fits(*s, why, err);
             if (!read || !why.empty()) break;
         }
         return !read || why.empty();
-    };
-    // beside a helper the main card's own experts are the smaller part, and the longer chunk stays: not measured there
-    int rows = 0;
-    if (stages.front()->helper >= 0) rows = basalt::oldgpu::halve_to_fit(chunk, least, [&](int n) { return fit(n, false); });
-    else if (given && fit(chunk, false)) rows = chunk;
-    else rows = basalt::oldgpu::borrow_to_fit(chunk, Stage::kPiece, {0}, [&](int n, int, bool lends) { return fit(n, lends); }).rows;
-    if (!read || rows == 0) return read;
-    why.clear();
-    for (Stage::Setup* s : stages) {   // where not every card can lend, one that can does
+    });
+    if (!read || !why.empty()) return read;
+    for (Stage::Setup* s : stages) {
         std::string no;
-        s->chunk = rows, s->lends = rows > Stage::kPiece;
+        s->lends = s->chunk > Stage::kPiece;
         if (s->lends && !fits(*s, no, err)) return false;
         s->lends = s->lends && no.empty();
     }
@@ -142,8 +137,8 @@ bool say_chunk(const Stage::Setup& s, int asked, std::string& err) {
     };
     uint64_t own = 0, lent = 0, longer = 0;
     const bool may = s.chunk > Stage::kPiece, more = s.chunk < asked;
-    const int next = s.helper < 0 ? std::min(asked, s.chunk + Stage::kPiece) : 2 * s.chunk;
-    if (!free_on(s.device, free, err) || !needs(s.chunk, false, own) || (may && !needs(s.chunk, true, lent)) || (more && !needs(next, s.helper < 0, longer))) return false;
+    const int next = std::min(asked, 2 * s.chunk);
+    if (!free_on(s.device, free, err) || !needs(s.chunk, false, own) || (may && !needs(s.chunk, true, lent)) || (more && !needs(next, false, longer))) return false;
     std::string why = s.lends ? "borrowed from the experts, " + std::to_string(mib(lent)) + " MiB needed" : "memory of its own, " + std::to_string(mib(own)) + " MiB needed";
     if (may && !s.lends) why += " (borrowing needs " + std::to_string(mib(lent)) + ")";
     if (more) why += "; " + std::to_string(next) + " tokens need " + std::to_string(mib(longer));
@@ -156,7 +151,7 @@ bool holds_context(std::vector<Stage::Setup> stages, int64_t context, int rows) 
     std::string why, err;
     std::vector<Stage::Setup*> v;
     for (Stage::Setup& s : stages) s.context = context, v.push_back(&s);
-    return fit_chunk(v, rows, false, kLeastChunk, why, err) && why.empty() && v.front()->chunk == rows;
+    return fit_chunk(v, rows, kLeastChunk, why, err) && why.empty() && v.front()->chunk == rows;
 }
 
 /// The longest context up to `most` that fits with prompt chunks of `rows`, 0 for none.
@@ -300,7 +295,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         s.helper = req.gpus.cards.at(1).device;
         std::string why;
         // on its own a card that would need chunks shorter than kHelperChunk is better off sharing the layers
-        if (!fit_chunk({&s}, chunk, given, req.gpus.mode == program::GpuMode::Peer ? kLeastChunk : kHelperChunk, why, err_)) return fail(err_);
+        if (!fit_chunk({&s}, chunk, req.gpus.mode == program::GpuMode::Peer ? kLeastChunk : kHelperChunk, why, err_)) return fail(err_);
         if (!why.empty() && req.gpus.mode == program::GpuMode::Peer) return fail("--gpu-mode peer: " + why + "; use --gpu-mode split or a smaller --max-context");
         helper = why.empty();
         if (req.gpus.mode == program::GpuMode::Auto) {
@@ -334,7 +329,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         std::vector<Stage::Setup> setups = {s};
         std::vector<Stage::Setup*> stages = {&s};
         if (split) setups.push_back(later), stages.push_back(&later);
-        if (!fit_chunk(stages, chunk, given, kLeastChunk, why, err_)) return fail(err_);
+        if (!fit_chunk(stages, chunk, kLeastChunk, why, err_)) return fail(err_);
         if (!why.empty()) {
             const int64_t longest = longest_context(setups, context_, kLeastChunk);
             const int64_t quick = longest_context(setups, context_, chunk);
