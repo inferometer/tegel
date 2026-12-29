@@ -176,7 +176,7 @@ runs, and the turn may not get longer by more than its runs differ. Tune never s
 | Setting | Choices | Tried where |
 |---|---|---|
 | Prompt attention (`prompt-attention`) | two roundings to FP16, or one (`fast`) | Qwen4-35B-A3B, every card of the run an RTX |
-| Inputs of written tokens (`row-inputs`) | not rounded, or in 16 bits (`int16`) for the large products of layers, output matrix and experts | Qwen4-35B-A3B |
+| Inputs of written tokens (`row-inputs`) | not rounded, or in 16 bits (`int16`) for the large products of layers, output matrix and experts | Qwen4-35B-A3B, every card of the run an RTX 30 |
 | Output matrix (`head-shortlist`) | every word scored, or an estimate first and the exact score of the likeliest only | Qwen4-35B-A3B with an output matrix in Q6_K |
 
 - Where one is clearly faster, tune shows the turn with reading and writing apart, says in a sentence what the model's accuracy test found,

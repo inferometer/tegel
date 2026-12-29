@@ -832,7 +832,7 @@ has the same bits beside any others, in any block and on any card of a run.
   lies, by the card, or by the rows of a window. The kernel tests compare every type on the card with the CPU's rows. In the model, 63 tokens read and
   200 written gave the same logits on a GTX 1080, an RTX 2070 and an RTX 3070, plain and in windows, with 70 to 92 % of the experts found on the card. A CPU
   without AVX2 keeps the experts in FP32, on the cards too; the start says so.
-- **When:** `auto` takes it where every card of the run is an RTX 30, else FP32 (`rows_in_int16()`). `int16` is allowed on every card, and `tegel tune` times it on yours.
+- **When:** `auto` takes it where every card of the run is an RTX 30, else FP32 (`rows_in_int16()`). `tegel tune` times it on such cards. The flag works on every card, but older ones lose by it.
 - **Where:** `src/oldgpu/q16_rows.*` with the kernels of 40 (`q8_block.cuh`), `row_experts_int16.*`, `src/backend/common/cpu_expert_rows_int16.cpp`;
   `fine()` and `experts_int16()` in Qwen4's runtime. Qwen4-35B-A3B has it.
 - **What it costs in accuracy:** nothing was found, Qwen4-35B-A3B-UD-IQ4_XS on an RTX A4000, every scored row by the written tokens' path, 16 bits minus FP32.
@@ -847,6 +847,19 @@ has the same bits beside any others, in any block and on any card of a run.
   | 8 texts at 60,000 tokens | -0.00170 | +0.00102 | +0.050 | -0.021 |
 
   A greedy text can still get another word where two are nearly equal.
+- **Slower on GTX 10 and RTX 20,** ms a step by its rows, Qwen4-35B-A3B-UD-IQ4_XS, 2,000 tokens read, 256 written, every draft right, each arm twice (once up
+  and once down the rows), equal texts, 84 to 90 % of the experts found on the card, the kernels of 461d46427:
+
+  | rows | RTX 2070, FP32 | int16 | | GTX 1080 (PCIe x8), FP32 | int16 | |
+  |---:|---:|---:|---:|---:|---:|---:|
+  | 1 | 14.1 | 14.8 | +5 % | 22.0 | 46.2 | +110 % |
+  | 2 | 20.1 | 21.8 | +9 % | 31.5 | 65.6 | +109 % |
+  | 3 | 25.2 | 31.4 | +24 % | 40.8 | 99.3 | +143 % |
+  | 4 | 30.7 | 35.6 | +16 % | 49.7 | 101.7 | +105 % |
+  | 5 | 43.7 | 46.1 | +5 % | 67.4 | 145.4 | +116 % |
+  | 8 | 55.6 | 65.2 | +17 % | 91.9 | 202.7 | +121 % |
+
+  So do not turn it on there in the hope of speed.
 - **Gap:** the other models on `RowExperts` and `Dense` could have it, each after an accuracy test of its own.
 
 ### 30 Recurrence in chunks on tensor cores
