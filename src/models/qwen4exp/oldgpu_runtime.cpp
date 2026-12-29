@@ -40,6 +40,7 @@
 #include "models/qwen4exp/oldgpu_host_experts.hpp"
 #include "models/qwen4exp/oldgpu_prompt_rows.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
+#include "models/qwen4exp/oldgpu_table_check.hpp"
 #include "oldgpu/card_clock.hpp"
 #include "oldgpu/card_rates.hpp"
 #include "oldgpu/cell_copies.hpp"
@@ -70,6 +71,7 @@
 #include "basalt/backend/stages/cpu.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/invalid_number.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device.hpp"
@@ -677,6 +679,7 @@ private:
     int64_t ple_table_cols_ = 0;
     int64_t ple_table_row_bytes_ = 0;
     const uint8_t* ple_table_base_ = nullptr;
+    uint64_t ple_table_at_ = 0;   ///< in the model file
     core::RamTable ple_ram_;   // --ple-io ram: the table whole, else its rows come through the page cache
     int64_t ple_conv_kernel_ = 4;
     int64_t ple_dilation_ = 3;
@@ -1679,6 +1682,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
         ple_table_cols_ = mt.cols;
         ple_table_row_bytes_ = mt.row_bytes;
         ple_table_base_ = mt.data;
+        ple_table_at_ = static_cast<uint64_t>(mt.data - map_.data());
         has_ple_ = true;
         if (!readable("PLE table", mt)) return false;
         const uint64_t table_bytes = static_cast<uint64_t>(ple_table_rows_ * ple_table_row_bytes_);
@@ -3054,6 +3058,10 @@ bool OldGpuQwen4Runtime::take_ple_rows(const uint32_t* ids, size_t n, uint8_t* t
             return false;
         }
         std::memcpy(to + i * bytes, ple_table_base_ + static_cast<uint64_t>(ids[i]) * bytes, bytes);
+        if (const auto odd = oldgpu::odd_table_scale(ple_table_fmt_, to + i * bytes, ple_table_row_bytes_)) {
+            err = oldgpu::table_row_error(model_file_.path(), ids[i], ple_table_at_ + static_cast<uint64_t>(ids[i]) * bytes, ple_table_fmt_, *odd);
+            return false;
+        }
     }
     return true;
 }
@@ -5253,7 +5261,7 @@ bool OldGpuQwen4Runtime::best_found(int rows) {
     if (!sync_stream("likeliest tokens")) return false;
     for (int r = 0; r < rows; ++r)
         if (h_best_[r].index < 0) {
-            err_ = "non-finite logits in row " + std::to_string(r) + " of " + std::to_string(rows);
+            err_ = core::invalid_number("the logits, row " + std::to_string(r) + " of " + std::to_string(rows));
             return false;
         }
     return true;

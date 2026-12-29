@@ -379,6 +379,14 @@ void joins() {
     Dev<int32_t> best(rows);
     basalt::oldgpu::likeliest(dl.p, rows, vocab, best.p, chance.p, nullptr);
     expect(best.host() == std::vector<int32_t>({1234, 4999, 0}), "likeliest");
+    for (const float bad : {INFINITY, NAN}) {
+        Floats odd = l;
+        odd[vocab + 77] = bad;
+        Dev<float> dodd(odd), its_chance(rows);
+        Dev<int32_t> its_best(rows);
+        basalt::oldgpu::likeliest(dodd.p, rows, vocab, its_best.p, its_chance.p, nullptr);
+        expect(its_best.host() == std::vector<int32_t>({1234, -1, 0}), "likeliest: none in a row with infinity or NaN");
+    }
     Doubles logs;
     for (int r = 0; r < rows; ++r) {
         double s = 0;

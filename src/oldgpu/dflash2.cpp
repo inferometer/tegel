@@ -3,6 +3,7 @@
 
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/log.hpp"
 #include "oldgpu/blocks.hpp"
 #include "oldgpu/pack_form.hpp"
 
@@ -310,7 +311,10 @@ bool Dflash2::draft(int32_t anchor, int64_t pos, int n, int32_t* ids, float* cha
             for (int k = 0; k < top; ++k)
                 if (std::isfinite(p[i].value[k])) best.emplace_back(p[i].value[k], token_of != nullptr ? token_of[p[i].id[k]] : p[i].id[k]);
         const size_t held = std::min(best.size(), static_cast<size_t>(top));
-        if (held == 0) break;
+        if (held == 0) {   // it costs the rest of the draft alone
+            if (!std::exchange(told_invalid_, true)) log::warn("basalt drafter", "%s", "the drafter's logits held an invalid number: replies go on without such drafts");
+            break;
+        }
         std::partial_sort(best.begin(), best.begin() + static_cast<std::ptrdiff_t>(held), best.end(),
                           [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
         best.resize(held);
