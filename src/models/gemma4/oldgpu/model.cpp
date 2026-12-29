@@ -59,10 +59,14 @@ bool Model::choose_queues(const std::string& setting, std::vector<std::string>& 
     // measured texts (docs/oldgpu/GEMMA4.md), which exist for single rows on RTX 20 and RTX 30 cards.
     int64_t off = 0, all = 0;
     int least = std::numeric_limits<int>::max();
-    for (const Stage* s : stages_) off += s->experts().total() - s->experts().slots(), all += s->experts().total(), least = std::min(least, capability(s->device()));
+    bool cores = true;   // a GTX 16 has an RTX 20's capability and no tensor cores
+    for (const Stage* s : stages_) {
+        off += s->experts().total() - s->experts().slots(), all += s->experts().total();
+        least = std::min(least, capability(s->device())), cores = cores && s->on_cores();
+    }
     if (setting == "auto" && pack_.geo.moe() && off > 0) {
         const std::string in_ram = std::to_string(off) + " of " + std::to_string(all) + " experts are off the cards";
-        one = least >= kQueueLeastCc;
+        one = least >= kQueueLeastCc && cores;
         told.push_back(basalt::oldgpu::side_line_untimed("a single row", one ? "the MLP beside" : "one queue",
                                                          in_ram + (one ? ", by texts measured on RTX 20 and RTX 30 cards" : ", and no text was measured on GTX 10 and GTX 16 cards")));
         if (window > 1) told.push_back(basalt::oldgpu::side_line_untimed("windows", "one queue", in_ram + ", and no text was measured in windows"));
@@ -271,6 +275,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (split) two_cards_ = "split:" + std::to_string(first.last) + "/" + std::to_string(g.n_layers);
     if (const TensorRef* t = pack_.find("token_embd.weight")) trunk_host_ = t->bytes;
     if (!open_stages(first, split ? &later : nullptr, static_cast<size_t>(chunk_) * static_cast<size_t>(g.n_embd), err_)) return fail(err_);
+    // the status word of an option that rounds more than the exact form: only where it took effect, on every card
+    if (req.prompt_attention_fast && std::all_of(stages_.begin(), stages_.end(), [](const Stage* t) { return t->on_cores(); })) rounding_ = "prompt-attention";
     std::vector<std::string> queues;
     if (!choose_queues(req.side_queues, queues)) return fail(err_);
     for (const std::string& line : queues) basalt::log::info("basalt gemma4", "%s", line.c_str());

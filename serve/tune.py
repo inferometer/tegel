@@ -45,6 +45,9 @@ LEAST = 0.03                                # a setting changes only for a turn 
 WRITE, WRITE_MIN, WRITE_S = 256, 64, 20     # tokens written after each question: fewer where a start would write for longer than WRITE_S
 WRITE_FULL = 480                            # and with --full
 CHARS = 4                                   # characters of a token in the texts, about
+# Settings that a trial start leaves out, wherever they stand: its chats are nobody's, so they go to no folder of chats on disk, and
+# it writes into no file that the person named
+NOT_A_TRIALS = ("conversation-cache-disk", "conversation-cache-dir", "draft-log", "trace-dir", "dump-", "diag-", "ppl-out")
 COLD = 2000                                 # tokens of a new chat
 # Tokens of the kept chat and of a follow-up in it. Coding with agents was seen to read about 25 new tokens for each one written, half of
 # its requests bring more than 12,000 new ones, and to chats of 40,000 and more.
@@ -329,11 +332,11 @@ class Tune:
     def measure(self, entry: dict, title: str = "") -> dict:
         """Starts the server with this entry and times the turns: seconds of reading and of writing, and what the server says of itself."""
         chats = text_of(self.use, self.context, self.full)
-        entry = {k: v for k, v in entry.items() if not k.startswith("conversation-cache-disk")}         # these chats are nobody's
+        entry, shared = ({k: v for k, v in some.items() if not k.startswith(NOT_A_TRIALS)} for some in (entry, self.shared))
         with tempfile.TemporaryDirectory(prefix="tegel-tune-") as tmp:
             trial = self.config.with_name(f".{self.config.name}.tune")          # beside the settings, whose paths are relative to them
             try:
-                trial.write_text(json.dumps({"version": 2, "engine": self.shared, "models": [entry]}), encoding="utf-8")
+                trial.write_text(json.dumps({"version": 2, "engine": shared, "models": [entry]}), encoding="utf-8")
                 with bench.OwnServer(self.engine_bin, ["--config", str(trial), "--totals-file", "none"], Path(tmp) / "server.log", quiet) as server:
                     state = {**state_of(server.base), "drafter": (entry.get("mtp"), entry.get("spec"))}
                     if title == "N-gram table":
@@ -377,10 +380,12 @@ class Tune:
             self.last = entry, run
         return run
 
-    def compare(self, title: str, now: tuple, other: tuple, reading: bool = False) -> dict:
+    def compare(self, title: str, now: tuple, other: tuple, option: dict | None = None) -> dict:
         """Two choices of a setting, in the order A B B A: what was measured, with what decide() says. It ends as soon as the other one
-        cannot win any more. One that this PC cannot run, or whose server fails in a question, loses. `reading`: the other one is judged by
-        its reading time alone, and gets all four runs: the writing of one run differs by more than such a choice gains."""
+        cannot win any more. One that this PC cannot run, or whose server fails in a question, loses. `option`: the other one rounds more
+        (a row of the model's table). Its server must say that the option is in force, else nothing was compared. One that speeds
+        reading is judged by its reading time alone, and gets all four runs: the writing of one run differs by more than it gains."""
+        reading = bool(option) and option["speeds"] == "reading"
         out = {"title": title, "arms": (now, other), "runs": ([], [])}
         a, b = out["runs"]
         try:
@@ -390,6 +395,8 @@ class Tune:
             b.append(self.timed(title, *other))
             if title in TOLD and b[0]["state"] == first["state"]:
                 return {**out, "pick": 0, "decided": True, "gain": None, "failed": "changes nothing here"}
+            if option and option["flag"] not in b[0]["state"].get("rounding", ()):
+                return {**out, "pick": 0, "decided": True, "gain": None, "failed": "the server did not turn it on, so its time says nothing"}
             if reading or turn(b[0]) < turn(first):
                 b.append(self.timed(title, *other))
                 a.append(self.timed(title, *now))
@@ -414,7 +421,7 @@ def quiet(_text: str) -> None:
 def state_of(base: str) -> dict:
     """What the server says that it made of its settings."""
     status = bench.get(base, "/v1/status") or {}
-    return {"two_cards": status.get("two_cards"), "lookup": (status.get("drafting") or {}).get("lookup")}
+    return {"two_cards": status.get("two_cards"), "lookup": (status.get("drafting") or {}).get("lookup"), "rounding": status.get("rounding") or []}
 
 
 def turn(run: dict) -> float:
@@ -654,7 +661,9 @@ class Tuning:
     def keeps(self, r: dict, allow: bool) -> bool:
         """Shows a faster choice that rounds more with its price, and asks. Nobody to ask: it is left off, unless `allow` said yes before."""
         option = self.rounding[r["title"]]
-        other = "" if self.model.get("quant") == option["file"] else f" That was measured with {option['file']}, not with this file."
+        # the table's own entry with that file; a file from a link has the family's rows but an id of its own
+        tested = any(m["id"] == self.model["id"] and m["quant"] == option["file"] and option in m.get("rounding", ()) for m in table.load())
+        other = "" if tested else f" That was measured with {option['file']}, not with this file."
         r["price"] = option["price"] + other
         say(offer_text(r, option["faster"], option["speeds"] == "reading"), indent=2)
         say(r["price"], indent=2)
@@ -691,7 +700,7 @@ class Tuning:
             now, others, further = (c.now, self.entry), list(c.others), False
             while others:
                 other = others.pop(0)
-                results.append(r := run.compare(title, now, other, self.rounding.get(title, {}).get("speeds") == "reading"))
+                results.append(r := run.compare(title, now, other, self.rounding.get(title)))
                 if title in self.rounding:                  # never by itself: the question follows the measuring
                     if r["pick"]:
                         r |= {"pick": 0, "offer": True}

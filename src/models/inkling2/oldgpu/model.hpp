@@ -76,9 +76,9 @@ private:
     /// With several slots: the conversation the calls above work on. The one before keeps its position, state and cells;
     /// the rows of its last feed are gone.
     bool select(int slot) override;
-    /// Written rows of several conversations in one forward, on one card: the attention a conversation at a time, the experts
-    /// of all rows together.
-    int slots_rows() const override { return second_ ? 0 : kSlotsRows; }
+    /// Written rows of several conversations in one forward: the attention over each conversation's caches, all else for
+    /// all rows together.
+    int slots_rows() const override { return kSlotsRows; }
     bool feed_slots(std::span<const model::SlotRows> rows) override;
 
     /// Room in every stage's caches for the first `positions` positions, before anything of a feed is computed.

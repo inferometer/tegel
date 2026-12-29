@@ -264,4 +264,4 @@ by 0.9 and 1.0 % of the rows' norm for pictures of 196 and 1,024 cells. No pictu
 
 ## Not there yet
 
-At most four conversations at a time, which take turns ([several chats](INKLING2_KV.md#several-chats-at-once)); no video, no drafting, `--kv` fp16, int8 or zha only.
+At most four conversations at a time ([several chats](INKLING2_KV.md#several-chats-at-once)); no video, no drafting, `--kv` fp16, int8 or zha only.

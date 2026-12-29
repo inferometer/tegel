@@ -203,9 +203,13 @@ public:
     virtual const std::string& error() const = 0;
     /// What two cards do together: "peer", or "split:A/B", where A of the B parts that --gpu-share counts are the first card's.
     const std::string& two_cards() const { return two_cards_; }
+    /// The options in force that round more than the exact form, by their flags' names with commas between: a client that
+    /// measures one reads here whether it took effect.
+    const std::string& rounding() const { return rounding_; }
 
 protected:
     std::string two_cards_;   ///< set at the load, empty for one card
+    std::string rounding_;    ///< set at the load, empty for the exact form
 };
 
 /// sample_host's pick after token `row` of the last feed() without its logits on the host; -1 where it takes them.

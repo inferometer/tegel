@@ -21,7 +21,20 @@ A figure below is measured on the card named. Where a figure is missing, it has 
 | Off the FP32 sums (kernel test) | within 2e-5 | one FP16 rounding |
 | Reading 8,192 tokens, RTX 3060 12 GB at 100 W, UD-IQ4_XS | 2,360 tok/s | 2,415 tok/s (+2.3 %) |
 | Reading 16,384 tokens, same card | 2,248 tok/s | 2,317 tok/s (+3.1 %) |
+| Reading 8,192 tokens, RTX 3070 at 220 W on PCIe 4.0 x8, UD-IQ4_XS | 3,958 and 3,908 tok/s | 4,091 and 4,102 tok/s (+4.1 %) |
+| Reading 16,384 tokens, same card | 3,779 and 3,769 tok/s | 3,949 and 3,953 tok/s (+4.7 %) |
+| Reading 4,115 new tokens after 17,490 kept, RTX 2070, in a served chat | 2.09 s | 1.99 s (5 % faster) |
 | Accuracy against the exact arithmetic | the reference | inside the limits on 136 conversations and at 16,000 and 32,000 tokens; outside at 60,000 (KLD +0.0016, at most +0.0030 for a limit of +0.0020) |
+
+The RTX 3070's values are one start each in the order `accurate`, `fast`, `fast`, `accurate`, 16-bit K/V. The 128 tokens written
+after each prompt differed too, although the flag does not touch single tokens: 75.9 and 77.4 tok/s against 78.7 and 78.5 after
+8,192 tokens (+2.6 %), 82.2 and 82.5 against 80.3 and 80.4 after 16,384 (-2.4 %). After 16,384 tokens the experts that the prompt
+left on the card explain the direction: the written tokens found 88.8 and 88.5 % of their experts there with `accurate`, 86.0 and
+85.9 % with `fast`. After 8,192 tokens they do not (85.0 and 85.6 % against 84.0 and 83.9 %, yet `fast` wrote faster): unexplained.
+
+The RTX 2070's values are from `tegel tune`, nine starts with `fast` and each about 5 % faster than the starts beside it. On that
+PC the first one or two starts after a pause, and all starts of a period in which another program held 50 to 100 MiB of the card,
+read about 6 % slower with either setting (2.21 to 2.23 s). The cause is not known.
 
 Details and the table of every depth: [precision](../precision/qwen4-35b-a3b.md). Qwen3.8-Flash-Next refuses `fast`.
 

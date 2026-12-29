@@ -12,20 +12,22 @@ browser, as long as there is no `basalt_config.json` in Tegel's folder; with one
 
 1. **This PC.** `tegel doctor` checks the driver, the card and Python. If one of them is missing, setup says how to get it and stops.
 2. **Model and size.** What is in the models folder already comes first, under "On this PC". It needs no download, and choosing it leads
-   straight to step 5, or to step 3 if it has a drafter. A `.basalt` file you made yourself is listed too, if its model family is one that setup knows. Below that, each
+   straight to step 5, or to step 3 if it has a drafter or can read pictures. A `.basalt` file you made yourself is listed too, if its model family is one that setup knows. Below that, each
    model comes in one or more sizes, called quants, with the Hugging Face account that made the file. Each size shows its download, what it
    takes of this PC's VRAM and RAM for a chat of up to 128K tokens, and whether it fits. [Which one is recommended](#which-size-is-recommended).
    A model that Tegel cannot run on your cards is not in the list.
 3. **What it is for,** only for a model with a drafter: coding, chat, writing stories or a mix. The answer sets whether the
-   [drafter](#the-drafter) is recommended; the next question lets you change that.
+   [drafter](#the-drafter) is recommended; the next question lets you change that. For Qwen4-35B-A3B and Qwen3.8-Flash-Next this step
+   also asks whether the model is to read [pictures](#pictures).
 4. **Download and conversion.** The files come from Hugging Face, at a fixed version, and are checked by their SHA-256. Tegel then makes its own
    `.basalt` file from them and compares the two. After that it offers to delete the downloads; without a yes they stay. Until the comparison
    has passed, the file is called `NAME.basalt.unchecked`. If you stop setup before that, the next start compares it when you choose the model.
 5. **Settings.** Three choices, and a fourth to set the values yourself. *Recommended* gives a chat up to 128K tokens (131,072), *Longer
    context* up to 256K (262,144) where the model and the memory allow it. *Leave room for other programs* keeps the 128K, but leaves 1 GB of
    each card free where it can, and unloads the model after 10 minutes without a question. By hand you can change the context, the cards,
-   the memory left free, the port and, for Inkling 2 Mini, [how many chats write at the same time](oldgpu/INKLING2_KV.md#several-chats-at-once) (more than one was
-   run with chats up to 32K only). The settings are written to `basalt_config.json`. A file that is there already is never replaced without
+   the memory left free, the port and, for Inkling 2 Mini and NemoChonk Nano, how many chats write at the same time, up to 4
+   ([Inkling 2 Mini](oldgpu/INKLING2_KV.md#several-chats-at-once), [NemoChonk](models/mistral5.md#on-rtx-20-and-rtx-30-cards): `max-running`). More than one was run with chats
+   up to 32K only, and with NemoChonk only two at a time on two 8 GB cards. The settings are written to `basalt_config.json`. A file that is there already is never replaced without
    asking, and the old one is kept beside it.
 6. **Start.** Setup shows the command to start Tegel later, and starts it now if you like. Before that it offers to [tune](#tune), where there
    is something to tune; Enter alone means later. The page only shows the command for it. Tune asks before it keeps a setting that
@@ -181,6 +183,7 @@ runs, and the turn may not get longer by more than its runs differ. Tune never s
 - Where one is clearly faster, tune shows the turn with reading and writing apart, says in a sentence what the model's accuracy test found,
   and asks. Enter alone keeps the exact form; `?` shows the figures below.
 - Without a terminal, as in a script, it only reports. `--allow-rounding` is the yes in advance. The answer stands in `basalt_config.tune.json`.
+- The server says which of them are in force (`rounding` in `/v1/status`). If it does not name the one that is tried, that one is dropped.
 - A model has such a setting only with an accuracy test that passed on chats (`rounding` in `data/setup-models.toml`). With a file of
   another size or maker the speed is still measured on your file, and tune says that the accuracy was measured with another.
 
@@ -197,8 +200,7 @@ So at 60,000 tokens a small loss is not ruled out ([how it was measured](precisi
 17,408 positions of 136 conversations none of the 20 likeliest tokens was missed with the margin of 4. A miss in fewer than one
 position of 5,800 would not have shown; KLD was not measured ([more](oldgpu/TECHNIQUES.md#34-an-estimate-before-the-output-matrix)).
 
-Choices inside the kernels that keep every bit (how a card queues its work, which cores multiply, how the weights are read) are not
-tune's: the engine makes them itself, and nothing about them is asked.
+Choices inside the kernels that keep every bit (how a card queues its work, which cores multiply) are not tune's: the engine makes them itself.
 
 An example: Qwen4-35B-A3B UD-IQ4_XS with its drafter on a GTX 1080, `max-context` 131072, K/V in fp16. The turn is the one for coding, 4,000 new
 tokens in a chat of 16,000 and 256 written. One PC, two runs, lookup alone one run, 28 December 2026:
