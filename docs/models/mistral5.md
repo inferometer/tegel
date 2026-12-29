@@ -45,7 +45,7 @@ a GTX 10 card.
   reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain
   decoding. A request's copies start at up to `--spec N` rows (2 to 8, default 4), or at 8 behind a match of 8 or more tokens, and
   widen up to 16 while they hold; a periodic series may start at 16. `--spec 0` or `--suffix-draft 0` turns the windows off. Beside
-  their logits, 0.5 MiB a row, these rows take no VRAM of their own. The logits
+  their logits these rows take no VRAM of their own. The logits
   of 96 tokens behind 4,000 are the same in windows of 1, 4, 16 and 32 rows (RTX 3070 and RTX 2070 SUPER with the blocks divided, a trial
   build of 801f4d4af that takes 32).
 - **Several chats at once:** one request runs at a time unless `--max-running N` (2 to 4, with `--serve`) asks for more; a
