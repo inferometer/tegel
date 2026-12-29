@@ -1000,6 +1000,7 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   two runs each: 56.5 s to 47.3 s for the request, the same text (31a451e29 against 214b5977c). 624 of the 915 tokens came in whole copied
   windows, 39 of 16 rows before and 20 of 32 after. New text is equal (one card -1.5 %, two cards -0.6 %). The 27B's window has 4 rows.
 - **Sampled and constrained requests** widen their copies by what their own copies earned (`WideCopy`, upstream 8d3a3c66b). Not timed here.
+  A greedy request of a model that states prices does the same (24).
 - **Each reply starts with little trust in copies:** the policy (`DraftPolicy`) outlives requests, and after a file written again the next short
   reply kept trying copies that did not hold. A new reply keeps two windows' weight of such successes, and all it knows of failures. Simulated:
   a JSON answer of 46 tokens after a file costs 5 to 8 % over plain writing instead of 10 to 15 %; a file written again costs the same.
@@ -1148,7 +1149,12 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   than the table says (experts off the card, a slow link), copies that break often are taken a little too readily until a plain round is timed
   again. Above the width up to which every size is worth its rows the policy offers whole tiles only; with prices it also offers a copy that
   ends inside a tile as it is, at the table's price, or cuts it to the last full size, whichever gives more (a 27B's check of 9 to 16 rows costs
-  80 to 86 ms against 63 for 8). Step logs of a dense 27B on an RTX A4000 with the policy before
+  80 to 86 ms against 63 for 8). Such a window is paid for whether the copy holds or not, so with prices a greedy request earns it as a sampled
+  one does (`WideCopy`, 22): the first copy stays in the drafter's window, one that held opens the wide one, a wide one that broke off closes it
+  for two rounds, and a series goes as wide as the copies. With 16 rows from the first copy three chats of twelve texts had been 2 to 11 %
+  slower than with 8 rows (timed, a 27B on an RTX A4000, 256 tokens after 2,048 read; six of 52 wide windows kept one token). Replayed on the
+  host through the rule with that run's prices, the twelve texts are 4.5 % faster than with 8 rows in the mean and none more than 0.4 % slower
+  (calculated, not timed; the replay proposes no series). Step logs of a dense 27B on an RTX A4000 with the policy before
   (db6c921d9767, 128 tokens written after 2,048 read): 7 of 41 steps were the timed plain rounds; in 15 of 33 steps of the run without them every
   offered draft was kept, so the offer was the limit. Replayed on the host through the new policy: no plain round, and of the windows offered
   68 to 72 of 73 to 78 keep their width. With the prices arriving (fcfe85dea, the same card and file,
