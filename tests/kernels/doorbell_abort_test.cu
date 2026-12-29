@@ -1,6 +1,7 @@
 // Device waits with a host writer of mapped flags and payloads.
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/elementwise.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -142,6 +143,7 @@ int main() {
     Watchdog watchdog;
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
+    if (basalt::test::card_below(8, 0, "the waiting kernel of this test")) return 77;
 
     Bell *host = nullptr, *device = nullptr;
     uint32_t* seq = nullptr;
