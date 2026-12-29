@@ -250,41 +250,18 @@ void attention(const Case& c, int64_t positions, int rows) {
         expect(out.host() == whole, std::string(c.name) + ": a prompt's rows have the same bits in two calls");
     }
     std::printf("       attend_chunk of %d: %.3f ms\n", rows, time([&] { oldgpu::attend_chunk(a, rows, nullptr); }));
-    // the shared kernel of src/oldgpu on the same cores
+    // written rows on the shared kernel of src/oldgpu (--written-attention cores)
     namespace gqa = basalt::oldgpu::gqa;
     gqa::Cores sc;
     sc.q = a.q, sc.pos0 = a.pos0, sc.gate = a.gate, sc.sh = a.sh, sc.kv = a.kv, sc.out = a.out;
     const char* why = nullptr;
     if (!gqa::cores_can(sc, why)) return;
-    gqa::attend_on_cores(sc, rows, nullptr);
-    const auto shared = out.host();
-    e = row_error(shared.data(), want, D);
-    expect(e < 3e-3, std::string(c.name) + ": attend_on_cores " + num(e));
-    bool own = true;
-    for (const int r : {0, rows / 2, rows - 1}) {
-        gqa::Cores b = sc;
-        const size_t at = static_cast<size_t>(r) * heads * D;
-        b.q += at, b.pos0 += r, b.out = one.p;
-        if (b.gate) b.gate += at;
-        gqa::attend_on_cores(b, 1, nullptr);
-        own = own && std::memcmp(one.host().data(), shared.data() + at, heads * D * 4) == 0;
-    }
-    expect(own, std::string(c.name) + ": attend_on_cores, a row alone has the bits it has in a chunk");
-    if (const int m = rows / 2 | 1; m < rows) {
-        gqa::Cores b = sc;
-        const size_t at = static_cast<size_t>(m) * heads * D;
-        b.q += at, b.pos0 += m, b.out += at;
-        if (b.gate) b.gate += at;
-        gqa::attend_on_cores(sc, m, nullptr), gqa::attend_on_cores(b, rows - m, nullptr);
-        expect(out.host() == shared, std::string(c.name) + ": attend_on_cores, the same bits in two calls");
-    }
-    // a few rows: the keys in parts, a row's parts its own
     Dev<float> room(gqa::cores_scratch_floats(sc, seen));
     gqa::attend_few_on_cores(sc, seen, room.p, nullptr);
     const auto few = out.host();
     e = row_error(few.data(), want, D);
     expect(e < 2e-4, std::string(c.name) + ": attend_few_on_cores " + num(e));
-    own = true;
+    bool own = true;
     for (const int r : {0, seen / 2, seen - 1}) {
         gqa::Cores b = sc;
         const size_t at = static_cast<size_t>(r) * heads * D;

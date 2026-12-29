@@ -486,8 +486,7 @@ bool launch(const Cores& a, int rows, const Parts& parts, float* scratch, size_t
 void launch_prompt(const Cores& a, int rows, cudaStream_t s) {
     const size_t most = shared_room();
     const Parts none;
-    if (a.sh.hd == 128) (void) launch<128, 2, 8, 64, false, false, false>(a, rows, none, nullptr, most, s);   // 16 warps would leave a thread 128 registers
-    else if (a.sh.hd == 256) (void) launch<256, 1, 8, 32, false, false, false>(a, rows, none, nullptr, most, s);
+    if (a.sh.hd == 256) (void) launch<256, 1, 8, 32, false, false, false>(a, rows, none, nullptr, most, s);
     else (void) (launch<512, 1, 8, 16, true, true, false>(a, rows, none, nullptr, most, s) || launch<512, 1, 4, 16, true, true, false>(a, rows, none, nullptr, most, s));
 }
 /// A few rows: two terms.
@@ -541,6 +540,7 @@ void attend_on_cores(const Cores& a, int rows, void* stream) {
     if (rows <= 0) return;
     const char* why = nullptr;
     if (!cores_can(a, why)) throw std::invalid_argument(std::string("oldgpu gqa attend_on_cores: ") + why);
+    if (a.sh.hd == 128) throw std::invalid_argument("oldgpu gqa attend_on_cores: no plan for heads of 128 values");
     launch_prompt(a, rows, static_cast<cudaStream_t>(stream));
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string("oldgpu gqa attend_on_cores: ") + cudaGetErrorString(e));
 }

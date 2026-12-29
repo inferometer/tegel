@@ -28,7 +28,8 @@ struct Cores {
 };
 /// Whether the current card has the cores and the shared memory for this shape, and the shape a kernel; else `why` says what is missing.
 bool cores_can(const Cores& a, const char*& why);
-/// A prompt's rows. Throws where cores_can() is false.
+/// A prompt's rows, heads of 256 or 512 values (a head of 128 has no plan here: Muse Glimmer's own kernel takes four
+/// rows a block at the memory's rate, and the plans tried here took 13 to 15 % longer). Throws where cores_can() is false.
 void attend_on_cores(const Cores& a, int rows, void* stream);
 /// A few rows (written ones, a window of drafts): the keys in parts on the grid of positions, every part a block of its
 /// own, and the parts joined in rising order. Queries, softmax weights and derived keys are two FP16 terms each here (the
