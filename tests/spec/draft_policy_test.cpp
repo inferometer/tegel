@@ -613,6 +613,59 @@ int run_wide_copy_test() {
         const float ch[3] = {0.5f, 0.5f, 0.5f};
         check(p.choose_window(ch, 3, 31, 30).t > p.choose_window(ch, 3, 31, 30, true).t, "against stated chances too");
     }
+    {   // a model's own prices: a dense model with a drafter, whose windows of 3 to 8 rows cost the same
+        const double check_ms[8] = {41, 47, 62, 62, 62, 62, 62, 62}, rest_ms[8] = {8, 11, 11, 11, 11, 11, 11, 11};
+        const auto step_ms = [&](int t) { return check_ms[t - 1] + rest_ms[t - 1]; };
+        // drafted steps of a reply: the first `kept[i]` of 7 drafts stated at `chance` hold
+        const int kept[8] = {2, 0, 5, 1, 7, 0, 3, 1};
+        const auto reply = [&](DraftPolicy& p, int& plain, int& between, int& probes) {
+            plain = between = probes = 0;
+            float chance[7];
+            for (int i = 0; i < 400; ++i) {
+                const bool drafted = p.draft_next();
+                if (!drafted) {
+                    ++plain;
+                    p.observe_cost(1, check_ms[0]);
+                    p.observe_round(false, false, 1, 1, check_ms[0]);
+                    continue;
+                }
+                for (int j = 0; j < 7; ++j) chance[j] = j < kept[i % 8] ? 0.9f : 0.4f;
+                const int t = p.window(chance, 7), a = std::min(t - 1, kept[i % 8]);
+                between += t >= 3 && t < 8;
+                probes += p.probed() != 0;
+                p.observe_window(chance, t, a, step_ms(t));
+                p.observe_round(true, true, t, a + 1, step_ms(t));
+            }
+        };
+        int plain = 0, between = 0, probes = 0;
+        DraftPolicy shaped(8, 0.03, true, 0.0), line(8, 0.03, true, 0.0);
+        shaped.shape(check_ms, rest_ms);
+        float all[7] = {0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f, 0.6f};
+        check(shaped.window(all, 7) == 8 && line.window(all, 7) < 8, "the first window takes all the drafts where 8 rows cost what 3 do");
+        check(std::abs(shaped.cost_ms(8) / shaped.cost_ms(1) - 73.0 / 49.0) < 1e-9 && std::abs(shaped.cost_ms(2) / shaped.cost_ms(1) - 58.0 / 49.0) < 1e-9,
+              "a width's price is the model's before any round");
+        reply(shaped, plain, between, probes);
+        check(plain == 0, "no plain step while the drafts are kept");
+        check(between == 0, "no window of 3 to 7 rows where 8 cost the same");
+        check(probes == 0, "no width is tried only for its price");
+        check(std::abs(shaped.cost_ms(5) - shaped.cost_ms(8)) < 0.02 * shaped.cost_ms(8), "a width never timed costs what its timed neighbour does by the shape");
+        reply(line, plain, between, probes);
+        check(plain > 0, "without a shape the plain rounds are timed apart, as before");
+        DraftPolicy poor(8, 0.03, true, 0.0);   // drafts that never hold: plain rounds, found without timing them first
+        poor.shape(check_ms, rest_ms);
+        int rounds = 0, drafted_rounds = 0;
+        float low[7] = {0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f, 0.05f};
+        for (int i = 0; i < 400; ++i) {
+            const bool drafted = poor.draft_next();
+            const int t = drafted ? poor.window(low, 7) : 1;
+            const double ms = drafted ? step_ms(t) : check_ms[0];
+            if (drafted) poor.observe_window(low, t, 0, ms);
+            else poor.observe_cost(1, ms);
+            poor.observe_round(drafted, drafted, t, 1, ms);
+            ++rounds, drafted_rounds += drafted;
+        }
+        check(drafted_rounds < rounds / 4, "drafts that never hold end drafting, by the shape's price of a plain round");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }
