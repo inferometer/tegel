@@ -66,6 +66,8 @@
 "  --prompt-cache-root N|at:N  --serve: checkpoint a prompt's first turn boundary when it is at least N tokens\n"
 "                       long (default 2048, 0 = never), or earlier where it parts from a kept chat;\n"
 "                       at:N = always after N tokens\n"
+"  --read-ahead M       --serve: read a reply again without its thinking while no request is there, for a\n"
+"                       client that sends it back so: auto (default) where it was measured to pay, on, off\n"
 "  --stall-seconds N    --serve: end the engine when a request's heartbeat stops for N s and restart it,\n"
 "                       rather than leave a stuck kernel holding the GPU (default 60, 0 = never).  A\n"
 "                       prompt layer reading experts from the SSD can take longer than a decode step\n"

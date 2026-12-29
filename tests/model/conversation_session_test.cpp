@@ -1,5 +1,6 @@
 // tests/model/conversation_session_test.cpp - the logits a prompt read hands out, over a conversation that only counts.
 #include "model/conversation_session.hpp"
+#include "model/conversation_slots.hpp"
 
 #include "basalt/core/conversation_memory.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -1127,7 +1128,29 @@ static void pictures() {
     check(c.seen.size() == 2 && c.seen[0].at == 8 && c.seen[0].token == 99 && c.seen[1].value == 8.0f, "with the runtime's picture token at them");
 }
 
+// What a runtime says of its windows' prices reaches the session, also through a slot's view of it.
+void window_prices() {
+    struct Priced final : Counting {
+        int every_window_to() const override { return 4; }
+        int window_shape(double* check, double* rest, int n) const override {
+            for (int t = 0; t < std::min(n, 3); ++t) check[t] = 40.0 + t, rest[t] = 8.0;
+            return std::min(n, 3);
+        }
+    } c;
+    struct One final : ConversationSlots {
+        bool select(int) override { return true; }
+    } slots;
+    const auto view = conversation_slot(c, slots, 0);
+    const auto own = make_conversation_session(c, "none"), slot = make_slot_session(*view, slots, 0, "none");
+    for (const ModelSession* s : {own.get(), slot.get()}) {
+        double price[8] = {}, rest[8] = {};
+        check(s->window_shape(price, rest, 8) == 3 && price[2] == 42.0 && rest[0] == 8.0 && s->every_window_to() == 4,
+              s == own.get() ? "a session hands on its runtime's window prices" : "and so does a slot's session");
+    }
+}
+
 int main() {
+    window_prices();
     pictures();
     refusals();
     copies_end();

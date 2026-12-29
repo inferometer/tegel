@@ -25,7 +25,8 @@
 //  19. a copy with a match in every round still times a plain round now and then, so a row that costs more than a token
 //      is noticed and the windows stop; where rows are cheap the plain rounds cost under 1 %.
 // Drafting against plain rounds (draft_next, observe_round):
-//  14. drafting that commits more tokens per ms than plain rounds keeps drafting (after a short plain probe);
+//  14. drafting that commits more tokens per ms than plain rounds keeps drafting (single plain rounds at a start tell their price,
+//      the median of them, with a reply's first round);
 //  15. drafting that loses pauses for most rounds, measures itself again, and drafts again when its rounds get cheap;
 //  16. an untimed policy always drafts.
 //  21. with a gain asked for, drafting that gains less than it pauses, and drafting that gains more goes on.
@@ -274,14 +275,15 @@ int run_draft_policy_test() {
         check(p.chance_rate(0.05f) == q0, "observe_cost: leaves drafter confidence bins untouched");
     }
     {
-        // rounds of a loop: plain 7 ms; drafted rounds commit `tok` tokens in `dms` ms (from round `cheap` on, `dms2`)
+        // rounds of a loop: plain 7 ms; drafted rounds commit `tok` tokens in `dms` ms (from round `cheap` on, `dms2`), the drafter's
+        // part of them what they take beyond a plain round
         const auto loop = [](DraftPolicy& p, int rounds, double tok, double dms, int cheap, double dms2, int& drafted) {
             bool before = false;
             drafted = 0;
             for (int i = 0; i < rounds; ++i) {
                 const bool now = p.draft_next();
                 const double ms = (i >= cheap ? dms2 : dms) * (now ? 1.0 : 0.0) + (now ? 0.0 : 7.0);
-                p.observe_round(before, now, before ? 3 : 1, before && now ? (int) tok : 1, ms);
+                p.observe_round(before, now, before ? 3 : 1, before && now ? (int) tok : 1, ms, now ? ms - 7.0 : 0.0);
                 if (now && i >= rounds / 2) ++drafted;
                 before = now;
             }
@@ -307,16 +309,36 @@ int run_draft_policy_test() {
         check(d < 60, "drafting that gains 1 % where 3 % are asked: paused for most rounds");
         DraftPolicy lost(5), lost_gain(5, 0.03, true, 1.0, 0.03);
         int all = 0, all_gain = 0;
-        const auto count = [&](DraftPolicy& p, int& n) {   // every drafting round of 2,000, a draft of 0.57 of a token's time
+        const auto count = [&](DraftPolicy& p, int& n) {   // every drafting round of 2,000 after the start, a draft of 0.57 of a token's time
             bool before = false;
             for (int i = 0; i < 2000; ++i) {
                 const bool now = p.draft_next();
-                p.observe_round(before, now, 1, 1, now ? 11.0 : 7.0);
-                n += now, before = now;
+                p.observe_round(before, now, 1, 1, now ? 11.0 : 7.0, now ? 4.0 : 0.0);
+                n += now && i >= 100, before = now;
             }
         };
         count(lost, all), count(lost_gain, all_gain);
         check(all_gain * 3 < all * 2 && all_gain < 80, "a drafter far behind where a gain is asked: its probes end once their rate is known");
+        {   // the start: what a plain round costs is learned from single rounds, and a first round of three times the time does not make the price
+            DraftPolicy start(5), slow(5);
+            int plain = 0, row = 0, longest = 0, off_at = -1;
+            bool before = false;
+            for (int i = 0; i < 64; ++i) {
+                const bool now = start.draft_next();
+                start.observe_round(before, now, before ? 3 : 1, before && now ? 2 : 1, now ? 9.0 : 7.0, now ? 2.0 : 0.0);
+                plain += !now, row = now ? 0 : row + 1, longest = std::max(longest, row), before = now;
+            }
+            check(plain == 2 && longest == 1, "drafting that pays: two single plain rounds at a start beside its first round, no block of them");
+            before = false;
+            for (int i = 0; i < 64 && off_at < 0; ++i) {
+                const bool now = slow.draft_next();
+                const double ms = (i == 0 ? 3.0 : 1.0) * (now ? 9.5 : 7.0);
+                slow.observe_round(before, now, before ? 3 : 1, 1, ms, now ? ms - (i == 0 ? 21.0 : 7.0) : 0.0);
+                if (!now && !before) off_at = i;
+                before = now;
+            }
+            check(off_at > 0 && off_at <= 20 && std::abs(1.0 / slow.plain_rate() - 7.0) < 1e-9, "drafting that loses is off within 20 rounds of a start, at the median's price");
+        }
         DraftPolicy pays(5, 0.03, true, 1.0, 0.03);
         loop(pays, 400, 2.0, 12.0, 1 << 30, 0.0, d);    // 0.167 tokens/ms
         check(d > 190, "drafting that gains 17 % where 3 % are asked: drafts nearly every round");
@@ -333,7 +355,8 @@ int run_draft_policy_test() {
         bool before = false;
         for (int i = 0; i < 4000; ++i) {
             const bool now = patchy.draft_next(), lucky = i % 16 < 4;
-            patchy.observe_round(before, now, now ? 2 : 1, now && lucky ? 3 : 1, now ? (lucky ? 24.0 : 16.5) : 12.2);
+            const double ms = now ? (lucky ? 24.0 : 16.5) : 12.2;
+            patchy.observe_round(before, now, before ? 2 : 1, now && lucky ? 3 : 1, ms, ms - 12.2);
             in_patches += now, before = now;
         }
         check(in_patches < 800, "drafts kept in patches that do not pay in all: a lucky patch does not keep the drafting on");

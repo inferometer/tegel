@@ -17,7 +17,7 @@ int launch_groups(const RowCall& c, int from) {
     if (groups <= 0) return from;
     constexpr int kRows = T / 4 * M;
     row::block_kernel<F, M, V, T><<<dim3(static_cast<unsigned>((c.n_out + kRows - 1) / kRows), static_cast<unsigned>(groups)), T, 0, c.stream>>>(
-        c.w, c.row_bytes, c.n_out, c.n_in, c.x + static_cast<int64_t>(from) * c.n_in, c.out + from * c.ld_out, c.ld_out);
+        c.w, c.row_bytes, c.n_out, c.n_in, c.x + static_cast<int64_t>(from) * c.n_in, c.out + from * c.ld_out, c.ld_out, c.by);
     return from + groups * V;
 }
 

@@ -150,12 +150,13 @@ void Dense::load(Matrix& m) const {
 
 bool Dense::run(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out) {
     if (ld_out == 0) ld_out = m.n_out;
-    if (!multiply(s, m, x, out, rows, cores, err, same_x, ld_out)) return false;
-    if (m.scale != 1.0f || m.scales != nullptr) scale_rows(out, rows, m.n_out, ld_out, m.scale, m.scales, s);
+    float by = m.scale;
+    if (!multiply(s, m, x, out, rows, cores, err, same_x, ld_out, by)) return false;
+    if (by != 1.0f || m.scales != nullptr) scale_rows(out, rows, m.n_out, ld_out, by, m.scales, s);
     return true;
 }
 
-bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out) {
+bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out, float& by) {
     if (!same_x) coded_ = few_of_ = nullptr;
     const int ld = static_cast<int>(ld_out);
     cores = cores && (half_cores_ || !on_half(m.type));
@@ -176,7 +177,10 @@ bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out
             return e == cudaSuccess;
         }
         if (m.type == kQ8 && !m.on_cpu) return mx::q8_rows(s, {m.w, m.n_out, m.n_in}, x, out, rows, err, ld);
-        return row_product(s, static_cast<backend::QuantFormat>(m.type), m.w, m.n_out, m.n_in, x, out, ld_out, rows, err);
+        const auto type = static_cast<backend::QuantFormat>(m.type);
+        const float scale = row_product_scales(type) ? by : 1.0f;   // at the kernel's store: a launch less
+        if (row_product_scales(type)) by = 1.0f;
+        return row_product(s, type, m.w, m.n_out, m.n_in, x, out, ld_out, rows, err, scale);
     }
     if (!cores) return m.type == kBf16 ? mx::bf16_rows(s, bf16(m), x, out, rows, err, ld) : mx::mxfp8_rows(s, mxfp8(m), x, out, rows, err, ld);
     const int layout = on_half(m.type) ? -1 : 2 * mmq::activation_layout(m.type) + (on_wide(m.type) ? 1 : 0);

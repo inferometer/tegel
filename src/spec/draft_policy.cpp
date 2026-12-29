@@ -52,13 +52,16 @@ constexpr double kChanceDecay = 0.98;
 constexpr double kChancePriorN = 10.0;
 constexpr double kProbeChance = 0.85;   // the joint chance at which a drafter window one row past the best is probed
 // Drafting against plain rounds: the EMA weight of a round, the rounds a phase measures before it is judged, and the
-// plain stretch's length (doubling from the first while drafting keeps losing). Plain rounds are measured again after
-// kPlainStale rounds unless drafting returns kPlainSure times their rate.
+// plain stretch's length (doubling from the first while drafting keeps losing). A plain round's price is the median of
+// the last ones timed, from kPlainKnown of them on (a first round after a prompt can be slow); until then one round at
+// a time stays plain, kPlainGap drafted rounds apart. One is timed again after kPlainStale rounds unless drafting
+// returns kPlainSure times their rate.
 constexpr double kRoundAlpha = 0.2;
 constexpr int kProbeRounds = 8;
 constexpr int kDraftStretch = 64;
 constexpr int kPauseFirst = 16, kPauseMost = 256;
 constexpr long kPlainStale = 512;
+constexpr int kPlainKnown = 3, kPlainGap = 2;
 constexpr double kPlainSure = 1.5;
 constexpr double kFarBehind = 0.9;   // of the plain rate: below it half a probe is enough to end it
 
@@ -88,7 +91,7 @@ void DraftPolicy::shape(std::span<const double> check, std::span<const double> r
 }
 
 double DraftPolicy::plain_rate() const {
-    if (p_ms_ > 0) return 1.0 / p_ms_;
+    if (p_n_ >= kPlainKnown) return 1.0 / p_ms_;
     return shaped_ && scale_ > 0 ? 1.0 / (cost_ms(1) * plain_share_) : 0.0;
 }
 
@@ -445,7 +448,7 @@ bool DraftPolicy::draft_next() {
         return drafting_;
     }
     // a phase ended: judge it
-    const bool d_known = d_n_ >= kProbeRounds / 2, p_known = p_n_ >= kProbeRounds / 2 || shaped_;
+    const bool d_known = d_n_ >= kProbeRounds / 2, p_known = p_n_ >= kPlainKnown || shaped_;
     // With a gain asked for, a drafting phase is judged by all its rounds: the last few, which the running rate is made
     // of, say on a text whose drafts nearly pay that it gains about every other time.
     const double d = gain_ > 0.0 && drafting_ && probe_n_ >= kProbeRounds / 2 ? probe_tok_ / probe_ms_ : drafting_rate();
@@ -459,18 +462,17 @@ bool DraftPolicy::draft_next() {
         probing_plain_ = false;
         pause_ = pause_ == 0 ? kPauseFirst : std::min(2 * pause_, kPauseMost);
         left_ = pause_;
-    } else if (gain_ > 0.0 && !p_known) {   // before the first draft: what a plain round takes, so that the first probe can end early too
-        drafting_ = false;
-        probing_plain_ = true;
-        left_ = kProbeRounds / 2 - p_n_;   // a start's untimed rounds are made up for, not begun again
     } else if (!d_known) {
         drafting_ = true;
         left_ = kProbeRounds;
-    } else if (!p_known || (!shaped_ && regime_round_ - p_at_ > kPlainStale && (gain_ > 0.0 || d < kPlainSure * pl))) {   // measure plain rounds
+    } else if (probing_plain_ && !p_known) {   // one plain round was taken: drafted rounds before the next
+        drafting_ = true;
+        probing_plain_ = false;
+        left_ = kPlainGap;
+    } else if (!p_known || (!shaped_ && !probing_plain_ && regime_round_ - p_at_ > kPlainStale && (gain_ > 0.0 || d < kPlainSure * pl))) {   // time a plain round
         drafting_ = false;
         probing_plain_ = true;
-        p_n_ = 0;
-        left_ = kProbeRounds;
+        left_ = 1;
     } else if (d >= (1.0 + gain_) * pl) {
         drafting_ = true;
         probing_plain_ = false;
@@ -490,7 +492,7 @@ bool DraftPolicy::draft_next() {
     return drafting_;
 }
 
-void DraftPolicy::observe_round(bool verified, bool drafted, int t, int tokens, double round_ms) {
+void DraftPolicy::observe_round(bool verified, bool drafted, int t, int tokens, double round_ms, double after_ms) {
     if (!timed_ || round_ms <= 0.0) return;
     const auto ema = [](double& v, int n, double x) { v = n == 0 ? x : v + kRoundAlpha * (x - v); };
     if (verified && drafted) {
@@ -498,9 +500,12 @@ void DraftPolicy::observe_round(bool verified, bool drafted, int t, int tokens, 
         ema(d_ms_, d_n_, round_ms);
         ++d_n_;
         if (gain_ > 0.0) probe_tok_ += tokens, probe_ms_ += round_ms, ++probe_n_;
-    } else if (!verified && !drafted && t == 1) {
-        ema(p_ms_, p_n_, round_ms);
-        ++p_n_;
+    } else if (!verified && t == 1 && (!drafted || after_ms > 0.0) && round_ms > after_ms) {
+        p_last_[(size_t) p_n_++ % p_last_.size()] = round_ms - after_ms;
+        std::array<double, 5> last = p_last_;
+        const auto n = std::min<size_t>((size_t) p_n_, last.size());
+        std::sort(last.begin(), last.begin() + n);
+        p_ms_ = 0.5 * (last[(n - 1) / 2] + last[n / 2]);
         p_at_ = regime_round_;
     }
 }

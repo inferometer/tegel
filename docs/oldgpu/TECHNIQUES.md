@@ -421,6 +421,22 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   36.7. For Flash-Next's BF16 matrices it pays from four tokens on (67.7 to 64.6, eight 96.7 to 84.9). With it a window of
   4 rows takes 22.5 ms in place of 24.0, one of 8 34.8 in place of 37.3. Found by comparing traces with strata-relic, whose fused read of four tokens
   took 35 us on an RTX 3060 where these steps took 67; the kernel is Tegel's own. Not on GTX 10, which keeps the steps.
+- **A matrix's scale where the sums are stored** (NVFP4, `row_product_scales()` in `row_product.hpp`). A pack's NVFP4 matrix comes with one FP32
+  scale for all its outputs, which was a launch of its own after every product: 400 a written token of Qwen3.8-27B's NVFP4 pack, 1.8 us each on an
+  RTX A4000 (traced). The row kernels of that type now multiply each sum by it as they store it. Same bits (one FP32 product of the same sum).
+  Compiled in for NVFP4 only: of the 248 row kernels of a build for sm_75 and sm_86, the code of 236 is byte for byte what it was, the 12 others
+  are NVFP4's and keep their registers. NVFP4 at 1 to 8 rows on the 27B's five shapes, medians, the same tree without and with it: -1.6 to +1.0 %
+  with the card's own drift of 1 to 13 % between the two runs without it (RTX A4000, 98d56a6ac).
+- **Matrices that share their input read as one** (Qwen3.8-27B's NVFP4 pack, `Stage::as_one()` in `src/models/qwen35/oldgpu/stage.cpp`). A matrix of
+  few rows leaves most of the card idle: k and v are 32 blocks each on an RTX A4000's 48 SMs, and qkv is one wave of blocks and a small second one.
+  NVFP4 rows of 5,120 values lie back to back in the stage's memory, so k, v and q, and qkv and the gate of a recurrent layer, are also one matrix
+  with a scale a row, without a copy. A single written row takes it; its outputs are the same row of the work buffer the three launches wrote.
+  Prompts and draft windows keep the launches. Same bits. The kernel alone, RTX A4000, us, apart to as one (medians): q + k + v 182 to 153, qkv
+  and gate 193 to 173; gate and up of the MLP only 359 to 350, so they stay apart. Basalt's pack on two RTX A4000 as a split, no drafter, 128
+  tokens after 2,048 / 8,192 / 16,384, bundle (08c9365a6), with the scale above, with both, two runs each in A S J J S A: 60.39 / 61.56 / 63.08 ms
+  a token, 60.24 / 61.31 / 62.79, 58.79 / 59.87 / 61.35, that is 16.56 to 17.01, 16.25 to 16.70 and 15.85 to 16.30 tok/s; the same tokens in all
+  six runs. With the pack's drafter 29.6 and 29.7 tok/s, one run each: nothing that shows. For the GGUF types the exact rows gain 0 to 2 % on qkv
+  and gate at one row and a third to a half on k and v, but RTX cards write those types with other kernels: not built.
 - **One launch for runs of several lengths** (IQ1, IQ2 and IQ3 experts, `launch_together()` in `row_steps.cuh`). A window's experts ran in up to three
   launches for each product, for those that 4, 2 and 1 tokens share, and a few runs of a length leave most of the card idle. Runs of 4 go as two of
   2, together with the rest: a kernel for all three lengths needs 240 registers a thread, so that only two blocks find room on an SM, this one 128.
@@ -608,8 +624,10 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
 - **Where:** `rounds_once()`, `kItemsPerLongSum` and `fill_sums()` in Qwen4's runtime, `PromptExpertsArgs::rounded`, `RoutedAddArgs::gate`.
 - **Measured,** Qwen4 UD-IQ4_XS, RTX 3070, 8,192 tokens, read in tok/s, two arms each: 3,996 and 3,989 before, 4,075 and 4,057 rounded once, 4,111
   and 4,101 with three sums (trial build). Two sums brought 4,130 and 4,127 for 168 MB more: not taken. All of the same-bit
-  parts together (this one, 33's pairs, 31's tiles; b9dbe03a7 against ab6fe2ca8), RTX 3060 at 100 W, four cold processes each: 2,369 to 2,439 at 8,192
-  tokens (+2.9 %) and 2,256 to 2,322 at 16,384 (+3.0 %); writing the same.
+  parts together (this one, 33's pairs, 31's tiles), cold processes, before and after, writing the same in all. RTX 3070, two each (e62e794c7 against
+  ab6fe2ca8): 3,947 and 3,933 to 4,067 and 4,046 at 8,192 tokens (+3.0 %), 3,754 and 3,772 to 3,882 and 3,906 at 16,384 (+3.5 %). With an RTX 2070
+  SUPER beside it, layers split, 8,192 tokens: 4,604 to 4,724 and 4,721 (+2.6 %; a second run before had other expert places and read 4,447). RTX 3060
+  at 100 W, four each (b9dbe03a7): 2,369 to 2,439 (+2.9 %) and 2,256 to 2,322 (+3.0 %).
 - **Gap:** `RowExperts`, which NemoChonk, Nemotron and Inkling use, rounds in every launch (read in the code, not measured).
 
 ### 44 Experts of a few tokens in several queues
@@ -944,6 +962,14 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   kernels' own constants), and a start ends at a multiple of it: at most 15 tokens are read again. The other models' kernels give a row the
   same bits wherever a prompt is divided, which their kernel tests check. `shared_start_bits_test` sends whole requests to a model whose rows
   are digests of all this. Tegel's own.
+- **A dropped reply is read ahead:** a client that sends replies back without their thinking makes each turn read the last one again: on NemoChonk
+  (two cards, a chat of 16K, a reply of 473 tokens) the turn's prompt takes 1,168 ms, without the reply 207. The idle engine reads it half a second after the
+  reply. The server renders how the next prompt will begin; the engine puts the cells past the turn's checkpoint and the running state aside, reads, and
+  either the next request goes on from there or all of it is put back. Bits: only a piece of more than 64 tokens is begun, so its arithmetic is
+  certain, and the part ends at a multiple of the kernels' block from the checkpoint. `read_ahead_test` compares cells, state and answers
+  with a server that does not read ahead. Another chat's short request that comes into the read had its first token after 309, 330 and 369 ms, against
+  304, 318 and 344 after a cancelled read: within the spread, but three runs do not rule out about 10 ms more. Who gains: the chat page, which drops the thinking; not opencode over chat completions,
+  which sends it back. Not on Qwen4: its server always has a batch slot. Tegel's own.
 - **Gap:** a chat read back from disk has its cells to itself, and so has one that read the same words on its own.
 
 ## Drafting
@@ -983,14 +1009,20 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   read as a prompt is. The width is earned (`HeldCopy`): a copy that held `s` tokens holds `w` more with a chance of `s / (s + w)`, and the width
   with the most tokens a millisecond of the server's own measured rounds is taken; the first wide window comes after a quarter of the widest, and
   a wide window that broke off doubles that wait.
+  - **Why it gains, and what the single rows are for.** A wide window is fast because its rows are rounded as a prompt's are: above 64
+    tokens the dense products take activations in 8 bits (13), RTX cards take FP16 attention (14) and a chunk's rows are rounded once for
+    its experts (43). Up to 64 tokens a feed takes the rows' path, exact and with a written row's bits, but at a row's price for each row:
+    a copy verified that way is the lookup with wider windows, not this option. So the gain and the other bits are one thing. The single
+    rows at the end of a copy do not make the text the unflagged one; they are there for the token behind the copy alone.
   - **Where a copy ends:** the token behind a copy is no copy, and it is where the model is least sure. The cards go back to the copy they set
     aside before the window (recurrent state, K/V by position) and read the kept rows again: the whole blocks of 16 as before, which gives the
     same bits as the first read (`--diag-copy-check`: 65 of 65 windows the same), and at least the last 64 kept rows as single rows, the last
     one alone. The token behind the copy is drawn from that row, with the draw the window gave it; a window that held to its end ends the same
     way unless the copy goes on with the token its last row chose. Log probabilities and a guard's second draw read the rows before it as the
     window computed them.
-  - **Measured,** Qwen4 UD-IQ4_XS, a file written again with small changes, greedy, the server, one timed run, tokens a second, first ask /
-    second ask (7f505a359 with the runtime's change; single card a9d777965040, pair 212cca9897ae):
+  - **Measured, the earlier form** (windows only, no single rows after a break; not what the flag does now), Qwen4 UD-IQ4_XS, a file written
+    again with small changes, greedy, the server, one timed run, tokens a second, first ask / second ask (7f505a359 with the runtime's
+    change; single card a9d777965040, pair 212cca9897ae):
 
     | Cards | Text | Lookup | Lookup + drafter | 64 rows | 128 rows | 256 rows |
     |---|---|---|---|---|---|---|
@@ -1001,7 +1033,16 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 
     Every arm wrote the same text. The Python text broke 6 windows a reply, the C++ text 3.
     These runs are from before the last 64 kept rows were read as single rows, and the pair's from before copy windows left the short
-    prompt's help between cards.
+    prompt's help between cards. The pair with both (590c16ae820c, timed, two runs a width, first ask / second ask):
+
+    | Text | 127 rows | 128 rows | 256 rows |
+    |---|---|---|---|
+    | Python | 252 / 289 and 238 / 279 | 257 / 272 and 258 / 272 | 294 / 341 and 302 / 347 |
+    | C++ | 243 / 269 and 244 / 249 | 235 / 248 and 215 / 239 | 381 / 374 and 403 / 371 |
+
+    The step between 127 and 128 rows is gone (it was 678 against 441 on the C++ text). The single rows after each break cost the pair
+    much of what the windows gave: 256 rows now write 1.6 to 2.1 times the lookup's 187 of the table above, where 64 rows wrote 2.5 to
+    3.1 times. The lookup alone was not timed again with this program.
   - **Output: not the same bits.** Rows inside a wide window are a prompt's rows (8-bit products, the prompt attention), so the reply may differ
     from the one written without the flag. It is the difference between a text read as a prompt and the same text written row by row, which
     the next request's read of this reply has too. That is why it is a flag, off by default, refused with `--reproducible`, and not in setup. An
@@ -1086,14 +1127,28 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   replies quote files, the lookup alone brings much of the gain, so a figure for that must be taken against the default.
 - **A drafter that rests.** On a story half of the drafts are kept, which does not pay, and the policy kept drafting: its rule was "not slower than
   plain rounds", and the windows' times vary by more than the difference. A model can now hand the policy a gain (`ModelSession::draft_gain`, Qwen4
-  with a block drafter: 3 %): drafting goes on only when it beats plain rounds by that much. Plain rounds are then timed before the first draft and
-  again every 512 rounds, a drafting phase is judged by all its rounds (the running rate of the last few says "gains" after a patch of kept
+  with a block drafter: 3 %): drafting goes on only when it beats plain rounds by that much. A plain round is timed again every 512 rounds, a drafting phase is judged by all its rounds (the running rate of the last few says "gains" after a patch of kept
   drafts), a probe ends after half its rounds when it is below nine tenths of plain, and a reply's first rounds are watched: a chat that turns
   from code to a story stops drafting there. A model that hands in nothing has the old rule. While the drafter rests, the rows of written
   tokens wait on the card and join its context in one pass before the next draft (`Dflash2::Setup::hold`), so a resting drafter costs the experts
   it displaced and little else. RTX 3070 with RTX 2070 SUPER, as above but five chats (3c3ee52a6): the story from 0.944 and 0.991 of plain to 0.984
   and 0.992, a second story 0.996 and 0.991, code 1.371 and 1.449 (was 1.364 and 1.439), chat 1.153 and 1.198 (was 1.125 and 1.214); both sides
   without the lookup.
+- **A model's own prices for its windows.** The policy priced a window of t rows by a line through the widths it had timed, and it learned them
+  by trying: windows one row wider than the best, and at a start eight rounds in a row without the drafter to time a plain round. Where a model's
+  kernels make 3 to 8 rows cost the same, the line is wrong and the trials are lost steps. A session can now hand the policy two numbers for each
+  width (`ModelSession::window_shape`: the window's check and the rest of the step). With them no width is tried for its price, no plain round is
+  timed, and the drafter is asked for the drafts of the widest window that pays, from the first step and after a window that broke off (before,
+  as many as the last window had rows, so a window grew a row a step). Step logs of a dense 27B on an RTX A4000 with the policy before
+  (db6c921d9767, 128 tokens written after 2,048 read): 7 of 41 steps were the timed plain rounds; in 15 of 33 steps of the run without them every
+  offered draft was kept, so the offer was the limit. Replayed on the host through the new policy: no plain round, and of the windows offered
+  68 to 72 of 73 to 78 keep their width. What the full offer gives in steps is not measured yet. A model that hands in nothing keeps its
+  windows; only its start changes: a plain round's price is the median of single rounds (a reply's first round counts, less its drafter's
+  time), two drafted rounds apart until three are known, so a start has no block of plain rounds. It
+  does no harm where a plain round is cheap and is meant for models whose plain round is dear (40 ms on the 27B): Qwen4 UD-IQ4_XS with its
+  drafter on an RTX 3060, the first two replies after each of two starts, 256 tokens each, order A B B A (3ac61d4b3 against 005bce578): 87.0
+  (the cold first arm), 90.1, 90.7 and 90.2 tokens a second, the same texts; the rounds of one row fell from 95 and 102 to 65 and 90 after one
+  start and from 20 and 27 to 11 and 16 after the other. No gain is claimed for Qwen4.
 - **A chat keeps its drafter's context.** A block drafter reads the last 2,048 positions from keys and values of its own. They were not a part of
   the state a chat is parked, stored or taken back with, so a chat that came back was drafted from its newest rows alone. Counted on a GTX 1080
   with fixed window prices and without lookup, the second turn of seven written chats, 200 tokens each: 492 windows when the chat stayed on the

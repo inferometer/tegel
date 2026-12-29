@@ -99,6 +99,7 @@ class ServiceRaw:
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)
                         self.last_request_at = time.time()
+                        self.ahead.turns += 1
                         rate.clear()
                     if not takes_stamps:
                         stamps["admitted"] = st["started"]

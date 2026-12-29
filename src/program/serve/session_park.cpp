@@ -6,6 +6,7 @@
 namespace basalt::program::serve {
 
 SessionRuntime::Spilled SessionRuntime::spill_to_disk(bool at_exit, size_t limit, bool yields) {
+    put_back();   // what is written is the conversation as its last request left it
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     Spilled out;
     size_t& written = out.written;
@@ -133,6 +134,7 @@ double SessionRuntime::next_park_due() const {
 }
 // Move an idle elastic-KV session's conversation out of VRAM (to RAM, or disk if already stored) and trim its KV to base.
 bool SessionRuntime::park_idle_slot(int b) {
+    put_back();
     ckd_finish();
     const int idx = b >= 0 ? b : 0;
     const int prev_active = active_;
