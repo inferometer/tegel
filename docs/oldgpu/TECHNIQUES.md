@@ -856,8 +856,9 @@ has the same bits beside any others, in any block and on any card of a run.
 
 ### 46 Written tokens with inputs in 16 bits
 - **What:** `--row-inputs int16`, the default where every card of the run is an RTX 30. **It changes output** a little: some replies are worded
-  differently. `--row-inputs fp32` is the way back. Without it the large products of written tokens and draft windows read their inputs in FP32: every weight becomes a float, is multiplied and added. With this option 32 neighbouring inputs share a step, a 32,639th of
-  their largest, and are whole numbers of 16 bits. Byte dot products (tensor cores for the wider windows on RTX 30) then add a group's weights
+  differently. `--row-inputs fp32` is the way back. Without it the large products of written tokens and draft windows read their inputs in FP32:
+  every weight becomes a float, is multiplied and added. With this option 32 neighbouring inputs share a step, a 32,639th of their largest, and
+  are whole numbers of 16 bits. Byte dot products (tensor cores for the wider windows on RTX 30) then add a group's weights
   times inputs up exactly, and one float step follows per group. A product moves by about 5e-5 of its size; the 8 bits of 40 move one by 5e-3.
 - **Which products:** the layers' matrices with 2,048 outputs or more and up to 8,192 inputs, the output matrix, and the routed experts, in 15 types from
   IQ1 to Q8_0. The hyper-connections, the router, the shared expert and the prompt's arithmetic stay as they are.
@@ -866,7 +867,8 @@ has the same bits beside any others, in any block and on any card of a run.
   200 written gave the same logits on a GTX 1080, an RTX 2070 and an RTX 3070, plain and in windows, with 70 to 92 % of the experts found on the card. A CPU
   without AVX2 keeps the experts in FP32, on the cards too; the start says so.
 - **When:** `auto`, the default, takes it where every card of the run is an RTX 30, else FP32 (`rows_in_int16()`), so a pair with
-  an older card stays in FP32. The flag works on every card, but older ones lose by it. The word `rounding=row-inputs` of the server's status names it.
+  an older card stays in FP32. The flag works on every card, but older ones lose by it. The server's status
+  and a community run's record name it (`rounding`: `row-inputs`).
 - **Where:** `src/oldgpu/q16_rows.*` with the kernels of 40 (`q8_block.cuh`), `row_experts_int16.*`, `src/backend/common/cpu_expert_rows_int16.cpp`;
   `fine()` and `experts_int16()` in Qwen4's runtime. Qwen4-35B-A3B has it.
 - **What it costs in accuracy:** nothing was found, Qwen4-35B-A3B-UD-IQ4_XS on an RTX A4000, every scored row by the written tokens' path, 16 bits minus FP32.
