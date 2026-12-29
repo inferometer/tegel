@@ -233,6 +233,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                           gib(drafter_->bytes()).c_str());
     }
     good_to_ = context_;
+    // Qwen3.6-35B-A3B: its K/V has no end to lend and no picture run of it has been checked (docs/oldgpu/QWEN36_35B.md)
+    if (req.vision && moe) return fail("--vision: Qwen3.6-35B-A3B is refused, because no run of it with a picture has passed on this runtime yet; start it without --vision");
     if (req.vision && !open_pictures(req.paths.front())) return fail(err_);
     if (moe) {
         std::vector<std::string> queues;
