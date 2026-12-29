@@ -9,6 +9,7 @@
 #include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
 #include "models/qwen35/oldgpu/stage.hpp"
+#include "oldgpu/side_ways.hpp"
 #include "oldgpu/behind.hpp"
 #include "oldgpu/cell_copies.hpp"
 #include "oldgpu/dflash2.hpp"
@@ -118,6 +119,10 @@ private:
     bool read(const float* in, int rows, int64_t pos, std::string& err);
     /// Fills the one-layer drafter's cells below position(), where `token` is.
     bool catch_up(int32_t token);
+    /// --side-queues: on, off, or auto; `told` gets auto's start lines. auto, where every expert is on a card: rows are written
+    /// each way at the start and the faster is taken. auto with experts in RAM: the ways take turns on the replies' own
+    /// tokens (oldgpu::SideSteps), from feed().
+    bool choose_queues(const std::string& setting, std::vector<std::string>& told);
 
     // Pictures (--vision). A picture's rows stand in for the embeddings of its cells, and its cells turn by time, height
     // and width (oldgpu/picture_positions.hpp, Qwen3-VL's rule): the kernels read a cell's angles at the cell's row of each
@@ -162,6 +167,8 @@ private:
     int block_ff_ = 0;                   ///< its MLPs' width
     std::vector<std::unique_ptr<Stage>> stages_;
     std::unique_ptr<basalt::oldgpu::Dflash2> drafter_;
+    basalt::oldgpu::SideSteps side_;     ///< --side-queues auto with experts in RAM: the trial of the two ways
+    bool beside_one_ = false, beside_few_ = false;   ///< the stages' ways for single rows and for windows, while the trial runs
     bool few_rows_ = false;   ///< every card checks a window by q8_few_kernel: window_shape() is that kernel's
     basalt::oldgpu::Behind behind_;      ///< the last stage on a prompt's chunks, of a split
     const float* crossing_ = nullptr;    ///< the first of its buffers

@@ -203,6 +203,35 @@ commit ebe81a749, tok/s, mean of two cold runs, 128 tokens written:
 With a context of 32,768 the two smaller packs still fit that card whole. All three start with 65,536, the 9B ones with 8 and 20 of their 32
 MLPs in host memory (not timed). With 131,072 none starts, and the error says how much memory is missing.
 
+### One card that holds it
+
+Qwen3.8-27B UD-IQ3_XXS (10.9 GB, the pack 13.1 GB) with every layer on one card, measured on 29 December 2026 on rented cards, commit
+103acc477, the legacy build (CUDA 12.9) on all three. `--max-context 16896 --kv fp16`, drafting by default, the prompt a page of this
+repository's docs with a request for a long summary, read cold through the engine without the server, 128 tokens written, two starts
+(both given where they differ by more than 1 %):
+
+| Card | Prompt tokens | Reading, tok/s | Writing, tok/s |
+| --- | --- | --- | --- |
+| RTX 2080 Ti 22 GB (250 W, at its limit; 1,690 to 1,760 of 2,100 MHz), driver 570 | 2,048 | 852, 836 | 38.6, 37.8 |
+| the same | 8,192 | 810, 801 | 34.9, 34.6 |
+| the same | 16,384 | 766, 759 | 36.4 |
+| Tesla V100 16 GB (300 W, 1,470 to 1,530 MHz) | 2,048 | 328, 324 | 38.1 |
+| the same | 8,192 | 311, 308 | 36.2 |
+| the same | 16,384 | 290, 288 | 38.7 |
+| Tesla P100 16 GB (300 W, 1,480 MHz) | 2,048 | 84 | 22.8 |
+
+The RTX card computes a prompt on its tensor cores with 8-bit activations. The Tesla V100 has no tensor cores for Tegel and computes
+it as a GTX 10 does, in integers with FP32 attention. The Tesla P100 has 48 KiB of shared memory a block, too little for the integer
+product of this file's Q2_K matrices, which it computes in FP32 (the start warns); its longer prompts were not run, below 100 tok/s.
+The longer the prompt, the more of a token's time is attention: on the RTX 2080 Ti a token cost 1.17 ms at 2,048 and 1.31 ms at
+16,384, so the part that grows with the length is about 12 % at 16,384 (computed from these three lengths, not timed apart).
+
+The logits of the three cards: the V100 and the P100 agree after 64 prompt tokens and differ after 2,048 (the Q2_K matrices). On RTX
+cards the rows also meet IQ1 to IQ3 weights with 8-bit activations while the model writes, so the RTX 2080 Ti's logits differ from
+those of a card without tensor cores from the first token. That card ran the legacy build because its driver, 570, is older than the
+CUDA 13 builds need: the build's 13 kernel test programs pass there, tensor-core chunks included, and with Qwen4-35B-A3B it gives the logits
+measured on other RTX cards. With this file its logits were not compared with a CUDA 13 build.
+
 ## Not there yet
 
 One conversation at a time, `--kv fp16` only, no `--kv-resident`, no rope scaling, and at most two cards.

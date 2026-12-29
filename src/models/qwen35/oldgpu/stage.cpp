@@ -292,7 +292,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     if (!host_.open(dense_, host_place_, err)) return false;
     if (!moe()) return reset(err);
     // the experts take what the card has left: after everything else has its memory
-    return good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) && experts_.open(experts_setup(), err) && reset(err) &&
+    return good(cudaEventCreateWithFlags(&routed_ev_, cudaEventDisableTiming), "an event", err) && good(side_.open(), "the side queues", err) && experts_.open(experts_setup(), err) && reset(err) &&
            experts_.fill(s.keep_free, err) && experts_.hold(err);
 }
 
