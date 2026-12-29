@@ -344,6 +344,22 @@ ends in the chunk, with the sums in the order of the appends one by one, so the 
 on an RTX 3070 spends 0.055 ms a token in attention where it spent 0.065. The idea is Basalt's (its prompt path appends a
 chunk in three launches, `native_qsa_indexer_append_batch`); the kernels are written new. Code: `backend_ext_qsa_select.cu`.
 
+The blocks a chunk's rows attend to are chosen in two passes. Every row scores every finished block, and the exact
+scores (FP32 products of 128 values and four heads) were the larger part of the choice. Now the scores come from the
+FP16 tensor cores first, with query and pooled key each rounded once; the blocks are chosen from them; then a row
+scores exactly only the blocks whose cheap score lies within twice the rounding's bound of the lowest one taken, and
+the choice runs again. The ids are those of the exact scores: a block further than the bound below the cut cannot be
+among them and one further above must be. The bound follows from the query's lengths and from the longest pooled key
+there can be, which the runtime takes at load from the indexer's key norm weights (`QsaSelectPlan::key_norm`); a query
+with a value that is no number or beyond FP16's range has all its blocks scored exactly. On the pooled keys of a
+60,000-token chat a row scores 1.4 to 2.1 % of its blocks again, and the largest error was 0.05 of the bound. The
+kernels alone, 2,048 rows a call from 59,392 cells: 13.3 to 6.6 ms on an RTX 3070, 15.4 to 7.4 ms on an RTX 2070
+SUPER; from 256 cells on the two passes were never later than the exact scores by more than 12 us a call, so every
+chunk takes them. Whole reads on an RTX 2070 (UD-IQ4_XS, 16-bit K/V, no drafts, base, new, new, base, the same logits
+in both): 8,192 tokens 2,286 to 2,329 tok/s (+1.9 %), 16,384 tokens 2,320 to 2,377 (+2.4 %), 32,000 tokens 2,057 to
+2,132 (+3.7 %). The idea of a cheap first pass with an exact one at the cut is Basalt's (`qsa_two_pass.hpp`,
+`qsa_select_two_pass.cuh`); the bound and the kernels are written new. GTX cards keep the exact scores.
+
 The long-chunk attention keeps queries and softmax weights as the sum of two FP16 halves, which matches the FP32
 attention to 2e-5 at four products a key. Basalt's rounds them once, and the kernel has that form too
 (`QsaAttnPlan::one_rounding`); no model takes it unasked, and `--prompt-attention fast` asks for it on Qwen4-35B-A3B.

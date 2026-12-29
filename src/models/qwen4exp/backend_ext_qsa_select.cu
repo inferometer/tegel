@@ -456,7 +456,6 @@ __global__ void qsa_select_tail_kernel(QsaSelectKernelArgs a, float* scores) {
 
 constexpr int kBandThreads = 256;
 constexpr int kBandLook = 8;   ///< scores a thread looks at before the block scores the listed ones
-constexpr int64_t kBandFrom = 1;   ///< cells from which two passes have been seen to win
 
 /// The exact scores of the blocks near a row's cut, over the scores of qsa_select_cores_kernel, after a choice from those.
 ///
@@ -996,7 +995,7 @@ Result qsa_select_op(backend::Device&, const QsaSelectPlan& plan, const QsaSelec
             qsa_select_topk_kernel<<<static_cast<unsigned>(args.rows), kTopkThreads, 0, stream>>>(ka, scores);
         }
     };
-    const bool twice = plan.key_norm > 0.0f && plan.key_norm <= cuda::cores::kMost && args.rows > 1 && args.cells >= kBandFrom;
+    const bool twice = plan.key_norm > 0.0f && plan.key_norm <= cuda::cores::kMost && args.rows > 1;   // timed from 256 cells on: never later than the exact scores by more than 12 us a call
     if ((plan.cores || twice) && plan.shape.idx_dim == kCoreDim && plan.shape.idx_n_head == kCoreHeads && args.pooled_stride % 4 == 0 &&
         reinterpret_cast<uintptr_t>(args.pooled) % 16 == 0 && reinterpret_cast<uintptr_t>(args.q_idx) % 8 == 0 && core::device_tensor_cores()) {
         const dim3 grid(static_cast<unsigned>((args.max_blocks + kCoreKeys * kCoreWalk - 1) / (kCoreKeys * kCoreWalk)), static_cast<unsigned>((args.rows + kCoreQueries - 1) / kCoreQueries));
