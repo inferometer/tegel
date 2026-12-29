@@ -48,11 +48,11 @@ __host__ __device__ constexpr int at(int row, int col) { return row * S + (col ^
 /// each half of the columns the pairs of rows row and row + 8.
 __host__ __device__ constexpr int frag(int row, int col) { return (((row % 8) * 4 + (col % 8) / 2) * 4 + (col / 8) * 2 + row / 8) * 2 + col % 2; }
 
-__device__ __forceinline__ unsigned shared_address(const void* p) { return static_cast<unsigned>(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ uint16_t half_of(float v) { return __half_as_ushort(__float2half_rn(fminf(fmaxf(v, -kMost), kMost))); }
 __device__ __forceinline__ unsigned halves(float lo, float hi) { return half_of(lo) | (static_cast<unsigned>(half_of(hi)) << 16); }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+__device__ __forceinline__ unsigned shared_address(const void* p) { return static_cast<unsigned>(__cvta_generic_to_shared(p)); }
 /// acc[16 x 8] += A[16 x 16] B[16 x 8]: a[0], a[1] the rows 0-7 and 8-15 of A's first eight columns, a[2], a[3] of the others.
 __device__ __forceinline__ void product(float (&acc)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"

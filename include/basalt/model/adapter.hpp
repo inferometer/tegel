@@ -521,6 +521,13 @@ public:
     /// restore_cells from a disk read that left the cells in its files (`shapes`: the layers as restore_cells takes them,
     /// with empty buffers), each piece copied into the session as it arrives.
     virtual Result restore_cells_read(const std::vector<core::ConversationKv>& shapes, core::ConversationKvRead& kv, int64_t positions) { (void) shapes; (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    /// The cells [from, positions) into memory of the session's own, and back to where they were. drop_aside() frees that memory.
+    virtual bool sets_cells_aside() const { return false; }
+    virtual Result put_cells_aside(int64_t from, int64_t positions) { (void) from; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    virtual Result cells_from_aside() { return {Status::NotImplemented, "this model keeps no cells"}; }
+    virtual void drop_aside() {}
+    /// Whether reading the next prompt's start ahead was measured to pay on this model (--read-ahead auto).
+    virtual bool gains_ahead() const { return false; }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
     /// Conversations shorter than this are cheaper to read again than to keep on disk.

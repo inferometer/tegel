@@ -148,6 +148,10 @@ public:
                         const std::function<bool()>& stop = {});
     bool park_current(size_t held, int64_t kept) override;
     bool shares_starts();
+    bool reads_ahead() const;
+    void read_ahead() override;
+    void put_back() override;
+    void settle_ahead(const std::vector<int64_t>& ids, bool other) override;
     const ConvCheckpoint* start_root();
     void thin_checks(int64_t kept, uint64_t cells);
     bool park_untiered(bool handoff);
@@ -287,6 +291,7 @@ public:
         hybrid_drafts_ = false;
         drafter_before_ = drafter_after_;
         drafter_after_ = false;
+        drafter_ms_ = 0.0;
         if (max_window() < 2 || ppl != nullptr) return true;
         if (!will_draft && !(seed_slot && rt_.session().draft_on_admission())) return true;
         if (!rt_.policy->draft_next()) {   // drafting does not pay now: a plain round
@@ -323,6 +328,7 @@ public:
                 return true;
         }
         const int n = rt_.policy->drafts(drafts_ahead(T - e0, max_window()), max_window() - 1);   // forced prompt rows are not drafts the window used
+        const Clock::time_point d0 = Clock::now();
         rt_.session().set_draft_launch_hook(&hook);
         const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
         rt_.session().set_draft_launch_hook(nullptr);
@@ -340,6 +346,7 @@ public:
             runtime_.err = r.message;
             return false;
         }
+        drafter_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
         // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
         // extend the window up to max_window() - 1 using the suffix index.
         if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
@@ -421,6 +428,7 @@ private:
     bool own_drafts_ = false;
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
+    double drafter_ms_ = 0.0;                               // and what it took after it
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<int32_t> unused_copy_;   // the lookup's proposal where the policy chose another window
     basalt::spec::WideCopy wide_copy_;   // how wide the request's copies go while it samples or a grammar holds it

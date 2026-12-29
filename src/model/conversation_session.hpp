@@ -69,6 +69,9 @@ public:
     /// Where a prompt may be divided without a change of its bits: at multiples of so many tokens. More than 1 for a runtime with
     /// kernels that compute neighbouring rows together; it takes the number from those kernels.
     virtual int block_rows() const { return 1; }
+    /// Whether a reply that a client sends back without its thinking takes long enough to read again that the idle engine
+    /// should have read it: measured on the model.
+    virtual bool gains_ahead() const { return false; }
     /// A piece of a prompt of at most so many tokens has the bits of single rows; a longer one may round its sums.
     static constexpr int kExactRows = 64;
     /// The next feed()s read `tokens` prompt tokens together: what a runtime chooses by a prompt's length goes by this, so

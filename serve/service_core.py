@@ -8,6 +8,7 @@ import time
 from serve.engine.mock import Engine
 from serve.frontend import ChatTemplate
 from serve.prompt import CTX_SLACK
+from serve.read_ahead import ReadAhead
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
 from serve.util.lazy import Lazy
@@ -378,7 +379,8 @@ class ServiceCore:
         self.rate = collections.deque(maxlen=RATE_SAMPLES)   # (time, generated) samples
         # parallel mode: each running request's own status and rate window; self.status shows the newest
         self.live_reqs: dict[int, tuple[dict, collections.deque]] = {}
-        self.request_ctx = threading.local()            # .path, .model: the API path and model name of this request
+        self.request_ctx = threading.local()            # .path, .model: the API path and model name of this request; .chat: what prepare() rendered
+        self.ahead = ReadAhead(self)
         self.slot_last: dict[int, dict] = {}            # per slot: context held and draft counts of its last request
         self.waiting: dict[int, dict] = {}              # single stream: requests waiting for the turn
         self.best: dict[str, dict] = {}                 # fastest whole request of this engine: "decode", "prefill"

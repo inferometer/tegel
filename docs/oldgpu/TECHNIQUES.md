@@ -574,9 +574,19 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   of room), so a span's activations are 8 wide loads a thread, issued while the span before settles: that halved the time of the
   first form, which read them as 32 single loads. Each warp works on its own quarter of 40's chains, so the float sums keep 40's
   order and the rows 40's bits: no gate.
-- **When:** RTX 30 and newer (the copy needs sm_80), every window of 3 rows and more of the matrices that 40 writes in 8 bits;
-  1 and 2 rows stay with 40's chains, and RTX 20 keeps 40's tile from 7 rows.
-- **Where:** `src/oldgpu/q8_block.cuh` (`row::q8_few_kernel`), `q8_rows.cu` (`kFewFrom`).
+- **When:** RTX 30 and newer (the copy needs sm_80), from a window that depends on the type and the matrix's shape
+  (`few_from` in `q8_rows.cu`): 3 rows for Q2_K, Q3_K, Q5_K and Q6_K and for every type where the matrix has at least twice as
+  many rows as columns; otherwise 4 for Q4_K and 5 for the grid types and Q8_0; IQ1_S and IQ1_M from 11 (calculated from the
+  times at 8 and 16 rows: no window of 9 to 12 rows is measured). Below that 40's chains, also where 40's tile would begin: on
+  these cards the chains beat it up to 8 rows. RTX 20 keeps 40's tile from 7 rows.
+- **Where:** `src/oldgpu/q8_block.cuh` (`row::q8_few_kernel`), `q8_rows.cu` (`few_from`).
+- **The threshold's table,** RTX A4000 at 140 W, ms a product, chains against this kernel (job dense-few8; the card ran warm, so
+  compare within a type). 17,408 x 5,120, 3 rows: IQ3_S 0.210 and 0.194, IQ4_XS 0.193 and 0.176, Q3_K 0.254 and 0.159, Q4_K
+  0.220 and 0.180. 5,120 x 17,408 (long rows): IQ3_XXS 3 rows 0.165 and 0.202, 4 rows 0.183 and 0.208, 5 rows 0.228 and 0.205;
+  Q4_K 0.176 and 0.203, 0.213 and 0.201, 0.238 and 0.203. 5,120 x 5,120: IQ3_XXS 0.054 and 0.072, 0.067 and 0.069, 0.077 and
+  0.067; Q4_K 0.057 and 0.061, 0.071 and 0.066. IQ1_S at 17,408 x 5,120: 0.152 to 0.296 for 3 to 8 rows of chains against 0.362
+  to 0.375, at 16 rows 0.402 against two launches of chains (0.59, calculated); IQ1_M the same. The kernel's IQ1 decoding is what
+  costs: nothing was tried on it.
 - **Kernel alone,** ms a product under steady load (32 products back to back, median of 9 batches), 40's chains or tile (the
   better) against this. RTX A4000 held at 140 W by its box (1,380 to 1,515 MHz in these blocks), 17,408 x 5,120: IQ3_S 4 rows
   0.218 and 0.176, 8 rows 0.307 and 0.180, 16 rows 0.315 and 0.271; IQ3_XXS 0.206 and 0.169, 0.291 and 0.176, 0.300 and 0.257;
@@ -584,15 +594,26 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   and 0.253, 0.336 and 0.259, 0.346 and 0.314. 19,968 x 6,656, IQ3_S: 0.347 and 0.268, 0.453 and 0.278, 0.467 and 0.364.
   12,288 x 2,048, Q4_K: 0.082 and 0.055, 0.110 and 0.055, 0.110 and 0.077. 2,048 x 4,096, Q4_K: 0.024 and 0.017, 0.039 and 0.018,
   0.053 and 0.026. One row costs 0.127 (IQ3_S) and 0.143 (Q4_K) at the first shape, so 8 rows are 1.4 and 1.3 rows' time.
-  llama.cpp b13708's kernels in the same job (the card at 92 to 102 W and 1,890 MHz while they ran, so not the same clock):
-  IQ3_S 0.156 to 0.161, 0.139 to 0.143 and 0.153 to 0.155; Q4_K 0.154, 0.155 and 0.172 to 0.175.
+  Q8_0 from 5 rows: RTX A4000, chains and this at 3, 4 and 8 rows, 12,288 x 2,048: 0.076 and 0.089, 0.078 and 0.089, 0.132
+  (tile 0.109) and 0.090; 8,192 x 2,048: 0.053 and 0.062, 0.054 and 0.062, 0.089 (0.075) and 0.062; 2,048 x 4,096: 0.030 and
+  0.034, 0.032 and 0.034, 0.038 (0.046) and 0.034; Q5_K at the same shapes is faster from 3 (0.080 and 0.065, 0.054 and 0.046,
+  0.027 and 0.023).
+  Beside llama.cpp b13708's kernels (`mul_mat_q_few`), both held busy at 138 W in one job (the card's clock 1,260 to 1,290 MHz
+  under theirs, 1,284 to 1,381 under ours), 17,408 x 5,120, ours and theirs at 1, 2, 4, 8 and 16 rows: IQ3_S 0.132 and 0.142
+  to 0.158, 0.186 and 0.156 to 0.169, 0.181 and 0.205 to 0.211, 0.189 and 0.173 to 0.175, 0.280 and 0.199 to 0.205; Q4_K 0.143
+  and 0.145, 0.168 to 0.177 and 0.154, 0.185 and 0.156, 0.192 and 0.158, 0.252 and 0.179. Their bench as first run (64 products,
+  then a new case: the card at 92 to 110 W and 1,526 to 1,900 MHz) gave IQ3_S 0.141 and Q4_K 0.156 at 8 rows: IQ3_S follows the
+  clock, Q4_K does not in either engine.
   RTX 3070, 17,408 x 5,120: IQ3_S 0.172 and 0.134, 0.248 and 0.137, 0.253 and 0.213; Q4_K 0.172 and 0.133, 0.291 and 0.139,
   0.300 and 0.189.
 - **Output:** the same bits (`oldgpu_q8_rows_test`: 15 types, 1 to 64 rows, each way against the definition and every decoded
   weight against the CPU's decoder; RTX A4000, RTX 3070).
-- **Gap:** no figure in an engine yet. The second group of 8 rows costs half a pass more where llama.cpp's costs a tenth. At
-  5,120 x 17,408 (long rows, few of them) 3 and 4 rows of the IQ types are 3 to 15 % slower than the chains on the RTX A4000 and
-  faster from 5; Q4_K and Q6_K from 4. A third place for the copies was slower at 4 to 8 rows.
+- **Gap:** behind llama.cpp's kernel at 8 rows of Q4_K by 22 %, at 2 rows by 10 to 19 % and at 16 rows by 40 %; ahead at 1 row
+  and at 4 rows of IQ3_S. Q4_K is bound by how the weights are brought in, IQ3_S by arithmetic: with nothing calculated the pass
+  takes 0.169 ms for Q4_K, more than their whole product (0.158), and 0.135 for IQ3_S; sums and reads add 0.023 and 0.056. What
+  was tried against it is under "Tried, no gain". The second group of 8 rows costs half a pass more where llama.cpp's costs a
+  tenth. At 5,120 x 17,408 (long rows, few of them) 3 and 4 rows of the IQ types are 3 to 15 % slower than the chains on the RTX
+  A4000 and faster from 5; Q4_K and Q6_K from 4. No form for RTX 20.
 
 ### 42 Q3_K's prompt tile in the layout of Q8_0
 - **What:** a Q3_K value is d sc (q - 4) with sc in -32 to 31 and q in 0 to 7, so sc (4 - q) is a byte, exactly. The loader
@@ -623,8 +644,10 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
 - **Where:** `rounds_once()`, `kItemsPerLongSum` and `fill_sums()` in Qwen4's runtime, `PromptExpertsArgs::rounded`, `RoutedAddArgs::gate`.
 - **Measured,** Qwen4 UD-IQ4_XS, RTX 3070, 8,192 tokens, read in tok/s, two arms each: 3,996 and 3,989 before, 4,075 and 4,057 rounded once, 4,111
   and 4,101 with three sums (trial build). Two sums brought 4,130 and 4,127 for 168 MB more: not taken. All of the same-bit
-  parts together (this one, 33's pairs, 31's tiles; b9dbe03a7 against ab6fe2ca8), RTX 3060 at 100 W, four cold processes each: 2,369 to 2,439 at 8,192
-  tokens (+2.9 %) and 2,256 to 2,322 at 16,384 (+3.0 %); writing the same.
+  parts together (this one, 33's pairs, 31's tiles), cold processes, before and after, writing the same in all. RTX 3070, two each (e62e794c7 against
+  ab6fe2ca8): 3,947 and 3,933 to 4,067 and 4,046 at 8,192 tokens (+3.0 %), 3,754 and 3,772 to 3,882 and 3,906 at 16,384 (+3.5 %). With an RTX 2070
+  SUPER beside it, layers split, 8,192 tokens: 4,604 to 4,724 and 4,721 (+2.6 %; a second run before had other expert places and read 4,447). RTX 3060
+  at 100 W, four each (b9dbe03a7): 2,369 to 2,439 (+2.9 %) and 2,256 to 2,322 (+3.0 %).
 - **Gap:** `RowExperts`, which NemoChonk, Nemotron and Inkling use, rounds in every launch (read in the code, not measured).
 
 ### 16 Recurrence beside the next products
@@ -917,6 +940,14 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   kernels' own constants), and a start ends at a multiple of it: at most 15 tokens are read again. The other models' kernels give a row the
   same bits wherever a prompt is divided, which their kernel tests check. `shared_start_bits_test` sends whole requests to a model whose rows
   are digests of all this. Tegel's own.
+- **A dropped reply is read ahead:** a client that sends replies back without their thinking makes each turn read the last one again: on NemoChonk
+  (two cards, a chat of 16K, a reply of 473 tokens) the turn's prompt takes 1,168 ms, without the reply 207. The idle engine reads it half a second after the
+  reply. The server renders how the next prompt will begin; the engine puts the cells past the turn's checkpoint and the running state aside, reads, and
+  either the next request goes on from there or all of it is put back. Bits: only a piece of more than 64 tokens is begun, so its arithmetic is
+  certain, and the part ends at a multiple of the kernels' block from the checkpoint. `read_ahead_test` compares cells, state and answers
+  with a server that does not read ahead. Another chat's short request that comes into the read had its first token after 309, 330 and 369 ms, against
+  304, 318 and 344 after a cancelled read: within the spread, but three runs do not rule out about 10 ms more. Who gains: the chat page, which drops the thinking; not opencode over chat completions,
+  which sends it back. Not on Qwen4: its server always has a batch slot. Tegel's own.
 - **Gap:** a chat read back from disk has its cells to itself, and so has one that read the same words on its own.
 
 ## Drafting
@@ -956,14 +987,20 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   read as a prompt is. The width is earned (`HeldCopy`): a copy that held `s` tokens holds `w` more with a chance of `s / (s + w)`, and the width
   with the most tokens a millisecond of the server's own measured rounds is taken; the first wide window comes after a quarter of the widest, and
   a wide window that broke off doubles that wait.
+  - **Why it gains, and what the single rows are for.** A wide window is fast because its rows are rounded as a prompt's are: above 64
+    tokens the dense products take activations in 8 bits (13), RTX cards take FP16 attention (14) and a chunk's rows are rounded once for
+    its experts (43). Up to 64 tokens a feed takes the rows' path, exact and with a written row's bits, but at a row's price for each row:
+    a copy verified that way is the lookup with wider windows, not this option. So the gain and the other bits are one thing. The single
+    rows at the end of a copy do not make the text the unflagged one; they are there for the token behind the copy alone.
   - **Where a copy ends:** the token behind a copy is no copy, and it is where the model is least sure. The cards go back to the copy they set
     aside before the window (recurrent state, K/V by position) and read the kept rows again: the whole blocks of 16 as before, which gives the
     same bits as the first read (`--diag-copy-check`: 65 of 65 windows the same), and at least the last 64 kept rows as single rows, the last
     one alone. The token behind the copy is drawn from that row, with the draw the window gave it; a window that held to its end ends the same
     way unless the copy goes on with the token its last row chose. Log probabilities and a guard's second draw read the rows before it as the
     window computed them.
-  - **Measured,** Qwen4 UD-IQ4_XS, a file written again with small changes, greedy, the server, one timed run, tokens a second, first ask /
-    second ask (7f505a359 with the runtime's change; single card a9d777965040, pair 212cca9897ae):
+  - **Measured, the earlier form** (windows only, no single rows after a break; not what the flag does now), Qwen4 UD-IQ4_XS, a file written
+    again with small changes, greedy, the server, one timed run, tokens a second, first ask / second ask (7f505a359 with the runtime's
+    change; single card a9d777965040, pair 212cca9897ae):
 
     | Cards | Text | Lookup | Lookup + drafter | 64 rows | 128 rows | 256 rows |
     |---|---|---|---|---|---|---|
@@ -974,7 +1011,16 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 
     Every arm wrote the same text. The Python text broke 6 windows a reply, the C++ text 3.
     These runs are from before the last 64 kept rows were read as single rows, and the pair's from before copy windows left the short
-    prompt's help between cards.
+    prompt's help between cards. The pair with both (590c16ae820c, timed, two runs a width, first ask / second ask):
+
+    | Text | 127 rows | 128 rows | 256 rows |
+    |---|---|---|---|
+    | Python | 252 / 289 and 238 / 279 | 257 / 272 and 258 / 272 | 294 / 341 and 302 / 347 |
+    | C++ | 243 / 269 and 244 / 249 | 235 / 248 and 215 / 239 | 381 / 374 and 403 / 371 |
+
+    The step between 127 and 128 rows is gone (it was 678 against 441 on the C++ text). The single rows after each break cost the pair
+    much of what the windows gave: 256 rows now write 1.6 to 2.1 times the lookup's 187 of the table above, where 64 rows wrote 2.5 to
+    3.1 times. The lookup alone was not timed again with this program.
   - **Output: not the same bits.** Rows inside a wide window are a prompt's rows (8-bit products, the prompt attention), so the reply may differ
     from the one written without the flag. It is the difference between a text read as a prompt and the same text written row by row, which
     the next request's read of this reply has too. That is why it is a flag, off by default, refused with `--reproducible`, and not in setup. An
@@ -1059,14 +1105,28 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   replies quote files, the lookup alone brings much of the gain, so a figure for that must be taken against the default.
 - **A drafter that rests.** On a story half of the drafts are kept, which does not pay, and the policy kept drafting: its rule was "not slower than
   plain rounds", and the windows' times vary by more than the difference. A model can now hand the policy a gain (`ModelSession::draft_gain`, Qwen4
-  with a block drafter: 3 %): drafting goes on only when it beats plain rounds by that much. Plain rounds are then timed before the first draft and
-  again every 512 rounds, a drafting phase is judged by all its rounds (the running rate of the last few says "gains" after a patch of kept
+  with a block drafter: 3 %): drafting goes on only when it beats plain rounds by that much. A plain round is timed again every 512 rounds, a drafting phase is judged by all its rounds (the running rate of the last few says "gains" after a patch of kept
   drafts), a probe ends after half its rounds when it is below nine tenths of plain, and a reply's first rounds are watched: a chat that turns
   from code to a story stops drafting there. A model that hands in nothing has the old rule. While the drafter rests, the rows of written
   tokens wait on the card and join its context in one pass before the next draft (`Dflash2::Setup::hold`), so a resting drafter costs the experts
   it displaced and little else. RTX 3070 with RTX 2070 SUPER, as above but five chats (3c3ee52a6): the story from 0.944 and 0.991 of plain to 0.984
   and 0.992, a second story 0.996 and 0.991, code 1.371 and 1.449 (was 1.364 and 1.439), chat 1.153 and 1.198 (was 1.125 and 1.214); both sides
   without the lookup.
+- **A model's own prices for its windows.** The policy priced a window of t rows by a line through the widths it had timed, and it learned them
+  by trying: windows one row wider than the best, and at a start eight rounds in a row without the drafter to time a plain round. Where a model's
+  kernels make 3 to 8 rows cost the same, the line is wrong and the trials are lost steps. A session can now hand the policy two numbers for each
+  width (`ModelSession::window_shape`: the window's check and the rest of the step). With them no width is tried for its price, no plain round is
+  timed, and the drafter is asked for the drafts of the widest window that pays, from the first step and after a window that broke off (before,
+  as many as the last window had rows, so a window grew a row a step). Step logs of a dense 27B on an RTX A4000 with the policy before
+  (db6c921d9767, 128 tokens written after 2,048 read): 7 of 41 steps were the timed plain rounds; in 15 of 33 steps of the run without them every
+  offered draft was kept, so the offer was the limit. Replayed on the host through the new policy: no plain round, and of the windows offered
+  68 to 72 of 73 to 78 keep their width. What the full offer gives in steps is not measured yet. A model that hands in nothing keeps its
+  windows; only its start changes: a plain round's price is the median of single rounds (a reply's first round counts, less its drafter's
+  time), two drafted rounds apart until three are known, so a start has no block of plain rounds. It
+  does no harm where a plain round is cheap and is meant for models whose plain round is dear (40 ms on the 27B): Qwen4 UD-IQ4_XS with its
+  drafter on an RTX 3060, the first two replies after each of two starts, 256 tokens each, order A B B A (3ac61d4b3 against 005bce578): 87.0
+  (the cold first arm), 90.1, 90.7 and 90.2 tokens a second, the same texts; the rounds of one row fell from 95 and 102 to 65 and 90 after one
+  start and from 20 and 27 to 11 and 16 after the other. No gain is claimed for Qwen4.
 - **A chat keeps its drafter's context.** A block drafter reads the last 2,048 positions from keys and values of its own. They were not a part of
   the state a chat is parked, stored or taken back with, so a chat that came back was drafted from its newest rows alone. Counted on a GTX 1080
   with fixed window prices and without lookup, the second turn of seven written chats, 200 tokens each: 492 windows when the chat stayed on the
@@ -1166,6 +1226,7 @@ it. The CPU's experts in 3 use AVX2 at most.
 
 | What | Result | Why |
 |---|---|---|
+| The few-row kernel (41) nearer to llama.cpp's: one float sum a span (other bits), registers for 4 blocks a processor in place of 3, two spans a place in each warp's ring, a third place | RTX A4000 at 138 W, 17,408 x 5,120, 8 rows, ms, each beside the committed kernel in its own job: one sum IQ3_S 0.186 and 0.185, Q4_K 0.189 and 0.191; one sum with 4 blocks 0.205 and 0.207, 0.186 and 0.189; two spans a place (same bits) 0.230 and 0.191, 0.217 and 0.192; llama.cpp b13708 in those jobs 0.174 and 0.158. Located: the weights copied and nothing calculated 0.135 and 0.169, calculated without reading the activations 0.160 and 0.171 (kernel bench, not merged) | the copy of the weights into shared memory is Q4_K's floor, not the sums nor the number of blocks: its pass moves 296 GB a second with nothing calculated, theirs 317 with the product; two spans a place double a block's shared memory, so fewer blocks find room. Their way of copying was not reproduced: begin there |
 | Qwen4's router and the shared expert's inputs in one launch | RTX 3060, us: 1 token 32.7 to 34.9 in two launches, 32.2 to 33.8 in one; 2 tokens 41 to 43 against 53; 4 tokens 61 against 85 | not traced; likely the BF16 and Q8_0 rows in one kernel hold more registers, so fewer blocks find room |
 | Written experts, four weight rows a thread in place of two; the scales and high bits of a span read as words | 8 / 25 experts of IQ3_S, gate and up, RTX 3070: 27 to 29 / 71 to 73 us, 36 / 87 with four rows; words alone no gain | arithmetic is the limit there: about nine instructions a weight |
 | Muse: every type's written rows in 8 bits (40), the head too | plain 45.9 to 43.6 ms a token (RTX A4000); 72 conversations within the limits (+0.00140, -0.16), the 5 of 16,000 tokens and more not: KL bound +0.00247 (limit +0.002), first choice -0.38 points (limit -0.3) | the head's 202,048 rows in IQ4_XS meet rounded activations last; not shipped |
