@@ -67,6 +67,17 @@ CASES = [
     ("ernie55", ["--max-running", "2"], 2, "unknown argument: --max-running"),
     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone
     ("-", ["--max-new"], 2, "--max-new needs a value"),
+    # a choice a model's adapter stores in the common options: the value must arrive, not only be accepted
+    ("gemma4", [], None, "prompt_attention_fast=false"),
+    ("gemma4", ["--prompt-attention", "accurate"], None, "prompt_attention_fast=false"),
+    ("gemma4", ["--prompt-attention", "fast"], None, "prompt_attention_fast=true"),
+    ("gemma4", ["--prompt-attention", "quick"], 2, "--prompt-attention: accurate or fast, got 'quick'"),
+    ("gemma4", ["--written-attention", "cores"], 2, "unknown argument: --written-attention"),
+    ("museglimmer", [], None, "written_attention_cores=false"),
+    ("museglimmer", ["--written-attention", "fp32"], None, "written_attention_cores=false"),
+    ("museglimmer", ["--written-attention", "cores"], None, "written_attention_cores=true"),
+    ("museglimmer", ["--written-attention", "half"], 2, "--written-attention: fp32 or cores, got 'half'"),
+    ("museglimmer", ["--prompt-attention", "fast"], 2, "unknown argument: --prompt-attention"),
 ]
 
 

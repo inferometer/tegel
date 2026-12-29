@@ -56,11 +56,6 @@ Model::~Model() {
     }
 }
 
-bool& Model::written_on_cores() {
-    static bool on = false;
-    return on;
-}
-
 std::vector<Stage::Setup> Model::stages_of(const Cut& cut, const model::LoadRequest& req) const {
     Stage::Setup s;
     s.pack = &pack_, s.file = map_.data();
@@ -68,7 +63,7 @@ std::vector<Stage::Setup> Model::stages_of(const Cut& cut, const model::LoadRequ
     s.chunk = static_cast<int>(std::min<int64_t>(cut.hosted > 0 ? kLongChunk : kChunk, context_));
     s.threads = req.pool_workers;
     s.half_cores = half_cores_;
-    s.few_cores = half_cores_ && written_on_cores();
+    s.few_cores = half_cores_ && req.written_attention_cores;
     s.few_codes = half_cores_ && cut.hosted == 0;   // the CPU's rows are FP32, and an MLP's arithmetic must not hang on where it lies
     s.window = cut.draft && req.spec > 1 ? std::max(std::min(req.spec, kRows), static_cast<int>(std::min<int64_t>(kLookup, s.chunk))) : 1;
     std::vector<Stage::Setup> v;

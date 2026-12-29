@@ -40,11 +40,6 @@ int capability(int device) {
 
 int64_t Model::default_context(const Geometry& g) { return g.context_length > 0 ? std::min(kContext, g.context_length) : kContext; }
 
-bool& Model::prompt_once() {
-    static bool once = false;
-    return once;
-}
-
 bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* file, int64_t context, const std::vector<uint64_t>& free, Lay& out, std::string& err) {
     const Geometry& g = pack.geo;
     const std::vector<model::GpuCards::Card>& cards = req.gpus.cards;
@@ -65,7 +60,7 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
     first.least_cc = capability(devices.front());
     for (const int d : devices) first.least_cc = std::min(first.least_cc, capability(d));
     first.half_cores = core::devices_tensor_cores({devices.front(), devices.back()});
-    first.prompt_once = prompt_once();
+    first.prompt_once = req.prompt_attention_fast;
     if (g.moe() && !basalt::oldgpu::rank_experts(req.expert_profile, g.n_layers, g.n_expert, first.ranked, err)) return false;
 
     basalt::oldgpu::LayAsk ask;
@@ -214,7 +209,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         basalt::log::info("basalt gemma4", "card %d: %d layers, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, fp16 KV %.2f GiB now, %d tokens of a prompt at a time, attention %s",
                           t->device(), t->layers(), static_cast<long long>(t->experts().slots()), static_cast<long long>(t->experts().total()),
                           static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_),
-                          static_cast<double>(t->kv_bytes()) / kGiB, t->chunk(), !t->on_cores() ? "fp32" : prompt_once() ? "on tensor cores, a prompt rounded once" : "on tensor cores");
+                          static_cast<double>(t->kv_bytes()) / kGiB, t->chunk(), !t->on_cores() ? "fp32" : req.prompt_attention_fast ? "on tensor cores, a prompt rounded once" : "on tensor cores");
     return {};
 }
 

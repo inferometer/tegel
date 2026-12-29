@@ -41,9 +41,9 @@ public:
         return {model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::expert_profile};
     }
     void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "museglimmer: no dry run for this card's runtime"; }
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
         if (row.id != model::Flag::written_attention) return false;
-        oldgpu::Model::written_on_cores() = value.text != nullptr && std::string_view(value.text) == "cores";
+        o.written_attention_cores = value.text != nullptr && std::string_view(value.text) == "cores";
         return true;
     }
 #else
