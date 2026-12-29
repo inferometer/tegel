@@ -93,7 +93,7 @@ double cgroup_cpu_quota(const std::string& self_cgroup_arg, const std::string& c
 }
 
 int threads_in_quota(int threads, double cpu_quota) {
-    if (cpu_quota > 0) threads = std::min(threads, (int) cpu_quota - 1);
+    if (cpu_quota > 0) threads = std::min(threads, (int) (cpu_quota * kQuotaShare) - 1);
     return std::max(1, threads);
 }
 
