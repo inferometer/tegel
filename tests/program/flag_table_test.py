@@ -57,7 +57,7 @@ CASES = [
     ("qwen4exp", ["--prefill-cpu-share", "0.6"], None, "prefill_cpu_share_given=true"),   # the default given is not unset
     ("qwen4exp", ["--prefill-cpu-share", "0"], None, "prefill_cpu_share=0"),
     ("qwen4exp", ["--prefill-cpu-share", "1.5"], 2, "--prefill-cpu-share must be a number from 0 to 1"),
-    ("gemma4", ["--prefill-cpu-share", "0"], 2, "unknown argument: --prefill-cpu-share"),
+    ("gemma4", ["--prefill-cpu-share", "0"], None, "prefill_cpu_share=0"),
     ("inkling2", [], None, "image_full_size=false"),
     ("inkling2", ["--image-full-size"], None, "image_full_size=true"),
     ("gemma4", ["--image-full-size"], 2, "unknown argument: --image-full-size"),
