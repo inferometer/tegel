@@ -958,7 +958,16 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 
     Every arm wrote the same text. The Python text broke 6 windows a reply, the C++ text 3.
     These runs are from before the last 64 kept rows were read as single rows, and the pair's from before copy windows left the short
-    prompt's help between cards.
+    prompt's help between cards. The pair with both (590c16ae820c, timed, two runs a width, first ask / second ask):
+
+    | Text | 127 rows | 128 rows | 256 rows |
+    |---|---|---|---|
+    | Python | 252 / 289 and 238 / 279 | 257 / 272 and 258 / 272 | 294 / 341 and 302 / 347 |
+    | C++ | 243 / 269 and 244 / 249 | 235 / 248 and 215 / 239 | 381 / 374 and 403 / 371 |
+
+    The step between 127 and 128 rows is gone (it was 678 against 441 on the C++ text). The single rows after each break cost the pair
+    much of what the windows gave: 256 rows now write 1.6 to 2.1 times the lookup's 187 of the table above, where 64 rows wrote 2.5 to
+    3.1 times. The lookup alone was not timed again with this program.
   - **Output: not the same bits.** Rows inside a wide window are a prompt's rows (8-bit products, the prompt attention), so the reply may differ
     from the one written without the flag. It is the difference between a text read as a prompt and the same text written row by row, which
     the next request's read of this reply has too. That is why it is a flag, off by default, refused with `--reproducible`, and not in setup. An
