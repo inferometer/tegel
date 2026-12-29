@@ -13,6 +13,7 @@
 
 #include "backend/common/cpu_expert_kernels.hpp"
 #include "backend/common/cpu_expert_quant.hpp"
+#include "backend/common/cpu_int16_rows.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
@@ -257,6 +258,30 @@ void expert_rows(QuantFormat fmt, const uint8_t* w, int64_t row_bytes, int cols,
     }
 }
 
+/// The rows `act` in 16 bits in this thread's memory, until its next call.
+const common::Int16Row* int16_inputs(const float* const* act, int nt, int cols) {
+    struct alignas(64) Line {
+        std::byte b[64];
+    };
+    thread_local std::vector<Line> store;
+    thread_local std::vector<common::Int16Row> rows;
+    const size_t lines = static_cast<size_t>(common::int16_row_bytes(cols)) / sizeof(Line);
+    if (store.size() < lines * static_cast<size_t>(nt)) store.resize(lines * static_cast<size_t>(nt));
+    rows.resize(static_cast<size_t>(nt));
+    for (size_t t = 0; t < rows.size(); ++t) {
+        rows[t] = common::int16_row_at(store.data() + t * lines, cols);
+        common::int16_codes(act[t], cols, rows[t]);
+    }
+    return rows.data();
+}
+
+/// expert_rows, or with `in16`, the rows of `act` in 16 bits, their products.
+void expert_rows(QuantFormat fmt, const uint8_t* w, int64_t row_bytes, int cols, const float* const* act, const common::Int16Row* in16, int nt,
+                 float* const* out, int rows) {
+    if (in16 != nullptr) return common::int16_rows(fmt, w, row_bytes, cols, in16, nt, out, rows);
+    expert_rows(fmt, w, row_bytes, cols, act, nt, out, rows);
+}
+
 void expert_rows_by_column(QuantFormat fmt, const uint8_t* m, int n_rows, int cols, const float* const* act, int nt,
                            float* const* out, int r0, int rows) {
     if (cpu_expert_avx2_available() && cpu_expert_rows_by_column_avx2(fmt, m, n_rows, cols, act, nt, out, r0, rows)) return;
@@ -368,8 +393,8 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
         }
         const uint8_t* up = (ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] : ctx.up_blob + e * ctx.up_stride) +
                             static_cast<int64_t>(task.r0) * ctx.up_row_bytes;
-        expert_rows(ctx.plan->gate_up_fmt, up, ctx.up_row_bytes, n_embd, act_ptrs.data(), count, out_ptrs.data(),
-                    len);
+        expert_rows(ctx.plan->gate_up_fmt, up, ctx.up_row_bytes, n_embd, act_ptrs.data(),
+                    ctx.plan->int16_inputs ? int16_inputs(act_ptrs.data(), count, n_embd) : nullptr, count, out_ptrs.data(), len);
         for (int t = 0; t < count; ++t) {
             const int slot = slots[t];
             float* dst = ctx.ff + static_cast<size_t>(slot) * static_cast<size_t>(n_ff) +
@@ -397,23 +422,24 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
         gate_ptrs[static_cast<size_t>(t)] = gate_buf.data() + static_cast<size_t>(t) * static_cast<size_t>(len);
         out_ptrs[static_cast<size_t>(t)] = up_buf.data() + static_cast<size_t>(t) * static_cast<size_t>(len);
     }
+    const common::Int16Row* const in16 = ctx.plan->int16_inputs ? int16_inputs(act_ptrs.data(), count, n_embd) : nullptr;
     if (ctx.fused) {
         const uint8_t* gu =
             (ctx.plan->blobs != nullptr ? ctx.plan->blobs[e] : ctx.gu_blob + e * ctx.gu_stride) +
             static_cast<int64_t>(task.r0) * ctx.gate_row_bytes;
         const uint8_t* up = gu + ctx.gate_matrix_bytes + static_cast<int64_t>(task.r0) * (ctx.up_row_bytes - ctx.gate_row_bytes);
-        expert_rows(ctx.plan->gate(), gu, ctx.gate_row_bytes, n_embd, act_ptrs.data(), count,
+        expert_rows(ctx.plan->gate(), gu, ctx.gate_row_bytes, n_embd, act_ptrs.data(), in16, count,
                     gate_ptrs.data(), len);
-        expert_rows(ctx.plan->gate_up_fmt, up, ctx.up_row_bytes, n_embd, act_ptrs.data(), count,
+        expert_rows(ctx.plan->gate_up_fmt, up, ctx.up_row_bytes, n_embd, act_ptrs.data(), in16, count,
                     out_ptrs.data(), len);
     } else {
         const uint8_t* gate = ctx.gate_blob + e * ctx.gate_stride +
                               static_cast<int64_t>(task.r0) * ctx.gate_row_bytes;
         const uint8_t* up = ctx.up_blob + e * ctx.up_stride +
                             static_cast<int64_t>(task.r0) * ctx.up_row_bytes;
-        expert_rows(ctx.plan->gate(), gate, ctx.gate_row_bytes, n_embd, act_ptrs.data(), count,
+        expert_rows(ctx.plan->gate(), gate, ctx.gate_row_bytes, n_embd, act_ptrs.data(), in16, count,
                     gate_ptrs.data(), len);
-        expert_rows(ctx.plan->gate_up_fmt, up, ctx.up_row_bytes, n_embd, act_ptrs.data(), count,
+        expert_rows(ctx.plan->gate_up_fmt, up, ctx.up_row_bytes, n_embd, act_ptrs.data(), in16, count,
                     out_ptrs.data(), len);
     }
     float scale[3] = {1.0f, 1.0f, 1.0f};   // of gate, up and down
@@ -473,7 +499,7 @@ void run_down_task(const RunCtx& ctx, const RowTask& task) {
         return;
     }
     expert_rows(ctx.plan->down_fmt, down + static_cast<int64_t>(task.r0) * ctx.down_row_bytes, ctx.down_row_bytes, n_ff,
-                act_ptrs.data(), count, out_ptrs.data(), len);
+                act_ptrs.data(), ctx.plan->int16_inputs ? int16_inputs(act_ptrs.data(), count, n_ff) : nullptr, count, out_ptrs.data(), len);
 }
 
 void run_task(const RunCtx& ctx, const RowTask& task) {
@@ -540,6 +566,9 @@ Result run_cpu_expert(const CpuExpertArgs& args, const char* backend_tag) {
     if (plan->down_by_column && (cpu_detail::by_column_scale_bytes(plan->down_fmt) == 0 || plan->n_embd % 32 != 0 || plan->n_ff % 32 != 0))
         return refuse("down weights by column need MXFP4 or Q4_0 and multiples of 32");
     if (plan->scale_tail && !gated) return refuse("a tail of scales needs gated experts");
+    if (plan->int16_inputs && (plan->down_by_column || plan->scale_tail || !common::int16_rows_take(plan->gate_up_fmt, plan->n_embd) ||
+                               !common::int16_rows_take(plan->gate(), plan->n_embd) || !common::int16_rows_take(plan->down_fmt, plan->n_ff)))
+        return refuse("inputs in 16 bits need rows of a type that has them, whole blocks and AVX2");
     const int64_t gate_row_bytes = cpu_detail::format_row_bytes(plan->gate(), plan->n_embd), up_row_bytes = cpu_detail::format_row_bytes(plan->gate_up_fmt, plan->n_embd);
     const int64_t down_row_bytes = cpu_detail::format_row_bytes(plan->down_fmt, plan->n_ff);
     if (gate_row_bytes <= 0 || up_row_bytes <= 0 || down_row_bytes <= 0) return fail("invalid block geometry");
