@@ -4,6 +4,7 @@
 #include "backend/common/lowbit_decode.hpp"
 #include "backend/common/lowbit_geometry.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/long_work.hpp"
 #include "basalt/log.hpp"
 #include "cpu_pool.hpp"
 #include "gemm_cpu.hpp"
@@ -304,6 +305,7 @@ bool Tower::on_host(const Rgb& a, const Rgb* b, int pool, std::vector<float>& ou
     std::vector<float> h(static_cast<size_t>(n) * W), q(h.size()), k(h.size()), v(h.size()), att(h.size()), tmp(h.size()), up(static_cast<size_t>(n) * F), w;
     const float scale = 1.0f / std::sqrt(static_cast<float>(kHead));
     for (int l = 0; l < g_.layers; ++l) {
+        basalt::core::long_work();   // minutes for a large picture: a server that waits hears that it goes on
         const Layer& L = layers_[static_cast<size_t>(l)];
         const float* vec = vectors_[static_cast<size_t>(l)].data();
         const float *ln1w = vec, *ln1b = vec + W, *ln2w = vec + 2 * W, *ln2b = vec + 3 * W, *bq = vec + 4 * W, *bk = vec + 5 * W, *bv = vec + 6 * W, *bo = vec + 7 * W,
