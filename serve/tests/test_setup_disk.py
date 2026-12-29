@@ -42,6 +42,7 @@ def test_the_drive_of_a_folder(tmp_path):
                                                    ("pci/ata5/host4/block/sda", 1, disk.HARD), ("pci/usb2/host4/block/sdb", 1, disk.USB),
                                                    ("virtual/block/zram0", 0, disk.OTHER)])
 def test_the_kind_of_a_drive(tmp_path, monkeypatch, below, rotating, kind):
+    monkeypatch.setattr(disk, "wsl", lambda: False)
     drive = tmp_path / "devices" / below
     (drive / "queue").mkdir(parents=True)
     (drive / "queue/rotational").write_text(f"{rotating}\n")
@@ -57,6 +58,9 @@ def test_the_kind_of_a_drive(tmp_path, monkeypatch, below, rotating, kind):
         link.unlink(missing_ok=True)
         link.symlink_to(target)
         assert disk.kind("/dev/null", tmp_path) == kind
+        with monkeypatch.context() as m:                                    # under WSL2 every drive says that it rotates
+            m.setattr(disk, "wsl", lambda: True)
+            assert disk.kind("/dev/null", tmp_path) == (disk.SATA if kind == disk.HARD else kind)     # by its bus, as a drive that does not
     assert disk.kind("/dev/not-there", tmp_path) == disk.OTHER
 
 
