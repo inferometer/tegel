@@ -1,4 +1,5 @@
 """`tegel tune`: what it tries on which PC, when it changes a setting, and that the settings file is safe. No model is loaded."""
+import io
 import json
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ from serve.util import vram
 
 QWEN, NEMO, MUSE = (next(m for m in table.load() if m["id"].startswith(name)) for name in ("qwen4/UD-IQ4_XS", "nemochonk", "muse"))
 CORES = {"cores": 6, "performance_cores": 6, "l3_cores": [3, 3], "expert_threads": 6}
+ATTENTION, MATRIX = QWEN["rounding"]
 
 
 @pytest.fixture
@@ -54,7 +56,7 @@ def state(entry):
 
 def seen(entry):
     return " ".join([entry["gpu"], *(["cut " + entry["gpu-share"]] if "gpu-share" in entry else []), *(["drafter"] if "mtp" in entry else []),
-                     *(["lookup"] if state(entry)["lookup"] else [])])
+                     *(["lookup"] if state(entry)["lookup"] else []), *(["one rounding"] if entry.get("prompt-attention") == "fast" else [])])
 
 
 def runs(*seconds):
@@ -153,7 +155,8 @@ def test_the_faster_settings_are_written_and_can_be_undone(pc, capsys):
         "1,0 drafter lookup",                                                       # against the start that is known
         "0,1 lookup", "0,1 lookup", "0,1 drafter lookup", "0,1 drafter",
         "0,1 cut 22,26 lookup", "0,1 cut 22,26 lookup", "0,1 lookup",               # it wins, so one step more that way
-        "0,1 cut 24,24 lookup", "0,1 cut 24,24 lookup", "0,1 cut 22,26 lookup"]
+        "0,1 cut 24,24 lookup", "0,1 cut 24,24 lookup", "0,1 cut 22,26 lookup",
+        "0,1 cut 24,24 lookup one rounding"]                                        # no faster: it is not started again
     shown = " ".join(capsys.readouterr().out.split())
     assert "Measured on this PC" in shown and "CPU threads" in shown.split("Nothing to choose here: ")[1] and "Not " not in shown.split("The cards must")[0]
     assert ("Drafting: now repeats from the chat alone. A turn took 9.00 s, and 10.00 s with the drafter and repeats from the chat. "
@@ -269,12 +272,13 @@ def test_nothing_left_is_one_line(pc, monkeypatch, capsys):
     monkeypatch.setitem(tune.SETTINGS, "Drafting", lambda *_: "the model has no drafter")
     (pc.path.parent / "report").write_text(json.dumps(report(R3070, free=20)))
     doc = json.loads(pc.path.read_text())
-    doc["models"][0] = {"model": doc["models"][0]["model"]}
+    doc["models"][0] = {"model": doc["models"][0]["model"], "prompt-attention": "accurate"}
     pc.path.write_text(json.dumps(doc))
     (pc.path.parent / "models" / QWEN["drafter"]["pack"]).unlink()
     assert pc.tune() == 0
-    out = capsys.readouterr().out
-    assert "nothing is left to tune" in out and "Drafting: the model has no drafter" in " ".join(out.split())
+    out = " ".join(capsys.readouterr().out.split())
+    assert "nothing is left to tune" in out and "Drafting: the model has no drafter" in out
+    assert "Prompt attention: the settings say prompt-attention already" in out and "Output matrix: it takes output.weight in Q6_K" in out
 
 
 def test_a_model_is_named_by_its_alias_or_file():
@@ -393,3 +397,68 @@ def test_a_load_has_a_time_limit_by_the_size_of_the_file(tmp_path):
     with pytest.raises(bench.BenchError, match="(?s)was not loaded after 0 minutes, so the server was stopped.*reading the model"):
         server.__enter__()
     assert server.proc.poll() is not None
+
+
+def test_what_rounds_more_is_tried_where_the_cards_and_the_file_can_run_it(tmp_path, monkeypatch):
+    entry = {"model": QWEN["pack"], "gpu": "0"}
+
+    def found(option, entry, *cards, shared=None):
+        c = tune.rounding(option, QWEN, entry, shared or {}, report(*cards), tmp_path)
+        return c if isinstance(c, str) else [(label, {k: v for k, v in e.items() if k not in entry}) for label, e in c.others]
+    assert found(ATTENTION, entry, R3070) == [("one rounding", {"prompt-attention": "fast"})]
+    assert "GTX" in found(ATTENTION, entry, G1080) and "GTX" in found(ATTENTION, {**entry, "gpu": "0,1"}, R3070, {**G1080, "index": 1})
+    assert "already" in found(ATTENTION, {**entry, "prompt-attention": "accurate"}, R3070)
+    assert "already" in found(ATTENTION, entry, R3070, shared={"prompt-attention": "fast"})
+    assert "does not have it" in found({**ATTENTION, "flag": "no-such-flag"}, entry, R3070)
+    assert "Q6_K" in found(MATRIX, entry, G1080)                # the file does not say
+    monkeypatch.setattr(tune, "tensor_type", lambda _pack, name: {"output.weight": "Q6_K"}[name])
+    assert found(MATRIX, entry, G1080) == [("the likeliest words only", {"head-shortlist": True})]
+
+
+def test_only_a_model_with_an_accuracy_test_has_what_rounds_more():
+    have = {m["model"] for m in table.load() if m.get("rounding")}
+    assert have == {"qwen4"} and all(o["price"] and o["figures"] and o["file"] == "UD-IQ4_XS" for o in QWEN["rounding"])
+    assert "60,000 tokens +0.0016 (+0.0030)" in ATTENTION["figures"] and "17,408 test positions" in MATRIX["price"]
+
+
+@posix
+def test_what_rounds_more_is_kept_only_after_a_yes(pc, monkeypatch, capsys):
+    before = pc.path.read_text()
+
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+    pc.times(lambda entry, _n: 9.0 if "prompt-attention" in entry else 10.0)
+
+    def tuned(*words, typed=None):
+        if typed is not None:
+            monkeypatch.setattr(sys, "stdin", Terminal(typed))
+        assert pc.tune("--for", "stories", *words) == 0
+        note = json.loads(tune.note_path(pc.path).read_text())["results"][-1]
+        return " ".join(capsys.readouterr().out.split()), json.loads(pc.path.read_text())["models"][0].get("prompt-attention"), note
+    shown, kept, note = tuned()                                 # nobody to ask
+    assert pc.tried[-3:] == ["0,1 drafter lookup one rounding"] * 2 + ["0,1 drafter lookup"]         # B B A after the start that is known
+    assert "It asks before it turns any of these on: Prompt attention: two roundings or one rounding" in shown
+    assert ("Rounding once in prompt attention is faster here: a turn took 10.00 s instead of 11.00 (reading the same, writing 9.00 instead of "
+            "10.00). It changes the output a little. In our tests nothing was lost") in shown
+    assert "At 60,000 tokens it may be slightly worse. Left off: it changes the output" in shown and "--allow-rounding turns it on" in shown
+    assert kept is None and pc.path.read_text() == before and (note["answer"], note["accuracy"]) == ("no", ATTENTION["price"])
+    shown, kept, note = tuned(typed="?\n\n")                    # the figures, then Enter alone
+    assert "Use it? Enter keeps the exact form. [y/N] (? shows the figures) UD-IQ4_XS. One rounding minus two" in shown
+    assert kept is None and pc.path.read_text() == before and note["answer"] == "no" and "Prompt attention: stays two roundings" in note["text"]
+    shown, kept, note = tuned(typed="y\n")
+    assert kept == "fast" and note["answer"] == "yes" and "Prompt attention: now one rounding" in note["text"] and "--undo" in shown
+    assert pc.tune("--undo") == 0 and pc.path.read_text() == before
+    shown, kept, note = tuned("--allow-rounding")
+    assert kept == "fast" and "as --allow-rounding says" in shown and "Use it?" not in shown
+    shown, kept, _ = tuned(typed="y\n")                         # it is in the settings now
+    assert kept == "fast" and "Use it?" not in shown and "Prompt attention" not in shown.split("Measured on this PC")[1]
+
+
+def test_a_file_of_another_size_is_told_what_the_accuracy_was_measured_with(capsys):
+    r = {"title": "Output matrix", "arms": (("a", {}), ("b", {})), "runs": ([{"read": 1, "write": 2, "turns": [{}]}] * 2, [{"read": 1, "write": 1.5, "turns": [{}]}] * 2)}
+    tuning = tune.Tuning.__new__(tune.Tuning)
+    tuning.rounding, tuning.model = {"Output matrix": MATRIX}, {"quant": "GSQ-RCO-IQ3_XXS"}
+    assert not tuning.keeps(r, False) and r["price"].endswith("That was measured with UD-IQ4_XS, not with this file.")
+    assert "Scoring only the likeliest words is faster here: a turn took 2.50 s instead of 3.00 (reading the same, writing 1.50 instead of 2.00)." in " ".join(
+        capsys.readouterr().out.split())

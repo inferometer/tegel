@@ -1,11 +1,13 @@
 """Measure on this PC what the engine cannot decide by itself, and keep what is faster.
 
-    tegel tune [MODEL] [--config FILE] [--for coding|chat|stories|mix] [--full]
+    tegel tune [MODEL] [--config FILE] [--for coding|chat|stories|mix] [--full] [--allow-rounding]
     tegel tune --undo
 
 MODEL is a model of the settings file, by its alias or its file's name; with one model it can be left out. It lists what it tries
 first. Each choice is measured in turn, in the order A B B A, with text of the use you name. The faster one is written to the settings
-file, and the old file stays beside it. Nothing here changes the model or the precision of its memory."""
+file, and the old file stays beside it. A choice that keeps every bit of the arithmetic is taken when it is faster. One that rounds more,
+and so changes what the model writes a little, is measured too, but tune asks before it keeps it: Enter alone keeps the exact form.
+Without a terminal it only reports such a choice, unless --allow-rounding is given."""
 from __future__ import annotations
 
 import argparse
@@ -16,6 +18,7 @@ import math
 import os
 import re
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,7 +30,7 @@ from typing import NamedTuple
 from serve import ROOT, bench, doctor, flag_table, setup_models as table, setup_packs
 from serve.config_check import problems
 from serve.setup import SetupError, another, doctor_report, write_config
-from serve.setup_cli import head, item, number, say, yes
+from serve.setup_cli import ask, head, item, number, say, yes
 from serve.setup_text import USES, memory
 from serve.util import vram
 from serve.util.config_json import load_config_json
@@ -236,6 +239,33 @@ ONLY_FULL = {"Long chats"}                  # a start takes minutes there
 TOLD = {"Drafting", "Second card", "Layer cut"}     # the server says what it made of these, so a choice without effect shows after one start
 
 
+# ---- what rounds more
+# The model's table names each such option with the result of its accuracy test (`rounding` in data/setup-models.toml): without a passed
+# test there is no row, and so no offer. They are measured after the settings above, and kept only after a yes (Tuning.keeps).
+
+def tensor_type(pack: Path, name: str) -> str:
+    """The type that a pack holds a tensor in; empty: it does not say."""
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError, struct.error):
+        return str(json.loads(setup_packs.ModelFile(str(pack)).read("meta"))["tensors"][name]["type"])
+    return ""
+
+
+def rounding(option: dict, model: dict, entry: dict, shared: dict, report: dict, folder: Path) -> Choices | str:
+    """The exact form and the one that rounds more, where this program, these cards and this file can run the second."""
+    key, exact, rounded = option["flag"], *option["choices"]
+    flag = flag_table.load()["engine"].get(key)
+    if flag is None or model["arch"] not in flag["flag"].get("models", [model["arch"]]):
+        return "this Tegel does not have it"
+    if key in entry or key in shared:
+        return f"the settings say {key} already"
+    known = {str(c["index"]): c for c in table.usable_cards(report)}
+    if not all(i in known and float(known[i]["arch"]) >= option.get("arch-min", 0) for i in card_list(entry)):
+        return option["cards"]
+    if (needs := option.get("tensor")) and (has := tensor_type(folder / entry["model"], needs["name"])) != needs["type"]:
+        return f"it takes {needs['name']} in {needs['type']}, and this file has it in {has or 'another type'}"
+    return Choices(exact, [(rounded, entry | {key: option["value"]})])
+
+
 def model_of(entry: dict, folder: Path) -> dict | None:
     """What the setup knows of the entry's model; None: nothing."""
     path, known = folder / entry["model"], table.load()
@@ -421,6 +451,19 @@ def seconds(runs: list[dict]) -> dict:
     return {k: sum(r[k] for r in runs) / len(runs) for k in ("read", "write")}
 
 
+def instead(now: float, then: float) -> str:
+    a, b = f"{now:.2f}", f"{then:.2f}"
+    return "the same" if a == b else f"{b} instead of {a}"
+
+
+def offer_text(r: dict, faster: str) -> str:
+    """A choice that rounds more and was faster, before the question: the turn, with reading and writing apart."""
+    a, b = seconds(r["runs"][0]), seconds(r["runs"][1])
+    count = len(r["runs"][0][0]["turns"])
+    return (f"{faster} is faster here: {'a turn' if count == 1 else f'{count} turns'} took {sum(b.values()):.2f} s instead of {sum(a.values()):.2f} "
+            f"(reading {instead(a['read'], b['read'])}, writing {instead(a['write'], b['write'])}).")
+
+
 def result_text(r: dict) -> str:
     kept, other = r["arms"][r["pick"]][0], r["arms"][1 - r["pick"]][0]
     what = f"{r['title']}: {'now' if r['pick'] else 'stays'} {kept}"
@@ -454,7 +497,8 @@ def write_note(config: Path, engine_bin: str, model: str, use: str, results: lis
         version = subprocess.run([engine_bin, "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
     doc = {"what": "measured on this PC by tegel tune", "date": time.strftime("%Y-%m-%d %H:%M"), "version": version, "model": model, "for": use,
            "before": before.name if before else note_of(config).get("before"), "settings": digest(config), "results": [
-               {"setting": r["title"], "text": result_text(r), "runs": {label: runs for (label, _), runs in zip(r["arms"], r["runs"])}} for r in results]}
+               {"setting": r["title"], "text": result_text(r), "runs": {label: runs for (label, _), runs in zip(r["arms"], r["runs"])},
+                **({"accuracy": r["price"], "answer": r["answer"]} if "answer" in r else {})} for r in results]}
     note_path(config).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 
 
@@ -521,7 +565,9 @@ class Tuning:
             raise TuneError(f"{config.name} sets {' and '.join(sorted(both))} for all models under \"engine\": move it to the model first")
         self.report = report or doctor_report(engine_bin)
         self.model = model_of(self.entry, config.absolute().parent)
-        found = {title: self.choices(title) for title in SETTINGS} if self.model else {}
+        self.rounding = {o["title"]: o for o in (self.model or {}).get("rounding", [])}
+        self.order = [*SETTINGS, *self.rounding]            # in which they are tried: what rounds more comes last, on the settings that won
+        found = {title: self.choices(title) for title in self.order} if self.model else {}
         for title in ONLY_FULL & found.keys():
             if not full and not isinstance(found[title], str):
                 found[title] = "only with --full, it takes several minutes"
@@ -529,7 +575,10 @@ class Tuning:
         self.left_out = {title: c for title, c in found.items() if isinstance(c, str)}
 
     def choices(self, title: str, state: dict | None = None) -> Choices | str:
-        return SETTINGS[title](self.model, self.entry, self.report, self.config.absolute().parent, state)
+        folder = self.config.absolute().parent
+        if title in self.rounding:
+            return rounding(self.rounding[title], self.model, self.entry, self.shared, self.report, folder)
+        return SETTINGS[title](self.model, self.entry, self.report, folder, state)
 
     def nothing(self) -> str:
         why = "; ".join(f"{title}: {text}" for title, text in self.left_out.items()) or "tune does not know this model family"
@@ -551,9 +600,16 @@ class Tuning:
     def show(self) -> None:
         """What a tune would do, before the question whether to. Why it leaves the other settings out stands there with --full."""
         self.free_cards()
-        say(f"Tune measures on this PC what is faster for {self.name}:\n")
-        for title, c in self.trials.items():
-            say((title, "label"), ": " + (c.text or " or ".join([c.now, *(label for label, _ in c.others)])), indent=2, hang=4)
+        def listed(text: str, titles: list[str]) -> None:
+            if titles:
+                say(text)
+            for title in titles:
+                c = self.trials[title]
+                say((title, "label"), ": " + (c.text or " or ".join([c.now, *(label for label, _ in c.others)])), indent=2, hang=4)
+        exact, more = ([t for t in self.trials if (t in self.rounding) == which] for which in (False, True))
+        listed(f"Tune measures on this PC what is faster for {self.name}:\n", exact)
+        listed(("\nIt also" if exact else f"For {self.name} tune") + " measures what rounds more and so changes the model's output a little. "
+               "It asks before it turns any of these on:\n", more)
         if self.full:
             for title, why in self.left_out.items():
                 say((f"Not {title}: {why}", "secondary"), indent=2, hang=4)
@@ -570,7 +626,7 @@ class Tuning:
         """Says what the time is enough for, by the start that was just measured, and sets the limit: LIMIT_S, or what the first setting
         takes where that is more."""
         each = run.longest
-        needs = [(title, 3 * len(c.others)) for title in SETTINGS if title not in ONLY_FULL and not isinstance(c := self.choices(title, state), str)]
+        needs = [(title, 3 * len(c.others)) for title in self.order if title not in ONLY_FULL and not isinstance(c := self.choices(title, state), str)]
         if not needs:
             return
         run.limit = max(LIMIT_S, 1.1 * each * (1 + needs[0][1]))
@@ -584,8 +640,28 @@ class Tuning:
         say(f"\nA start takes {each:.0f} s here, so {math.ceil(run.limit / 60)} minutes at most are enough for: {', '.join(fits)}."
             + (f" These follow only if time is left: {', '.join(rest)}. With --full all of them are measured." if rest else "") + "\n")
 
-    def run(self, use: str) -> None:
-        """Measures, writes the settings if something is faster, and the note beside them."""
+    def keeps(self, r: dict, allow: bool) -> bool:
+        """Shows a faster choice that rounds more with its price, and asks. Nobody to ask: it is left off, unless `allow` said yes before."""
+        option = self.rounding[r["title"]]
+        other = "" if self.model.get("quant") == option["file"] else f" That was measured with {option['file']}, not with this file."
+        r["price"] = option["price"] + other
+        say(offer_text(r, option["faster"]), indent=2)
+        say(r["price"], indent=2)
+        if allow:
+            say("Turned on, as --allow-rounding says.\n", indent=2)
+        elif not sys.stdin.isatty():
+            say("Left off: it changes the output, and nobody is here to be asked. --allow-rounding turns it on.\n", indent=2)
+        else:
+            while (answer := ask("  Use it? Enter keeps the exact form. [y/N]   (? shows the figures)").lower()) not in ("", "y", "yes", "n", "no"):
+                if answer == "?":
+                    say(f"{option['file']}. {option['figures']}", indent=2)
+            allow = answer[:1] == "y"
+            print()
+        r["answer"] = "yes" if allow else "no"
+        return allow
+
+    def run(self, use: str, allow: bool = False) -> None:
+        """Measures, writes the settings if something is faster, and the note beside them. `allow`: what rounds more is kept without a question."""
         context = fit_of(self.model, self.entry, self.report, card_list(self.entry))["context"]
         run, results = Tune(self.engine_bin, self.config, use, math.inf, self.shared, context, self.full), []
         self.free_cards()                                   # it may be a while since show()
@@ -596,7 +672,7 @@ class Tuning:
             say(f"  A turn reads {t['prompt'] - t['kept']:,} new tokens after {t['kept']:,} kept ones and writes {t['written']:,}.")
         if not self.full:
             self.plan(run, state)
-        for title in SETTINGS:                              # all: what is kept for one decides what there is to try for the next
+        for title in self.order:                            # all: what is kept for one decides what there is to try for the next
             if title in ONLY_FULL and (not self.full or use in ("chat", "stories")):        # nothing is kept there
                 continue
             if isinstance(c := self.choices(title, state), str):
@@ -605,7 +681,11 @@ class Tuning:
             while others:
                 other = others.pop(0)
                 results.append(r := run.compare(title, now, other))
-                if r["pick"]:
+                if title in self.rounding:                  # never by itself: the question follows the measuring
+                    if r["pick"]:
+                        r |= {"pick": 0, "offer": True}
+                        run.last = now[1], r["runs"][0][-1]
+                elif r["pick"]:
                     now, state = other, r["runs"][1][-1]["state"]
                     if title == "Layer cut":                # one step more this way, and none the other way
                         cut, before = split_of(state), split_of(r["runs"][0][-1]["state"])
@@ -616,7 +696,11 @@ class Tuning:
             self.entry = now[1]
         head("Measured on this PC")
         for r in results:
-            say(result_text(r) + ".\n", indent=2)
+            if r.get("offer") and self.keeps(r, allow):
+                r["pick"], option = 1, self.rounding[r["title"]]
+                self.entry = self.entry | {option["flag"]: option["value"]}
+            elif not r.get("offer"):
+                say(result_text(r) + ".\n", indent=2)
         before = None
         if any(r["pick"] for r in results):
             models = [self.entry if i == self.index else e for i, e in enumerate(self.doc["models"])]
@@ -634,7 +718,7 @@ def ask_use() -> str:
     return list(USES)[number("What do you use it for?", len(USES), len(USES) - 1)]
 
 
-def tune(engine_bin: str, config: Path, wanted: str | None, use: str | None, full: bool) -> int:
+def tune(engine_bin: str, config: Path, wanted: str | None, use: str | None, full: bool, allow: bool = False) -> int:
     tuning = Tuning(engine_bin, config, wanted, full=full)
     if not tuning.trials:
         say(tuning.nothing())
@@ -643,7 +727,7 @@ def tune(engine_bin: str, config: Path, wanted: str | None, use: str | None, ful
         raise TuneError("say what the model is for: --for coding, chat, stories or mix")
     print()
     tuning.show()
-    tuning.run(use or ask_use())
+    tuning.run(use or ask_use(), allow)
     return 0
 
 
@@ -667,7 +751,7 @@ def main(argv: list[str]) -> int:
         if a.undo:
             say(undo(config))
             return 0
-        return tune(a.engine_bin, config, a.model, FOR.get(getattr(a, "for")), a.full)
+        return tune(a.engine_bin, config, a.model, FOR.get(getattr(a, "for")), a.full, a.allow_rounding)
     except (TuneError, SetupError, bench.BenchError, ValueError, OSError) as e:
         print(f"\ntegel tune: error: {e}", file=sys.stderr)
         return 1

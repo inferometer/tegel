@@ -28,7 +28,8 @@ browser, as long as there is no `basalt_config.json` in Tegel's folder; with one
    run with chats up to 32K only). The settings are written to `basalt_config.json`. A file that is there already is never replaced without
    asking, and the old one is kept beside it.
 6. **Start.** Setup shows the command to start Tegel later, and starts it now if you like. Before that it offers to [tune](#tune), where there
-   is something to tune; Enter alone means later. The page only shows the command for it.
+   is something to tune; Enter alone means later. The page only shows the command for it. Tune asks before it keeps a setting that
+   [rounds more](#settings-that-round-more).
 
 You can stop at any time. What is downloaded stays, and the next setup goes on from there. In the browser, closing the page stops nothing;
 setup ends by itself after ten minutes without a page and without work.
@@ -135,6 +136,7 @@ bin/tegel tune                 # the model in basalt_config.json; with several, 
 bin/tegel tune --for coding    # the answer to its question: coding, chat, stories or mix
 bin/tegel tune --full          # everything there is to try, with longer chats and without the time limit
 bin/tegel tune --undo          # the settings from before it
+bin/tegel tune --allow-rounding    # keep what rounds more and is faster, without the question
 ```
 
 The engine sets most things by itself at each start. Tune measures what it does not, or what it can only calculate. It first lists what it
@@ -162,8 +164,41 @@ that changes nothing on this PC, is not run again.
   there. The result says how much RAM the table keeps.
 
 A setting changes only if both of its runs were faster than both of the other's, by at least 3 % and by more than twice what the runs
-of one choice differ. Otherwise the present one stays. The time of the whole turn decides; the result shows reading and writing apart. Neither the model nor
-its precision changes. With other cards an answer can still get other words, since not every kind of card rounds alike.
+of one choice differ. Otherwise the present one stays. The time of the whole turn decides; the result shows reading and writing apart. None of
+the settings above changes the model or its precision. With other cards an answer can still get other words, since not every kind of card rounds alike.
+
+### Settings that round more
+
+Some options of the engine are faster on one card and not on another, and change what the model writes a little. Tune measures them last,
+in the same way and with the same rule, on the settings that won. It never switches one on by itself:
+
+| Setting | Choices | Tried where |
+|---|---|---|
+| Prompt attention (`prompt-attention`) | two roundings to FP16, or one (`fast`) | Qwen4-35B-A3B, every card of the run an RTX |
+| Output matrix (`head-shortlist`) | every word scored, or an estimate first and the exact score of the likeliest only | Qwen4-35B-A3B with an output matrix in Q6_K |
+
+- Where one is clearly faster, tune shows the turn with reading and writing apart, says in a sentence what the model's accuracy test found,
+  and asks. Enter alone keeps the exact form; `?` shows the figures below.
+- Without a terminal, as in a script, it only reports. `--allow-rounding` is the yes in advance. The answer stands in `basalt_config.tune.json`.
+- A model has such a setting only with an accuracy test of its own that passed on chats (`rounding` in `data/setup-models.toml`). With a
+  file of another size or maker the speed is still measured on your file, and tune says that the accuracy was measured with another.
+
+What the tests measured, Qwen4-35B-A3B `UD-IQ4_XS`. Each figure is the option minus the exact form, both against FP32 arithmetic, with the
+bound at 95 % on one side. Tegel's limits are KLD +0.002 and best token -0.3 points:
+
+| One rounding, on | KLD | at most | best token, points | at least |
+|---|---:|---:|---:|---:|
+| 136 conversations | -0.0004 | +0.0004 | +0.08 | -0.10 |
+| 9 texts at 16,000 tokens | -0.0015 | +0.0005 | +0.01 | -0.16 |
+| 9 texts at 32,000 tokens | -0.0008 | +0.0006 | +0.16 | -0.21 |
+| 8 texts at 60,000 tokens | +0.0016 | **+0.0030** | -0.04 | **-0.38** |
+
+So at 60,000 tokens a small loss is not ruled out ([how it was measured](precision/qwen4-35b-a3b.md)). The likeliest words only: in the
+17,408 positions of 136 conversations none of the 20 likeliest tokens was missed with the margin of 4. A miss in fewer than one
+position of 5,800 would not have shown; KLD was not measured ([more](oldgpu/TECHNIQUES.md#34-an-estimate-before-the-output-matrix)).
+
+Choices inside the kernels that keep every bit (how a card queues its work, which cores multiply, how the weights are read) are not
+tune's: the engine makes them itself, and nothing about them is asked.
 
 An example: Qwen4-35B-A3B UD-IQ4_XS with its drafter on a GTX 1080, `max-context` 131072, K/V in fp16. The turn is the one for coding, 4,000 new
 tokens in a chat of 16,000 and 256 written. One PC, two runs, lookup alone one run, 28 December 2026:
