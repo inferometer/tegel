@@ -679,6 +679,7 @@ struct SharedExpertGatedPlan {
 struct SharedExpertGatedArgs {
     const float* x = nullptr;    ///< device [rows][n_embd] FP32
     float* out = nullptr;        ///< device [rows][n_embd] FP32
+    float* gate = nullptr;       ///< device [rows], optional: takes the gates' logits, and `out` stays ungated for RoutedAddArgs::gate
     int rows = 0;
     backend::Scratch scratch;
     backend::Stream stream;
@@ -731,6 +732,8 @@ struct PromptProductsArgs {
 /// past its end by prefill::mmq::read_past_bytes, which must be zeros.
 struct PromptExpertsArgs {
     const float* x = nullptr;                ///< device [..][n_embd]
+    const void* rounded = nullptr;           ///< device, optional: all `x_rows` rows of x as mmq::quantize() rounds them for the gate's format; the
+    int64_t x_rows = 0;                      ///< items' rows are then copied from there. x may be null where the up rows round alike
     const int32_t* rows = nullptr;           ///< device [n_items]: each item's row of x
     const int32_t* bounds = nullptr;         ///< device [n_experts + 1]: expert e has items [bounds[e], bounds[e + 1])
     const void* const* gate_up = nullptr;    ///< device [n_experts]
@@ -778,6 +781,7 @@ struct RoutedAddArgs {
     float* acc = nullptr;             ///< device [..][n_embd]
     int n_rows = 0;
     int n_embd = 0;
+    const float* gate = nullptr;      ///< device [..], optional: acc[r] is first multiplied by sigmoid(gate[r])
     backend::Stream stream;
 };
 

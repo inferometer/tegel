@@ -136,10 +136,11 @@ inline constexpr bool dense_rows_8bit(int64_t gdn_value_heads) { return gdn_valu
 /// Whether a long prompt's GDN recurrence takes 16 rows at once on RTX cards: the 35B-A3B, for the same reason. Flash-Next
 /// keeps a row after the other until its own outputs are measured.
 inline constexpr bool gdn_in_chunks(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
-/// Whether a long prompt's attention rounds queries and softmax weights to FP16 once on RTX cards: no model. Against the
-/// exact arithmetic the 35B-A3B held with it at 16,000 and 32,000 tokens and not at 60,000, Flash-Next not at 32,000
-/// (docs/oldgpu/TECHNIQUES.md), so both keep two halves.
-inline constexpr bool attention_rounds_once(int64_t) { return false; }
+/// Whether --prompt-attention fast exists for the model: a long prompt's attention then rounds queries and softmax weights
+/// to FP16 once on RTX cards, where it keeps two halves. The 35B-A3B, as a choice with a measured price: against the exact
+/// arithmetic it held at 16,000 and 32,000 tokens and not at 60,000. Flash-Next did not hold at 32,000
+/// (docs/oldgpu/TECHNIQUES.md) and has no such choice.
+inline constexpr bool attention_once_offered(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
 /// Whether a long prompt's hyper-connection products run on the FP16 tensor cores of RTX cards: the 35B-A3B, whose
 /// outputs came closer to the reference with them. Flash-Next keeps the integer products until measured.
 inline constexpr bool hc_on_cores(int64_t gdn_value_heads) { return gdn_value_heads == 32; }

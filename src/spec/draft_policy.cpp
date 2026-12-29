@@ -511,7 +511,7 @@ double HeldCopy::cost_ms(int rows) const {
 }
 
 int HeldCopy::width(int regular, int widest) const {
-    if (widest <= regular || streak_ < 2 * regular || ms_ <= 0.0) return regular;
+    if (widest <= regular || streak_ < std::max(2 * regular, wait_) || ms_ <= 0.0) return regular;
     if (n_ <= 0.0) return (4 * streak_) >> std::min(tried_, 8) >= widest ? std::min(widest, streak_) : regular;
     const double s = streak_;
     double best = 1.03 * tok_ / ms_;
@@ -529,6 +529,8 @@ void HeldCopy::observe(bool copied, int regular, int t, int accepted, double rou
     constexpr double kDecay = 0.9;
     if (accepted < t - 1 || (!copied && t < 2)) {
         if (copied && t > regular && n_ <= 0.0) ++tried_;
+        // a text whose copies keep breaking: a wide window that broke off behind another doubles the copy the next waits for
+        if (copied && t > regular && ++cut_ > 1) wait_ = std::min(2 * std::max(wait_, streak_), kMostWait);
         streak_ = 0;
         return;
     }
@@ -540,6 +542,7 @@ void HeldCopy::observe(bool copied, int regular, int t, int accepted, double rou
         ms_ = kDecay * ms_ + round_ms;
         return;
     }
+    cut_ = wait_ = 0;
     n_ = kDecay * n_ + 1.0;
     w_ = kDecay * w_ + t;
     t_ = kDecay * t_ + round_ms;

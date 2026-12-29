@@ -8,7 +8,7 @@
 
 #include "basalt/backend/result.hpp"
 #include "basalt/models/qwen4exp/backend_ext.hpp"
-#include "models/qwen4exp/backend_ext_gdn_chunk.hpp"
+#include "oldgpu/gdn_chunk.hpp"
 #include "models/qwen4exp/backend_ext_matrix.hpp"
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
 
@@ -21,18 +21,20 @@ namespace basalt::models::qwen4exp::backend_ext::cuda {
 
 /// A prompt divided at multiples of so many rows has the bits of the undivided one: the kernels that compute neighbouring
 /// rows together begin their blocks at a call's first row.  A kernel that takes more rows together belongs in here.
-inline constexpr int kPromptBlockRows = std::lcm(kGdnChunk, kPromptQsaRows);
+inline constexpr int kPromptBlockRows = std::lcm(basalt::oldgpu::kGdnChunk, kPromptQsaRows);
 
 /// Puts the current device's ops into the prompt arithmetic or back out of it: prompt products and prompt attention, or the
 /// bits of single rows.  Off at first.
 void prompt_arithmetic(bool on);
 /// Whether they are in it.
 bool prompt_arithmetic();
-/// Whether they are in it and the GDN recurrence runs in chunks of 16 rows (backend_ext_gdn_chunk.hpp): the model asked
+/// Whether they are in it and the GDN recurrence runs in chunks of 16 rows (oldgpu/gdn_chunk.hpp): the model asked
 /// (PromptProductsArgs::gdn_chunks), the card has FP16 tensor cores and no card of the run lacks them (fp32 not set).
 bool prompt_gdn_chunks();
 /// The same for the hyper-connections' products on the FP16 tensor cores (backend_ext_hc_chunk.hpp, PromptProductsArgs::hc_cores).
 bool prompt_hc_cores();
+/// Whether those take tall tiles on this card (HcChunkArgs::tall).
+bool prompt_hc_tall();
 /// Whether a product of `rows` rows with the BF16 matrix runs on the FP16 tensor cores (backend_ext_bf16_cores.hpp,
 /// PromptProductsArgs::bf16_cores), and that product, a pure enqueue.
 bool prompt_bf16_cores(const detail::MatView& w, const float* x, int64_t rows);

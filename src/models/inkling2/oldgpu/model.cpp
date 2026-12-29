@@ -95,7 +95,7 @@ Rates rates_of(const Pack& p, const uint8_t* file, int device, bool half_cores) 
 model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "inkling2: " + e}; };
     if (req.paths.empty()) return fail("no model path");
-    if (req.sessions > 1) return {model::Status::Refused, "inkling2: one slot only on this card"};
+    if (req.sessions > kMostChats) return {model::Status::Refused, "inkling2: at most " + std::to_string(kMostChats) + " slots on this card"};
     if (!open_pack(req.paths.front(), pack_, err_)) return fail(err_);
     const Geometry& g = pack_.geo;
     desc_.arch = kArch;
@@ -110,6 +110,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     map_ = std::move(*map);
 
     zha_ = req.kv == "zha";
+    if (req.vision && req.sessions > 1) return {model::Status::Refused, "inkling2: pictures are read with one conversation: --max-running 1, or without --vision"};
+    if (zha_ && req.sessions > 1) return {model::Status::Refused, "inkling2: --kv zha holds one conversation: --max-running 1, or --kv fp16 or int8"};
     const std::vector<model::GpuCards::Card>& cards = req.gpus.cards;
     const bool two = cards.size() > 1, choose = two && req.gpus.mode == program::GpuMode::Auto;
     if (zha_ && two && (req.gpus.mode == program::GpuMode::Split || req.gpus.diag_cut > 0 || !req.gpus.given.empty()))
@@ -124,6 +126,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.context = context_;
     s.kv = kv_ = req.kv == "int8" ? Kv::Int8 : Kv::Fp16, s.zha = zha_;
     s.chunk = chunk_ = static_cast<int>(std::min<int64_t>(kChunk, context_));
+    s.chats = std::max(1, req.sessions);
     s.cpu_share = req.prefill_cpu_share;
     backend::common::set_cpu_threads(req.pool_workers);
     s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
@@ -252,10 +255,67 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     return {};
 }
 
-model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+model::Result Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (stages_.empty()) return {model::Status::Error, "inkling2: the model is not planned"};
-    sessions.push_back(model::make_conversation_session(*this, kv_name()));
+    if (req.sessions <= 1) {   // one conversation: the model itself, and nothing ever selects
+        sessions.push_back(model::make_conversation_session(*this, kv_name()));
+        return {};
+    }
+    chats_.assign(static_cast<size_t>(req.sessions), Chat{});
+    for (int i = 0; i < req.sessions; ++i) {
+        slots_.push_back(model::conversation_slot(*this, *this, i));
+        sessions.push_back(model::make_slot_session(*slots_.back(), *this, i, kv_name()));
+    }
     return {};
+}
+
+void Model::trim(int64_t positions) {
+    // one conversation keeps its room until a shorter one has written kLongAnswer tokens (feed): nobody else wants it
+    // with several, what this one has past `positions` is another's room at once: a conversation that left the card keeps its first step
+    if (!chats_.empty()) (void) hold_kv(std::max<int64_t>(positions, 1), true, true);
+}
+
+bool Model::select(int slot) {
+    if (slot == chat_) return true;
+    if (slot < 0 || slot >= static_cast<int>(chats_.size())) return err_ = "no such conversation", false;
+    if (!settle()) return false;   // a second card runs a chunk behind
+    chats_[static_cast<size_t>(chat_)] = {pos_, read_to_, written_, long_read_};
+    for (Stage* s : stages_) s->select(slot);
+    const Chat& c = chats_[static_cast<size_t>(slot)];
+    pos_ = c.pos, read_to_ = c.read_to, written_ = c.written, long_read_ = c.long_read;
+    chat_ = slot;
+    last_rows_ = 0;   // the chunk's buffers hold another conversation's rows by now
+    return true;
+}
+
+bool Model::feed_slots(std::span<const model::SlotRows> rows) {
+    if (second_ || chats_.empty()) return err_ = "this start feeds one conversation at a time", false;
+    if (!end_pictures()) return false;
+    pieces_.clear(), pieces_tokens_.clear();
+    for (const model::SlotRows& r : rows) {
+        const bool twice = std::any_of(pieces_.begin(), pieces_.end(), [&](const Stage::Piece& p) { return p.chat == r.slot; });
+        if (r.n < 1 || twice || !select(r.slot)) return twice || r.n < 1 ? (err_ = "a conversation's rows come once in a feed of several", false) : false;
+        if (pos_ + r.n > context_) return err_ = "a feed outside the context", false;
+        read_to_ = 0, written_ += r.n;
+        if (!hold_kv(pos_ + r.n, written_ >= kLongAnswer)) return false;   // its room before anything of the feed is computed
+        pieces_.push_back({r.slot, pos_, r.n});
+        pieces_tokens_.insert(pieces_tokens_.end(), r.tokens, r.tokens + r.n);
+    }
+    const int n = static_cast<int>(pieces_tokens_.size());
+    if (n < 1 || n > kSlotsRows) return err_ = "a feed of several conversations outside its rows", false;
+    Part part{&streams_[parts_++ % (2 * kParts)], 0, n};
+    Stage::Rows how;
+    how.streams = part.streams, how.tokens = pieces_tokens_.data(), how.feed = n, how.pieces = pieces_;
+    if (!first_->forward(n, 0, how, err_)) return false;   // each piece has its own position
+    last_[0] = part, last_[1] = {};
+    together_.assign(chats_.size(), {});
+    for (int at = 0; const Stage::Piece& p : pieces_) {
+        if (!select(p.chat)) return false;   // the stage is on the last piece's conversation, as this is at the end
+        pos_ += p.rows;
+        together_[static_cast<size_t>(p.chat)] = {at, p.rows};
+        at += p.rows;
+    }
+    return true;
 }
 
 bool Model::reset() {
@@ -273,11 +333,11 @@ int Model::first_rows(int n, bool prompt) const {
     return std::min(n, (n / 2 + Stage::kPiece - 1) / Stage::kPiece * Stage::kPiece);
 }
 
-bool Model::hold_kv(int64_t positions, bool give_back) {
+bool Model::hold_kv(int64_t positions, bool give_back, bool left) {
     refused_ = false;
     for (Stage* s : stages_) {
-        if (!s->moves_kv(positions, give_back)) continue;
-        if (!settle() || !s->hold_kv(positions, give_back, refused_, err_)) return false;   // a card before it may keep the cells it has grown
+        if (!s->moves_kv(positions, give_back, left)) continue;
+        if (!settle() || !s->hold_kv(positions, give_back, refused_, err_, left)) return false;   // a card before it may keep the cells it has grown
         basalt::log::info("basalt inkling2", "card %d: a K/V for %lld tokens, %lld experts have a place", s->device(), static_cast<long long>(positions), static_cast<long long>(s->experts().slots()));
     }
     return true;
@@ -379,14 +439,20 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
             }
     }
     std::copy(parts, parts + kParts, last_);
+    together_.clear();
     pos_ += n;
     last_rows_ = n;
     return true;
 }
 
 bool Model::logits(int row, std::vector<float>& out) {
-    if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
     out.resize(static_cast<size_t>(pack_.geo.n_vocab));
+    if (!together_.empty()) {   // this conversation's rows among those of the feed of several
+        const SlotsRow mine = together_[static_cast<size_t>(chat_)];
+        if (row < 0 || row >= mine.rows) return err_ = "logits of a row that was not fed", false;
+        return first_->logits(*last_[0].streams, mine.at + row, out.data(), err_);
+    }
+    if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
     return stages_.back()->logits(*last_[row < last_[0].rows ? 0 : 1].streams, row, out.data(), err_);
 }
 
