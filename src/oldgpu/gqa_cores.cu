@@ -106,33 +106,40 @@ __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts 
     // ---- the queries ----
     uint32_t qr[QS ? 1 : NT][QS ? 1 : HD / 8];   // registers: tile nt's query g, values 8 d + 2 l and the next
     uint32_t qr2[QS || !TWO ? 1 : NT][QS || !TWO ? 1 : HD / 8];
-    /// The block's query h, values col and col + 1, as both terms.
-    const auto query_terms = [&](int h, int col, uint32_t& hi, uint32_t& lo) {
-        float2 x = make_float2(0.0f, 0.0f);
-        if (first + h < all) {
-            x = *reinterpret_cast<const float2*>(a.q + place(first + h) + col);
-            if (ONE && col % H >= ROT) {   // a key's plain values are V * k_weight: the weight goes into the query
-                const float2 n = *reinterpret_cast<const float2*>(a.k_weight + col);
-                x.x *= n.x, x.y *= n.y;
-            }
-        }
-        split(x.x, x.y, hi, lo);
-    };
-    if constexpr (QS != 0) {
+    if constexpr (QS == 1) {
         for (int i = t; i < QB * (HD / 4); i += T) {
             const int h = i / (HD / 4), col = i % (HD / 4) * 4;
-            uint2 hi, lo;
-            query_terms(h, col, hi.x, lo.x), query_terms(h, col + 2, hi.y, lo.y);
-            if constexpr (QS == 1) {
-                *reinterpret_cast<uint2*>(qs + h * LD + col) = hi;
-                if constexpr (TWO) *reinterpret_cast<uint2*>(qs2 + h * LD + col) = lo;
-            } else if (first + h < all) {
-                // as load4 hands a tile out: values 32 n + 8 m + 2 l and the next are word 16 n + 4 l + m, the second terms H words on
-                // (the blocks of a few rows' parts each write the same words there, before they read them)
-                uint32_t* const to = reinterpret_cast<uint32_t*>(a.out + place(first + h)) + col / 32 * 16 + col % 32 / 8;
-                to[col % 8 * 2] = hi.x, to[col % 8 * 2 + 4] = hi.y;
-                if constexpr (TWO) to[H + col % 8 * 2] = lo.x, to[H + col % 8 * 2 + 4] = lo.y;
+            float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (first + h < all) {
+                x = *reinterpret_cast<const float4*>(a.q + place(first + h) + col);
+                if (ONE && col % H >= ROT) {   // a key's plain values are V * k_weight: the weight goes into the query
+                    const float4 n = *reinterpret_cast<const float4*>(a.k_weight + col);
+                    x.x *= n.x, x.y *= n.y, x.z *= n.z, x.w *= n.w;
+                }
             }
+            uint2 hi, lo;
+            split(x.x, x.y, hi.x, lo.x), split(x.z, x.w, hi.y, lo.y);
+            *reinterpret_cast<uint2*>(qs + h * LD + col) = hi;
+            if constexpr (TWO) *reinterpret_cast<uint2*>(qs2 + h * LD + col) = lo;
+        }
+    } else if constexpr (QS == 2) {
+        // This form has code of its own, apart from the one above: written as one loop with it, the compiler made a slower
+        // kernel of the form above (5 % on an RTX 3070 in two terms), with the same plan and the same bits.
+        for (int i = t; i < QB * (HD / 4); i += T) {
+            const int h = i / (HD / 4), col = i % (HD / 4) * 4;
+            if (first + h >= all) continue;
+            float4 x = *reinterpret_cast<const float4*>(a.q + place(first + h) + col);
+            if (ONE && col % H >= ROT) {   // a key's plain values are V * k_weight: the weight goes into the query
+                const float4 n = *reinterpret_cast<const float4*>(a.k_weight + col);
+                x.x *= n.x, x.y *= n.y, x.z *= n.z, x.w *= n.w;
+            }
+            uint2 hi, lo;
+            split(x.x, x.y, hi.x, lo.x), split(x.z, x.w, hi.y, lo.y);
+            // as load4 hands a tile out: values 32 n + 8 m + 2 l and the next are word 16 n + 4 l + m, the second terms H words on
+            // (the blocks of a few rows' parts each write the same words there, before they read them)
+            uint32_t* const to = reinterpret_cast<uint32_t*>(a.out + place(first + h)) + col / 32 * 16 + col % 32 / 8;
+            to[col % 8 * 2] = hi.x, to[col % 8 * 2 + 4] = hi.y;
+            if constexpr (TWO) to[H + col % 8 * 2] = lo.x, to[H + col % 8 * 2 + 4] = lo.y;
         }
     } else {
 #pragma unroll
