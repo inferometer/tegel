@@ -262,7 +262,9 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   and 28,304 (2.6 %); the cold turn 2.0 % shorter with 128 written and 1.0 % with 64, where the cold read is three quarters of the
   turn. A first job with a trial build had shown 6.6 % for the short questions and 5.5 % for the cold turn: its two reference arms
   were 7 % apart (30,367 and 28,234 ms), and the job above, whose reference arms agree to 0.2 %, replaces it. Six turns with 256
-  written each decide nothing (trial build with the same weight): 59,618 and 60,003 ms between the reference's 62,369 and 58,468.
+  written each: 57,380 and 57,429 ms under the reference's 61,597 and 59,079, whose two arms are 4 % apart, so 2.8 % against the
+  nearer one and no firm figure; the reads 10,500 and 10,516 beside that arm's 10,510. (A trial build with the same weight had lain
+  between its reference arms, 59,618 and 60,003 between 62,369 and 58,468.)
   The half-life was chosen by a replay of Inkling's recorded routing (which experts each of the 48 visits of a row chose, read or
   written) through `core::ExpertHeat`, for the places of several cards; those of 6, 12 and 16 GB are calculated from the 8 GB card's 750
   and the expert's 4.35 MiB. Shares of expert uses found on the card: a reply's first 32 tokens / up to 128 / later ones, then the
