@@ -94,6 +94,13 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     }
     T = std::min(pk.t, most);
     from_sfx = true;
+    if (draft_log_ != nullptr && n_draft_ > 0 && !is_tree) {   // --draft-log: the drafts this copy was taken over (the C line)
+        int same = 0;
+        while (same < std::min(n_draft_, k) && drafts_[(size_t) same] == sbuf_[(size_t) same]) ++same;
+        std::fprintf(draft_log_, "C %d %d", sfx_match, same);
+        for (int i = 0; i < n_draft_; ++i) std::fprintf(draft_log_, " %.4f", (double) conf_[(size_t) i]);
+        std::fputc('\n', draft_log_);
+    }
     // a copy that has held, in a session whose wider windows take a prompt's way
     if (!rt_.session().lookup_held() || constrained || available <= T) return;
     const int held = rt_.sfx->propose((int) std::min<int64_t>(max_lookup_window(), available) - 1, sbuf_.data());
