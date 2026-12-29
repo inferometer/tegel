@@ -428,6 +428,11 @@ points, lower bound -1.11 over 597 rows, against a limit of -0.3).
   36.7. For Flash-Next's BF16 matrices it pays from four tokens on (67.7 to 64.6, eight 96.7 to 84.9). With it a window of
   4 rows takes 22.5 ms in place of 24.0, one of 8 34.8 in place of 37.3. Found by comparing traces with strata-relic, whose fused read of four tokens
   took 35 us on an RTX 3060 where these steps took 67; the kernel is Tegel's own. Not on GTX 10, which keeps the steps.
+- **The n-gram embedding's two BF16 matrices for three to seven tokens** (Qwen4 and Flash-Next, `launch()` in `backend_ext_gemm.cu`). They read the
+  weights once a token below eight tokens; now the kernel for eight takes three to seven as well, the last token standing in for those that are not
+  there. Both products, 4 and 7 tokens: RTX 3070 398 and 693 to 199 us, GTX 1080 891 and 1,519 to 423 and 396.
+  RTX 3070 and RTX 2070 SUPER as a split, UD-IQ4_XS, 2,000 tokens read, 256 written, all drafts right, up and down: 4 rows 19.25 to 19.02 ms a
+  step, 6 rows 28.80 to 28.42, the same texts. Every row has the bits it has alone (`qwen4exp_backend_ext_gpu_test`; the three cards).
 - **A matrix's scale where the sums are stored** (NVFP4, `row_product_scales()` in `row_product.hpp`). A pack's NVFP4 matrix comes with one FP32
   scale for all its outputs, which was a launch of its own after every product: 400 a written token of Qwen3.8-27B's NVFP4 pack, 1.8 us each on an
   RTX A4000 (traced). The row kernels of that type now multiply each sum by it as they store it. Same bits (one FP32 product of the same sum).

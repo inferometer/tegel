@@ -298,8 +298,9 @@ __device__ __forceinline__ void warp_dot(const uint8_t* w, int64_t row_bytes, in
         }
 }
 
+/// Blocks (., y): tokens J y to J y + J - 1; one that is not there repeats the last.
 template <QuantFormat F, bool Round, int J>
-__global__ void gemm_kernel(const uint8_t* w, int64_t row_bytes, int cols, int64_t out_rows, const float* x,
+__global__ void gemm_kernel(const uint8_t* w, int64_t row_bytes, int cols, int64_t out_rows, const float* x, int64_t tokens,
                             float* out) {
     constexpr int M = kRowsPerWarp<J>;
     const int64_t o = (static_cast<int64_t>(blockIdx.x) * kWarps + (threadIdx.x >> 5)) * M;
@@ -308,7 +309,7 @@ __global__ void gemm_kernel(const uint8_t* w, int64_t row_bytes, int cols, int64
     float* ot[J];
 #pragma unroll
     for (int j = 0; j < J; ++j) {
-        const int64_t t = static_cast<int64_t>(blockIdx.y) * J + j;
+        const int64_t t = min(static_cast<int64_t>(blockIdx.y) * J + j, tokens - 1);
         xt[j] = x + t * cols;
         ot[j] = out + t * out_rows;
     }
@@ -453,16 +454,15 @@ Result launch(cudaStream_t s, const detail::MatView& w, const float* x, float* o
             t += groups * kWideTokens;
         }
     }
-    while (rows - t >= kGroup) {
-        int64_t groups = (rows - t) / kGroup;
-        if (groups > kMaxY) groups = kMaxY;
+    while (rows - t >= 3) {   // three to seven tokens are a group, too: its one read of the weights takes about as long as two tokens' own
+        const int64_t groups = std::clamp<int64_t>((rows - t) / kGroup, 1, kMaxY);
         gemm_kernel<F, Round, kGroup><<<dim3(row_blocks<kGroup>(w.rows), static_cast<unsigned>(groups)), kThreads, 0, s>>>(
-            w.data, w.row_bytes, cols, w.rows, x + t * w.cols, out + t * w.rows);
-        t += groups * kGroup;
+            w.data, w.row_bytes, cols, w.rows, x + t * w.cols, rows - t, out + t * w.rows);
+        t = std::min(t + groups * kGroup, rows);
     }
     if (t < rows)
         gemm_kernel<F, Round, 1><<<dim3(row_blocks<1>(w.rows), static_cast<unsigned>(rows - t)), kThreads, 0, s>>>(
-            w.data, w.row_bytes, cols, w.rows, x + t * w.cols, out + t * w.rows);
+            w.data, w.row_bytes, cols, w.rows, x + t * w.cols, rows - t, out + t * w.rows);
     const cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) return {};
     return backend::error(std::string("qwen4exp extension: ") + what + ": " + cudaGetErrorString(e));
