@@ -99,7 +99,7 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     // one token more than the widest window takes: it says whether the copy goes on behind a window that held
     const int widest_now = (int) std::min<int64_t>(max_lookup_window(), available);
     const int held = rt_.sfx->propose(widest_now, sbuf_.data());
-    T = std::max(T, rt_.held.width(T, std::min(held + 1, widest_now)));
+    T = std::max(T, rt_.held.width(T, std::min(held + 1, widest_now), max_lookup_window()));
     copied_n_ = held;
 }
 

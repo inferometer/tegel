@@ -706,7 +706,7 @@ int run_held_copy_test() {
         widest = kRegular;
         h.observe(false, kRegular, 1, 0, 6.0);
         for (int left = run; left > 0;) {
-            const int t = h.width(kRegular, kWidest);
+            const int t = h.width(kRegular, kWidest, kWidest);
             widest = std::max(widest, t);
             const int kept = std::min(t, left);
             const double cost = t > kRegular ? wide_ms(t) + (kept < t ? wide_ms(kept) : 0.0) : 26.0;
@@ -718,7 +718,7 @@ int run_held_copy_test() {
     };
     HeldCopy h;
     int widest = 0;
-    check(h.width(kRegular, kWidest) == kRegular, "no copy yet: the regular window");
+    check(h.width(kRegular, kWidest, kWidest) == kRegular, "no copy yet: the regular window");
     run_of(h, 40, widest);
     check(widest == kRegular, "a short copy stays in regular windows");
     const double first = run_of(h, 600, widest);
@@ -745,21 +745,29 @@ int run_held_copy_test() {
     const double brief = run_of(h, 24, widest);
     check(widest == kRegular && brief <= 6 * 26.0, "a copy of a few tokens is not read as a prompt");
     h.new_reply();
-    check(h.streak() == 0 && h.width(kRegular, kWidest) == kRegular, "a new reply starts its streak over");
+    check(h.streak() == 0 && h.width(kRegular, kWidest, kWidest) == kRegular, "a new reply starts its streak over");
+    {   // a short proposal behind a short copy: the first wide window waits as long as for a long one
+        HeldCopy e;
+        e.observe(false, kRegular, 1, 0, 6.0);
+        for (int i = 0; i < 4; ++i) e.observe(true, kRegular, kRegular, kRegular - 1, 26.0);
+        check(e.streak() == 16 && e.width(kRegular, 13, kWidest) == kRegular, "a short proposal does not open the first wide window early");
+        for (int i = 0; i < 12; ++i) e.observe(true, kRegular, kRegular, kRegular - 1, 26.0);
+        check(e.streak() == 64 && e.width(kRegular, 13, kWidest) == 13, "after the wait it takes the proposal whole");
+    }
     {
         HeldCopy e;   // the first wide window breaks off: the next is tried after twice the streak
         for (int i = 0; i < 16; ++i) e.observe(true, kRegular, kRegular, kRegular - 1, 26.0);
-        const int tried = e.width(kRegular, kWidest);
+        const int tried = e.width(kRegular, kWidest, kWidest);
         e.observe(true, kRegular, tried, 2, 400.0);
         for (int i = 0; i < 16; ++i) e.observe(true, kRegular, kRegular, kRegular - 1, 26.0);
-        const int again = e.width(kRegular, kWidest);
+        const int again = e.width(kRegular, kWidest, kWidest);
         for (int i = 0; i < 16; ++i) e.observe(true, kRegular, kRegular, kRegular - 1, 26.0);
-        check(tried == 64 && again == kRegular && e.width(kRegular, kWidest) == 128, "a first wide window that broke off doubles the wait for the next");
+        check(tried == 64 && again == kRegular && e.width(kRegular, kWidest, kWidest) == 128, "a first wide window that broke off doubles the wait for the next");
     }
     {
         HeldCopy e = h;   // the measured one: the copy's source, or the reply's limit, ends in a few tokens
         for (int i = 0; i < 100; ++i) e.observe(true, kRegular, kRegular, kRegular - 1, 26.0);
-        check(e.width(kRegular, 10) <= 10 && e.width(kRegular, kRegular) == kRegular && e.width(kRegular, 2) == kRegular,
+        check(e.width(kRegular, 10, kWidest) <= 10 && e.width(kRegular, kRegular, kWidest) == kRegular && e.width(kRegular, 2, kWidest) == kRegular,
               "a window never passes the end of what there is to copy");
         const int before = e.streak();
         e.observe(false, kRegular, kRegular, kRegular - 1, 30.0);
@@ -773,13 +781,13 @@ int run_held_copy_test() {
     {
         HeldCopy e;   // rounds that are not timed (a cold window, a policy without times) widen nothing
         for (int i = 0; i < 200; ++i) e.observe(true, kRegular, kRegular, kRegular - 1, 0.0);
-        check(e.streak() == 800 && e.width(kRegular, kWidest) == kRegular, "untimed rounds widen nothing");
+        check(e.streak() == 800 && e.width(kRegular, kWidest, kWidest) == kRegular, "untimed rounds widen nothing");
     }
     HeldCopy slow;   // wide windows that cost twice the regular windows of their tokens never pay
     for (int i = 0; i < 40; ++i) slow.observe(true, kRegular, kRegular, kRegular - 1, 26.0);
     for (const int rows : {64, 128}) slow.observe(true, kRegular, rows, rows - 1, rows * 6.5 * 2.0);
     for (int i = 0; i < 40; ++i) slow.observe(true, kRegular, kRegular, kRegular - 1, 26.0);
-    check(slow.width(kRegular, kWidest) == kRegular, "wide windows slower than regular ones are left");
+    check(slow.width(kRegular, kWidest, kWidest) == kRegular, "wide windows slower than regular ones are left");
     {   // one copy that broke off must not leave the drafter running before every window of the next copy
         DraftPolicy p(4, 0.03, true, 0.1, 0.03);
         const float ch[3] = {0.99f, 0.99f, 0.99f};

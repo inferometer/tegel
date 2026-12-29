@@ -553,13 +553,13 @@ double HeldCopy::cost_ms(int rows) const {
     return std::max(mean_t + slope * (rows - mean_w), 0.25 * mean_t);
 }
 
-int HeldCopy::width(int regular, int widest) const {
-    if (widest <= regular || streak_ < std::max(2 * regular, wait_) || ms_ <= 0.0) return regular;
-    if (n_ <= 0.0) return (4 * streak_) >> std::min(tried_, 8) >= widest ? std::min(widest, streak_) : regular;
+int HeldCopy::width(int regular, int most, int widest) const {
+    if (most <= regular || streak_ < std::max(2 * regular, wait_) || ms_ <= 0.0) return regular;
+    if (n_ <= 0.0) return (4 * streak_) >> std::min(tried_, 8) >= widest ? std::min(most, streak_) : regular;
     const double s = streak_;
     double best = 1.03 * tok_ / ms_;
     int best_w = regular;
-    for (const int w : {std::min(widest, streak_ / 2), std::min(widest, streak_), std::min<int>(widest, 2 * streak_)}) {
+    for (const int w : {std::min(most, streak_ / 2), std::min(most, streak_), std::min<int>(most, 2 * streak_)}) {
         if (w <= regular) continue;
         const double hold = s / (s + w);
         const double rate = (hold * w + (1.0 - hold) * 0.5 * w) / (cost_ms(w) + (1.0 - hold) * cost_ms(w / 2));
