@@ -14,7 +14,7 @@ namespace basalt::oldgpu {
 
 /// One line at a start: the profile whose order the experts take their places in, with the experts it ranks, or that there is none.
 inline void say_ranking(const std::string& profile, size_t listed) {
-    if (profile.empty()) log::warn("basalt experts", "no expert profile: the cards take the experts in the pack's order until use has moved the busy ones there");
+    if (profile.empty()) log::info("basalt experts", "no expert profile: the experts are placed while the first prompt is read");
     else log::info("basalt experts", "expert profile %s: %zu experts in its order", profile.c_str(), listed);
 }
 
