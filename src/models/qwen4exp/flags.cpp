@@ -98,6 +98,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         o.attention_sums = text == "accurate-fp32" ? "fp32" : text == "accurate-fp16" ? "fp16" : "";
         break;
     case Flag::copy_window: o.copy_window = (int) value.number; break;
+    case Flag::side_queues: o.side_queues = text; break;
     case Flag::drafter: o.drafter = text; break;
     case Flag::dmtp_weights: o.dmtp_weights = text; break;
     case Flag::draft_vocab: o.draft_vocab = text; break;

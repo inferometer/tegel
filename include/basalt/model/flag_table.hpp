@@ -61,6 +61,9 @@ const FlagRow* find_flag(const std::string& word, const char* arch);
 // TEGEL-BEGIN: flags without effect on cards before RTX 40
 /// Whether `arch` takes the flag but its runtime in this build does not read it, so that the start can say so.
 bool no_effect_here(Flag id, const char* arch);
+/// --prefill of a model that reads a prompt in one length of chunk: `auto` (0) or tokens, rounded down to a multiple of 512.
+/// True, as ModelAdapter::apply_flag; `code` is 2 for a bad value, under 512 included.
+bool read_prompt_chunk(const FlagRow& row, class FlagArgs& args, int& chunk, int& code);
 // TEGEL-END
 
 /// Reads `text`, the value of flag `name`, as a number of `kind` (Int, I64 or F64) into `value`. False when it is not

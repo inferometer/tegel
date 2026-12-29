@@ -3,7 +3,7 @@
 add_library(tegel_oldgpu STATIC src/oldgpu/dense.cpp src/oldgpu/pictures.cpp src/oldgpu/memory.cpp src/oldgpu/dflash2.cpp src/oldgpu/head_part.cpp src/oldgpu/pack_form.cpp src/oldgpu/behind.cpp src/oldgpu/host_mlp.cpp src/oldgpu/card_rates.cpp src/oldgpu/core_rates.cu src/oldgpu/growing_kv.cpp src/oldgpu/cell_copies.cpp
   src/oldgpu/picture_products.cu src/oldgpu/rows.cu src/oldgpu/blocks.cu src/oldgpu/gdn.cu src/oldgpu/gdn_chunk.cu src/oldgpu/attend.cu src/oldgpu/attend_cores.cu src/oldgpu/routing.cu src/oldgpu/routing_host.cpp src/oldgpu/hyper.cu src/oldgpu/hyper_host.cpp src/oldgpu/experts_layout.cpp
   src/oldgpu/row_experts.cu src/oldgpu/row_experts_fp.cu src/oldgpu/row_experts_apart.cu src/oldgpu/row_experts.cpp src/oldgpu/expert_product.cpp src/oldgpu/expert_side.cpp src/oldgpu/experts.cpp
-  src/oldgpu/mxfp4_columns.cu src/oldgpu/q4_columns.cu src/oldgpu/by_column.cu src/oldgpu/mxfp4_by_column.cu src/oldgpu/q4_by_column.cu src/oldgpu/q8_columns.cu src/oldgpu/q8_window.cu src/oldgpu/down_by_column.cpp src/oldgpu/top_logits.cu src/oldgpu/head_shortlist.cu src/oldgpu/gqa.cu src/oldgpu/gqa_tile.cu
+  src/oldgpu/mxfp4_columns.cu src/oldgpu/q4_columns.cu src/oldgpu/by_column.cu src/oldgpu/mxfp4_by_column.cu src/oldgpu/q4_by_column.cu src/oldgpu/q8_columns.cu src/oldgpu/q8_window.cu src/oldgpu/down_by_column.cpp src/oldgpu/top_logits.cu src/oldgpu/head_shortlist.cu src/oldgpu/gqa.cu src/oldgpu/gqa_tile.cu src/oldgpu/gqa_cores.cu
   src/oldgpu/zha.cpp src/oldgpu/zha_store.cu src/oldgpu/zha_choose.cu src/oldgpu/zha_token.cu src/oldgpu/zha_tiles.cu
   ${_prompt_host_srcs})
 target_include_directories(tegel_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)

@@ -147,6 +147,7 @@ struct Options : CommonOptions {
     /// --serve on an old-GPU build: a copy from the conversation that has held takes windows of up to N tokens, which are
     /// read as a prompt is (0 = off)
     int copy_window = model::flag_default::copy_window;
+    std::string side_queues = "auto";   ///< --side-queues: on, off or auto
     bool diag_copy_check = false;   // --diag-copy-check: a broken copy window's kept rows give the same logits when read again
     /// A control vector on the residual stream (basalt/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range

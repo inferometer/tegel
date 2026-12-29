@@ -11,10 +11,12 @@
 #include "basalt/platform/memory.hpp"
 #include "oldgpu/attend.hpp"
 #include "oldgpu/chunk_buffers.hpp"
+#include "oldgpu/experts_layout.hpp"
 #include "oldgpu/fit.hpp"
 #include "oldgpu/growing_kv.hpp"
 #include "oldgpu/routing.hpp"
 #include "oldgpu/rows.hpp"
+#include "oldgpu/token_rows.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -353,11 +355,7 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     shape.n_in = g_.n_embd, shape.n_ff = g_.n_ff_exp, shape.n_expert = g_.n_expert, shape.n_used = g_.n_used, shape.gated = true;
     for (int i = s_.first; i < s_.last; ++i) {
         const inkling2::ExpertLayer& p = s_.pack->experts[static_cast<size_t>(i)];
-        if (err = basalt::oldgpu::experts_refused(p.up_type, p.d_type, true, p.gu_type); !err.empty()) return err = "layer " + std::to_string(i) + "'s experts: " + err, false;
-        const uint64_t gate = prefill::mmq::matrix_bytes(p.gu_type, g_.n_ff_exp, g_.n_embd), up = prefill::mmq::matrix_bytes(p.up_type, g_.n_ff_exp, g_.n_embd), down = prefill::mmq::matrix_bytes(p.d_type, g_.n_embd, g_.n_ff_exp);
-        if (const uint64_t want = gate + up + down + basalt::oldgpu::scale_tail(p.up_type, p.d_type); p.blob_bytes != want)
-            return err = "layer " + std::to_string(i) + "'s experts have " + std::to_string(p.blob_bytes) + " bytes, their types take " + std::to_string(want), false;
-        shape.layers.push_back({p.up_type, p.d_type, p.offset, p.blob_bytes, gate, gate + up, prefill::mmq::read_past_bytes(p.d_type, g_.n_ff_exp), p.gu_type});
+        if (!basalt::oldgpu::add_expert_layer(shape, i, p.up_type, p.d_type, p.offset, p.blob_bytes, err, p.gu_type)) return false;
     }
     expert_model_ = std::make_unique<RowExperts>(std::move(shape), basalt::oldgpu::ExpertActivation{g_.gate_softcap, g_.up_softcap}, "inkling2",
                                                   chunk_way_ == Way::Cores);
@@ -539,19 +537,16 @@ const float* Stage::picture_row(int64_t cell) const {
 bool Stage::embed(const int32_t* tokens, int rows, int64_t pos0, std::string& err) {
     const TensorRef* t = s_.pack->find("token_embd.weight");
     const int E = g_.n_embd;
-    const uint64_t row = t != nullptr ? basalt::oldgpu::matrix_bytes(t->type, 1, E) : 0;
-    if (t == nullptr || (t->type != basalt::oldgpu::kQ8 && t->type != basalt::oldgpu::kBf16) || t->bytes != row * static_cast<uint64_t>(g_.n_vocab))
+    const basalt::oldgpu::TokenRows table{t != nullptr ? t->type : -1, t != nullptr ? s_.file + t->offset : nullptr, g_.n_vocab, E};
+    if (t == nullptr || (t->type != basalt::oldgpu::kQ8 && t->type != basalt::oldgpu::kBf16) || t->bytes != table.row_bytes() * static_cast<uint64_t>(g_.n_vocab))
         return err = "the pack's token_embd is neither Q8_0 nor BF16 [n_vocab][n_embd]", false;
     for (int r = 0; r < rows; ++r) {
         if (tokens[r] < 0 || tokens[r] >= g_.n_vocab) return err = "token " + std::to_string(tokens[r]) + " is outside the vocabulary", false;
-        const uint8_t* from = s_.file + t->offset + static_cast<uint64_t>(tokens[r]) * row;
         float* to = emb_h_ + static_cast<size_t>(r) * E;
         if (const float* seen = picture_row(pos0 + r))
             std::memcpy(to, seen, static_cast<size_t>(E) * sizeof(float));
-        else if (t->type == basalt::oldgpu::kQ8)
-            for (int i = 0; i < E; i += 32, from += 34) dequantize_q8_0(from, to + i);
         else
-            for (int i = 0; i < E; ++i, from += 2) to[i] = bf16_to_fp32(read_u16(from));
+            table.row(tokens[r], 1.0f, to);
     }
     if (!good(cudaMemcpyAsync(ffn_in_, emb_h_, static_cast<size_t>(rows) * E * 4, cudaMemcpyHostToDevice, stream_), "the embeddings", err)) return false;
     const Norm n{ffn_in_, embed_norm_, cur()};
@@ -651,9 +646,8 @@ bool Stage::attention(const Layer& w, const Visit& v, float* to, int rows, int64
         r += piece.rows;
     }
     if (!pieces.empty()) return true;
-    const Conv c{mixed_, w.out_conv, slots_[static_cast<size_t>(v.slot)].out_conv, w.boundary, to + at};
-    if (tail != nullptr) *tail = c;
-    else conv_rows(c, rows, E, stream_);
+    // one conversation's convolution is a launch of its own: inside the layer's mix it took a written token longer, on one block
+    conv_rows({mixed_, w.out_conv, slots_[static_cast<size_t>(v.slot)].out_conv, w.boundary, to + at}, rows, E, stream_);
     return true;
 }
 
@@ -800,7 +794,7 @@ bool Stage::forward(int rows, int64_t pos0, const Rows& how, std::string& err) t
         const int to = w.boundary ? t.fresh() : t.cur;
         tails_.assign(std::max<size_t>(1, how.pieces.size()), Conv{});
         for (int r = 0, m = 0; how.pieces.empty() && r < rows; r += m)
-            if (m = piece_rows(pos0 + r, rows - r, rows); !attention(w, v, stream_at(to), m, pos0 + r, static_cast<size_t>(r) * g_.n_embd, how.cores, rows <= kPiece ? &tails_[0] : nullptr, {}, err)) return false;
+            if (m = piece_rows(pos0 + r, rows - r, rows); !attention(w, v, stream_at(to), m, pos0 + r, static_cast<size_t>(r) * g_.n_embd, how.cores, nullptr, {}, err)) return false;
         if (!how.pieces.empty() && !attention(w, v, stream_at(to), rows, 0, 0, false, tails_.data(), how.pieces, err)) return false;
         t.wrote(to, s_.part);
         t.attended(w.boundary, to);
