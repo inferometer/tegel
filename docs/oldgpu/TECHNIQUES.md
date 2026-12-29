@@ -66,6 +66,7 @@ The last two are dense: they have no experts.
 | [43 A chunk's rows rounded once for its experts](#43-a-chunks-rows-rounded-once-for-its-experts) | yes | yes | **COULD** | **COULD** | **COULD** | - | - |
 | [44 Experts of a few tokens in several queues](#44-experts-of-a-few-tokens-in-several-queues) | yes | yes (f) | **COULD** | **COULD** | **COULD** | - | - |
 | [46 Written tokens with inputs in 16 bits](#46-written-tokens-with-inputs-in-16-bits) (option) | yes | **COULD** | **COULD** | **COULD** | **COULD** | - | - |
+| [47 A prompt's last layer stops at the keys and values](#47-a-prompts-last-layer-stops-at-the-keys-and-values) | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** | yes | yes |
 | [44 One attention kernel on tensor cores for wide heads, written rows in two terms](#44-one-attention-kernel-on-tensor-cores-for-wide-heads-written-rows-in-two-terms) (RTX) | (n) | (n) | (n) | (n) | (n) | (n) | (r) |
 
 - (a) Not in chunks of over 2,048 rows on one card: see the limits of 2.
@@ -1202,6 +1203,39 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   are the multiply-adds. Kernel alone, 512 rows, GTX 1080: a window layer 8.6-10.0 to 4.6 ms, a full layer over 8,000 keys 40.0 to 29.5 ms, over
   32,000 keys 145 to 113 ms; RTX 3070 3.3-3.7 to 2.0, 16.8-18.9 to 13.3 and 61.4 to 50.8 ms. Same bits over FP16 and int8 cells, both frozen
   in `inkling2_oldgpu_parity`.
+
+### 47 A prompt's last layer stops at the keys and values
+- **What:** the last layer's output has one reader, the logits. A prompt's rows have none asked, except the last token, which is a decode
+  window of its own. So a prompt chunk's last layer computes what later tokens read, its keys and values, and nothing else: no query, no
+  attention, no output projection, no MLP. llama.cpp does the same by keeping only the output rows before the last layer's attention
+  (`inp_out_ids` in its model graphs; an empty node is skipped); the idea is taken from there.
+- **When:** a prompt chunk of which nobody asks logits. `Session::read_chunk` says so with `Conversation::no_logits()` before the feed; a
+  scored read (`row_logits`) does not say it for the chunks it reads. A runtime may ignore the call. A drafter or a recurrent layer that
+  reads the last layer keeps it whole: Muse leaves the rule out if a tap is the last layer; the 27B's last layer is attention, a recurrent
+  one would run in full, and a stage with MTP or routes is left alone.
+- **Where:** `no_logits()` in `src/model/conversation_session.hpp`; `Stage::forward(…, unread, …)` in `src/models/museglimmer/oldgpu/stage.cpp`
+  and `src/models/qwen35/oldgpu/stage.cpp`. `logits()` of such a chunk's rows is an error, not a wrong answer.
+- **Same bits:** an RTX A4000, base 388dac922b40 against the rule 3230b8dc21cf (tr20 69afe601b with and without it), both models, plain
+  and with the drafter, 13 lines each (cold prompts that end on a chunk's border, one row past it and one short of it, inside the first
+  chunk, of 65 and of 2 tokens, and of 16,384 tokens, each with 32 written; a scored read of 1,999 rows; with the prompt cache a long
+  read, the same chat going on and a chat that shares its start: 9,031, 9,731 and 8,999 tokens reused): the written tokens are equal in all 52 lines; in the plain
+  lines every row's logits hash is equal and the scored read's file is equal byte for byte; with the drafter the accepted row's hash is
+  equal at every position both arms wrote (the draft policy times its widths at run time, so five lines tried a draft in one arm only).
+- **Measured,** one RTX A4000 at 140 W, base, rule, rule, base, each a load of its own after a 300-token warm-up, cold prompts, no drafter,
+  128 tokens written with equal texts in every arm (the same two programs):
+
+  | prompt | Muse Glimmer 1.5 30B GSQ-RCO-IQ3_S | Qwen3.8-27B UD-IQ3_XXS |
+  |---|---|---|
+  | 2,048 | 2,668 and 2,676 to 2,626 and 2,629 ms (1.7 %) | 2,633 and 2,631 to 2,600 and 2,597 ms (1.3 %) |
+  | 8,192 | 10,963 and 10,982 to 10,772 and 10,775 ms (1.8 %) | 10,890 and 10,884 to 10,726 and 10,722 ms (1.5 %) |
+  | 16,384 | 22,466 and 22,497 to 22,023 and 22,035 ms (2.0 %) | 22,792 and 22,782 to 22,384 and 22,372 ms (1.8 %) |
+
+  Writing is unchanged (Muse 45.4 to 47.2 ms a token in all four arms, the 27B 40.4 to 42.9). The gain is one layer's share less its keys
+  and values: 1 of 52 and 1 of 64 layers.
+- **Not yet in the other models.** All of them read prompts through the same session, so the call reaches them. What each needs: with
+  experts the last layer's MLP is skipped too, which changes the layer's heat counts and so the expert placement, to be measured on the
+  first written tokens; Qwen4 and Flash-Next need the indexer's rows and cannot with MTP; Nemotron's last block keeps its scan state;
+  Inkling keeps the tail rows of two conv states.
 
 ### 35 Small tables on the card, not in host memory
 - **What:** the tables a product's kernels index with (row numbers, bounds, expert pointers, flags) are written by the host for every launch.
