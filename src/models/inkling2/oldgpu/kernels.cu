@@ -27,6 +27,28 @@ __device__ __forceinline__ float warp_max(float x) {
     return x;
 }
 __device__ __forceinline__ float4 ld4(const float* p, size_t i) { return *reinterpret_cast<const float4*>(p + i); }
+// warp_sum's steps from M lanes apart on over a lane's LEN values, of which a lane keeps KEEP in the end: while it has more,
+// a step halves them (the lane whose bit M is set keeps the upper half and its partner the lower, each adding the other's
+// copy), after that every value takes the step. What a lane keeps has warp_sum's bits (a + b is b + a). The halving is
+// Basalt-Ampere's (butterfly_halve in its Inkling kernels).
+template <int LEN, int M, int KEEP, int N>
+__device__ __forceinline__ void fold(float (&v)[N], int lane) {
+    if constexpr (M > 0) {
+        if constexpr (LEN > KEEP) {
+            const bool up = lane & M;
+#pragma unroll
+            for (int i = 0; i < LEN / 2; ++i) {
+                const float lo = v[i], hi = v[i + LEN / 2];
+                v[i] = (up ? hi : lo) + __shfl_xor_sync(0xffffffffu, up ? lo : hi, M, WARP);
+            }
+            fold<LEN / 2, M / 2, KEEP>(v, lane);
+        } else {
+#pragma unroll
+            for (int i = 0; i < LEN; ++i) v[i] += __shfl_xor_sync(0xffffffffu, v[i], M, WARP);
+            fold<LEN, M / 2, KEEP>(v, lane);
+        }
+    }
+}
 __device__ __forceinline__ float dot4(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
 
 void check(const char* what) {
@@ -467,7 +489,7 @@ __global__ void __launch_bounds__(CTRL_THREADS) ctrl_up_kernel(CtrlArgs a) {
 }
 
 // a warp an output, for four rows (y)
-constexpr int F32_WARPS = 4;
+constexpr int F32_WARPS = 4, F32_WIDE = 32;   // rows from which a warp takes a tile of them
 __global__ void f32_kernel(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int n_in, int n_out, int total) {
     const int lane = threadIdx.x % WARP, o = blockIdx.x * F32_WARPS + threadIdx.x / WARP, r0 = blockIdx.y * CTRL_ROWS;
     const int rows = min(CTRL_ROWS, total - r0);
@@ -484,6 +506,32 @@ __global__ void f32_kernel(const float* __restrict__ w, const float* __restrict_
         const float v = warp_sum(acc[t]);
         if (lane == 0 && t < rows) y[(size_t) (r0 + t) * n_out + o] = v;
     }
+}
+// The same sums for a chunk: a warp has R rows and O outputs, the rows are read once for the O of them, and the lanes' sums
+// are folded. The bits are f32_kernel's.
+template <int R, int O>
+__global__ void __launch_bounds__(F32_WARPS * WARP) f32_tile_kernel(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int n_in,
+                                                                    int n_out, int total) {
+    static_assert(R * O == WARP, "a lane ends with one row and output");
+    const int lane = threadIdx.x % WARP, o0 = (blockIdx.x * F32_WARPS + threadIdx.x / WARP) * O, r0 = blockIdx.y * R;
+    if (o0 >= n_out) return;
+    float acc[R * O];
+#pragma unroll
+    for (int i = 0; i < R * O; ++i) acc[i] = 0.0f;
+    for (int i = 4 * lane; i < n_in; i += 4 * WARP) {
+        float4 xv[R];
+#pragma unroll
+        for (int t = 0; t < R; ++t) xv[t] = r0 + t < total ? ld4(x, (size_t) (r0 + t) * n_in + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int g = 0; g < O; ++g) {
+            const float4 wv = ld4(w + (size_t) min(o0 + g, n_out - 1) * n_in, i);
+#pragma unroll
+            for (int t = 0; t < R; ++t) acc[t * O + g] += dot4(wv, xv[t]);
+        }
+    }
+    fold<R * O, WARP / 2, 1>(acc, lane);
+    const int t = lane / O, g = lane % O;   // the lane's bits from the highest down, as the steps halved
+    if (r0 + t < total && o0 + g < n_out) y[(size_t) (r0 + t) * n_out + o0 + g] = acc[0];
 }
 
 }  // namespace
@@ -556,7 +604,8 @@ void control_rows(const Control* c, int count, int rows, int n, int rank, float 
 }
 void f32_rows(const float* w, const float* x, float* y, int n_in, int n_out, int rows, cudaStream_t st) {
     if (n_in % 4 != 0) throw std::runtime_error("inkling2 product: an odd width");
-    f32_kernel<<<dim3(blocks(n_out, F32_WARPS), blocks(rows, CTRL_ROWS)), F32_WARPS * WARP, 0, st>>>(w, x, y, n_in, n_out, rows);
+    if (rows < F32_WIDE) f32_kernel<<<dim3(blocks(n_out, F32_WARPS), blocks(rows, CTRL_ROWS)), F32_WARPS * WARP, 0, st>>>(w, x, y, n_in, n_out, rows);
+    else f32_tile_kernel<8, 4><<<dim3(blocks(n_out, 4 * F32_WARPS), blocks(rows, 8)), F32_WARPS * WARP, 0, st>>>(w, x, y, n_in, n_out, rows);
     check("product");
 }
 
