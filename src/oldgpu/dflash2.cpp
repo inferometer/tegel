@@ -81,6 +81,7 @@ bool Dflash2::buffers(std::string& err) {
             if (!mem_.take_host(rows, R * E, err)) return false;
     }
     mem_.room.rows = std::max({s_.chunk, s_.piece, d_.block});
+    if (s_.few_types != 0) mem_.room.few = d_.block, mem_.room.few_types = s_.few_types;
     return mem_.take_host(top_h_, B * parts, err) && mem_.take_host(emb_h_, B * E, err) && mem_.take_host(sel_h_, B * kRank, err);
 }
 
@@ -290,7 +291,7 @@ bool Dflash2::draft(int32_t anchor, int64_t pos, int n, int32_t* ids, float* cha
     add_norm(x_ + E, nullptr, norm_, n, width_, d_.eps, xn_, stream_);
     int64_t V = vocab_;
     const int32_t* token_of = nullptr;
-    if (s_.head != nullptr ? !dense_.run(stream_, *s_.head, xn_, logits_, n, cores(*s_.head), err) : !s_.score(xn_, n, logits_, V, token_of, err)) return false;
+    if (s_.head != nullptr ? !dense_.run(stream_, *s_.head, xn_, logits_, n, cores(*s_.head) && s_.head->int8, err) : !s_.score(xn_, n, logits_, V, token_of, err)) return false;
     if (!dense_.run(stream_, select_, xn_, sel_, n, cores(select_), err)) return false;
     const size_t parts = static_cast<size_t>(gqa::top_parts(V));
     gqa::top_rows(logits_, V, n, V, top_, stream_);

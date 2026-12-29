@@ -33,6 +33,14 @@ bool launch_both(const ExpertLayer& l, cudaStream_t s, const Step& p, const mx::
     return true;
 }
 
+// a row of gu: n_ff gate values, then n_ff up values
+__global__ void gated_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t n, int64_t n_ff, ExpertActivation act) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const float* row = gu + i / n_ff * 2 * n_ff;
+        h[i] = activated(row[i % n_ff], row[n_ff + i % n_ff], act);
+    }
+}
+
 __global__ void relu2_kernel(float* x, int64_t n, float cap) {
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         const float v = fmaxf(cap > 0.0f ? cap * tanhf(x[i] / cap) : x[i], 0.0f);
@@ -121,6 +129,12 @@ bool row_experts(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, Exp
     p.up_from_gate = 0, p.at = l.down_at, p.cols = e.n_ff, p.n_out = e.n_in, p.x = h, p.out = out, p.down = true;
     if (!launch(l.down_type, s, p, runs)) return err = "experts of type " + std::to_string(l.down_type) + " or this width have no FP32 product", false;
     return launched("the experts' products", err);
+}
+
+bool gated_values(cudaStream_t s, const float* gu, float* h, int64_t rows, int64_t n_ff, ExpertActivation act, std::string& err) {
+    const int64_t n = rows * n_ff;
+    if (n > 0) gated_kernel<<<static_cast<unsigned>(std::min<int64_t>((n + 255) / 256, 65535)), 256, 0, s>>>(gu, h, n, n_ff, act);
+    return launched("the experts' activation", err);
 }
 
 bool relu2_values(cudaStream_t s, float* x, int64_t n, float cap, std::string& err) {

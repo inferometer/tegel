@@ -730,3 +730,15 @@ endif()
 # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
 # which is correct: an engine that targets one GPU should not report a pass for having no GPU.
 basalt_gpu_test(NAME cuda_device_selftest COMMAND basalt-device --selftest)
+
+add_executable(oldgpu_staged_test tests/oldgpu/staged_test.cpp)
+target_include_directories(oldgpu_staged_test PRIVATE src include ${_gpu_include_directories})
+target_link_libraries(oldgpu_staged_test PRIVATE warnings Threads::Threads)
+basalt_embed_manifest(oldgpu_staged_test)
+basalt_cpu_test(NAME oldgpu_staged_test COMMAND oldgpu_staged_test)
+
+add_executable(oldgpu_expert_math_test tests/oldgpu/expert_math_test.cpp)
+target_include_directories(oldgpu_expert_math_test PRIVATE src)
+target_link_libraries(oldgpu_expert_math_test PRIVATE warnings)
+basalt_embed_manifest(oldgpu_expert_math_test)
+basalt_cpu_test(NAME oldgpu_expert_math_test COMMAND oldgpu_expert_math_test)

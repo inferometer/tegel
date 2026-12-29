@@ -228,6 +228,7 @@ private:
     /// Before a feed of `rows` rows, with no work on the stream: one over kPiece rows has its rows in places the experts lend,
     /// a shorter one in the stage's own.
     bool ready(int rows, std::string& err);
+    uint64_t lent_bytes(int held) const;   ///< what a chunk whose buffers hold `held` rows borrows of the experts' places
     float* stream_at(int i) const { return rows_[i] + base_; }   ///< of the forward's rows
     float* cur() const { return stream_at(t_->cur); }
     /// Queues the copies of the other stage's streams from the memory take_rows() named.
