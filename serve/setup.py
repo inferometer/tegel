@@ -129,7 +129,8 @@ class Setup:
             raise SetupError("the setup is not at this step")
         if use not in words.USES or drafts and "drafter" not in self.model or pictures and "pictures" not in self.model:
             raise SetupError("there is no such answer")
-        self.use, self.drafts, self.pictures = use, drafts, pictures
+        # a model without a drafter was not asked what it is for: tune asks then
+        self.use, self.drafts, self.pictures = use if "drafter" in self.model else None, drafts, pictures
         if pictures:
             self.model = table.with_pictures(self.model)
         self._go()

@@ -286,6 +286,7 @@ def test_the_part_for_pictures_is_added_to_the_pack(link_pc, site, tiny, tmp_pat
     without, with_it = view["downloads"][0]
     assert without.endswith("from it") and with_it == without.replace(" and makes", ", makes") + " and adds the part for pictures"
     link_pc.answer("mix", False)
+    assert link_pc.use is None                                              # nobody was asked what it is for, so none is recorded
     arrive(link_pc, "settings")
     pack, undo = tmp_path / "models/a--Tiny-Q8_0.basalt", tmp_path / "models/.a--Tiny-Q8_0.basalt.undo"
     before = pack.read_bytes()
