@@ -285,6 +285,11 @@ bool RoutedExperts::lend(Loan to, uint64_t need, int ring, std::string& err) {
             !good(cudaStreamSynchronize(side.stream()), "clearing the lent places", err))
             return false;
         if (from > was) heat_.reclaim(was, from);
+        if (s_.reply_places && to == Loan::None && loan_ == Loan::Chunk && all < was) {
+            heat_.lend(all, was);
+            std::fill(owner_.begin() + all, owner_.begin() + was, kNobody);
+            heat_.reclaim(all, was);
+        }
         side.lent_now = static_cast<int32_t>(from);
     }
     loan_ = to, lent_now_ = need, ring_now_ = ring;
