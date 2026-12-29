@@ -113,6 +113,7 @@ The rows of 3 and 15 GiB are from c8273170e. A slower SSD makes the lower rows s
 | "a context of N tokens takes ..." | `--max-context` as the message says, `--kv int8`, or `--kv-resident 20480` |
 | "RAM holds ... of the ... GiB of experts" | the line says how much more free RAM would hold all, or end the reads from the SSD |
 | "... GiB come from the SSD for every prompt or turn ..." | less RAM in use elsewhere, a smaller `--max-context`; `--ram-reserve-mib` (default 2048) sets what stays free |
+| "no expert profile: the cards take the experts in the pack's order" | no file `data/profiles/<name>.prof` for this pack ("no expert profile for NAME" says which name): more experts are missed until use has moved the busy ones to the cards; `--expert-profile FILE` gives one |
 | "this file system reads the pack through the page cache only" | the pack on a local drive with a file system that allows direct reads |
 | another program needs the RAM | `--ram-reserve-mib N`: N MiB stay free. Qwen4-35B-A3B and Flash-Next also have `--resident-budget-gib N`: at most N GiB of experts are page-locked, and `--mmap-experts`: none. The page cache holds others while RAM is free |
 | "RAM has no room for experts beside the reserve" | close programs first: every prompt would read all experts from the SSD |
