@@ -62,10 +62,10 @@ bool rank_experts(const std::string& profile, const Pack& p, std::vector<std::pa
     return true;
 }
 
-/// The pack's output matrix, for the card that takes its last rows.
-HeadPart::Head output_matrix(const Pack& p, const uint8_t* file) {
+/// The pack's output matrix, for the card that takes its last rows, over `rows` rows at most.
+HeadPart::Head output_matrix(const Pack& p, const uint8_t* file, int rows) {
     HeadPart::Head h;
-    h.n_vocab = p.geo.n_vocab, h.n_embd = p.geo.n_embd;
+    h.n_vocab = p.geo.n_vocab, h.n_embd = p.geo.n_embd, h.rows = rows;
     if (const TensorRef* t = p.find("output"); t != nullptr) h.type = t->type, h.host = file + t->offset, h.bytes = t->bytes;
     return h;
 }
@@ -94,7 +94,7 @@ bool fits(const Stage::Setup& s, std::string& why, std::string& err) {
     if (need.main + s.keep_free > main)
         why = "blocks " + std::to_string(s.first) + " to " + std::to_string(s.last - 1) + " take " + gib(need.main + s.keep_free) + " on card " + std::to_string(s.device) +
               " with a context of " + std::to_string(s.context) + " and " + std::to_string(s.chunk) + " rows of a prompt at a time, and " + gib(main) + " are free";
-    else if (s.helper >= 0 && need.helper + HeadPart::bytes(output_matrix(*s.pack, s.file)) + s.keep_free + experts > helper)
+    else if (s.helper >= 0 && need.helper + HeadPart::bytes(output_matrix(*s.pack, s.file, Stage::logit_rows(s))) + s.keep_free + experts > helper)
         why = "the helper has room for less than a layer's experts, " + gib(helper) + " free";
     return true;
 }
@@ -287,7 +287,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     ask.share_given = !req.gpus.given.empty(), ask.turns_faster = true;
     const auto open_rest = [&](int device) {   // the part of the output matrix that the card without the last block reads
         head_rest_ = std::make_unique<HeadPart>();
-        return head_rest_->open(output_matrix(pack_, map_.data()), device, err_);
+        return head_rest_->open(output_matrix(pack_, map_.data(), Stage::logit_rows(s)), device, err_);
     };
     bool rest = true;
     const auto cut = [&](Stage::Setup& a, Stage::Setup& b) {
