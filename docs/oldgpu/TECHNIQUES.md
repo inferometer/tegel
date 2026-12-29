@@ -899,6 +899,21 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 - **A long chunk's lent places (5)** lie before those the K/V can take. Where the full K/V leaves too few, Inkling reads shorter chunks.
 - **NemoChonk:** its attention rows and the indexer's, 9,248 bytes a token in fp16, 5,280 in fp8. Same bits. With a helper at
   a context of 262,144 in fp8 a start holds 0.03 of 1.31 GiB of K/V (6d9ecf0d0). What the growth itself brings in speed is not measured.
+- **NemoChonk, experts in VRAM at the start** (fp16; ec3e3d813 with the whole K/V, 42a40f19c with the growing one):
+
+  | Cards | Context | Whole K/V | Growing K/V |
+  |---|---:|---:|---:|
+  | RTX 3070 with RTX 2070 SUPER, split | 262,144 | 977 and 914 | 1,335 and 1,273 |
+  | the same, helper | 131,072 | 425 and 1,949 | 779 and 1,949 |
+  | RTX 3070 alone | 49,152 | 509 | 636 |
+  | RTX 2070 SUPER alone | 49,152 | 460 | 209, or 597 with a few dozen MiB more free |
+
+  A step of 2,048 tokens costs 0.5 to 0.7 ms a card when the chat reaches it, the first 24,000 tokens at once 5 and 19 ms (split at 262,144,
+  one run on 61b786fa4).
+- **The 209 above is a fault in v0.10.0-tegel.2 and v0.10.0-tegel.3.** Where the full K/V left too little room for a long chunk to borrow (5),
+  the chunk kept buffers of its own and the start lost some 390 experts, on a card alone with a context a little over 49,000. Now the
+  start takes the longest chunk that can borrow (`borrow_to_fit` in `src/oldgpu/fit.hpp`) and prints the MiB needed and free. A main card
+  with a helper keeps the longer chunk with buffers of its own.
 
 ### 20 K/V in RAM and in INT8
 - **K/V in RAM:** pays only where attention reads a few chosen blocks of the past: Qwen4, Flash-Next, NemoChonk. Full attention reads every cell for

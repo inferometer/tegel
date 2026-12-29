@@ -54,7 +54,7 @@ public:
         uint64_t keep_free = 0;
         double cpu_share = -1.0;           ///< RoutedExperts::Setup's
         uint64_t picture_bytes = 0;        ///< RoutedExperts::Setup's: what a picture encoder may borrow of this card
-        bool lends = false;                ///< chunks over kPiece rows borrow places of experts; open() decides it
+        bool lends = false;                ///< chunks over kPiece rows borrow places of experts; for a longer `chunk` only
         bool half_cores = true;            ///< every card of the run has FP16 tensor cores, so its long prompts may use them
         int64_t head_rows = 0;             ///< of the output matrix, the first ones; 0: all
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
@@ -65,8 +65,7 @@ public:
     bool open(const Setup& s, std::string& err);
     /// Device bytes open() takes on the stage's card, and on the helper, without the experts it keeps there.
     struct Need {
-        uint64_t main = 0, helper = 0;     ///< with Setup::lends, what long chunks borrow as well
-        uint64_t later = 0;                ///< what the server takes on the stage's card afterwards
+        uint64_t main = 0, helper = 0;     ///< with Setup::lends, what long chunks borrow and the server takes afterwards as well
     };
     static bool need(const Setup& s, Need& n, std::string& err);
     bool reset(std::string& err);

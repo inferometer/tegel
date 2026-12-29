@@ -15,6 +15,23 @@ int halve_to_fit(int n, int least, Fits&& fits) {
     }
 }
 
+/// A prompt chunk's rows, and whether its buffers lie in memory the experts lend it.
+struct BorrowFit {
+    int rows = 0;            ///< 0: none fits
+    bool borrows = false;
+};
+
+/// The longest of `chunk` and its halves down to `least` that borrows: `fits(rows, borrows)`. Buffers of the chunk's own need a
+/// little less room at the full context, but hold it from the start and for good, at the price of hundreds of experts; half the
+/// rows that borrow need less than either. Only where no chunk over `piece` rows, which has nothing to borrow, can: the longest
+/// with buffers of its own.
+template <class Fits>
+BorrowFit borrow_to_fit(int chunk, int least, int piece, Fits&& fits) {
+    for (int n = chunk; n > piece && n >= least; n /= 2)
+        if (fits(n, true)) return {n, true};
+    return {halve_to_fit(chunk, least, [&](int n) { return fits(n, false); }), false};
+}
+
 /// The largest multiple of `unit` up to `most` for which `fits(n)`, 0: none. A size that fits does so for every smaller one.
 template <class Fits>
 int64_t largest_to_fit(int64_t unit, int64_t most, Fits&& fits) {
