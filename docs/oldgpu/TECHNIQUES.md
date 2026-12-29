@@ -940,6 +940,11 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   read as a prompt is. The width is earned (`HeldCopy`): a copy that held `s` tokens holds `w` more with a chance of `s / (s + w)`, and the width
   with the most tokens a millisecond of the server's own measured rounds is taken; the first wide window comes after a quarter of the widest, and
   a wide window that broke off doubles that wait.
+  - **Why it gains, and what the single rows are for.** A wide window is fast because its rows are rounded as a prompt's are: above 64
+    tokens the dense products take activations in 8 bits (13), RTX cards take FP16 attention (14) and a chunk's rows are rounded once for
+    its experts (43). Up to 64 tokens a feed takes the rows' path, exact and with a written row's bits, but at a row's price for each row:
+    a copy verified that way is the lookup with wider windows, not this option. So the gain and the other bits are one thing. The single
+    rows at the end of a copy do not make the text the unflagged one; they are there for the token behind the copy alone.
   - **Where a copy ends:** the token behind a copy is no copy, and it is where the model is least sure. The cards go back to the copy they set
     aside before the window (recurrent state, K/V by position) and read the kept rows again: the whole blocks of 16 as before, which gives the
     same bits as the first read (`--diag-copy-check`: 65 of 65 windows the same), and at least the last 64 kept rows as single rows, the last
