@@ -218,6 +218,25 @@ void laying() {
     expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::split, "lay: a forced split");
     ask.mode = LayAsk::Mode::peer, ask.share_given = true;
     expect(run(ask, 2000000, out, a, b) && !out.refusal.empty(), "lay: --gpu-share with a helper is refused");
+    // a model that reads in longer chunks where it can: the shorter one it calls enough is no warning, and the hint names its context
+    ask = {}, ask.context = 131072, ask.chunk = 8192;
+    expect(run(ask, 1500000, out, a, b) && out.chunk == 4096 && out.warned.size() == 1, "lay: half the asked chunk warns");
+    ask.enough = 4096;
+    expect(run(ask, 1500000, out, a, b) && out.chunk == 4096 && out.warned.empty() && run(ask, 1150000, out, a, b) && out.chunk == 2048 && out.warned.size() == 1,
+           "lay: and does not where it is enough, only below that");
+    ask.two = true, ask.helper_device = 1, ask.helper_chunk = 4096, ask.turns_faster = true;
+    expect(run(ask, 1200000, out, a, b) && out.cards == Laid::Cards::split && out.told.size() == 1 &&
+               out.told.front().find("--max-context 97280 or less leaves room for the second card as a helper, which reads follow-up turns faster") != std::string::npos,
+           "lay: the context that leaves the helper a chunk that is enough");
+    // a model's own choice of a chunk
+    a = {}, b = {};
+    std::string err;
+    const auto thirds = [](const std::vector<Setup*>& stages, int chunk, int least, std::string& why, std::string&) {
+        for (Setup* t : stages) t->chunk = std::max(chunk / 3, least);
+        why.clear();
+        return true;
+    };
+    expect(lay_chunks(ask, a, b, thirds, cut, out, err) && out.cards == Laid::Cards::peer && out.chunk == 4096 && a.chunk == 4096, "lay: a chunk by a rule of the model's");
 }
 
 /// The lines a Model with a conversation of its own takes (qwen35's): the same answers as StagedOn's.
