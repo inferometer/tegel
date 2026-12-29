@@ -186,7 +186,7 @@ bool Stage::load(std::string& err) {
     }
     if (!last()) return true;
     if (!matrix({"output.weight"}, g.n_vocab, E, head_, err) || !floats("output_norm.weight", E, output_norm_, err)) return false;
-    if (!windows()) return true;
+    if (!s_.mtp) return true;
     draft_head_ = head_;
     draft_head_.n_out = std::min(g.n_vocab, kDraftVocab);
     if (moe()) draft_.tier = s_.last - s_.first;   // behind the stage's layers (drafter_tier)
@@ -229,7 +229,7 @@ bool Stage::buffers(std::string& err) {
         if (!room(hidden_, R * E, what, err) || !room(logits_, W * vocab, what, err) || !room(best_, W, what, err) || !room(log_chance_, W, what, err) ||
             !host_room(logits_h_, vocab, err) || !host_room(best_h_, W, err) || !host_room(log_chance_h_, W, err))
             return false;
-        if (windows() && (!room(carried_, E, what, err) || !room(next_, P * E, what, err) || !room(draft_x_, P * E, what, err) || !room(draft_update_, W * E, what, err) ||
+        if (s_.mtp && (!room(carried_, E, what, err) || !room(next_, P * E, what, err) || !room(draft_x_, P * E, what, err) || !room(draft_update_, W * E, what, err) ||
                           !room(draft_out_, E, what, err) || !room(draft_logits_, static_cast<size_t>(draft_head_.n_out), what, err)))
             return false;
     }
@@ -420,7 +420,7 @@ bool Stage::mlp(const Layer& l, float* out, int rows, bool cores, std::string& e
     return dense_.run(stream_, m.down, up, out, rows, cores, err) && (l.hosted < 0 || host_.used(l.hosted, stream_, err));
 }
 
-bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
+bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, std::string& err) try {
     const core::OnDevice on(s_.device);
     const dense::Geometry& g = s_.pack->geo;
     if (rows < 1 || rows > s_.chunk || (how == Rows::window && rows > s_.window) || pos0 + rows > s_.context)
@@ -430,32 +430,39 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
     const size_t E = static_cast<size_t>(g.n_embd);
     // the experts that decoded tokens missed take their places now, and a prompt's first layer sends its experts ahead
     if (routes && (!drain(err) || !ready(rows, err) || !experts_.begin(prompt, cores, err) || (prompt && !experts_.read_ahead(0, rows, err)))) return false;
-    bool any = false;
-    for (const Layer& l : layers_) {
+    bool owed = false;   // update_ holds a sublayer's rows that x_ lacks
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        const Layer& l = layers_[i];
+        const int layer = s_.first + static_cast<int>(i);
         if (!routes && prompt && !stop_.go_on(stream_, err)) return false;
         for (int r = 0; r < rows; r += kPiece) {
             const int n = std::min(kPiece, rows - r);
             float *x = x_ + static_cast<size_t>(r) * E, *update = update_ + static_cast<size_t>(r) * E;
-            add_norm(x, any ? update : nullptr, l.attn_norm, n, g.n_embd, g.eps, normed_, stream_);
+            add_norm(x, owed ? update : nullptr, l.attn_norm, n, g.n_embd, g.eps, normed_, stream_);
             if (!(l.recurrent ? recurrent(l, update, n, window, cores, err) : attention(l, update, n, pos0 + r, cores, err))) return false;
             if (routes) continue;
             add_norm(x, update, l.ffn_norm, n, g.n_embd, g.eps, normed_, stream_);
             if (!mlp(l, update, n, cores, err)) return false;
         }
-        any = true;
-        if (!routes) continue;
-        // the routed FFN takes the chunk's rows at once: an expert's rows share its upload and its product
-        add_norm(x_, update_, l.ffn_norm, rows, g.n_embd, g.eps, h_, stream_);
-        if (!routed(l, update_, rows, how, err)) return false;
-        if (prompt && (!stop_.go_on(stream_, err) || (l.tier + 1 < layers() && !experts_.read_ahead(l.tier + 1, rows, err)))) return false;   // before the next experts are sent
+        if (routes) {   // the routed FFN takes the chunk's rows at once: an expert's rows share its upload and its product
+            add_norm(x_, update_, l.ffn_norm, rows, g.n_embd, g.eps, h_, stream_);
+            if (!routed(l, update_, rows, how, err)) return false;
+            if (prompt && (!stop_.go_on(stream_, err) || (l.tier + 1 < layers() && !experts_.read_ahead(l.tier + 1, rows, err)))) return false;   // before the next experts are sent
+        }
+        owed = true;
+        if (tap && std::find(s_.taps.begin(), s_.taps.end(), layer) != s_.taps.end()) {
+            add(x_, update_, static_cast<int64_t>(rows) * g.n_embd, stream_);
+            owed = false;
+            if (!tap(layer, x_, rows, err)) return false;
+        }
     }
     if (routes) experts_.end(rows);
     if (window) now_ ^= 1;
     if (!last()) {
-        add(x_, update_, static_cast<int64_t>(rows) * g.n_embd, stream_);
+        if (owed) add(x_, update_, static_cast<int64_t>(rows) * g.n_embd, stream_);
         return true;
     }
-    add_norm(x_, update_, output_norm_, rows, g.n_embd, g.eps, hidden_, stream_);
+    add_norm(x_, owed ? update_ : nullptr, output_norm_, rows, g.n_embd, g.eps, hidden_, stream_);
     forward_pos_ = pos0, forward_rows_ = rows;
     return carried_ == nullptr || good(cudaMemcpyAsync(carried_, hidden_ + static_cast<size_t>(rows - 1) * E, E * 4, cudaMemcpyDeviceToDevice, stream_), "the last row", err);
 } catch (const std::exception& e) {

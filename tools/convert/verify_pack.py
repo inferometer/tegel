@@ -223,7 +223,7 @@ def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None,
         return hy4flash_bf16.verify(pack, first_gguf, workers)
     if meta.get("arch") == "qwen35":
         from arch import qwen35 as Q35
-        return Q35.verify(pack, first_gguf, workers)
+        return Q35.verify(pack, first_gguf, workers, drafter)
     if meta.get("arch") == "qwen35moe" and "experts.layout" in m.sections and "mtp/experts" not in m.sections:
         from arch import qwen35moe as Q36   # converted from a GGUF; a checkpoint's pack has its drafter's experts apart
         return Q36.verify(pack, first_gguf, workers)

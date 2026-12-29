@@ -94,7 +94,7 @@ bool Model::lay_experts(const model::LoadRequest& req, std::vector<Stage::Setup>
     first.file = map_.data();
     first.device = cards.empty() ? 0 : cards[0].device;
     first.last = layers;
-    first.context = context_, first.window = window_;
+    first.context = context_, first.window = window_, first.mtp = mtp_;
     first.threads = req.pool_workers;
     first.cpu_share = req.prefill_cpu_share;
     first.int8_kv = int8_kv_;

@@ -58,7 +58,7 @@ public:
     // the pack's drafter runs in windows of up to 16 unless --spec says otherwise (0 or 1: plain decode)
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
-        return has_drafter(o.model) ? default_spec() : 0;
+        return has_drafter(o.model) ? default_spec(o.model) : 0;
     }
 
     model::KvFormats kv_formats() const override {
@@ -82,7 +82,7 @@ public:
             basalt::log::error("basalt qwen35", "%s: not on this card's runtime", o.kv_resident != 0 ? "--kv-resident" : "rope scaling");
             return 2;
         }
-        int spec_limit = own() ? oldgpu_window(moe_) : 16;
+        int spec_limit = own() ? oldgpu_window(o.model) : 16;
         if (o.spec_given && o.spec > 16 && !moe_) {
             core::ModelFile file;
             std::string err;
@@ -95,7 +95,7 @@ public:
             basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to %d", o.spec, spec_limit);
             return 2;
         }
-        if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec() : 0;
+        if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec(o.model) : 0;
         if (o.spec >= 2 && !has_drafter(o.model)) {
             basalt::log::warn("basalt qwen35", "--spec %d off: the pack has no drafter layer", o.spec);
             o.spec = 0;
@@ -106,9 +106,9 @@ public:
 private:
     static constexpr int kMaxRunning = 64;
     // a routed-expert layer reads a different expert set for each row of a window, so its best window is shorter
-    // this card's runtime: the dense model's window of 4 was measured; the routed variant's default is the same until its own
-    // is (docs/oldgpu/QWEN36_35B.md), with --spec up to 8
-    int default_spec() const { return own() ? oldgpu_window(false) : moe_ ? 8 : 16; }
+    // this card's runtime: the routed variant's window of 4 is the dense model's measured choice until its own is
+    // (docs/oldgpu/QWEN36_35B.md), with --spec up to 8
+    int default_spec(const std::string& path) const { return own() ? (moe_ ? oldgpu_layer_window() : oldgpu_window(path)) : moe_ ? 8 : 16; }
     /// Whether the model runs on the runtime for cards without FP8 tensor cores.
     bool own() const {
 #if defined(BASALT_TEGEL_OLDGPU)
@@ -117,25 +117,38 @@ private:
         return false;
 #endif
     }
-    static constexpr int oldgpu_window(bool moe) {
+    /// The longest window of that runtime: the block drafter's where the pack has the one it runs and with routed experts,
+    /// else the one-layer drafter's.
+    int oldgpu_window(const std::string& path) const {
 #if defined(BASALT_TEGEL_OLDGPU)
-        return moe ? oldgpu::Stage::kWindow : oldgpu::Stage::kDenseWindow;
+        return moe_ || has_tensor(path, {"dflash.fc.weight"}) ? oldgpu::Stage::kWindow : oldgpu::Stage::kLayerWindow;
 #else
-        return (void) moe, 0;
+        (void) path;
+        return 0;
 #endif
     }
-    static bool has_drafter(const std::string& path) {
+    static constexpr int oldgpu_layer_window() {
+#if defined(BASALT_TEGEL_OLDGPU)
+        return oldgpu::Stage::kLayerWindow;
+#else
+        return 0;
+#endif
+    }
+    /// Whether the pack at `path` has one of the tensors.
+    static bool has_tensor(const std::string& path, std::initializer_list<const char*> names) {
         core::ModelFile file;
         std::string err;
         if (path.empty() || !file.open(path, err) || !file.load_meta(err)) return false;
         const core::Json* t = file.meta().get("tensors");
-        return t != nullptr && (t->get("mtp.fc.weight") != nullptr || t->get("dflash.fc.0.weight") != nullptr);
+        return t != nullptr && std::any_of(names.begin(), names.end(), [&](const char* name) { return t->get(name) != nullptr; });
     }
     /// This card's runtime: a split over two cards, and with routed experts a helper card.
     program::GpuModes oldgpu_modes() const {
         if (moe_) return {2, 2, 0, true, false, true};   // peer: the second card holds and computes experts; auto: by what fits
         return {0, 2, 0};
     }
+    /// The block drafter's feature projection is one matrix in a pack for this runtime, and a matrix a tap in the others.
+    static bool has_drafter(const std::string& path) { return has_tensor(path, {"mtp.fc.weight", "dflash.fc.0.weight", "dflash.fc.weight"}); }
     bool moe_;
 };
 

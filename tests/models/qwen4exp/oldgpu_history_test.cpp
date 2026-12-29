@@ -23,8 +23,7 @@
 
 using namespace basalt;
 namespace ext = basalt::models::qwen4exp::backend_ext;
-namespace oldgpu = basalt::models::qwen4exp::oldgpu;
-using oldgpu::History;
+using basalt::models::qwen4exp::oldgpu::History;
 
 namespace {
 
