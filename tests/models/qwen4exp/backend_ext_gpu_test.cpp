@@ -967,7 +967,7 @@ void test_qsa_select() {
 
 /// Experts of [gate | up | down] blobs on the shared launch.
 void row_experts(QuantFormat gu, QuantFormat down, int N, int F, const std::vector<backend::mx::Item>& items, const backend::mx::Runs& runs, const float* x,
-                 float* out) {
+                 float* out, const oldgpu::SideQueues* side = nullptr) {
     oldgpu::ExpertShape shape;
     shape.n_in = N, shape.n_ff = F, shape.gated = true;
     oldgpu::ExpertLayer l;
@@ -975,7 +975,7 @@ void row_experts(QuantFormat gu, QuantFormat down, int N, int F, const std::vect
     l.down_at = static_cast<size_t>(oldgpu_test::row_bytes(gu, N)) * 2 * static_cast<size_t>(F), l.up_at = l.down_at / 2;
     float* h = dev_zero<float>(items.size() * static_cast<size_t>(F));
     std::string err;
-    check(oldgpu::row_experts(stream, shape, l, {}, items.data(), dev(items), runs, x, h, out, err), "row experts " + err);
+    check(oldgpu::row_experts(stream, shape, l, {}, items.data(), dev(items), runs, x, h, out, err, side), "row experts " + err);
 }
 
 struct ExpertShape {
@@ -1095,6 +1095,19 @@ void test_routed_experts() {
             row_experts(sh.gu, sh.down, sh.N, sh.F, shared, runs, dx, many);
             const auto bits = [&](float* got) { return std::memcmp(fetch(got, rn).data(), want.data(), rn * sizeof(float)) == 0; };
             check(bits(one) && bits(many), name + " card experts have the CPU's bits in " + std::to_string(shared.size()) + " items, alone and in runs");
+            // each length in a queue of its own
+            static oldgpu::SideQueues side;
+            static_assert(oldgpu::side_use("auto", 8, true).shared && oldgpu::side_use("auto", 6, false).runs && !oldgpu::side_use("auto", 6, false).shared);
+            static_assert(!oldgpu::side_use("auto", 7, false).runs && oldgpu::side_use("on", 7, false).shared && !oldgpu::side_use("off", 8, true).runs);
+            if (!side.is_open()) cu(side.open(), "side queues");
+            const size_t from = static_cast<size_t>(4 * (runs.n4 - 2));
+            const std::vector<backend::mx::Item> last(shared.begin() + static_cast<int64_t>(from), shared.end());
+            runs.n4 = 2;
+            float* apart = dev_zero<float>(rn);
+            row_experts(sh.gu, sh.down, sh.N, sh.F, last, runs, dx, apart, &side);
+            const std::vector<float> got = fetch(apart, rn);
+            check(std::memcmp(&got[from * static_cast<size_t>(sh.N)], &want[from * static_cast<size_t>(sh.N)], last.size() * static_cast<size_t>(sh.N) * sizeof(float)) == 0,
+                  name + " card experts have the CPU's bits with a queue for each length of run");
         }
 
         const float* host_slots = dev(slots);

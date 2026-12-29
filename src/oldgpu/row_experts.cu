@@ -18,6 +18,10 @@ bool launch(int type, cudaStream_t s, Step p, const mx::Runs& r) {
     }
 }
 
+/// Read through a table in shared memory.
+template <QuantFormat F>
+constexpr bool kTable = requires { row::Packed<F>::kEntries; };
+
 /// The gate rows' step `p`, and the up rows' behind it.
 bool launch_both(const ExpertLayer& l, cudaStream_t s, const Step& p, const mx::Runs& r) {
     for (const bool up : {false, true}) {
@@ -84,9 +88,42 @@ bool row_hidden(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, Expe
     return runs.items() <= 0 || (hidden(s, e, l, act, items, on_card, runs, x, h, p, err) && launched("the experts' first products", err));
 }
 
+bool runs_share_launch(const ExpertLayer& l) {
+    const auto table = [](int type) {
+        switch (backend::quant_format_from_type(static_cast<uint16_t>(type))) {
+#define TABLE(F) \
+    case QuantFormat::F: return kTable<QuantFormat::F>;
+            OLDGPU_PLAIN_ROW_FORMATS(TABLE)
+#undef TABLE
+            default: return false;
+        }
+    };
+    return table(l.up_type) || table(l.down_type);
+}
+
 bool row_experts(cudaStream_t s, const ExpertShape& e, const ExpertLayer& l, ExpertActivation act, const mx::Item* items,
-                 mx::Item* on_card, const mx::Runs& runs, const float* x, float* h, float* out, std::string& err) {
+                 mx::Item* on_card, const mx::Runs& runs, const float* x, float* h, float* out, std::string& err, const SideQueues* side) {
     if (runs.items() <= 0) return true;
+    const int lengths = (runs.n4 > 0) + (runs.n2 > 0) + (runs.n1 > 0);
+    if (side != nullptr && lengths > 1 && runs.items() <= kItemsInLaunch && !runs_share_launch(l)) {
+        const auto queued = [&](cudaError_t q) {
+            if (q != cudaSuccess) err = std::string("the experts' queues: ") + cudaGetErrorString(q);
+            return q == cudaSuccess;
+        };
+        if (!queued(side->fork(s, lengths - 1))) return false;
+        mx::Runs one[3];
+        one[0].n4 = runs.n4, one[1].n2 = runs.n2, one[2].n1 = runs.n1;
+        int from = 0, k = 0;
+        for (const mx::Runs& r : one) {
+            if (r.items() == 0) continue;
+            const bool last = from + r.items() == runs.items();   // stays in s
+            if (!row_experts(last ? s : (*side)[k], e, l, act, items + from, nullptr, r, x, h + static_cast<size_t>(from) * static_cast<size_t>(e.n_ff), out, err)) return false;
+            from += r.items(), k += !last;
+        }
+        while (k > 0)
+            if (!queued(side->join(s, --k))) return false;
+        return true;
+    }
     Step p{};
     if (!hidden(s, e, l, act, items, on_card, runs, x, h, p, err)) return false;
     p.up_from_gate = 0, p.at = l.down_at, p.cols = e.n_ff, p.n_out = e.n_in, p.x = h, p.out = out, p.down = true;
