@@ -611,6 +611,174 @@ __global__ void __launch_bounds__(128) q8_tile_kernel(const uint8_t* __restrict_
             out[static_cast<int64_t>(r) * ld_out + o] = (quarter[0][i] + quarter[1][i]) + (quarter[2][i] + quarter[3][i]);
 }
 
+inline constexpr int kQ8FewRows = 16;   ///< rows of activations q8_few_kernel takes in one pass over the weights
+
+/// 16 bytes from device memory to shared memory, not through a register; the copies since the last commit() are a group, and
+/// wait_but_last() returns when every group but the last one has arrived.
+ROW_FN void copy16(uint32_t to, const void* from) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(to), "l"(from) : "memory");
+#endif
+}
+ROW_FN void commit_copies() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
+ROW_FN void wait_but_last() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 1;" ::: "memory");
+#endif
+}
+
+/// Block b of 128 threads: the weight rows 16 b to 16 b + 15 with the first `rows` (at most 8 G) rows of activations on the
+/// int8 tensor cores, with the bits of q8_chain_kernel, for cards that copy to shared memory without a register (RTX 30). The
+/// weights are the product's 16 rows and the activations its 8 columns a group of G, so a thread decodes its quarter of a
+/// group of two weight rows and has their units, factors and minima itself; a type's minima are one more product, of
+/// the minima as bytes with the codes. Warp q has the spans of the chains' quarter q alone (s mod 16 in 4 q to 4 q + 3, one
+/// s mod 16 after the other), so no warp waits for another: it copies the next span's 16 rows into its own two places in
+/// shared memory while it works on this one, as llama.cpp's mul_mat_q_few does (ggml-cuda/mmq-few.cu, b13708; Copyright (c)
+/// 2023-2026 The ggml authors, MIT licence: see THIRD_PARTY_LICENSES), and reads the next span's codes (Q8Codes::quarters)
+/// and steps, eight wide loads a group of rows, while this one's sums settle. A third place for the copies was slower.
+template <QuantFormat F, int G>
+__global__ void __launch_bounds__(128) q8_few_kernel(const uint8_t* __restrict__ w, int64_t row_bytes, int n_out, int n_in, Q8Codes x, const uint16_t* __restrict__ table,
+                                                    float* __restrict__ out, int64_t ld_out, int rows) {
+    using Span = Q8Span<F>;
+    constexpr int kBytes = kQ8Bytes<F>;
+    constexpr int kWide = (kBytes + 14 + 15) / 16, kStride = kWide | 1;   // a span at any even address; the rows begin in different banks
+    constexpr int kCopies = 16 * kWide, kLoads = (kCopies + 31) / 32;
+    __shared__ uint4 ring[4][2][16][kStride];
+    __shared__ float parts[4][32][4 * G];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, l = lane & 3, col = lane >> 2, spans = n_in / kSpan;
+    const int first = static_cast<int>(blockIdx.x) * 16;
+    const auto at = [=](int i) { return reinterpret_cast<uintptr_t>(w) + static_cast<uintptr_t>(min(first + i, n_out - 1)) * static_cast<uintptr_t>(row_bytes); };
+    const auto copy = [&](int place, int sp) {
+#pragma unroll
+        for (int i = 0; i < kLoads; ++i)
+            if (const int c = lane + 32 * i; c < kCopies) {
+                const uintptr_t p = at(c / kWide) + static_cast<uintptr_t>(sp) * kBytes;
+                if (16 * (c % kWide) < static_cast<int>(p & 15u) + kBytes)
+                    copy16(static_cast<uint32_t>(__cvta_generic_to_shared(&ring[warp][place][c / kWide][c % kWide])), reinterpret_cast<const void*>((p & ~uintptr_t{15}) + 16 * (c % kWide)));
+            }
+    };
+    const uint32_t start[2] = {static_cast<uint32_t>(at(col)), static_cast<uint32_t>(at(col + 8))};   // weight rows col and col + 8 of the block are this thread's
+    // the rows of activations: row `col` of group c for the product, rows 2 l and 2 l + 1 for the places; one that is not there reads the last
+    const uint4* code_row[G];
+    const float4* step_row[G][2];
+#pragma unroll
+    for (int c = 0; c < G; ++c) {
+        code_row[c] = reinterpret_cast<const uint4*>(x.quarters + static_cast<int64_t>(min(8 * c + col, rows - 1)) * n_in) + 4 * l;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) step_row[c][k] = reinterpret_cast<const float4*>(x.d + static_cast<int64_t>(min(8 * c + 2 * l + k, rows - 1)) * (n_in / kGroup));
+    }
+    // a span's codes and steps for this thread: eight wide loads a group of rows
+    uint4 codes[G][4];
+    float4 steps[G][2][2];
+    const auto read = [&](int sp) {
+#pragma unroll
+        for (int c = 0; c < G; ++c) {
+#pragma unroll
+            for (int p = 0; p < 4; ++p) codes[c][p] = code_row[c][sp * (kSpan / 16) + p];
+#pragma unroll
+            for (int k = 0; k < 2; ++k)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) steps[c][k][h] = step_row[c][k][sp * (kSpan / kGroup / 4) + h];
+        }
+    };
+    // the warp's spans in their order: those of s mod 16 = 4 warp + j ascending, j = 0 to 3; j = 4 after the last
+    const auto after = [=](int& j, int& sp) {
+        sp += 16;
+        while (j < 4 && sp >= spans) ++j, sp = 4 * warp + j;
+    };
+    int j = 0, sp = 4 * warp - 16;
+    after(j, sp);
+    if (j < 4) copy(0, sp), read(sp);
+    commit_copies();
+    int then_j = j, then = sp;   // the span after this one
+    after(then_j, then);
+    // places: weight rows col (0, 1) and col + 8 (2, 3), rows of activations 2 l (0, 2) and 2 l + 1 (1, 3) of the group
+    float acc[8][G][4] = {}, chains[4][G][4] = {};
+#pragma unroll 1
+    for (int place = 0; j < 4; place ^= 1) {
+        if (then_j < 4) copy(place ^ 1, then);
+        commit_copies();
+        wait_but_last();
+        __syncwarp();
+        const uint8_t* b[2];
+#pragma unroll
+        for (int m = 0; m < 2; ++m) b[m] = reinterpret_cast<const uint8_t*>(ring[warp][place][col + 8 * m]) + ((start[m] + static_cast<uint32_t>(sp) * kBytes) & 15u);
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            uint32_t v[2][2];
+            int f[2][2], least[2][2] = {};
+            float unit[2], unit_min[2] = {};
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                q8_pair<F>(b[m], table, g, l, v[m], f[m]);
+                unit[m] = q8_unit<F>(b[m], g);
+                if constexpr (kQ8Min<F>) Span::mins(b[m], g, least[m]), unit_min[m] = -Span::unit_min(b[m]);
+            }
+            const int a[4] = {static_cast<int>(v[0][0]), static_cast<int>(v[1][0]), static_cast<int>(v[0][1]), static_cast<int>(v[1][1])};
+#pragma unroll
+            for (int c = 0; c < G; ++c) {
+                const uint4 pair = codes[c][g >> 1];
+                const int both[2] = {static_cast<int>(g & 1 ? pair.z : pair.x), static_cast<int>(g & 1 ? pair.w : pair.y)};
+                const float4 d0 = steps[c][0][g >> 2], d1 = steps[c][1][g >> 2];
+                const float d[2] = {(g & 3) == 0 ? d0.x : (g & 3) == 1 ? d0.y : (g & 3) == 2 ? d0.z : d0.w, (g & 3) == 0 ? d1.x : (g & 3) == 1 ? d1.y : (g & 3) == 2 ? d1.z : d1.w};
+                int whole[4] = {};
+                if constexpr (Span::kHalves) {   // a factor for each 16 values: two products
+                    const int low[4] = {a[0], a[1], 0, 0}, high[4] = {0, 0, a[2], a[3]};
+                    int p0[4] = {}, p1[4] = {};
+                    mma_bytes(p0, low, both), mma_bytes(p1, high, both);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) whole[i] = f[i >> 1][0] * p0[i] + f[i >> 1][1] * p1[i];
+                } else {
+                    mma_bytes(whole, a, both);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) whole[i] *= f[i >> 1][0];
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc[g][c][i] = fmaf(unit[i >> 1] * d[i & 1], static_cast<float>(whole[i]), acc[g][c][i]);
+                if constexpr (kQ8Min<F>) {
+                    const int lowest[4] = {least[0][0] * 0x01010101, least[1][0] * 0x01010101, least[0][1] * 0x01010101, least[1][1] * 0x01010101};
+                    int lower[4] = {};
+                    mma_bytes(lower, lowest, both);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) acc[g][c][i] = fmaf(unit_min[i >> 1] * d[i & 1], static_cast<float>(lower[i]), acc[g][c][i]);
+                }
+            }
+        }
+        if (then_j < 4) read(then);   // the next span's, while this one's sums settle
+        __syncwarp();   // the place is read before another span is copied there
+        if (then_j != j) {   // the eight chains of this s mod 16 are whole: neighbours add up
+#pragma unroll
+            for (int c = 0; c < G; ++c)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float sum = ((acc[0][c][i] + acc[1][c][i]) + (acc[2][c][i] + acc[3][c][i])) + ((acc[4][c][i] + acc[5][c][i]) + (acc[6][c][i] + acc[7][c][i]));
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) chains[k][c][i] = j == k ? sum : chains[k][c][i];
+#pragma unroll
+                    for (int g = 0; g < 8; ++g) acc[g][c][i] = 0.0f;
+                }
+        }
+        j = then_j, sp = then;
+        after(then_j, then);
+    }
+#pragma unroll
+    for (int c = 0; c < G; ++c)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) parts[warp][lane][4 * c + i] = (chains[0][c][i] + chains[1][c][i]) + (chains[2][c][i] + chains[3][c][i]);
+    __syncthreads();
+    if (warp != 0) return;
+#pragma unroll
+    for (int c = 0; c < G; ++c)
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            if (const int o = first + col + (i < 2 ? 0 : 8), r = 8 * c + 2 * l + (i & 1); o < n_out && r < rows)
+                out[static_cast<int64_t>(r) * ld_out + o] = (parts[0][lane][4 * c + i] + parts[1][lane][4 * c + i]) + (parts[2][lane][4 * c + i] + parts[3][lane][4 * c + i]);
+}
+
 /// A table's entries in device memory, for the types that read a table (IQ1_S, IQ1_M).
 template <QuantFormat F>
 __global__ void q8_table_kernel(uint16_t* table) {

@@ -183,6 +183,10 @@ target_link_libraries(mmq PUBLIC ggml_quants core ${_gpu_runtime_target})
 # TEGEL-BEGIN: every profile arch
 if(BASALT_TEGEL_OLDGPU)
   set_target_properties(mmq PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}" TEGEL_KEEP_PROFILE_ARCHS TRUE)
+  # no card of the legacy profile has int8 tensor cores: its tiles stay in the layouts of the byte dot products
+  if(TEGEL_PROFILE_RESOLVED STREQUAL "legacy")
+    target_compile_definitions(mmq PUBLIC MMQ_KEEP_LAYOUTS)
+  endif()
   # sm_75 cards without tensor cores (GTX 16): the instances again with byte dot products, in modules that only such a card loads
   set(_mmq_archs ${CMAKE_CUDA_ARCHITECTURES})
   list(FILTER _mmq_archs INCLUDE REGEX "^75(-|$)")
