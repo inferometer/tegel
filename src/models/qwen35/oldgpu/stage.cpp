@@ -221,6 +221,7 @@ bool Stage::buffers(std::string& err) {
     if (windows() && (!room(raw_log_, N * W * C, what, err) || !room(h_log_, N * W * C, what, err) || !room(ab_log_, N * W * 2 * HV, what, err))) return false;
     dense_room_.rows = s_.chunk, dense_room_.few = s_.few_codes ? model::Conversation::kExactRows : 0;
     dense_room_.few_types = basalt::oldgpu::kFewLow | basalt::oldgpu::kFewMore;   // this model's gate admitted the K types and IQ4 too (docs/oldgpu/QWEN38_27B.md)
+    if (s_.few_fine) dense_room_.few_fine = true, dense_room_.few_types = basalt::oldgpu::kFewAll;
     beside_ += dense_room_.bytes() + backend::WeightMemory::kBlock;
     dense_room_.half_cores = s_.half_cores;
     if (!counting_ && !dense_.open(dense_room_, err)) return false;

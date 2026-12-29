@@ -364,6 +364,22 @@ measured = [
     { on = "an RTX 3070 with an RTX 2070 SUPER", cards = 2, code = [35, 35], chat = [39, 39], stories = [18, 29] },
 ]
 
+# docs/oldgpu/TECHNIQUES.md, 40: it missed the depth test and is here because such trade-offs are to be offered with their price
+[[models.rounding]]
+flag = "row-inputs"
+value = "int8"
+title = "Inputs of written tokens"
+choices = ["not rounded", "in 8 bits"]
+faster = "Rounding the inputs of written tokens' large products to 8 bits"
+speeds = "turn"
+arch-min = 7.5
+cards = "a GTX card writes its rows exactly, and so does an RTX card beside one"
+price = "It changes the output. In chats our tests lost nothing. In texts of 16,000 tokens the model chose another first word in 4 more positions of 1,000, which is outside Tegel's limit of 3; at 32,000 tokens in 2 more."
+file = "GSQ-RCO-IQ3_S"
+figures = """8 bits minus FP32 inputs, both against exact arithmetic throughout; KLD (at most, 95 %) and best token in points (at least): \
+72 conversations, against the BF16 model, (+0.0011) and (-0.22); 6 texts at 16,000 tokens +0.0011 (+0.0020) and -0.40 (-0.57); \
+at 32,000 tokens +0.0003 (+0.0007) and -0.18 (-0.28). Tegel's limits are +0.002 and -0.3, so 16,000 tokens is outside them."""
+
 [[models.sizes]]
 quant = "GSQ-RCO-IQ3_S"
 pack = "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S-DFlash2.basalt"

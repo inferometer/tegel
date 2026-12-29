@@ -48,7 +48,13 @@ public:
     bool before_sm80() const override { return own(); }
     std::vector<model::Flag> unread_flags() const override {   // one conversation at a time; the dense model has no experts
         if (own() && moe_) return {model::Flag::max_running, model::Flag::resident_budget_gib};
+        if (!own()) return {model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::expert_profile, model::Flag::row_inputs};
         return {model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::expert_profile};
+    }
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id != model::Flag::row_inputs) return false;
+        o.row_inputs = value.text != nullptr ? value.text : "";
+        return true;
     }
     // peer: one prompt stage (on this card's runtime with routed experts: a helper card for experts); split: up to 8 cards
     // (this card's runtime: two)
@@ -69,6 +75,11 @@ public:
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt qwen35")) return code;
+        if (own()) {   // auto, the default: the model's rule (oldgpu Model::kRowInputs)
+            if (!model::own_choice(model::Flag::row_inputs, {"auto", "fp32", "int16", "int8"}, o.row_inputs, "basalt qwen35")) return 2;
+            if (o.row_inputs == "int16" || o.row_inputs == "int8")
+                o.lossy.push_back({"--row-inputs " + o.row_inputs, "--row-inputs " + o.row_inputs + " rounds the inputs of written tokens' large products"});
+        }
         if ((o.kv == "nvfp4" || o.kv == "k8v5") && o.kv_resident > 0) {
             basalt::log::error("basalt qwen35", "--kv %s keeps every cell on the card: leave --kv-resident off", o.kv.c_str());
             return 2;

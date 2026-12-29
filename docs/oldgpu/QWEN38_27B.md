@@ -64,12 +64,28 @@ of the speed of IQ4_XS ([tensor types](TENSOR_TYPES.md)).
 The arithmetic goes by how many prompt tokens are read in one go, which is what a request adds after the cached beginning of its
 conversation; the server also stops at its checkpoints, so the last few tokens of a long prompt are often read by themselves.
 
-- Up to 64 tokens, and every generated token, have one of two arithmetics, fixed when the model loads. With every MLP on RTX 20 or
-  RTX 30 cards, the matrices of the types IQ1 to IQ4 and Q2_K to Q6_K, the head among them, meet activations of 8 bits, a scale
-  every 32 values, and add up in integers ([40](TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)); all other
-  products are FP32. With MLPs in host memory
-  or a GeForce 10 or 16 card in the run, every product is FP32. Within either, the bits are the same on every card, wherever the
-  layers are cut, and with or without drafting.
+- Up to 64 tokens, and every generated token, are computed with FP32 products, and the bits are the same on every card,
+  wherever the layers are cut, and with or without drafting. `--row-inputs int8` is the faster form for a model that lies wholly
+  on RTX 20 or RTX 30 cards: the matrices of the types IQ1 to IQ4 and Q2_K to Q6_K, the head among them, meet activations of
+  8 bits, a scale every 32 values, and add up in integers
+  ([40](TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)). It **changes the output** and is not the default:
+  it passed on chats (below) and is undecided on long texts. `--row-inputs int16` rounds to 16 bits instead and has no
+  accuracy test for this model yet. With MLPs in host memory or a GeForce 10 or 16 card in the run every product is FP32
+  whatever the flag says. Windows of 16 copied tokens need the rounded rows on RTX 30 cards; with FP32 rows a copy window has
+  the drafter's 8.
+
+  The depth test of `int8` (29 Dec; against a run that writes every row exactly from the 64th token on, `int8` minus FP32 rows,
+  995 rows a text, six of nine texts, RTX A4000; the texts are not this model's own writing): **undecided on six texts**.
+
+  | tokens before | KLD | at most (95 %) | first choice, points | at least (95 %) | limits |
+  | --- | --- | --- | --- | --- | --- |
+  | 16,000 | +0.00094 | +0.00186 | -0.23 | -0.34 | +0.002 and -0.3 |
+  | 32,000 | +0.00212 | +0.00483 | -0.12 | -0.21 | +0.002 and -0.3 |
+
+  On these six the first choice at 16,000 and the KLD at 32,000 are outside the limits; at 32,000 one row of one text carries
+  +0.0019 of the +0.0021. The rule fixed beforehand gives a verdict on nine texts only, and the last three have not run.
+
+  The figures below are those of `--row-inputs int8`.
   UD-IQ3_XXS wholly on one RTX A4000 (140 W), context 16,896, FP16 keys and values, greedy, prompt read cold and ended where a reply
   starts, 128 tokens written, old new new old (75e4bce9df64 of 87c428d19 against 2c77c83bf262 with the switch): after 2,048 tokens
   55.67 and 56.00 ms a token before, 43.79 and 43.83 with it (-22 %); after 8,192 tokens 56.80 and 56.99 before, 44.75 and 44.78 with

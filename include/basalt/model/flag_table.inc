@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 c2886240e0e9155f528ccc7eef89d0bea86b94960ac5110691d31ad54efaa1c0
+// table sha256 31524780235cc681dbd6fbe10a7833d198a07487b52e530ddaaa033ff5bd2d35
 // models sha256 248d349094d13d75208990c8a03f089c450f515d6bf522fecce85e1d7af1394f
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -138,7 +138,7 @@ BASALT_FLAG(rope_scale, "--rope-scale", F64, false, false, 0xd, 0x0, 0, "", "", 
 BASALT_FLAG(rope_scaling, "--rope-scaling", String, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(route_prior, "--route-prior", Custom, false, false, 0x53, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(route_tail_skip, "--route-tail-skip", Custom, false, false, 0x53, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(row_inputs, "--row-inputs", Choice, false, false, 0x1, 0x0, 0, "auto|fp32|int16", "--row-inputs: auto, fp32 or int16, got '{value}'", "basalt")
+BASALT_FLAG(row_inputs, "--row-inputs", Choice, false, false, 0x405, 0x0, 0, "auto|fp32|int16|int8", "--row-inputs: auto, fp32, int16 or int8, got '{value}'", "basalt")
 BASALT_FLAG(script_filter, "--script-filter", Choice, true, false, 0x0, 0x0, 0, "auto|ban-cjk|ban-latin|off", "--script-filter: auto, ban-cjk, ban-latin or off", "basalt")
 BASALT_FLAG(seed, "--seed", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(serve, "--serve", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
