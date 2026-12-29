@@ -1142,7 +1142,13 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   timed, and the drafter is asked for the drafts of the widest window that pays, from the first step and after a window that broke off (before,
   as many as the last window had rows, so a window grew a row a step). Nor does a copy wait for a round of one row any more: without prices
   the policy times one such round before a copy window when none was timed in the last 64 rounds, and it did so with prices too, which cost a
-  whole step for one token at the head of a run of copies (one of 39 ms in a 27B's step log, RTX A4000, before ten windows of 16 rows). Step logs of a dense 27B on an RTX A4000 with the policy before
+  whole step for one token at the head of a run of copies (one of 39 ms in a 27B's step log, RTX A4000, before ten windows of 16 rows). On
+  another card the table's ratios still hold the policy's prices together: what it times moves all widths alike, and a width that has run is
+  priced by its own rounds. Only the one row goes by the table alone during a long run of copies, so where a row is cheaper against a window
+  than the table says (experts off the card, a slow link), copies that break often are taken a little too readily until a plain round is timed
+  again. Above the width up to which every size is worth its rows the policy offers whole tiles only; with prices it also offers a copy that
+  ends inside a tile as it is, at the table's price, or cuts it to the last full size, whichever gives more (a 27B's check of 9 to 16 rows costs
+  80 to 86 ms against 63 for 8). Step logs of a dense 27B on an RTX A4000 with the policy before
   (db6c921d9767, 128 tokens written after 2,048 read): 7 of 41 steps were the timed plain rounds; in 15 of 33 steps of the run without them every
   offered draft was kept, so the offer was the limit. Replayed on the host through the new policy: no plain round, and of the windows offered
   68 to 72 of 73 to 78 keep their width. With the prices arriving (fcfe85dea, the same card and file,

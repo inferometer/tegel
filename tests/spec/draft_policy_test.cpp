@@ -682,6 +682,15 @@ int run_wide_copy_test() {
         }
         check(priced.choose(1, 7, 40).lookup && !timed.choose(1, 7, 40).lookup,
               "after many windows a copy is taken at once with the model's prices; without them a round of one row is timed first");
+        // above 8 rows a check costs what 16 rows do: a copy of 9 to 15 rows runs as it is, or is cut to 8, by the prices
+        const double tile_check[16] = {39.5, 46.4, 55.3, 58.3, 61.2, 62.2, 63.0, 63.5, 82, 83, 84, 86, 87, 88, 88, 88};
+        const double tile_rest[16] = {};
+        DraftPolicy tiles(16, 0.03, true, 0.0);
+        tiles.whole_tiles_above(8);
+        tiles.shape(tile_check, tile_rest);
+        check(tiles.choose(1, 15, 40).t == 16, "a long copy takes the tile of 16 with the model's prices, before any was timed");
+        check(tiles.choose(1, 13, 40).t == 14, "a copy of 13 tokens runs as 14 rows where that beats 8");
+        check(tiles.choose(1, 8, 40).t == 8, "a copy of 8 tokens is cut to 8 rows where 9 cost what 16 do");
         reply(line, plain, between, probes);
         check(plain > 0, "without a shape the plain rounds are timed apart, as before");
         DraftPolicy poor(8, 0.03, true, 0.0);   // drafts that never hold: plain rounds, found without timing them first

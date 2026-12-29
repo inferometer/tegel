@@ -132,7 +132,9 @@ double DraftPolicy::lookup_rate(int match, bool sampled) const {
 
 bool DraftPolicy::offered(int t, int most, double e) const {
     if (t <= every_) return true;
-    if (t > most || (t & (t - 1)) != 0) return false;
+    if (t > most) return false;
+    if (shaped_) return (t & (t - 1)) == 0 || t == most;   // the model's prices say what a tile costs, also one that the proposal does not fill
+    if ((t & (t - 1)) != 0) return false;
     const bool known = base_n_[t] >= kTileTrials && round_ - seen_[t] <= std::max(rest_[t], kStale);
     return known || e >= kWholePromise * t;
 }
