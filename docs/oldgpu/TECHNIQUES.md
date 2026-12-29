@@ -1332,7 +1332,7 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 - **A model's own prices for its windows.** The policy priced a window of t rows by a line through the widths it had timed, and it learned them
   by trying: windows one row wider than the best, and at a start eight rounds in a row without the drafter to time a plain round. Where a model's
   kernels make 3 to 8 rows cost the same, the line is wrong and the trials are lost steps. A session can now hand the policy two numbers for each
-  width (`ModelSession::window_shape`: the window's check and the rest of the step; the 27B and Muse time them at the load, see below). With them
+  width (`ModelSession::window_shape`: the window's check and the rest of the step; Muse times them at the load, see below). With them
   no width is tried for its price, no plain round is
   timed, and the drafter is asked for the drafts of the widest window that pays, from the first step and after a window that broke off (before,
   as many as the last window had rows, so a window grew a row a step). Nor does a copy wait for a round of one row any more: without prices
@@ -1360,13 +1360,15 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   drafter on an RTX 3060, the first two replies after each of two starts, 256 tokens each, order A B B A (3ac61d4b3 against 005bce578): 87.0
   (the cold first arm), 90.1, 90.7 and 90.2 tokens a second, the same texts; the rounds of one row fell from 95 and 102 to 65 and 90 after one
   start and from 20 and 27 to 11 and 16 after the other. No gain is claimed for Qwen4.
-  - **Timed at the load, not written down.** The 27B first stated a table measured on one card, which is wrong on every other. The prices
-    are now timed on the running cards with the loaded file (`model::time_windows`, shared; the 27B where every card has the few-row kernel,
-    and Muse): behind a prompt of 256 made-up tokens the model's own window runs at 1, 2, 3, 4, 6, 8, 9, 12 and 16 rows, twice each, the
-    faster time counts, and the widths between lie on straight lines. 8 and 9 are both timed because kernels made for a few rows end there,
-    so a jump shows in the table and the policy prices it; no width is capped by a constant. The drafter's pass is timed the same way. The
-    engine log gives the seconds this took and how far the two times of a width lay apart. Not under `--reproducible`, where the policy
-    keeps its own first guess.
+  - **Timed at the load.** A model whose prices nobody wrote down has them timed on the running cards with the loaded file
+    (`model::time_windows`, shared; Muse uses it): behind a prompt of 256 made-up tokens the model's own window runs at 1, 2, 3, 4, 6, 8, 9,
+    12 and 16 rows, twice each, the faster time counts, and the widths between lie on straight lines. 8 and 9 are both timed because
+    kernels made for a few rows end there, so a jump shows in the table and the policy prices it; no width is capped by a constant. The
+    drafter's pass is timed the same way. The engine log gives the seconds this took and how far the two times of a width lay apart. Not
+    under `--reproducible`, where the policy keeps its own first guess. The 27B keeps its written table: with timed prices its twelve texts
+    were level on the card the table came from (RTX A4000, off, on, on, off, all replies equal: -0.2 % in the mean, one text 1.9 % slower
+    with four more single-row rounds in both loads) and the load took about 2 s longer. Whether timing is better on other cards is not
+    measured.
 - **The 27B's block drafter against llama.cpp, by text.** One RTX A4000 at its 140 W limit, Qwen3.8-27B UD-IQ3_XXS with the DFlash 2
   drafter, Tegel d15290d81dca with `--spec 8 --kv fp16` (the model's prices, above) against llama.cpp b13708 with its best count of
   drafts (5 a step). Twelve texts, 2,048 tokens read cold, then the same first 32 tokens of the reply given to both and 256 written; one
