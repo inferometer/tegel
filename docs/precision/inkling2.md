@@ -101,6 +101,21 @@ over 16,000, 32,000 and 60,000 tokens. The +- is the standard error over the rep
 These are distances from FP16, not from exact arithmetic, for three chats whose replies another model or people wrote. They do not change the
 default: [against exact arithmetic](../oldgpu/INKLING2_KV.md#kv) INT8 was measured on plain texts only.
 
+### The controllers' sums on older cards
+
+`src/oldgpu` adds the loop controllers' products in tiles with an order of sums of its own (every value stays FP32), which changes the
+logits' last bits. Scored on an RTX A4000 against the exact arm (the program before in turns of at most 64 tokens, decode kernels
+throughout), commit 8eb54821f before and c294610a7 after, the IQ4_NL pack. Limits: the one-sided 95 % upper bound of the paired KLD
+difference under +0.002, the lower bound of the top-token difference over -0.3 points. All three pass.
+
+| Rows compared | KLD before | KLD with the sums | Difference, upper bound | Same top token before, after | Difference in points, lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 40 conversations, 5,120 rows | 0.001555 | 0.001510 | -0.000045, +0.000004 | 98.77 %, 98.91 % | +0.137, +0.018 |
+| 8 texts at 16,000 tokens, 7,960 rows | 0.003119 | 0.003105 | -0.000013, +0.000031 | 98.42 %, 98.48 % | +0.063, -0.037 |
+| 8 texts at 32,000 tokens, 7,960 rows | 0.003427 | 0.003482 | +0.000055, +0.000191 | 98.42 %, 98.38 % | -0.038, -0.169 |
+
+[The kernels and their speed](../oldgpu/INKLING2.md#output).
+
 ### Cost of the tensor-core INT8 reader
 
 The tensor-core reader (full-attention rows of an INT8 cache at 32,768 keys and more) rounds the query and the softmax probabilities to fp16 where the scalar reader keeps fp32, so it is a distinct rounding and costs a little quality. It acts only under `--kv int8`; `--kv fp16` and `--kv fp8` keep their own tensor-core reader and shallower INT8 rows the scalar reader, unchanged.

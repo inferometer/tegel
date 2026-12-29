@@ -31,6 +31,9 @@ bool cores_can(const Cores& a, const char*& why);
 /// A prompt's rows, heads of 256 or 512 values (a head of 128 has no plan here: a kernel that takes four
 /// rows a block runs at the memory's rate there, and the plans tried here took 13 to 15 % longer). `two`: queries, softmax
 /// weights and derived keys as two FP16 terms each, as attend_few_on_cores has them; else every value is rounded to FP16 once.
+/// On a card with 64 KB of shared memory a block, heads of 512 are fastest where `out` lies apart from `q` and there is no
+/// gate: a block then keeps its queries in their place of `out` until the sums go there, and takes four times the queries in
+/// two terms; the bits are the same either way. The same holds for attend_few_on_cores.
 /// Throws where cores_can() is false.
 void attend_on_cores(const Cores& a, int rows, bool two, void* stream);
 /// A few rows (written ones, a window of drafts): the keys in parts on the grid of positions, every part a block of its

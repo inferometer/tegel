@@ -86,6 +86,9 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   before and 1,567 ms after.
   A chunk borrows the places its own rows need, in pieces of 512: a turn of 600 tokens in a chat takes the places of 1,024 rows, not of
   the longest chunk, so fewer experts leave the card and come back.
+  When the loan ends, all the places a loan can take are given out anew, to the experts the reply misses first: a reply's first hundred
+  tokens then find 2 to 5 points more of their experts on the card (RTX 2070, turns of 762 to 2,400 new tokens), and a conversation of
+  six turns with 256 tokens written each is 1 to 4 % shorter ([lent places](TECHNIQUES.md#5-lend-expert-places-to-long-chunks)).
 - 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime; `--vram-reserve-mib` changes it.
   Another 244 MiB of the first card are left for a copy of the conversation's state, which only the server takes.
 
@@ -124,7 +127,7 @@ On a page of their own: [INKLING2_KV.md](INKLING2_KV.md).
   `--max-context 16384`) the 8,191 tokens were read 13.5 % faster: 4,823 and 4,895 ms before, 4,284 and 4,280 ms after, same tokens.
 - The controllers' two products have sums of an order of their own since commits a6f43c150 and c294610a7, and the router's product of a
   chunk runs in tiles since 09c63ddb0. This changes the controllers' bits and so the logits, by rounding noise only: every value stays
-  FP32. The accuracy run that clears it (conversations and prompts of 16,000 and 32,000 tokens against the exact arm) has NOT run yet.
+  FP32. [The accuracy run](#the-controllers-sums-against-the-exact-arm) clears it.
   The down product gives a warp a tile of rows and outputs (eight rows and four outputs from 32 rows on, four and four below, one output
   of one row for a written token); a lane adds every 32nd four of a row in order, the lanes' sums are folded in halves as Basalt-Ampere's
   controllers fold theirs, and the first and the second half of a lane's fours are summed apart. The up product keeps an output's
@@ -237,6 +240,22 @@ another text.
 
 Not compared with llama.cpp: other texts, long contexts (nothing past token 300, so the 1,024-token windows never filled), prompts of
 more than one chunk, the second card. The second card gives the same output as one card alone.
+
+### The controllers' sums against the exact arm
+
+The new order of the controllers' sums changes the logits' last bits, so both programs were scored against the exact arm on a rented
+RTX A4000 (sm_86), the IQ4_NL pack, 8eb54821f before and c294610a7 with the sums. The exact arm is the program before in turns of at
+most 64 tokens with the decode kernels throughout. The limits are a one-sided 95 % upper bound of the paired KLD difference under +0.002
+and a lower bound of the top-token difference over -0.3 points; all three rows pass.
+
+| Rows compared | KLD before | KLD with the sums | Difference, upper bound | Same top token before, after | Difference in points, lower bound |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 40 conversations, 5,120 rows | 0.001555 | 0.001510 | -0.000045, +0.000004 | 98.77 %, 98.91 % | +0.137, +0.018 |
+| 8 texts at 16,000 tokens, 7,960 rows | 0.003119 | 0.003105 | -0.000013, +0.000031 | 98.42 %, 98.48 % | +0.063, -0.037 |
+| 8 texts at 32,000 tokens, 7,960 rows | 0.003427 | 0.003482 | +0.000055, +0.000191 | 98.42 %, 98.38 % | -0.038, -0.169 |
+
+Directly against each other the two programs have a KLD of 0.0002 to 0.0005 and the same likeliest token in 99.4 to 99.7 % of the rows:
+rounding noise, as between two exact runs.
 
 ## Pictures
 
