@@ -157,7 +157,7 @@ text llama.cpp first wrote a reply without drafts, and all three loads then cont
   `e5597727d`, one run a text, the same replies under both limits): the ten full texts by the time for a token 122.8 tok/s with a
   limit of 4 and 122.6 with 8; all twelve (2,821 tokens) 124.5 and 123.8. By text 4 against 8: within 3 % on nine, chat_a 168.7
   against 178.4, prose_docs 124.0 against 130.1, chat_b (121 tokens) 149.8 against 135.9. The legal text writes 90.0 and 89.1, the
-  novel 110.3 and 108.0; without drafts this pack writes about 84 after 2,048.
+  novel 110.3 and 108.0; without drafts Tegel was not run on these texts (83.5 after 2,048 on the speed text above).
 - Reading the 2,048 tokens: 2,531 tok/s against 1,515 (llama.cpp with two layers' experts on the CPU).
 
 ## On the real model
