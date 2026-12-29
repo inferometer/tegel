@@ -803,10 +803,22 @@ void test_required_ops_without_ple_geometry() {
     if (!p.supported) std::printf("%s", p.reason.c_str());
 }
 
+/// --row-inputs: auto rounds only for the model it was measured with, and there with RTX 30 cards alone.
+void test_row_inputs() {
+    constexpr int64_t k35B = 32, kFlashNext = 48;   // GDN value heads
+    for (const int cc : {6, 7, 8}) {
+        check(shape::rows_in_int16("auto", k35B, cc) == (cc == 8), "row inputs: auto rounds the 35B-A3B's on RTX 30 cards alone");
+        check(!shape::rows_in_int16("auto", kFlashNext, cc), "row inputs: auto keeps Flash-Next's in FP32");
+        for (const int64_t heads : {k35B, kFlashNext})
+            check(shape::rows_in_int16("int16", heads, cc) && !shape::rows_in_int16("fp32", heads, cc), "row inputs: a named form is taken for both models");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_abi_metadata();
+    test_row_inputs();
     test_extension_lookup_through_device();
     test_experts_layout_parser();
     test_planner_refusals();

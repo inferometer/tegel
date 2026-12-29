@@ -152,6 +152,7 @@
 "                       which CHANGES THE OUTPUT (some replies are worded differently); auto (default): the\n"
 "                       model's own rule. fp32 is the way back.\n"
 "                       Qwen4-35B-A3B: auto is int16 where every card of the run is an RTX 30, else fp32; no int8\n"
+"                       Its larger sister: auto is fp32, for int16 is not measured there; no int8\n"
 "                       The dense models (docs/configuration): auto is int16 where every card of the run is an RTX 30,\n"
 "                       the whole model lies on the cards and the file is led by the types IQ1 to IQ3, the kind\n"
 "                       its accuracy was measured with; else fp32, and int16 is there by the flag\n"
