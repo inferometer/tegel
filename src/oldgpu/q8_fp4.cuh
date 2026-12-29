@@ -21,8 +21,8 @@ ROW_FN uint2 e2m1_twice(uint32_t q) {
 /// A group of 32 values is half a block: two scales, m 2^(e - 10) with m the mantissa's four bits and e at least 1. The unit
 /// is the smaller power of two over 2 (the codes come as twice their values), a factor its mantissa times what its power is
 /// larger by. Where the powers lie further apart than kQ8Fp4Apart, the unit is the larger one over 2^kQ8Fp4Apart and the
-/// smaller scale's factor loses the bits below it: under 2^-15 of the group. No pair of the published Qwen3.8-27B file is
-/// wider than 2^8.
+/// smaller scale's factor loses the bits below it: under 2^-15 of the group. The widest pair counted in a published
+/// file is 2^8 (docs/oldgpu/TECHNIQUES.md, 40).
 inline constexpr int kQ8Fp4Apart = 12;   ///< 15 * 2^12 * (16 values * 12 * 127) stays a 32-bit sum
 template <>
 struct Q8Span<QuantFormat::NVFP4> {
