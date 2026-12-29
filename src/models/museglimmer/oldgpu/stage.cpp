@@ -208,7 +208,7 @@ bool embedding_rows(const Pack& pack, const uint8_t* file, const int32_t* tokens
     return true;
 }
 
-bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
+bool Stage::embed(const int32_t* tokens, int rows, std::string& err, const PictureRow& picture) {
     const core::OnDevice on(s_.device);
     const int i = embeds_++ % 2;
     float* const held = emb_h_[i];
@@ -216,6 +216,10 @@ bool Stage::embed(const int32_t* tokens, int rows, std::string& err) {
     const size_t E = static_cast<size_t>(g_.n_embd);
     for (size_t r = 0; r < static_cast<size_t>(rows); ++r) {
         float* const v = held + r * E;
+        if (const float* seen = picture ? picture(static_cast<int>(r)) : nullptr) {   // in place of the embedding and its norm
+            std::copy_n(seen, E, v);
+            continue;
+        }
         const double mean = std::transform_reduce(v, v + E, 0.0, std::plus<>(), [](float a) { return static_cast<double>(a) * a; }) / static_cast<double>(E);
         const float to = static_cast<float>(1.0 / std::sqrt(mean + g_.rms_eps));
         for (size_t c = 0; c < E; ++c) v[c] *= to;

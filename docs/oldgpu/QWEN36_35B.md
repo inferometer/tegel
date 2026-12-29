@@ -35,7 +35,7 @@ bin/tegel serve models/Qwen3.6-35B-A3B-UD-IQ2_M.basalt
   `--mtp-source FILE` takes the layer from a GGUF that holds it alone. Its 256 experts become the layer behind the model's 40 in `experts`
   and are placed like any other layer's. A pack without them does not draft. Conversion with `--mtp-source` has read bartowski's published file
   ([Drafting](#drafting)).
-- `--mmproj` is refused: this runtime reads no pictures yet.
+- `--mmproj` and `--vision` are refused with a sentence: this runtime reads no pictures yet.
 - A pack made from the BF16 checkpoint for Blackwell cards (NVFP4 experts) is not read by this runtime's CPU path and has its drafter's
   experts in a section of their own: convert a GGUF.
 

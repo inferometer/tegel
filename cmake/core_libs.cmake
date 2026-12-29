@@ -71,7 +71,9 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/prefill/mmq/instances/mmq_iq1_m.cu
     src/prefill/mmq/instances/mmq_iq2_xxs.cu
     src/prefill/mmq/instances/mmq_iq2_xs.cu
+    src/prefill/mmq/instances/mmq_iq2_xs_bytes.cu
     src/prefill/mmq/instances/mmq_iq2_s.cu
+    src/prefill/mmq/instances/mmq_iq2_s_bytes.cu
     src/prefill/mmq/instances/mmq_iq3_xxs.cu
     src/prefill/mmq/instances/mmq_iq3_s.cu
     src/prefill/mmq/instances/mmq_iq4_nl.cu
@@ -83,6 +85,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/prefill/mmq/instances/mmq_q5_0.cu
     src/prefill/mmq/instances/mmq_q5_1.cu
     src/prefill/mmq/instances/mmq_q2_k.cu
+    src/prefill/mmq/instances/mmq_q2_k_bytes.cu
     src/prefill/mmq/instances/mmq_q3_k.cu
     src/prefill/mmq/instances/mmq_q4_k.cu
     src/prefill/mmq/instances/mmq_q5_k.cu

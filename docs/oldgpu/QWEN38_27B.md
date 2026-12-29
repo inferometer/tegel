@@ -258,7 +258,7 @@ measured on other RTX cards. With this file its logits were not compared with a 
 
 ## Not there yet
 
-One conversation at a time, no images, `--kv fp16` only, no `--kv-resident`, no rope scaling, and at most two cards.
+One conversation at a time, `--kv fp16` only, no `--kv-resident`, no rope scaling, and at most two cards.
 
 `--kv int8` is refused for this model on these cards. The attention it shares with Qwen3.6-35B-A3B has 8-bit cells (codes with a scale
 for each 32 values, 272 bytes a cell instead of 512), and there they are measured
@@ -268,3 +268,28 @@ A long prompt read in one piece and the same prompt cut by the conversation cach
 the rest) have different last digits, because a long piece's rounding depends on the rows it holds. That is the server's and this runtime's
 shared code; it was measured with Qwen3.6-35B-A3B ([there](QWEN36_35B.md#on-the-real-model): mean KLD 0.00133 between the two, both level
 against llama.cpp), not with this model.
+
+## Pictures and video
+
+**Pictures: tested; video: not tested.**
+
+`--vision` with a pack that holds the model's projector (`mmproj-BF16.gguf` of the GGUF's repository,
+0.93 GB; `tools/convert/convert.py --mmproj FILE --into PACK --undo-dir DIR`). The tower's weights wait in RAM. A request's pictures are
+encoded on the first card, on every card family and without cuBLAS: in its free memory when 256 MiB more than the encoder needs are
+free, else in the end of the KV cache, whose cells of the conversation wait in RAM meanwhile and come back before the model runs; a KV
+cache smaller than the encoder's need leaves the CPU encoder. The tower's layers stream through the region, so the need follows the
+picture (about 245 MiB for 250 to 300 cells, measured below). Picture cells take the three-axis rotary positions of the release, and a saved
+conversation names its pictures, so states of a start with `--vision` and of one without do not mix. Video comes as groups of two frames
+through the same encoder.
+
+Measured on an RTX A4000 (UD-IQ3_XXS, context 32,768): three drawn pictures with known answers (counted shapes, a number and a word
+to read, the tallest of four bars) answered right in three placements each, a picture of 250 to 300 cells encoded on the card in 93 to
+95 ms with 240 to 249 MiB borrowed, and the text's logits the same bits with and without `--vision` at 4,000 and at 64 tokens. Before
+the tower's layers streamed the same pictures took 166 to 186 ms and 1,105 MiB. Not run yet: video, a saved conversation with
+pictures, the loan from the KV cache (the card had the memory free), a GTX 10 card.
+
+What the model itself misreads: a drawing of four lines of capitals and digits 64 pixels high (TEGEL / 4172 / code word: / WALNUT) in
+pictures of 400 to 640 cells was read with a digit lost and the word changed, on each of seven grids. llama.cpp (b13040, UD-Q3_K_XL,
+the same projector, on the CPU) misread the pictures of 400, 512 and 640 cells in the same way. The same drawing with letters of 128
+pixels in 800 cells, and one line with the same number in 250 cells, were read right (the second by llama.cpp too). Tegel's encoder rows for these pictures
+differ from llama.cpp's by 0.004 in the median cell and 0.10 in the worst (relative), so this is the model's reading, not the engine's.
