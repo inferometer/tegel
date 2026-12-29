@@ -40,6 +40,11 @@ public:
         int max_rows = 0;
         int own_rows = 0;                                    ///< chunks of more rows borrow places (ready); 0: none does
         uint64_t lent_bytes = 0;                             ///< what the owner's buffers for such a chunk take on the main card (lent)
+        /// When a chunk's loan ends, every place a loan can take is given out anew, not only those it took: to the experts the
+        /// written tokens miss first, which are streamed to the card anyway. Elsewhere a miss needs 1.5 times a resident's use,
+        /// and after a read every resident has the prompt's rows behind it, so a reply's own experts get on the card through
+        /// emptied places only. Inkling 2 Mini on an RTX 2070: 2 to 4.5 points more of a 64-token reply's experts on the card.
+        bool reply_places = false;
         uint64_t picture_bytes = 0;                          ///< what the owner's picture encoder may borrow of the main card at most (lend_pictures; the experts of those places keep a copy in RAM); 0: it has none
         bool full_chunks = false;                            ///< the context holds more than one chunk of max_rows
         double half_life = core::ExpertHeat::kHalfLife;      ///< tokens in which a use of an expert loses half its weight
@@ -77,8 +82,10 @@ public:
     /// card, and lent() is the owner's memory. The buffers end where the longest chunk's do, so a chunk that needs less
     /// leaves the places before them their experts. A shorter one, or a decoded row, gives the places back, empty, and the
     /// experts used next take them.
-    bool ready(int rows, uint64_t bytes, std::string& err);
-    uint8_t* lent() const { return lent_at_ + (s_.lent_bytes - lent_now_); }
+    /// `ring`: the upload ring's parts beside a side's own for this chunk (-1: all it has); with fewer the loan begins
+    /// later (ExpertSide::loan).
+    bool ready(int rows, uint64_t bytes, std::string& err, int ring = -1);
+    uint8_t* lent() const { return lent_at_ + lent_begin_; }
     /// The main card's last places for a picture encoder, at least `bytes`, with no work on the stage's streams: their experts
     /// leave the card as a long chunk's do, and the next ready() gives the places back, empty. Null without `err`: they are too
     /// few, and nothing has moved.
@@ -238,11 +245,13 @@ private:
     int64_t taken_ = 0, taken_most_ = 0;         ///< the places the K/V has now, and at the full context
     enum class Loan { None, Chunk, Pictures };
     /// Gives the last places to a long chunk's buffers of `need` bytes or to the picture encoder, or back to the experts.
-    bool lend(Loan to, uint64_t need, std::string& err);
+    bool lend(Loan to, uint64_t need, int ring, std::string& err);
     Loan loan_ = Loan::None;                     ///< since the last ready() or lend_pictures()
     uint64_t lent_now_ = 0;                      ///< bytes of the owner's buffers while a chunk has the loan
     uint8_t* picture_at_ = nullptr;              ///< the encoder's memory while it has the loan, and its bytes; null: too few places
     uint64_t picture_room_ = 0;
+    int ring_now_ = -1;                          ///< the ring's parts the loan was asked with
+    uint64_t lent_begin_ = 0;                    ///< where the owner's memory of this loan begins, from lent_at_
     uint8_t* lent_at_ = nullptr;                 ///< the owner's, of the longest chunk
     static constexpr uint64_t kLentGap = core::ExpertCache::kReadPast;   ///< before the buffers, zeros: the last loads of the place before read them
     std::vector<std::pair<int, void*>> apart_;   ///< long chunks' memory on a card with room for it beside every expert, or for too few experts to lend
