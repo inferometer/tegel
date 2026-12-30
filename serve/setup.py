@@ -702,8 +702,8 @@ class Setup:
 
     def _rows(self) -> list[dict]:
         """What there is to choose from: the packs that are here, then the models, each with the sizes that are not
-        here; of both the ones that fit best first, a model that still owes a test (`unproven`) behind the others that run, the model behind the
-        link last."""
+        here; of both the ones that fit best first and of equal ones in the order of the table, a model that still owes a test (`unproven`)
+        behind the others that run, the model behind the link last."""
         packs = self._packs()
         models, found = self._models(packs), self.found[0]["model"] if self.found else None
         here = [self._row(m["id"], [m], packs) | {"about": m["pack"] if self._pack(m).exists() else words.unchecked(m["pack"]),
@@ -723,10 +723,22 @@ class Setup:
             if r["id"] != found and any(m["model"] == r["id"] and m["pack"] in packs for m in models):
                 r["name"] = words.ANOTHER + r["name"]
         late = {m["model"] for m in models if m.get("unproven")}          # behind every other model that runs: a test of it is owed
-        return [*sorted(here, key=lambda m: rank.index(m["fit"])),
+        place = self._places(packs)
+        return [*sorted(here, key=lambda m: (rank.index(m["fit"]), *place[m["id"]])),
                 *sorted(out, key=lambda m: len(rank) if m["id"] == found else max(rank.index(m["fit"]), len(rank) - 1.5 if m["id"] in late else 0))]
 
     def _row(self, name: str, entries: list[dict], packs: dict[str, dict], missing: bool = False) -> dict:
+    def _places(self, packs: dict[str, dict]) -> dict[str, tuple[int, bool]]:
+        """By id, what sorts the packs that are here and fit equally: the place of the model in the table, one that is not in it last, then
+        whether another size of the model that is here would be chosen before this one."""
+        models = list(dict.fromkeys(m["model"] for m in table.load()))
+        out = {}
+        for m in packs.values():
+            sizes = sorted((s for s in packs.values() if s["model"] == m["model"]), key=table.download_bytes)
+            pick, _ = table.preselected([(s, self._fit(s)) for s in sizes])
+            out[m["id"]] = models.index(m["model"]) if m["model"] in models else len(models), m is not pick
+        return out
+
         """`missing`: only with the sizes that are not in the folder. What is recommended is said of all."""
         fits = [self._fit(m) for m in entries]
         sizes = [self._size(m, f, m["pack"] in packs) for m, f in zip(entries, fits)]

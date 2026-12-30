@@ -680,6 +680,21 @@ def test_a_size_that_is_there_is_not_listed_among_the_others(pc, tmp_path, monke
 
 def test_the_command_for_later_is_short(tmp_path):
     def command(engine, config):
+def test_packs_that_fit_equally_stand_in_the_order_of_the_table(pc, tmp_path, monkeypatch):
+    names = {"qwen4/UD-IQ1_S": "z1", "qwen4/UD-IQ3_XXS": "z2", "qwen4/UD-IQ4_XS": "z3", "nemochonk/UD-Q4_K_XL": "a"}
+    entries = [{**m, "pack": names[m["id"]] + ".basalt"} for m in table_as_shipped() if m["id"] in names]
+    monkeypatch.setattr(table, "load", lambda: entries)
+    (tmp_path / "models").mkdir()
+    for name in names.values():
+        (tmp_path / f"models/{name}.basalt").write_bytes(b"ready")
+    pc.check()
+    arrive(pc, "choose")
+    here = [m for m in pc.view()["models"] if m["installed"]]
+    assert len(here) == 4 and here[0]["id"] == "qwen4/UD-IQ4_XS"                          # what Enter takes, and not the first by file name
+    order = [("good", "slow", "poor", "no").index(m["fit"]) * 10 + (m["name"] != here[0]["name"]) for m in here]
+    assert order == sorted(order)
+
+
         return guided.Setup(str(engine), tmp_path, config)._later()
     assert command(ROOT / "bin/tegel", ROOT / "basalt_config.json") == (
         "basalt_config.json", str(ROOT), [os.path.join("bin", "tegel"), "serve", "--config", "basalt_config.json"])
