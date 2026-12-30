@@ -162,6 +162,21 @@ int main() {
     check(ok, "a part of small experts leaves nothing of the large ones before it, on the card or in host memory");
     two.close();
 
+    {   // uploads beside decoded tokens: more loose experts at once than there are staged blobs, between two that go straight
+        ExpertCard beside;
+        std::vector<ExpertCard::Resident> first;
+        for (int e = 0; e < 4; ++e) first.push_back({loose.data() + (size_t) e * kBlob, {kBlob, 0}});
+        ok = beside.open({device, s, kBlob, kParts, kPart}, err) && beside.fill(first, 1, kExperts, err);
+        for (int round = 0; ok && round < 2; ++round) {
+            const auto from = [&](int p) { return 40 + 4 * round + p; };
+            for (int p = 0; p < 4; ++p) beside.upload(p, (p % 3 == 0 ? pinned : loose.data()) + (size_t) from(p) * kBlob, {kBlob, 0}, p % 3 == 0);
+            ok = beside.uploads().collect(true, err);
+            for (int p = 0; p < 4; ++p) ok &= same(beside.place(p), from(p));
+        }
+        check(ok, "locked experts go straight to their places, others through the staged blobs");
+        beside.close();
+    }
+
     // RAM has a form of its own: a part's experts from there and from the file end up alike, those that leave go back in it
     const SwappedHalves form(kBlob);
     const ExpertCard::Size swapped{kBlob, 0, &form};
@@ -234,14 +249,6 @@ int main() {
         own.upload(12, loose.data() + 65 * kBlob, swapped, false, {home, swapped});
         ok &= own.uploads().collect(true, err) && same(own.place(12), 65) && !own.ram_form(12) && in_ram(home, 12);
         check(ok, "a card's places may hold their experts in RAM's form");
-        // more loose ones at once than there are staged blobs, between two that go straight
-        const int from[] = {40, 41, 42, 43};
-        for (int i = 0; i < 4; ++i) own.upload(13 + i, (i % 3 == 0 ? pinned : loose.data()) + (size_t) from[i] * kBlob, {kBlob, 0}, i % 3 == 0);
-        ok = own.uploads().collect(true, err);
-        for (int i = 0; i < 4; ++i) ok &= same(own.place(13 + i), from[i]);
-        for (int i = 0; i < 3; ++i) own.upload(13 + i, loose.data() + (size_t) (44 + i) * kBlob, {kBlob, 0}, false);
-        ok &= own.uploads().collect(true, err) && same(own.place(13), 44) && same(own.place(14), 45) && same(own.place(15), 46);
-        check(ok, "locked experts go straight to their places, others through the staged blobs");
         some.assign({7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19});
         ok = own.turn(some, swapped, false, err) && cudaStreamSynchronize(s) == cudaSuccess && own.settled(err);
         for (int p = 13; p < 20; ++p) ok &= same(own.place(p), p) && !own.ram_form(p);
