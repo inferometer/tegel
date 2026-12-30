@@ -324,6 +324,14 @@ void attention(const Layer& l, std::mt19937& rng) {
                     expect(same(parts2.host(), on_cores), name + ": the same bits in two calls" + tag);
                 }
                 as_first_card(name + tag, on_cores);
+                if (two) {   // a gate that is open (its sigmoid is 1) keeps a call from the plan of RTX 30 cards (gqa_cores_teams.hpp)
+                    const Dev<float> open(Floats(q_last.size(), INFINITY));
+                    Dev<float> gated(q_last.size());
+                    gqa::Cores b = c;
+                    b.gate = open.p, b.out = gated.p;
+                    gqa::attend_on_cores(b, l.rows, two, nullptr);
+                    expect(same(gated.host(), on_cores), name + ": the same bits by either plan of a block" + tag);
+                }
             }
             // a few rows: the keys in parts, a row's parts its own; two FP16 terms, so close to the FP32 kernel
             const int few = std::min(l.rows, 8);
