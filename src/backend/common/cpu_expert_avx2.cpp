@@ -359,6 +359,26 @@ inline __m256 softcap_ps(__m256 x, __m256 cap) {
     const __m256 minus = _mm256_and_ps(_mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_LT_OQ), _mm256_set1_ps(-0.0f));
     return _mm256_xor_ps(softcap_positive_ps(_mm256_xor_ps(x, minus), cap), minus);
 }
+inline __m256 gelu_tanh_ps(__m256 x) {
+    const __m256 inner = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(0.044715f), _mm256_mul_ps(x, x)), x, x);
+    const __m256 half = _mm256_mul_ps(_mm256_set1_ps(0.5f), x);
+    const __m256 t = softcap_ps(_mm256_mul_ps(_mm256_set1_ps(0.7978845608028654f), inner), _mm256_set1_ps(1.0f));
+    return _mm256_fmadd_ps(half, t, half);
+}
+
+/// out[i] = act(g[i], u[i]), eight at a time; the last ones beside zeros.
+template <typename Act>
+inline void gated(const float* g, const float* u, float* out, int n, Act act) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(out + i, act(_mm256_loadu_ps(g + i), _mm256_loadu_ps(u + i)));
+    if (i == n) return;
+    const size_t rest = static_cast<size_t>(n - i) * sizeof(float);
+    alignas(32) float a[8] = {}, b[8] = {};
+    std::memcpy(a, g + i, rest);
+    std::memcpy(b, u + i, rest);
+    _mm256_store_ps(a, act(_mm256_load_ps(a), _mm256_load_ps(b)));
+    std::memcpy(out + i, a, rest);
+}
 
 }  // namespace
 
@@ -381,29 +401,22 @@ bool cpu_expert_rows_avx2(QuantFormat fmt, const uint8_t* w, int64_t row_bytes, 
 }
 
 void cpu_expert_swiglu_avx2(const float* g, const float* u, float* out, int n) {
-    int i = 0;
-    for (; i + 8 <= n; i += 8)
-        _mm256_storeu_ps(out + i, _mm256_mul_ps(silu_ps(_mm256_loadu_ps(g + i)), _mm256_loadu_ps(u + i)));
-    if (i == n) return;
-    alignas(32) float a[8] = {}, b[8] = {};
-    std::memcpy(a, g + i, static_cast<size_t>(n - i) * sizeof(float));
-    std::memcpy(b, u + i, static_cast<size_t>(n - i) * sizeof(float));
-    _mm256_store_ps(a, _mm256_mul_ps(silu_ps(_mm256_load_ps(a)), _mm256_load_ps(b)));
-    std::memcpy(out + i, a, static_cast<size_t>(n - i) * sizeof(float));
+    gated(g, u, out, n, [](__m256 a, __m256 b) { return _mm256_mul_ps(silu_ps(a), b); });
 }
 
 void cpu_expert_swiglu_softcapped_avx2(const float* g, const float* u, float* out, float gate_cap, float up_cap, int n) {
     const __m256 gc = _mm256_set1_ps(gate_cap), uc = _mm256_set1_ps(up_cap);
-    const auto act = [&](__m256 a, __m256 b) { return _mm256_mul_ps(_mm256_div_ps(softcap_ps(a, gc), one_plus_exp_neg_ps(a)), softcap_ps(b, uc)); };
-    int i = 0;
-    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(out + i, act(_mm256_loadu_ps(g + i), _mm256_loadu_ps(u + i)));
-    if (i == n) return;
-    const size_t rest = static_cast<size_t>(n - i) * sizeof(float);
-    alignas(32) float a[8] = {}, b[8] = {};
-    std::memcpy(a, g + i, rest);
-    std::memcpy(b, u + i, rest);
-    _mm256_store_ps(a, act(_mm256_load_ps(a), _mm256_load_ps(b)));
-    std::memcpy(out + i, a, rest);
+    gated(g, u, out, n, [=](__m256 a, __m256 b) { return _mm256_mul_ps(_mm256_div_ps(softcap_ps(a, gc), one_plus_exp_neg_ps(a)), softcap_ps(b, uc)); });
+}
+
+void cpu_expert_swiglu_clamped_avx2(const float* g, const float* u, float* out, float gate_max, float up_limit, int n) {
+    // The limit comes first: these instructions return their second operand where one is NaN, as the scalar's comparisons do.
+    const __m256 gm = _mm256_set1_ps(gate_max), hi = _mm256_set1_ps(up_limit), lo = _mm256_set1_ps(-up_limit);
+    gated(g, u, out, n, [=](__m256 a, __m256 b) { return _mm256_mul_ps(silu_ps(_mm256_min_ps(gm, a)), _mm256_max_ps(lo, _mm256_min_ps(hi, b))); });
+}
+
+void cpu_expert_gelu_tanh_avx2(const float* g, const float* u, float* out, int n) {
+    gated(g, u, out, n, [](__m256 a, __m256 b) { return _mm256_mul_ps(gelu_tanh_ps(a), b); });
 }
 
 void cpu_expert_relu2_capped_avx2(float* x, float cap, int n) {
@@ -428,6 +441,8 @@ bool cpu_expert_rows_avx2(QuantFormat, const uint8_t*, int64_t, int, const float
 }
 void cpu_expert_swiglu_avx2(const float*, const float*, float*, int) {}
 void cpu_expert_swiglu_softcapped_avx2(const float*, const float*, float*, float, float, int) {}
+void cpu_expert_swiglu_clamped_avx2(const float*, const float*, float*, float, float, int) {}
+void cpu_expert_gelu_tanh_avx2(const float*, const float*, float*, int) {}
 void cpu_expert_relu2_capped_avx2(float*, float, int) {}
 
 }  // namespace basalt::backend::common
