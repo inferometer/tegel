@@ -42,6 +42,13 @@ int main(int argc, char** argv) {
           "an old GPU's reserve: its model's own, at least 700 where the driver pages");
     check(old_gpu_reserve_mib(kQwen35MoeReserve.mib, false) == 512 && old_gpu_reserve_mib(kQwen35MoeReserve.mib, true) == 700,
           "qwen35moe on an old GPU: 512, and 700 where the driver pages");
+    for (const VramReserveDefault* d : {&kMistral5Reserve, &kNemotronhReserve, &kQwen35MoeReserve})
+        check(old_gpu_reserve_bytes(false, 0, d->mib, false) == uint64_t{512} << 20 && old_gpu_reserve_bytes(false, 0, d->mib, true) == uint64_t{700} << 20,
+              std::string(d->arch) + " on an old GPU: 512 MiB, and 700 where the driver pages");
+    for (const bool pages : {false, true})
+        check(old_gpu_reserve_bytes(true, 0, 512, pages) == 0 && old_gpu_reserve_bytes(true, 333, 512, pages) == uint64_t{333} << 20 &&
+              old_gpu_reserve_bytes(true, -1, 512, pages) == 0,
+              std::string("an old GPU's reserve: a value given is kept") + (pages ? " where the driver pages" : ""));
     check(kQwen4expSmallCardReserveMib == 300 && kQwen4expSmallCardReserveMib < kQwen4expReserve.mib, "qwen4exp: small-card reserve 300");
     check(resolve_vram_reserve(false, 0, kQwen4A3bReserve.mib, kFloor).mib == 544, "qwen4exp-a3b: the default clears the platform floor");
     check(resolve_vram_reserve(false, 0, kQwen4A3bReserve.mib, 256).mib == 544, "qwen4exp-a3b: and the paging drivers' floor");

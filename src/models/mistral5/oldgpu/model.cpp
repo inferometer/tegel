@@ -14,7 +14,6 @@
 #include "models/mistral5/vision.hpp"
 #include "oldgpu/cells.hpp"
 #include "oldgpu/lay.hpp"
-#include "oldgpu/reserve.hpp"
 #include "oldgpu/window.hpp"
 
 #include <algorithm>
@@ -271,7 +270,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     const int chunk = static_cast<int>(std::min<int64_t>(given ? req.prompt_chunk : context_ > kLongChunk ? kLongChunk : kChunk, context_));
     s.cpu_share = req.prefill_cpu_share;
     backend::common::set_cpu_threads(req.pool_workers);
-    s.keep_free = basalt::oldgpu::reserve_bytes(req, models::kMistral5Reserve.mib);
+    s.keep_free = models::old_gpu_reserve_bytes(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, platform::gpu_memory_pages());
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, pack_, s.ranked, err_)) return fail(err_);
     if (req.vision) {

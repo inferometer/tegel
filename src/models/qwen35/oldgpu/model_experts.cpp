@@ -20,7 +20,6 @@
 #include "oldgpu/expert_ranking.hpp"
 #include "oldgpu/experts_layout.hpp"
 #include "oldgpu/lay.hpp"
-#include "oldgpu/reserve.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -102,7 +101,7 @@ bool Model::lay_experts(const model::LoadRequest& req, std::vector<Stage::Setup>
     first.cpu_share = req.prefill_cpu_share;
     first.int8_kv = int8_kv_;
     // the routed variant's entry of the one table of reserves, raised where the driver pages device memory (Windows, WSL2)
-    const uint64_t reserve = basalt::oldgpu::reserve_bytes(req, models::kQwen35MoeReserve.mib);
+    const uint64_t reserve = models::old_gpu_reserve_bytes(req.vram_reserve_given, req.vram_reserve_mib, models::kQwen35MoeReserve.mib, platform::gpu_memory_pages());
     first.keep_free = reserve + core::pin_mapping_bytes(pack_.experts_range.bytes);   // the last: the tables of the experts held in page-locked RAM
     // the start order: the profile's, of the model's layers alone or with the drafter's behind them. A profile without the
     // drafter's layer puts its experts last; they take places by their use as the others do.

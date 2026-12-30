@@ -9,10 +9,10 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
+#include "basalt/platform/system.hpp"
 #include "models/nemotronh/meta.hpp"
 #include "oldgpu/expert_ranking.hpp"
 #include "oldgpu/fit.hpp"
-#include "oldgpu/reserve.hpp"
 #include "oldgpu/window.hpp"
 
 #include <algorithm>
@@ -59,7 +59,7 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
     s.chunk = static_cast<int>(std::min<int64_t>(req.prompt_chunk > 0 ? req.prompt_chunk : kChunk, context));
     s.window = std::clamp(req.spec, 1, kWindow);
     s.cpu_share = req.prefill_cpu_share;
-    const uint64_t reserve = basalt::oldgpu::reserve_bytes(req, models::kNemotronhReserve.mib);
+    const uint64_t reserve = models::old_gpu_reserve_bytes(req.vram_reserve_given, req.vram_reserve_mib, models::kNemotronhReserve.mib, platform::gpu_memory_pages());
     s.keep_free = reserve + core::pin_mapping_bytes(pack.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!basalt::oldgpu::rank_experts(req.expert_profile, g.moe_layers(), g.n_expert, s.ranked, err)) return false;
     s.least_cc = compute_capability(devices.front());
