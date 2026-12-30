@@ -1,6 +1,6 @@
 # src/oldgpu/oldgpu.cmake - what the models share on cards without FP8 tensor cores: dense products, hybrid layers and the
 # tier of routed experts. A model brings its own kernels and an ExpertModel.
-add_library(tegel_oldgpu STATIC src/oldgpu/dense.cpp src/oldgpu/pictures.cpp src/oldgpu/memory.cpp src/oldgpu/dflash2.cpp src/oldgpu/head_part.cpp src/oldgpu/pack_form.cpp src/oldgpu/behind.cpp src/oldgpu/host_mlp.cpp src/oldgpu/card_rates.cpp src/oldgpu/core_rates.cu src/oldgpu/growing_kv.cpp src/oldgpu/cell_copies.cpp
+add_library(tegel_oldgpu STATIC src/oldgpu/dense.cpp src/oldgpu/pictures.cpp src/oldgpu/memory.cpp src/oldgpu/dflash2.cpp src/oldgpu/block_pack.cpp src/oldgpu/head_part.cpp src/oldgpu/pack_form.cpp src/oldgpu/behind.cpp src/oldgpu/host_mlp.cpp src/oldgpu/card_rates.cpp src/oldgpu/core_rates.cu src/oldgpu/growing_kv.cpp src/oldgpu/cell_copies.cpp
   src/oldgpu/picture_products.cu src/oldgpu/rows.cu src/oldgpu/blocks.cu src/oldgpu/gdn.cu src/oldgpu/gdn_chunk.cu src/oldgpu/attend.cu src/oldgpu/attend_cores.cu src/oldgpu/routing.cu src/oldgpu/routing_host.cpp src/oldgpu/hyper.cu src/oldgpu/hyper_host.cpp src/oldgpu/experts_layout.cpp
   src/oldgpu/row_experts.cu src/oldgpu/row_experts_fp.cu src/oldgpu/row_experts_apart.cu src/oldgpu/row_experts_int16.cu src/oldgpu/row_experts.cpp src/oldgpu/expert_product.cpp src/oldgpu/expert_side.cpp src/oldgpu/experts.cpp
   src/oldgpu/mxfp4_columns.cu src/oldgpu/q4_columns.cu src/oldgpu/by_column.cu src/oldgpu/mxfp4_by_column.cu src/oldgpu/q4_by_column.cu src/oldgpu/q8_columns.cu src/oldgpu/q8_window.cu src/oldgpu/down_by_column.cpp src/oldgpu/top_logits.cu src/oldgpu/head_shortlist.cu src/oldgpu/gqa.cu src/oldgpu/gqa_tile.cu src/oldgpu/gqa_cores.cu
@@ -19,6 +19,11 @@ if(BUILD_TESTING)
   add_executable(oldgpu_experts_layout_test tests/oldgpu/experts_layout_test.cpp)   # host only: it links the library and touches no card
   target_link_libraries(oldgpu_experts_layout_test PRIVATE tegel_oldgpu warnings)
   basalt_cpu_test(NAME oldgpu_experts_layout_test COMMAND oldgpu_experts_layout_test)
+  foreach(t block_pack_test block_span_test)   # a block drafter's file, and the positions its context holds (host only)
+    add_executable(oldgpu_${t} tests/oldgpu/${t}.cpp)
+    target_link_libraries(oldgpu_${t} PRIVATE tegel_oldgpu model_file warnings)
+    basalt_cpu_test(NAME oldgpu_${t} COMMAND oldgpu_${t})
+  endforeach()
   add_library(oldgpu_staged_build OBJECT tests/oldgpu/staged_build.cpp)   # compiled, never run: staged_model.hpp with a stage
   target_link_libraries(oldgpu_staged_build PRIVATE tegel_oldgpu model warnings)
   target_link_libraries(oldgpu_top_logits_test PRIVATE model warnings)

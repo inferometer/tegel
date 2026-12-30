@@ -30,7 +30,6 @@
 #include "models/qwen4exp/cli/report.hpp"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
-#include "models/qwen4exp/oldgpu_block_pack.hpp"
 #include "models/qwen4exp/host_routing.hpp"
 #include "models/qwen4exp/host_rows.hpp"
 #include "model/host_sampler.hpp"
@@ -41,6 +40,8 @@
 #include "models/qwen4exp/oldgpu_prompt_rows.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
 #include "models/qwen4exp/oldgpu_table_check.hpp"
+#include "oldgpu/block_pack.hpp"
+#include "oldgpu/block_span.hpp"
 #include "oldgpu/card_clock.hpp"
 #include "oldgpu/card_rates.hpp"
 #include "oldgpu/cell_copies.hpp"
@@ -925,15 +926,12 @@ private:
     struct Block {
         std::unique_ptr<core::ModelFile> file;
         platform::MappedFile map;
-        BlockPack pack;
+        basalt::oldgpu::BlockPack pack;
         basalt::oldgpu::Dflash2 drafter;
         DraftHead head;
         int most = 0;                        // rows of a chunk that join the context, its last ones
-        int64_t from = 0, at = 0;            // the context holds the positions from `from` up to `at`
+        basalt::oldgpu::BlockSpan span;      // the positions the context holds
         bool asked = false;                  // for a draft since the last rows came
-        bool brought = false;                // the context came with a restored state, and no row has joined it since
-        /// The first position whose cells no later row took: a draft's block, the anchor and its drafts, follows the context's rows.
-        int64_t oldest() const { return at + 1 + drafter.drafts() - drafter.cells(); }
         std::vector<int32_t> tokens;         // of the rows of a part of the head that is scored without a list
     };
     std::unique_ptr<Block> block_;
@@ -5776,6 +5774,7 @@ bool OldGpuQwen4Runtime::load_block() {
         err_ = o_.mtp + ": " + why;
         return false;
     }
+    b.span.open(shape.block, b.drafter.cells());
     basalt::log::info("basalt generate", "block drafter on CUDA%d: %d drafts a block from the last %d tokens, %zu head rows, %.0f MiB (%s)", dev_index_, b.drafter.drafts(), shape.window,
                       b.head.ids.empty() ? static_cast<size_t>(n_vocab_) : b.head.listed, static_cast<double>(b.drafter.bytes()) / 1048576.0, o_.mtp.c_str());
     return true;
@@ -5802,10 +5801,8 @@ bool OldGpuQwen4Runtime::block_follow(int64_t pos0, int rows, bool prompt) {
     std::copy(std::begin(stage_ms_), std::end(stage_ms_), before);
     const int n = std::min(rows, b.most);
     const int64_t first = pos0 + rows - n;
-    if (first > b.at || first < b.from) b.from = first;   // rows are missing before these, or none is held
-    else b.from = std::min(first, std::max(b.from, b.oldest()));
-    b.at = first + n, b.brought = false;
-    b.drafter.forget(b.from);
+    b.span.follow(first, n);
+    b.drafter.forget(b.span.from());
     if (prompt && !note_tokens(b.head, chunk_tokens_.data(), rows)) return false;
     // while drafts are asked for, the rows join behind the head at work on them, before the next draft is asked for
     if (!b.drafter.commit(n, first, half_cores_, err_) || (std::exchange(b.asked, false) && !prompt && !b.drafter.settle(err_)) || !mark(kStageHost)) return false;
@@ -5817,8 +5814,7 @@ bool OldGpuQwen4Runtime::block_draft(int32_t anchor, int64_t position, int n, in
     Block& b = *block_;
     made = 0;
     n = static_cast<int>(std::min<int64_t>(n, o_.max_context - 1 - position));
-    // the context ends at the anchor, or a few dropped rows later, which the block writes over
-    if (n < 1 || position > b.at || position <= b.from || b.at - position >= b.pack.shape().block) return true;
+    if (n < 1 || !b.span.drafts_at(position)) return true;
     b.asked = true;
     stage_t0_ = std::chrono::steady_clock::now();
     double before[kStageCount];
@@ -5833,11 +5829,8 @@ void OldGpuQwen4Runtime::forget_context(int64_t from) {
     if (next_ != nullptr) return next_->forget_context(from);
     if (block_ == nullptr) return;
     Block& b = *block_;
-    b.brought = false;
-    b.from = std::max(b.from, b.oldest());
-    b.at = std::min(b.at, std::max<int64_t>(from, 0));
-    b.from = std::min(b.from, b.at);
-    b.drafter.drop(b.at);
+    b.span.forget(from);
+    b.drafter.drop(b.span.at());
 }
 
 /// Drops the draft layer's cells from `from` on, and with them those whose places in the ring they took.
@@ -5863,7 +5856,7 @@ void OldGpuQwen4Runtime::set_history(const int32_t* tokens, int64_t n) {
     const auto [mine, theirs] = std::mismatch(history_tokens_.begin(), history_tokens_.end(), tokens, tokens + n);
     forget_cells((mine - history_tokens_.begin()) - 1);
     OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
-    if (last.block_ != nullptr && !last.block_->brought) forget_context(mine - history_tokens_.begin());   // else it is these tokens' own
+    if (last.block_ != nullptr && !last.block_->span.brought()) forget_context(mine - history_tokens_.begin());   // else it is these tokens' own
     history_tokens_.assign(tokens, tokens + n);
     DraftHead* const head = last.mtp_ != nullptr ? &last.mtp_->head : last.block_ != nullptr ? &last.block_->head : nullptr;
     if (head == nullptr || n == 0) return;
@@ -6050,7 +6043,7 @@ void OldGpuQwen4Runtime::state_of(core::RunningState& s, bool aside) const {
         s.regions.push_back({aside ? d_index_before_ + L.qsa_slot * floats : L.qsa_ib.tail, static_cast<size_t>(floats) * sizeof(float)});
     }
     if (block_ != nullptr) {
-        const int64_t from = aside ? std::numeric_limits<int64_t>::max() : std::max(block_->from, block_->oldest());
+        const int64_t from = aside ? std::numeric_limits<int64_t>::max() : block_->span.saved_from(position_);
         s.head.resize(sizeof from);
         std::memcpy(s.head.data(), &from, sizeof from);
         block_->drafter.rings(s.regions);
@@ -6150,9 +6143,9 @@ void OldGpuQwen4Runtime::restored_head(const uint8_t* head) {
     Block& b = *last.block_;
     int64_t from = 0;
     std::memcpy(&from, head, sizeof from);
-    b.at = position_, b.from = std::min(from, position_), b.brought = true;
+    b.span.restored(position_, from);
     b.drafter.drop(0);
-    b.drafter.forget(b.from);
+    b.drafter.forget(b.span.from());
 }
 
 /// The block drafter's context is made with its own weights: another file of the same shape cannot go on with it.
@@ -6420,7 +6413,7 @@ void OldGpuQwen4Runtime::count_dense(std::vector<double>& layers, double& head) 
         if (std::sscanf(name.c_str(), "blk.%d.", &layer) == 1 && layer >= 0 && layer < gm_.n_layers) layers[static_cast<size_t>(layer)] += bytes;
         else if (name.rfind("output", 0) == 0) head += bytes;
     }
-    if (uint64_t bytes = 0; !o_.mtp.empty() && platform::file_size(o_.mtp, bytes)) head += static_cast<double>(bytes - BlockPack::host_bytes(o_.mtp));
+    if (uint64_t bytes = 0; !o_.mtp.empty() && platform::file_size(o_.mtp, bytes)) head += static_cast<double>(bytes - basalt::oldgpu::BlockPack::host_bytes(o_.mtp));
 }
 
 /// Every layer as a cut counts it, and in `head` the output head's bytes with the drafter's.

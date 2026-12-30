@@ -1534,7 +1534,7 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   the chat's own tokens bring back two thirds of those, 2.3 % could not be drafted. Those were nearly all in two long explanations, and most of
   them are ordinary words with ids below 80,000. Reading the whole matrix gains about 2 % at most before its cost (calculated): not built.
 - **A block drafter for Qwen4 (DFlash 2):** `--mtp FILE` also takes a block drafter as a pack of its own (0.42 GB; 224 MiB on the card with the
-  head, its selector's codebooks stay in RAM). Code: `src/oldgpu/dflash2.*` (shared with Muse), `oldgpu_block_pack.*` and `block_*` in Qwen4's runtime.
+  head, its selector's codebooks stay in RAM). Code: `src/oldgpu/dflash2.*` (shared with Muse), `block_pack.*` and `block_span.hpp` there, `block_*` in Qwen4's runtime.
   The text is plain decode's. RTX 2070 SUPER alone, UD-IQ4_XS, prompts of 2,078 to 2,244 tokens, 256 written, two starts a side in the order A B B A
   (dd4e259d5): code 79.1 to 103.1 tok/s, chat 80.4 to 87.5, a story 81.9 to 79.5; the second turn of each chat 77.9 to 105.8, 80.3 to 93.5, 83.8 to 81.1.
   With the RTX 3070: code 98.7 to 134.6, chat 98.8 to 111.1, the story 98.6 to 93.0 and 99.6 to 98.8 in its second turn. The drafter takes the

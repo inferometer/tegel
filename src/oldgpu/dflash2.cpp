@@ -86,14 +86,16 @@ bool Dflash2::buffers(std::string& err) {
     return mem_.take_host(top_h_, B * parts, err) && mem_.take_host(emb_h_, B * E, err) && mem_.take_host(sel_h_, B * kRank, err);
 }
 
-bool Dflash2::need(const Setup& s, uint64_t& bytes, std::string& err) {
+bool Dflash2::need(const Setup& s, uint64_t& bytes, std::string& err, uint64_t* context) {
     Dflash2 t;
     t.mem_.counting = true;
     t.s_ = s, t.d_ = s.shape, t.width_ = s.shape.width, t.vocab_ = s.shape.vocab;
     if (!t.load(err) || !t.buffers(err)) return false;
     std::vector<core::DeviceRegion> state;   // the server takes as much again after the load: a checkpoint leaves the card through it
     t.rings(state);
-    bytes = t.mem_.counted() + t.mem_.room.bytes() + backend::WeightMemory::kBlock + core::RunningState::sum(state);
+    const uint64_t held = core::RunningState::sum(state);
+    bytes = t.mem_.counted() + t.mem_.room.bytes() + backend::WeightMemory::kBlock + held;
+    if (context != nullptr) *context = held;
     return true;
 }
 
@@ -309,7 +311,7 @@ bool Dflash2::draft(int32_t anchor, int64_t pos, int n, int32_t* ids, float* cha
         best.clear();
         for (size_t i = 0; i < parts; ++i)
             for (int k = 0; k < top; ++k)
-                if (std::isfinite(p[i].value[k])) best.emplace_back(p[i].value[k], token_of != nullptr ? token_of[p[i].id[k]] : p[i].id[k]);
+                if (const int32_t id = std::isfinite(p[i].value[k]) ? token_of != nullptr ? token_of[p[i].id[k]] : p[i].id[k] : -1; id >= 0) best.emplace_back(p[i].value[k], id);
         const size_t held = std::min(best.size(), static_cast<size_t>(top));
         if (held == 0) {   // it costs the rest of the draft alone
             if (!std::exchange(told_invalid_, true)) log::warn("basalt drafter", "%s", "the drafter's logits held an invalid number: replies go on without such drafts");
