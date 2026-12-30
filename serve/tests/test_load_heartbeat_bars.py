@@ -33,6 +33,27 @@ def weights_rows(cap: str) -> list[str]:
 
 
 class BusyHeartbeat(unittest.TestCase):
+    def test_a_load_without_a_total_counts_its_gib_and_ends_with_them(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.touch()
+            out = io.StringIO()
+            t, done = narrate(log, out)
+            with open(log, "a") as f:
+                f.write("basalt load: planning\n")
+                for i in range(1, 8):
+                    f.write(f"basalt load: weights {i << 30} 0\n")
+                    f.flush()
+                    time.sleep(0.25)
+                f.write(f"basalt load: weights {7 << 30} {7 << 30}\n")
+            done.set()
+            t.join(2)
+            cap = out.getvalue()
+        rows = re.findall(r"loading model weights +(\d+\.\d) GiB", cap)
+        self.assertGreaterEqual(len(rows), 2, cap)
+        self.assertEqual(rows, sorted(set(rows)), cap)
+        self.assertIn("[server] loaded   7.0GiB ", cap)
+
     def test_off_a_terminal_moved_rows_rates_and_the_idle_heartbeat_all_print(self):
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "engine.log"
