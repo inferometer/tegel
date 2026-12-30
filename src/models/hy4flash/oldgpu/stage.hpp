@@ -30,9 +30,11 @@
 #include "oldgpu/top_logits.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/leaving_state.hpp"
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -112,6 +114,7 @@ public:
     bool logits(int row, HeadPart* rest, float* host, std::string& err);
     bool shortlist(int row, HeadPart* rest, int n, float temperature, model::ShortList& out, std::string& err);
     void running_state(std::vector<core::DeviceRegion>& r) const;
+    core::LeavingState* leaving() const { return &leaving_; }
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
     uint64_t kv_bytes() const { return kv_.backing(); }
@@ -187,6 +190,8 @@ private:
 
     void copy_engram(float* to, const float* from, int rows) const;
     bool engram(const Layer& l, int rows, bool cores, std::string& err);
+    /// A layer's part of the running state: a window layer's ring, or the open group's values and gates.
+    std::array<core::DeviceRegion, 2> state_of(const Layer& l) const;
     /// A piece of at most kAttend rows from row `r0` of the chunk: x the normed input, out the sublayer's output.
     bool attention(const Layer& l, int r0, int rows, int64_t pos0, bool cores, std::string& err);
     bool select(const Layer& l, int r0, int rows, int64_t pos0, std::string& err);
@@ -217,6 +222,7 @@ private:
 
     // the conversation
     float* few_mixes_ = nullptr;         ///< scratch of hyper::mixes for a few rows
+    mutable core::LeavingState leaving_; ///< running_state()'s way to the host
     uint8_t* rings_ = nullptr;           ///< [n_window_][ring_cells()] latent rows
     float *raw_values_ = nullptr, *raw_gates_ = nullptr;   ///< [n_sparse_][kRawRing][idx_dim]
     int decoded_ = 0;
