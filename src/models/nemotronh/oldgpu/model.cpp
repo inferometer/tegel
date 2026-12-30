@@ -125,7 +125,7 @@ void Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         model::CardMemory& c = p.cards.emplace_back();
         c.device = s.device, c.role = i == 0 ? "main" : "split";
         c.free = free[i], c.total = ask.cards[i].total, c.reserve = s.keep_free;
-        c.weights = n.weights + (i == 0 ? laid.head : 0), c.kv = c.kv_full = n.kv, c.workspace = n.buffers + n.later;
+        c.weights = n.weights + (i == 0 ? laid.head : 0), c.kv = c.kv_full = n.kv, c.workspace = n.buffers;
         c.kv_per_token = n.kv / static_cast<uint64_t>(p.context);
         const uint64_t taken = c.used() + c.reserve;
         if (!Stage::residents(s, taken < c.free ? c.free - taken : 0, c.experts, c.expert_bytes, err)) return (void) (p.reason = "nemotronh: " + err);
@@ -269,11 +269,11 @@ bool Model::shortlist(int row, int n, float temperature, model::ShortList& out) 
 
 void Model::running_state(core::RunningState& s) const {
     first_->running_state(s.regions);
-    s.stream = first_->stream();
+    s.stream = first_->stream(), s.leaving = first_->leaving();
     if (!second_) return;
     second_->stage.running_state(s.peer_regions);
     s.peer_stream = second_->stage.stream();
-    s.peer_device = second_->stage.device();
+    s.peer_device = second_->stage.device(), s.peer_leaving = second_->stage.leaving();
 }
 
 model::ModelSession::ExpertCounts Model::expert_counts() const {

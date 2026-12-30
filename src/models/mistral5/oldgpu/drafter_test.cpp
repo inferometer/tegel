@@ -92,8 +92,8 @@ int plan_files(const char* pack_path, const char* path) {
     for (const int chunk : {512, 1024, 8192}) {
         Drafter one;
         uint64_t bytes = 0, context = 0;
-        if (!one.find(path, pack, err) || !one.need(chunk, 262144, 1, bytes, context, err)) return std::printf("%s\n", err.c_str()), 1;
-        std::printf("chunks of %d: %.1f MiB on the card, %.1f of them for a checkpoint's copy of its context, %d listed tokens\n", chunk, static_cast<double>(bytes) / 1048576.0,
+        if (!one.find(path, pack, err) || !one.need(chunk, 262144, bytes, context, err)) return std::printf("%s\n", err.c_str()), 1;
+        std::printf("chunks of %d: %.1f MiB on the card, %.1f of them its context, %d listed tokens\n", chunk, static_cast<double>(bytes) / 1048576.0,
                     static_cast<double>(context) / 1048576.0, one.listed());
     }
     return 0;
@@ -121,13 +121,11 @@ int main(int argc, char** argv) {
         Drafter d;
         check(d.find(good, pack, err) && d.listed() == 4 && !d.form().empty(), "a drafter that reads two mixers and the head's rows: " + err);
         uint64_t one = 0, context = 0;
-        check(d.need(8192, 16384, 1, one, context, err), "its plan: " + err);
-        check(context == uint64_t{2} * 2304 * 128 * 2, "a copy of its context: " + std::to_string(context));
-        Drafter e;
-        uint64_t three = 0;
-        check(e.find(good, pack, err) && e.need(8192, 16384, 3, three, context, err) && three == one + 2 * context, "a copy more for each further conversation");
+        check(d.need(8192, 16384, one, context, err), "its plan: " + err);
+        check(context == uint64_t{2} * 2304 * 128 * 2, "its context: " + std::to_string(context));
         const uint64_t weights = uint64_t{2} * (3 * E * E + 256 * E) + uint64_t{2} * E * (512 + 128 + 128 + 512 + 3 * 512 + 2 * E / 4);
-        check(one > weights + context + (4 + 4096) * uint64_t{272} && one < 64u << 20, "its bytes: " + std::to_string(one));
+        const uint64_t least = weights + context + (4 + 4096) * uint64_t{272};
+        check(one > least && one < 64u << 20, "its bytes, with no copy of the context: " + std::to_string(one));
     }
     const auto refused = [&](const std::string& path, const std::string& word, const std::string& what) {
         Drafter d;
@@ -144,7 +142,7 @@ int main(int argc, char** argv) {
         Drafter d;
         uint64_t bytes = 0, context = 0;
         const std::string wide = drafter(name(), {0, 3}, "readout", list, 2 * E);
-        check(d.find(wide, pack, err) && !d.need(8192, 16384, 1, bytes, context, err) && !err.empty(), "a drafter of another width is refused by its plan: " + err);
+        check(d.find(wide, pack, err) && !d.need(8192, 16384, bytes, context, err) && !err.empty(), "a drafter of another width is refused by its plan: " + err);
     }
     std::printf("mistral5 oldgpu drafter: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;

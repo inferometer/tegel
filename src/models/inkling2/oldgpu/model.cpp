@@ -476,11 +476,11 @@ void Model::running_state(core::RunningState& s) const {
     s.head.resize(sizeof kStateLayout);
     std::memcpy(s.head.data(), &kStateLayout, sizeof kStateLayout);
     first_->running_state(s.regions);
-    s.stream = first_->stream();
+    s.stream = first_->stream(), s.leaving = first_->leaving();
     if (!second_) return;
     second_->stage.running_state(s.peer_regions);
     s.peer_stream = second_->stage.stream();
-    s.peer_device = second_->stage.device();
+    s.peer_device = second_->stage.device(), s.peer_leaving = second_->stage.leaving();
 }
 
 std::vector<model::ConversationCells> Model::cells(int64_t positions) const {

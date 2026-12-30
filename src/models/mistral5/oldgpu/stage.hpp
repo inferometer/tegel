@@ -17,6 +17,7 @@
 
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/leaving_state.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/model/adapter.hpp"
 
@@ -68,7 +69,7 @@ public:
     bool open(const Setup& s, std::string& err);
     /// Device bytes open() takes on the stage's card, and on the helper, without the experts it keeps there.
     struct Need {
-        uint64_t main = 0, helper = 0;     ///< with Setup::lends what long chunks borrow; with it or with several chats also what the server takes afterwards
+        uint64_t main = 0, helper = 0;     ///< with Setup::lends what long chunks borrow; with it or with several chats also what the driver rounds up
     };
     static bool need(const Setup& s, Need& n, std::string& err);
     bool reset(std::string& err);
@@ -117,6 +118,7 @@ public:
     bool shortlist(int row, HeadPart* rest, int n, float temperature, model::ShortList& out, std::string& err);
 
     void running_state(std::vector<core::DeviceRegion>& r) const;
+    core::LeavingState* leaving() const { return &leaving_; }
     /// A copy of the recurrent state as the work queued so far leaves it: a checkpoint inside a prompt is taken from it
     /// while the next chunk runs. Copy 0 lies in the room a decoded window's has (a window of more than one row), and the
     /// next decoded window writes over it; copy 1 has room of its own where the stage shares the model with another card
@@ -315,6 +317,7 @@ private:
     int32_t *pos_h_ = nullptr, *ids_h_ = nullptr;
     float *lat_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr, *normed_h_ = nullptr;
     uint8_t* off_h_ = nullptr;
+    mutable core::LeavingState leaving_;   ///< running_state()'s way to the host
 };
 
 }  // namespace basalt::models::mistral5::oldgpu

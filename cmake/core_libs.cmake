@@ -17,7 +17,7 @@ endif()
 
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/kv_reservoir.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
-                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
+                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/leaving_state.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
 # TEGEL-BEGIN: the runtime core is arch-neutral and keeps every profile architecture (sm_60..86)
 set_target_properties(core PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE)
 # TEGEL-END
@@ -338,6 +338,10 @@ if(BUILD_TESTING)
   target_link_libraries(checkpoint_transfer_test PRIVATE core)
   basalt_gpu_test(MUST_RUN NAME checkpoint_transfer_test COMMAND checkpoint_transfer_test)
   set_tests_properties(checkpoint_transfer_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_executable(leaving_state_test tests/core/leaving_state_test.cpp)
+  target_link_libraries(leaving_state_test PRIVATE core)
+  basalt_gpu_test(MUST_RUN NAME leaving_state_test COMMAND leaving_state_test)
+  set_tests_properties(leaving_state_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
   add_executable(region_copy_test tests/core/region_copy_test.cpp)
   target_link_libraries(region_copy_test PRIVATE core)
   basalt_gpu_test(MUST_RUN NAME region_copy_test COMMAND region_copy_test)

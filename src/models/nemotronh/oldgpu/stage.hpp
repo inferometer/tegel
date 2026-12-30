@@ -5,6 +5,7 @@
 
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/leaving_state.hpp"
 #include "models/nemotronh/oldgpu/kernels.hpp"
 #include "models/nemotronh/pack.hpp"
 #include "oldgpu/dense.hpp"
@@ -57,10 +58,9 @@ public:
     /// Device bytes that open() takes, without the resident experts, with Setup::lends what long chunks borrow as well: load() and buffers() with a count in the place of the memory.
     struct Need {
         uint64_t weights = 0, kv = 0, buffers = 0;
-        uint64_t later = 0;                ///< what the server takes afterwards
         int64_t experts = 0;               ///< of the stage's layers
         uint64_t expert_bytes = 0;         ///< theirs in the pack
-        uint64_t all() const { return weights + kv + buffers + later; }
+        uint64_t all() const { return weights + kv + buffers; }
     };
     static bool need(const Setup& s, Need& n, std::string& err);
     /// The experts that fill() finds room for in `left` bytes beside a Need and keep_free, and their bytes there.
@@ -88,6 +88,7 @@ public:
     static HeadPart::Head output_matrix(const Pack& p, const uint8_t* file, int window);
 
     void running_state(std::vector<core::DeviceRegion>& r) const { state_regions(scan_, history_, n_mamba_, shape_, r); }
+    core::LeavingState* leaving() const { return &leaving_; }
     /// The states of `n` Mamba layers in a row, layer by layer: a saved chat's bytes do not depend on where the cards divide the layers.
     static void state_regions(float* scan, float* history, int n, const MambaShape& shape, std::vector<core::DeviceRegion>& r);
     cudaStream_t stream() const { return stream_; }
@@ -198,6 +199,7 @@ private:
     float *emb_h_ = nullptr, *h_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr, *normed_h_ = nullptr;
     int32_t* ids_h_ = nullptr;
     uint8_t* off_h_ = nullptr;
+    mutable core::LeavingState leaving_;   ///< running_state()'s way to the host
 };
 
 }  // namespace basalt::models::nemotronh::oldgpu

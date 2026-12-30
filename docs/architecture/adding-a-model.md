@@ -10,7 +10,9 @@ A model lives in `src/models/<arch>/` and `include/basalt/models/<arch>/`. Share
 - A `ModelSession` with `decode_window`, `prefill_chunk` and the state calls it supports.
   A model whose conversations resume from checkpoints lists its running state in `running_state` (device regions, in a fixed
   order, and a host head) and takes the head back in `running_restored`; the shared engine copies it through page-locked blocks
-  (`core/checkpoint_transfer.hpp`) and never reads the model's memory itself.
+  (`core/checkpoint_transfer.hpp`) and never reads the model's memory itself. It snapshots the state into a buffer on the card, as
+  large as the state, unless the model names a `core::LeavingState` there (`core/leaving_state.hpp`): then the state leaves from where
+  it lies, and the model says before each write which part of it goes. `tests/program/leaving_chat_test.cpp` finds a forgotten one.
   A model whose caches hold state that only moves forward - a recurrent state, a conv history - has to restart that state when a read
   starts at `pos == 0`: the engine keeps one session per slot across conversations, and a model that keeps no checkpoints gets no other
   signal that a conversation begins (there is no reset hook on `ModelSession`, and the two calls that could bring a parked conversation

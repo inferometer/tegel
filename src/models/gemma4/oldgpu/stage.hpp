@@ -16,6 +16,7 @@
 #pragma once
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/leaving_state.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "models/gemma4/oldgpu/kernels.hpp"
 #include "models/gemma4/pack.hpp"
@@ -32,6 +33,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -86,10 +88,9 @@ public:
         uint64_t weights = 0, kv = 0, buffers = 0;
         uint64_t kv_start = 0;             ///< of kv: what open() backs (the rings and the full cells' first step); the rest grows into experts' places
         uint64_t kv_token = 0;             ///< what one more position of context adds: the full layers' cells
-        uint64_t later = 0;                ///< what the server takes afterwards: its copy of the rings
         int64_t experts = 0;               ///< of the stage's layers
         uint64_t expert_bytes = 0;         ///< theirs in the pack
-        uint64_t all() const { return weights + kv + buffers + later; }
+        uint64_t all() const { return weights + kv + buffers; }
     };
     static bool need(const Setup& s, Need& n, std::string& err);
     /// The experts that fill() finds room for, for a dry run: on the stage's card in `left` bytes beside a Need and
@@ -120,6 +121,7 @@ public:
     bool logits(int row, HeadPart* rest, float* host, std::string& err);
     bool shortlist(int row, HeadPart* rest, int n, float temperature, model::ShortList& out, std::string& err);
     void running_state(std::vector<core::DeviceRegion>& r) const;
+    core::LeavingState* leaving() const { return &leaving_; }
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
     uint64_t kv_bytes() const { return ring_bytes_ + (kv_.empty() ? whole_kv_bytes_ : kv_.cell_backing()); }
@@ -174,6 +176,8 @@ private:
     /// A stage that counts: what load() and buffers() would take.
     bool count(const Setup& s, std::string& err);
 
+    /// A window layer's keys and values, its part of the running state; of no bytes for a full layer.
+    static std::array<core::DeviceRegion, 2> ring(const Layer& l);
     bool attention(const Layer& l, int rows, int64_t pos0, bool cores, std::string& err);
     /// In queue `s`: the caller ties it to the main one.
     bool mlp(const Layer& l, int rows, bool cores, cudaStream_t s, std::string& err);
@@ -227,6 +231,7 @@ private:
     float *emb_h_ = nullptr, *h_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr;
     int32_t* ids_h_ = nullptr;
     uint8_t* off_h_ = nullptr;
+    mutable core::LeavingState leaving_;   ///< running_state()'s way to the host
 };
 
 }  // namespace basalt::models::gemma4::oldgpu

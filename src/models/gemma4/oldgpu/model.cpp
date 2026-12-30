@@ -234,7 +234,7 @@ void Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         if (!Stage::need(s, n, err)) return none(err);
         model::CardMemory& c = card(i, i == 0 ? "main" : "split");
         c.reserve = s.keep_free;
-        c.weights = n.weights, c.kv = n.kv_start, c.kv_full = n.kv, c.workspace = n.buffers + n.later, c.runtime = kDriverRounding;
+        c.weights = n.weights, c.kv = n.kv_start, c.kv_full = n.kv, c.workspace = n.buffers, c.runtime = kDriverRounding;
         c.kv_per_token = n.kv_token;
         // at the start the full layers' cells hold their first step, and experts the rest of what the whole context takes
         const auto left = [&](uint64_t kv) {

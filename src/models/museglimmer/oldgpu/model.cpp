@@ -118,9 +118,9 @@ bool Model::choose(const model::LoadRequest& req, Cut& cut) {
         for (size_t i = 0; i < stages.size(); ++i) {
             if (!Stage::need(stages[i], need[i], err_)) return false;
             if (c.draft && i + 1 == stages.size()) {
-                uint64_t bytes = 0;
-                if (!basalt::oldgpu::Dflash2::need(drafter(stages[i].chunk, nullptr), bytes, err_)) return false;
-                need[i] += bytes;
+                uint64_t bytes = 0, context = 0;   // the context once more: the server's copy, which a checkpoint leaves by
+                if (!basalt::oldgpu::Dflash2::need(drafter(stages[i].chunk, nullptr), bytes, err_, &context)) return false;
+                need[i] += bytes + context;
             }
             yes = yes && need[i] <= room[i];
         }

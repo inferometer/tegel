@@ -7,6 +7,7 @@
 
 #include <cstring>
 #include <limits>
+#include <utility>
 
 namespace basalt::core {
 namespace {
@@ -190,9 +191,17 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
     return true;
 }
 
-bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStream_t stream, const void* key, std::string& error) {
+bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStream_t stream, const void* key, std::string& error, LeavingState* leaving) {
     if (dst_ && !finish(error)) return false;
     if (!validate_segments(segments, error)) return false;
+    if (leaving != nullptr) {
+        std::string why;
+        if (segments.size() != 1 || segments[0].bytes() == 0 || !host_range_pinned(segments[0].host) || !leaving->start(segments[0], stream, why))
+            return checkpoint_copy_out(segments, stream, error);
+        leaving_ = leaving;
+        dst_ = key;
+        return true;
+    }
     size_t total = 0, loose = 0;
     bool overflow = false;
     for (const SaveSegment& s : segments) {
@@ -295,6 +304,10 @@ bool CheckpointDeferral::restore(const std::vector<RestoreSegment>& segments, cu
 
 bool CheckpointDeferral::finish(std::string& error) {
     if (!dst_) return true;
+    if (LeavingState* const from = std::exchange(leaving_, nullptr); from != nullptr) {
+        dst_ = nullptr;
+        return from->finish(error);
+    }
     const OnDevice on(device_);
     const cudaError_t c = cudaEventSynchronize(landed_);
     if (c == cudaSuccess)

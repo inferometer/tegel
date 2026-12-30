@@ -23,18 +23,19 @@ struct CardState {
     std::vector<core::DeviceRegion> regions;
     void* stream = nullptr;
     int device = -1;                      ///< -1: there is no such part
+    core::LeavingState* leaving = nullptr;   ///< the card's
 };
 
 /// The parts of a state in the order of its bytes: the recurrent blocks of the first card, those of the second, and behind
 /// all of them the drafter's context, whichever card holds it.
 inline void lay_state(core::RunningState& s, CardState first, CardState second, CardState context) {
-    s.regions = std::move(first.regions), s.stream = first.stream;
+    s.regions = std::move(first.regions), s.stream = first.stream, s.leaving = first.leaving;
     for (CardState* c : {&second, &context}) {
         if (c->device < 0) continue;
         const bool here = c->device == first.device;
         std::vector<core::DeviceRegion>& to = here ? s.regions : s.peer_regions;
         to.insert(to.end(), c->regions.begin(), c->regions.end());
-        if (!here) s.peer_stream = c->stream, s.peer_device = c->device;
+        if (!here) s.peer_stream = c->stream, s.peer_device = c->device, s.peer_leaving = c->leaving;
     }
 }
 
