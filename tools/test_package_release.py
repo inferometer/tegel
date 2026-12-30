@@ -86,7 +86,7 @@ def packed(tmp_path, monkeypatch, *args):
 def test_the_archive_and_its_folder_have_the_name_of_the_tag(tmp_path, monkeypatch, platform, end):
     path = packed(tmp_path, monkeypatch, "--platform", platform, "--tag", "tegel-v1.2.3")
     assert path.name == f"tegel-v1.2.3-{platform}-gtx10{end}"
-    shutil.unpack_archive(path, tmp_path / "unpacked")
+    shutil.unpack_archive(path, tmp_path / "unpacked", **({"filter": "data"} if end == ".tar.gz" else {}))
     assert (tmp_path / f"unpacked/tegel-v1.2.3-{platform}-gtx10/bin/tegel").is_file()
 
 

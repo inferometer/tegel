@@ -98,6 +98,7 @@ class Setup:
         self._read: dict[tuple, dict | None] = {}   # what each file in the folder is, by name, size and time
         self.progress: Progress | None = None
         self.port = PORT
+        self.web = False                        # the setup's page shows it, not the terminal
         self.tunable = False                    # `tegel tune` has something to measure for the settings
         self._answers: dict[str, dict] = {}     # the program's own, by preset, where the model has a dry run
         self._chat_drives: list[dict] | None = None     # of _chats(), once they were looked for
@@ -333,7 +334,7 @@ class Setup:
             out["basis"] = words.basis(table.CONTEXT, len(table.usable_cards(self.report)))
             out["found"] = self.found[0]["model"] if self.found else None
             out["names"] = {"here": words.HERE, "poor": words.POOR, "no_room": words.NO_ROOM, "not_here": words.NOT_HERE}
-            out["other_disk"] = words.other_disk(str(self.models_dir), any(m["size"] for m in rows)) if any(
+            out["other_disk"] = words.other_disk(str(self.models_dir), any(m["size"] for m in rows), self.web) if any(
                 s["disk_short"] for m in rows for s in m["sizes"]) else ""
             out["leftovers"] = [words.leftover(str(p), p.stat().st_size) for p in [*self._partials(), *self._orphans()]]
         if self.model:
@@ -674,7 +675,7 @@ class Setup:
     def _refuse(self, model: dict) -> None:
         if (fit := self._fit(model))["fit"] == table.NO:
             raise SetupError(f"{model['name']} {model['quant']} cannot be set up here. {words.verdict(fit)}" + (
-                f". {words.other_disk(str(self.models_dir))}" if fit["verdict"] == "disk" else ""))
+                f". {words.other_disk(str(self.models_dir), web=self.web)}" if fit["verdict"] == "disk" else ""))
 
     def _packs(self) -> dict[str, dict]:
         """The packs in the folder that this program runs, by file name. One with the name of the table's is that entry. One that is not
@@ -717,7 +718,7 @@ class Setup:
                 out.append(row | {"about": entries[0]["about"], "page": f"{fetching.HUB}/{source['repo']}",
                                                               "licence_text": words.licence(source.get("licence")), "installed": False})
         rank = (table.GOOD, table.SLOW, table.POOR, table.NO)
-        good = next((r for r in [*out, *here] if r["fit"] == table.GOOD), None)
+        good = next((r for r in [*out, *here] if r["fit"] == table.GOOD and not next(s["ask"] for s in r["sizes"] if s["id"] == r["size"])), None)
         for s in (s for r in [*here, *out] for s in r["sizes"] if good and s["ask"]):
             s["ask"] += words.better(good["name"])
         for r in out:
@@ -751,6 +752,9 @@ class Setup:
             if pick and pick["pack"] in packs:
                 pick, _ = table.preselected([(m, f) for m, f in zip(entries, fits) if m["pack"] not in packs])
         first = next((s for s in sizes if pick and s["id"] == pick["id"]), sizes[0])
+        if pick and table.bits(pick["quant"]) < table.LEAST and (larger := [
+                f for m, f in zip(entries, fits) if f["verdict"] == "disk" and table.bits(m["quant"]) >= table.LEAST]):
+            first["ask"] = " ".join(filter(None, (first["ask"], words.tiny(pick, min(larger, key=lambda f: f["disk"])))))
         return {"id": name, "name": entries[0]["name"], "size": pick and pick["id"], "sizes": sizes, "why": first["verdict"].removeprefix(words.NO),
                 **{k: first[k] for k in ("title", "fit", "takes", "verdict", "note", "disk_short")}}
 

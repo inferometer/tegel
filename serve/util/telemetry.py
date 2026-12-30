@@ -289,6 +289,7 @@ class Telemetry:
         self.static = {
             "gpus": [{"index": i, "name": g.name(), "bus": g.bus_id() if hasattr(g, "bus_id") else None}
                      for i, g in self.gpus],
+            "os": platform.system().lower() or None,        # windows, linux
             "cpu_name": _cpu_name(),
             "cores": (self.ps.cpu_count(logical=False) if self.ps else None) or None,
             "threads": os.cpu_count(),

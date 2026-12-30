@@ -87,6 +87,9 @@ assert.ok(hw(null).includes("<dt>Experts (RAM)</dt><dd>-</dd>") && !/Experts [\d
 const menu = run("BTBar.modelMenu(input)", { models: [{ id: "m", status: { value: "loaded" } }], live: {} });
 assert.ok(menu.includes("<code>bin/tegel setup --web</code>") && menu.indexOf("bin/tegel setup") > menu.indexOf('data-id="m"'), menu);
 assert.equal(run("BTBar.modelMenu(input)", { models: [], live: {} }), "");
+const on = os => { run("BTBar.update(input)", { hardware_static: { os }, models: [], live: {} });
+  return run("BTBar.modelMenu(input)", { models: [{ id: "m", status: { value: "loaded" } }], live: {} }); };
+assert.ok(on("windows").includes("<code>bin\\tegel.exe setup --web</code>") && on("linux").includes("<code>bin/tegel setup --web</code>"));
 get("#about-dlg").showModal = () => {};
 const about = build => { run("M = { build: input }; openAbout()", build); return [get("#about-build").textContent, get("#about-basalt").textContent]; };
 assert.deepEqual(about({ version: "0.16.0", commit: "4503d9a78a" }), ["v0.16.0 (4503d9a78a)", "Based on Basalt 0.10.0"]);

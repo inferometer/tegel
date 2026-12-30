@@ -15,9 +15,9 @@ check that both pages still render.
   (`/apply-template`, `/api/v1/generate`, `/api/extra/generate/stream`, `/api/extra/tokencount`).
 - `/benchinfo`, outside that document, describes the server to a benchmark client in Inferometer's format, version 1.1: the
   engine's version, the model with its quantization, its source file and the size of each part (experts, the other weights, n-gram
-  table, drafter, vision), the machine's cards and which of them run it, the settings in effect, what the API can do and how
-  the prompt cache behaves. The old-GPU runtimes also say how much of each part is in VRAM, in RAM or read from the file. A part
-  held in two places counts in both. Paths are never included.
+  table, drafter, vision), the machine's cards and which of them run it, the settings in effect (`rounding` names those that round more
+  than the exact form, a model's defaults too), what the API can do and how the prompt cache behaves. The old-GPU runtimes also say
+  how much of each part is in VRAM, in RAM or read from the file. A part held in two places counts in both. Paths are never included.
 - On `/v1/responses`, replayed `compaction` or `context_compaction` snapshots leave one
   `[Compacted context unavailable]` notice in the system prompt. Send readable conversation items too.
   A snapshot alone returns HTTP 400.

@@ -22,8 +22,10 @@ API = {"health": "/health", "models": "/v1/models", "chat": "/v1/chat/completion
 
 SHARD = re.compile(r"-\d{5}-of-\d{5}")
 TABLE = "per_layer_token_embd.weight"          # the n-gram (engram) table
-# the values in effect the engine states at its start, by flag name, and the flags whose given value counts
-STATED = {"kv": "kv", "spec": "spec", "mtp-max-t": "mtp_max", "suffix-draft": "lookup", "max-context": "context", "chunk": "chunk"}
+# the values in effect the engine states at its start, by flag name, and the flags whose given value counts. rounding: the
+# flags in force that round more than the exact form, defaults too, as in a community row
+STATED = {"kv": "kv", "spec": "spec", "mtp-max-t": "mtp_max", "suffix-draft": "lookup", "max-context": "context", "chunk": "chunk",
+          "rounding": "rounding"}
 GIVEN = ("vram-reserve-mib", "ram-reserve-mib", "pool-workers", "prompt-cache", "max-running", "gpu-mode", "mtp-window")
 
 

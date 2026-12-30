@@ -138,6 +138,14 @@ def test_a_model_that_runs_only_with_short_chats_is_offered_and_not_recommended(
     assert table.fit(by_id("qwen38-27b/UD-Q3_K_XL"), report(G1660))["fit"] == table.NO                     # not even a short one
 
 
+@pytest.mark.parametrize("context", [4096, table.SHORTEST, table.SHORTEST + 1])
+def test_a_model_whose_own_longest_context_is_short_and_does_not_fit_is_refused(context):
+    """Such a file can only come from a link or from the models folder: every model of the table has a longer one."""
+    f = table.fit({**by_id("qwen38-27b/UD-IQ3_XXS"), "context": context}, report(G1660, free=3))
+    assert (f["fit"], f["verdict"], f["context"]) == (table.NO, "ram", context)
+    assert words.verdict(f).startswith("Does not fit: needs 13 GB RAM for a chat of ")
+
+
 def test_qwen36_stands_behind_the_other_models_that_run_while_its_long_chats_are_untested(tmp_path):
     def rows(*cards, **more):
         s = guided.Setup("no-engine", tmp_path / "models", tmp_path / "c.json")
@@ -269,6 +277,19 @@ def test_the_size_to_recommend():
     assert of(IQ2_S=good, Q3_K_S=slow, Q4_K_M=slow) == ("Q3_K_S", False) and of(IQ1_S=good, IQ3_S={"fit": table.POOR}) == ("IQ3_S", False)
     assert of(IQ1_S=slow, IQ2_S=good, IQ3_S={"fit": table.NO}) == ("IQ2_S", False)
     assert of(Q6_K=good, Q8_0=good) == ("Q6_K", False) and of(Q4_K_M=slow, Q8_0=slow) == ("Q4_K_M", False)
+
+
+def test_a_1_bit_file_is_not_taken_unasked_where_only_the_disk_is_short(tmp_path):
+    def qwen4(disk, *cards, **more):
+        s = guided.Setup("no-engine", tmp_path / "models", tmp_path / "c.json")
+        s.report, s.state, s._disk_free = report(*cards, **more), "choose", lambda: disk
+        rows = {m["name"]: m for m in s.view()["models"]}
+        row = rows["Qwen4-35B-A3B"]
+        return row["size"], next(s for s in row["sizes"] if s["id"] == row["size"])["ask"]
+    size, ask = qwen4(49 * 10**9, R3070)
+    assert size == "qwen4/UD-IQ1_S" and ask.startswith("Qwen4-35B-A3B UD-IQ1_S is clearly less accurate than the larger files. This PC can run a larger one, ")
+    assert "GB of disk, and 49 GB are free." in ask and "Qwen4-35B-A3B fits this PC" not in ask and ask.endswith(" fits this PC.")
+    assert qwen4(10**12, R3070) == ("qwen4/UD-IQ4_XS", "")
 
 
 CLOSE = "This is close to the limit: the start will tell for certain"
@@ -740,7 +761,11 @@ def test_a_full_disk_is_named_and_the_way_to_another_one(pc, monkeypatch):
     assert view["names"]["no_room"] == "Not enough free disk" and str(pc.models_dir) in view["other_disk"] and "--models-dir FOLDER" in view["other_disk"]
     assert [(m["id"], bool(m["size"])) for m in view["models"]] == [("qwen4", True), ("nemo", False)]
     assert view["models"][1]["disk_short"] and view["models"][1]["why"].startswith("needs 1.0 GB of disk, 100 MB are free")
-    with pytest.raises(guided.SetupError, match="--models-dir"):
+    with pytest.raises(guided.SetupError, match="setup --models-dir"):
+        pc._refuse(large)
+    pc.web = True                                                                        # the page's command opens the page again
+    assert "setup --web --models-dir FOLDER" in pc.view()["other_disk"]
+    with pytest.raises(guided.SetupError, match="setup --web --models-dir"):
         pc._refuse(large)
     monkeypatch.setattr(pc, "_disk_free", lambda: 0)
     assert not any(m["size"] for m in pc.view()["models"])

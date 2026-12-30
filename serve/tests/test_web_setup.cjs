@@ -64,5 +64,8 @@ const buttons = step => shown(step).filter(n => n.tag === "button").map(n => n.t
   assert.match(words(full), /Another disk can take the models.*Not enough free disk.*needs 38 GB of disk, 12 GB are free/);
   assert.ok(!words(full).includes("Does not fit this PC"));
   assert.deepEqual(chosen(full), ["link"]);
+  // the size of a radio button is not that of the field for a link, which stands in a list as well
+  const css = fs.readFileSync(path.join(__dirname, "../web/setup.css"), "utf8");
+  assert.ok(/\.choice input\[type=radio\] \{/.test(css) && !/\.choice input[ ,{]/.test(css));
   console.log("Web setup: passed");
 })().catch(e => { console.error(e); process.exit(1); });
