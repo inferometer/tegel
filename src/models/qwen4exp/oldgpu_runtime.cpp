@@ -3063,7 +3063,7 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
         const double filled = static_cast<double>(used) / std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
         if (!open_flights(ram_whole_ ? filled : link_rate_)) return false;
         if (!reads.empty() && !core::Loader().run(reads, err_)) return false;
-        if (!uploads_.open(dev_index_, stream_blob_, kUploads, static_cast<int64_t>(slots), err_, 0, ram_held_)) return false;
+        if (!uploads_.open(dev_index_, stream_blob_, kUploads, static_cast<int64_t>(slots), err_)) return false;
     }
     places_ = tier_.valid() ? places_in(tier_.mapped_bytes()) : 0;
     const int64_t least = tier_.valid() ? tier_.bytes_of(places_in(tier_.mapped_bytes() - static_cast<int64_t>(later))) : 0;   // at the full context
@@ -4223,7 +4223,7 @@ bool OldGpuQwen4Runtime::admit_misses() {
     }
     for (const auto& [slot, x] : starts) {
         const auto [l, e] = x;
-        uploads_.start(slot, tier_.device_slot(slot), expert_blob(l, e), {expert_layers_[static_cast<size_t>(l)].blob_bytes, expert_tail(l)});
+        uploads_.start(slot, tier_.device_slot(slot), expert_blob(l, e), {expert_layers_[static_cast<size_t>(l)].blob_bytes, expert_tail(l)}, {}, false, in_ram(l, e));
     }
     cold_.clear();
     cpu_misses_.clear();

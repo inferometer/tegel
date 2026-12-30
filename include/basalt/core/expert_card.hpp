@@ -87,8 +87,9 @@ public:
     /// Whether place `p` holds the expert last sent there.
     bool holds(int32_t p) const { return uploads_.holds(p); }
     ExpertUploads& uploads() { return uploads_; }
-    /// uploads().start() for place `p`: its expert leaves in the form it has, and the place takes `blob` as it lies.
-    void upload(int32_t p, const uint8_t* blob, const Size& size, bool blob_ram_form, const LeavingExpert& leaving = {});
+    /// uploads().start() for place `p`: its expert leaves in the form it has, and the place takes `blob` as it lies. `in_ram`:
+    /// that is in page-locked RAM, in RAM's form, else as the file has it.
+    void upload(int32_t p, const uint8_t* blob, const Size& size, bool in_ram, const LeavingExpert& leaving = {});
 
     /// The experts of a size that a part holds.
     int fit(const Size& s) const { return static_cast<int>(std::min<size_t>(kPartExperts, s_.part_bytes / stride(s))); }
