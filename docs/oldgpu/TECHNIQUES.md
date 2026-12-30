@@ -176,6 +176,26 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   one: no speed gained. That reply 71.6 against 70.9 tok/s, the three after it 91.2, 91.9, 92.2 against 90.9, 91.3, 92.2; one start a side, a second pair
   was disturbed by other work. The layers' misses vary, and one with many had the CPU timed again without this rule too. The rule is there for the
   layer that never has many.
+- **What the link has to do first,** `RoutedExperts`: the uploads that give a missed expert a place go on while the next layers compute. A layer that
+  misses experts now counts them (`uploads_us()`), so its misses go to the CPU while the link is taken, and it takes in first what has landed since
+  the layer before (1ded3ff2a). And no layer sends an expert over a link only so that it gets a place: before, on a link that brings one in less than
+  400 us, the layer waited for that copy. Every missed expert is admitted by the uploads between the steps, whatever the link (570dc772f).
+- **Measured** (b9090e319 against 570dc772f, loads before, after, after, before, written time only, all replies the same tokens in the four loads;
+  texts that chose nothing for Nemotron and Inkling, replies of 128 to 1,024 tokens behind 8,000 to 13,000 read):
+
+  | Model | Cards, context | Written tokens a load | Written time |
+  |---|---|---|---|
+  | NemoChonk UD-Q4_K_XL | RTX 3070 with RTX 2070 SUPER, 262,144 | 5,888 in three runs | -1.6 % (-1.6, -0.5, -2.7) |
+  | NemoChonk UD-Q4_K_XL | RTX 2070 SUPER, 61,440 | 896 | -0.7 % |
+  | Nemotron Cascade 3 | RTX 3070 with RTX 2070 SUPER, 131,072 | 1,280 | -4.6 % |
+  | Nemotron Cascade 3 | RTX 2070 SUPER, 65,536 | 1,280 | -2.3 % |
+  | Nemotron Cascade 3 | GTX 1080, PCIe 3.0 x8, 32,768 | 576 | -2.2 % |
+  | Inkling 2 Mini IQ4_NL | RTX 3070 with RTX 2070 SUPER, 131,072 | 1,280 | -1.2 % |
+  | Inkling 2 Mini IQ4_NL | RTX 2070 SUPER, 65,536 | 1,280 | -1.4 % |
+  | Inkling 2 Mini IQ4_NL | GTX 1080, PCIe 3.0 x8, 32,768 | 576 | -1.8 % |
+
+  Every reply of Nemotron and Inkling gains, and the share of experts found on a card rises by 0.1 to 1.7 points. The first commit alone gave NemoChonk
+  0.4 and 1.1 % in the two runs that had it. Reading takes the same time.
 - **Tried:** one slow sample counts as twice the usual at most, in place of four times (6dc77c437, two starts a side). The missed experts then leave a
   busy CPU later: the reply with the busy spell was written 3.3 % slower, those after it as before.
 
@@ -1796,7 +1816,10 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
     On an RTX 3070 and an RTX 2070 SUPER as a split, IQ3_S, FP32 rows, sixteen answers of 46 to 300 tokens behind 871 to 1,945 read, two
     loads a side (cd976f073826 against 70415ae8a989): the same tokens in all four. All 3,256 written tokens together 104.3 s before and
     101.1 s with the prices (+3.1 %); by answer the median is +1.1 %, ten gain (the most +27 %), five lie within -1.1 % and one of 46
-    tokens is 8.1 % slower in both loads. The timing took 5.3 to 5.4 s of the load there.
+    tokens is 8.1 % slower in both loads. The timing took 5.3 to 5.4 s of the load there. Most of that was the prompt before the windows,
+    which went through the kernels for a few exact rows: read as a long prompt is (b02f152a6), the timing takes 2.5 to 2.6 s on this pair,
+    8.0 to 8.5 s on the RTX 3070 alone (10.2 to 10.4 before) and 15.6 s on a GTX 1080 with 38 of the 52 MLPs in host memory (20.7 to 21.0
+    before).
 - **The 27B's block drafter against llama.cpp, by text.** One RTX A4000 at its 140 W limit, Qwen3.8-27B UD-IQ3_XXS with the DFlash 2
   drafter, Tegel d15290d81dca with `--spec 8 --kv fp16` (the model's prices, above) against llama.cpp b13708 with its best count of
   drafts (5 a step). Twelve texts, 2,048 tokens read cold, then the same first 32 tokens of the reply given to both and 256 written; one

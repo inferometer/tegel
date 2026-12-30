@@ -181,9 +181,8 @@ private:
     /// Divides what a layer misses while decoding, the CPU's remaining in `missed`: a card takes as many as its link brings
     /// while the CPU computes the others.
     std::vector<std::vector<Group>> share(int layer, std::vector<Group>& missed);
-    /// Whether an expert reaches side `i` within a layer's other work. Then an expert in RAM gets a place of its card while
-    /// decoding as a layer sends it there (stay), otherwise by begin()'s uploads, as every expert in the file does.
-    bool quick(size_t i) const { return !share_.empty() && share_[i].link_us().front() <= kLayerUs; }
+    /// How long begin()'s uploads still have a side's link: they went first.
+    double uploads_us(size_t i, int layer) const { return sides_[i]->card.uploads().under_way() * share_[i].link_us()[static_cast<size_t>(layer)]; }
     /// What else a chunk's layer brings over a side's link, in experts: the helper's rows, or its results on the main card.
     /// Those of a short chunk come through host memory, and are few.
     double beside_uploads(size_t side, int layer, int rows) const {
@@ -221,7 +220,6 @@ private:
     static constexpr uint64_t kFreeBesideCopies = uint64_t{11} << 30;
     static constexpr int64_t kTailSpare = 8 << 20;   ///< of the places: what the K/V's part and theirs lose to whole pages
     static constexpr uint8_t kByStream = 1, kByUpload = 2;   ///< arriving_
-    static constexpr double kLayerUs = 400.0;    ///< a layer's other work on a card while decoding
     static constexpr int kAheadRows = 512;
     static constexpr int kStreamPairs = 6;       ///< a prompt's expert with fewer pairs costs less on the CPU than its copy
     static constexpr int kSharedRows = 64;       ///< without longer chunks no prompt needs the rounded products
