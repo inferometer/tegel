@@ -23,7 +23,7 @@ us how it goes in the [issues](https://github.com/inferometer/tegel/issues), goo
 ## 2. Unpack
 
 Take the archive for your card and system from the [releases](https://github.com/inferometer/tegel/releases), for example
-`tegel-v0.16.0-linux-x64-gtx16-rtx20-rtx30.tar.gz`. To check the download, compare it with `SHA256SUMS` on the same page: `sha256sum FILE` on Linux, `Get-FileHash FILE` in PowerShell.
+`tegel-v0.17.0-linux-x64-gtx16-rtx20-rtx30.tar.gz`. To check the download, compare it with `SHA256SUMS` on the same page: `sha256sum FILE` on Linux, `Get-FileHash FILE` in PowerShell.
 
 Unpack it, on Linux with `tar xzf FILE`. The new folder holds `bin`, `serve`, `python` and more; it can lie anywhere, but its parts belong
 together. To check the installation, open a terminal in it:
@@ -60,4 +60,4 @@ the new one. The `.basalt` files can be used again, and so can the chats on disk
 on RTX 20 and RTX 30 cards reads chats from before 0.16.0 again, once ([why](oldgpu/PROMPT_ATTENTION.md)). What `tegel tune` found is in
 `basalt_config.json`; to take it back later with `tegel tune --undo`, move `basalt_config.tune.json` and the older settings files (`basalt_config-2.json` and so on) too.
 
-Tegel 0.16.0 follows v0.10.0-tegel.5. Up to then a release had the number of the Basalt it was made from, now it has its own.
+Tegel 0.17.0 follows 0.16.0, and that one v0.10.0-tegel.5: before 0.16.0 a release had the number of the Basalt it was made from.

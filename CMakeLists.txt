@@ -15,7 +15,7 @@ basalt_check_build_tools()
 list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 # Tegel's own version; its release has the tag tegel-v<version> (docs/oldgpu/BUILD.md). The Basalt release it is based on
 # stands in serve/web/app.js and in the README.
-project(basalt VERSION 0.16.0 LANGUAGES C CXX CUDA)
+project(basalt VERSION 0.17.0 LANGUAGES C CXX CUDA)
 list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
   unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
