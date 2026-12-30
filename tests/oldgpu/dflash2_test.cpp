@@ -1,7 +1,7 @@
 // tests/oldgpu/dflash2_test.cpp - the block drafter's context from small made-up weights: a forward that brings more rows than the
 // drafter projects at once writes nothing behind its buffer for a tap, and leaves the cells of the same rows given piece by piece.
 // With all taps from this card, and with the first ones from another. A down matrix is cut only where one product takes its parts. A ring
-// little longer than the window gives the drafts of a long one. On every visible card; exit 77 without one.
+// little longer than the window gives the drafts of a long one. A head's columns without a token are never drafted. On every visible card; exit 77 without one.
 #include "basalt/kernels/f16_bits.hpp"
 #include "oldgpu/dflash2.hpp"
 
@@ -241,6 +241,53 @@ void short_ring(int device, int type) {
     cudaStreamDestroy(stream);
 }
 
+/// A score whose columns are the vocabulary and more that name no token, with the highest logits of all: the vocabulary's drafts.
+void columns_without_token(int device) {
+    constexpr int kTop = gqa::kTopRow / 2, kPast = gqa::kTopRow - kTop, kAll = kVocab + kPast;   // both fit the list of the best
+    cudaStream_t stream = nullptr;
+    cu(cudaStreamCreate(&stream), "stream");
+    float* rows = nullptr;
+    const std::vector<float> x = normal(static_cast<size_t>(kPiece) * E, 1.0f);
+    cu(cudaMalloc(reinterpret_cast<void**>(&rows), x.size() * 4), "rows");
+    cu(cudaMemcpy(rows, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "rows");
+    {
+        const Weights w(kHalf);
+        std::string err;
+        Memory own;
+        Matrix head;
+        Dense dense;
+        std::vector<int32_t> ids(kAll, -1);
+        for (int t = 0; t < kVocab; ++t) ids[static_cast<size_t>(t)] = t;
+        own.device = device, own.room.rows = 8;
+        Dflash2 whole, listed;
+        int32_t made_ids[2][7] = {};
+        float chance[2][7] = {};
+        int made[2] = {};
+        for (const int i : {0, 1}) {
+            Dflash2& d = i == 0 ? whole : listed;
+            Dflash2::Setup s = setup(w, device, stream, 0);
+            s.shape.top_k = kTop;
+            if (i == 0) {
+                must(own.matrix(s.pack, "head.weight", kVocab, E, head, err) && dense.open(own.room, err), "the head: " + err);
+                s.head = &head;
+            } else {
+                s.head_rows = kAll;
+                s.score = [&](const float* y, int n, float* logits, int64_t& columns, const int32_t*& of, std::string& e) {
+                    columns = kAll, of = ids.data();
+                    return cudaMemset2DAsync(logits + kVocab, kAll * 4, 0x7e, kPast * 4, static_cast<size_t>(n), stream) == cudaSuccess && dense.run(stream, head, y, logits, n, false, e, false, kAll);
+                };
+            }
+            must(d.open(s, err), "open: " + err);
+            must(d.begin(kPiece, false, nullptr, nullptr, 0, err), "begin: " + err);
+            for (int j = 0; j < kTaps; ++j) must(d.tap(j, rows, 0, kPiece, false, nullptr, 0, err), "tap: " + err);
+            must(d.commit(kPiece, 0, false, err) && d.draft(7, kPiece, 7, made_ids[i], chance[i], made[i], err), "draft: " + err);
+        }
+        check(made[0] == 7 && made[1] == 7 && std::memcmp(made_ids[0], made_ids[1], sizeof made_ids[0]) == 0, "columns without a token are never drafted");
+    }
+    cudaFree(rows);
+    cudaStreamDestroy(stream);
+}
+
 }  // namespace
 
 int main() {
@@ -254,6 +301,7 @@ int main() {
         for (const int type : {kHalf, kQ8_0})
             for (const int crossing : {0, 2, kTaps}) long_forwards(c, type, crossing);
         for (const int type : {kHalf, kQ8_0}) short_ring(c, type);
+        columns_without_token(c);
         for (const int type : {kHalf, kQ8_0})
             for (const bool half_cores : {false, true})
                 if (!half_cores || major >= 8 || (major == 7 && minor >= 5)) down_parts(c, type, half_cores);
