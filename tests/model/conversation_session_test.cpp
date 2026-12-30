@@ -1175,6 +1175,16 @@ void kept_prices() {
     check(window_prices(c, 4, file, "one", p) && c.feeds == 0 && p.kept && p.check == first.check && p.draft == 3.5, "a second start of the same reads them and feeds nothing");
     check(window_prices(c, 4, file, "two", p) && c.feeds > 0 && p.kept, "another card, limit, placement or program times them again");
     check(read_prices(file, "one", 4, p) && p.check == first.check && read_prices(file, "two", 4, p), "and both stand in the file");
+    // what the model learned beside the prices
+    int filled = 0, taken = 0;
+    const auto learned = [&](std::vector<double>& more, bool read) {
+        if (read) return more == std::vector<double>{0.0, 7.25} && ++taken > 0;
+        return more = {0.0, 7.25}, ++filled > 0;
+    };
+    c.feeds = 0;
+    check(window_prices(c, 4, file, "two", p, learned) && c.feeds > 0 && filled == 1 && taken == 0, "a line without the model's own numbers is timed again");
+    c.feeds = 0;
+    check(window_prices(c, 4, file, "two", p, learned) && c.feeds == 0 && filled == 1 && taken == 1 && p.check.size() == 4, "and then has them");
     check(!read_prices(file, "one", 5, p), "a table of other widths is none");
     std::string all = text("rb", "");
     all[all.find("12.5 ")] = '9';

@@ -30,7 +30,8 @@ std::string hex(uint64_t v) {
 
 std::string sum_of(const std::string& text) { return hex(core::fnv1a64(reinterpret_cast<const uint8_t*>(text.data()), text.size())); }
 
-// The whole lines of the file, oldest first: `key drafter ms ms ... sum`, the sum over all before it.
+// The whole lines of the file, oldest first: `key drafter rows ms ... more ... sum`: `rows` times, then the model's own, and the sum
+// over all before it.
 std::vector<std::string> kept_lines(const std::string& file) {
     std::vector<std::string> lines;
     std::FILE* f = platform::open_file_utf8(file, "rb");
@@ -110,10 +111,11 @@ bool read_prices(const std::string& file, const std::string& of, int widest, Win
         std::istringstream in(line);
         std::string whose;
         WindowPrices p;
-        in >> whose >> p.draft;
-        for (double ms; in >> ms;) p.check.push_back(ms);
+        size_t rows = 0;
+        in >> whose >> p.draft >> rows;
+        for (double v; in >> v;) (p.check.size() < rows ? p.check : p.more).push_back(v);
         const bool sound = in.eof() && p.draft >= 0.0 && std::all_of(p.check.begin(), p.check.end(), [](double ms) { return ms > 0.0; });
-        if (whose != key || !sound || p.check.size() != static_cast<size_t>(widest)) continue;
+        if (whose != key || !sound || rows != static_cast<size_t>(widest) || p.check.size() != rows) continue;
         out = std::move(p), out.kept = true;
         return true;
     }
@@ -127,8 +129,9 @@ bool write_prices(const std::string& file, const std::string& of, const WindowPr
     std::string line = key;
     char ms[32];
     std::snprintf(ms, sizeof ms, " %.6g", prices.draft);
-    line += ms;
-    for (const double t : prices.check) std::snprintf(ms, sizeof ms, " %.6g", t), line += ms;
+    line += ms + (' ' + std::to_string(prices.check.size()));
+    for (const std::vector<double>* v : {&prices.check, &prices.more})
+        for (const double t : *v) std::snprintf(ms, sizeof ms, " %.6g", t), line += ms;
     lines.push_back(line);
     if (lines.size() > static_cast<size_t>(kKeptLines)) lines.erase(lines.begin(), lines.end() - kKeptLines);
     std::string text = std::string(kHead) + '\n';
@@ -142,9 +145,11 @@ bool write_prices(const std::string& file, const std::string& of, const WindowPr
     return false;
 }
 
-bool window_prices(Conversation& c, int widest, const std::string& file, const std::string& of, WindowPrices& out) {
-    if (!file.empty() && read_prices(file, of, widest, out)) return true;
+bool window_prices(Conversation& c, int widest, const std::string& file, const std::string& of, WindowPrices& out,
+                   const std::function<bool(std::vector<double>&, bool)>& learned) {
+    if (!file.empty() && read_prices(file, of, widest, out) && (!learned || learned(out.more, true))) return true;
     if (!time_windows(c, widest, out)) return false;
+    if (learned) learned(out.more, false);
     out.kept = !file.empty() && !out.check.empty() && write_prices(file, of, out);
     return true;
 }
