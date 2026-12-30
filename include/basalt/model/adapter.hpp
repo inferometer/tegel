@@ -128,7 +128,6 @@ struct LoadRequest {
     bool reproducible = false;        ///< --reproducible: no time taken at the start decides anything
     bool draft = false;               ///< run the drafter the pack carries, if any
     std::string drafter_file;         ///< --mtp: a drafter as a pack of its own (empty: none)
-    bool reproducible = false;        ///< --reproducible: no time taken at the start decides anything
     int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
