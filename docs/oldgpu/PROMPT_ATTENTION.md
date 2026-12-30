@@ -22,8 +22,8 @@ A figure below is measured on the card named. Where a figure is missing, it has 
 
 ## Qwen4-35B-A3B
 
-`fast` is the default where every card of the run is an RTX 20 or RTX 30. It reads sooner, and in our tests nothing was lost up to 32,000
-tokens. At 60,000 tokens it is outside our limits: a small loss there is not ruled out. If you work with contexts far beyond 32,000 tokens, you
+`fast` is the default where every card of the run is an RTX 20 or RTX 30. It reads sooner. In our tests nothing was lost on
+136 conversations; at 16,000 and 32,000 tokens no loss was proven, but a small one is not ruled out, and at 60,000 tokens it is outside our limits. If you work with contexts far beyond 32,000 tokens, you
 can choose `accurate`: `--prompt-attention accurate`, or `"prompt-attention": "accurate"` in `basalt_config.json`.
 If you answered no to one rounding in `tegel tune` before 0.16.0, set it too: that answer is not in the settings. The accuracy below was
 measured with `--kv fp16`, and that of `--kv int8` with two terms; `fast` and `--kv int8` together have not been measured.
@@ -36,7 +36,7 @@ measured with `--kv fp16`, and that of `--kv int8` with two terms; `fast` and `-
 | Reading 8,192 tokens, RTX 3070 at 220 W on PCIe 4.0 x8, UD-IQ4_XS | 3,958 and 3,908 tok/s | 4,091 and 4,102 tok/s (+4.1 %) |
 | Reading 16,384 tokens, same card | 3,779 and 3,769 tok/s | 3,949 and 3,953 tok/s (+4.7 %) |
 | Reading 4,115 new tokens after 17,490 kept, RTX 2070, in a served chat | 2.09 s | 1.99 s (5 % faster) |
-| Accuracy against the exact arithmetic | the reference | inside the limits on 136 conversations and at 16,000 and 32,000 tokens; outside at 60,000 (KLD +0.0016, at most +0.0030 for a limit of +0.0020; best token -0.04 points, at least -0.38 for a limit of -0.30) |
+| Accuracy against the exact arithmetic | the reference | inside the limits on 136 conversations; at 16,000 and 32,000 tokens inside them with written rows in FP32, and with 16-bit rows (the default on RTX 30) KLD inside and the best token at least -0.33 and -0.42 points for a limit of -0.30; outside at 60,000 (KLD +0.0016, at most +0.0030 for a limit of +0.0020; best token -0.04 points, at least -0.38 for a limit of -0.30) |
 
 The RTX 3070's values are one start each in the order `accurate`, `fast`, `fast`, `accurate`, 16-bit K/V. The 128 tokens written
 after each prompt differed too, although the flag does not touch single tokens: 75.9 and 77.4 tok/s against 78.7 and 78.5 after

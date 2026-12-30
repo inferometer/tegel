@@ -172,6 +172,30 @@ One rounding passes up to 32,000 tokens and FAILS at 60,000, and the attention h
 | 32,000 tokens | -0.0008 | +0.0006 | +0.16 | -0.21 | -0.0005 | +0.0006 | +0.29 | +0.04 |
 | 60,000 tokens | +0.0016 | **+0.0030** | -0.04 | **-0.38** | not measured | | | |
 
+That table had written rows in FP32. With `--row-inputs int16`, the default on RTX 30 cards, one rounding minus two was measured again on 30 December 2026 (v0.10.0-tegel.5, UD-IQ4_XS, RTX 3070). The conversations were compared with BF16, the texts with the exact arithmetic:
+
+| Text | Rows | KLD | at most | top-1, points | at least |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 136 conversations | 17,408 | -0.0001 | +0.0009 | +0.06 | -0.12 |
+| nine texts, 16,000 tokens | 8,955 | -0.0019 | +0.0003 | -0.13 | **-0.33** |
+| nine texts, 32,000 tokens | 8,955 | -0.0007 | +0.0009 | -0.15 | **-0.42** |
+
+The conversations are inside both limits. At 16,000 and 32,000 tokens the KLD is inside and the top-1 bound is not: no loss is proven there, and nine texts are too few to rule out a small one. 60,000 tokens were not measured with both roundings together.
+
+The same 136 conversations through other engines, same GGUF, 16-bit K/V, no drafts, no skipped experts, each against BF16:
+
+| Engine | KLD | Top-1 |
+| --- | ---: | ---: |
+| Tegel, one rounding (default) | 0.0484 | 94.77 % |
+| Tegel, `--prompt-attention accurate` | 0.0485 | 94.72 % |
+| Basalt-Ampere v0.12.0-ampere.1, mean of two passes | 0.0491 | 94.54 % |
+| Strata 0.1.94 | 0.0496 | 94.68 % |
+| llama.cpp v1.2.0 | 0.0502 | 94.66 % |
+| PolyStrata v0.2.20-poly.18 | 0.0503 | 94.68 % |
+| RustingStrata 1.9.1 | 0.0509 | 94.61 % |
+
+The differences are too small for this test to rank the engines: of 15 comparisons with Tegel's default one (the KLD of RustingStrata, 2.3 standard errors) is beyond its own 95 % interval, which 15 tests can give by chance.
+
 `--row-inputs int16` (this model's default on RTX 30 cards, `fp32` turns it off) rounds the inputs of a written token's large products to 16-bit steps of the largest of 32 neighbours. Measured the same way, the conversations against BF16, the texts against the exact arithmetic, it stays inside the limits at all four lengths; at 60,000 tokens its bounds are +0.0010 and -0.02 ([table](../oldgpu/TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)).
 
 At 60,000 tokens the arithmetic of `--prompt-attention accurate` (two halves, `--kv fp16`), then the default, was also compared with the exact one directly, on 16 other texts from public sources (4 chats, 6 of code, 6 of prose), 4,995 rows a text in five places, each after a cold read that ends 1,000 tokens before it (79,920 rows, rented RTX A4000). The real next token decides whether anything is lost: its NLL is 1.5056 after a read against 1.5032 exact, +0.0024 nats with a one-sided 95 % bound of +0.0067 (bootstrap over texts), and it is the first choice in 73.95 % against 73.94 % of rows. A long read predicts differently from the exact arithmetic, not measurably worse. KLD against the exact rows is 0.0149 on 14 of the texts (same first choice in 97.2 %) and 0.28 and 0.27 (79 % and 82 %) on the two that are one user turn of many news articles: there the model predicts poorly in either arithmetic (5.96 nats a token, the real token first in 27 % of rows), and flat distributions differ much in KLD. No BF16 rows exist at this depth, so these figures are against the pack's exact arithmetic, not against the BF16 model. A change of the long read's arithmetic is judged at 60,000 tokens on these 16 texts with the limits above. Calculated from the spread of the first series, that test passes half the time at a true loss of about 0.1 points of first choice or +0.0013 KLD; the two article texts widen that for KLD by an amount not yet measured.

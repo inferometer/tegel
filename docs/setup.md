@@ -201,7 +201,8 @@ What the tests measured, Qwen4-35B-A3B `UD-IQ4_XS`: the option minus the exact f
 | 9 texts at 32,000 tokens | -0.0008 | +0.0006 | +0.16 | -0.21 |
 | 8 texts at 60,000 tokens | +0.0016 | **+0.0030** | -0.04 | **-0.38** |
 
-So at 60,000 tokens a small loss is not ruled out ([how it was measured](precision/qwen4-35b-a3b.md)). If you work with contexts far beyond
+This was measured with written rows in FP32. With the 16-bit rows of RTX 30 cards the bounds of the best token at 16,000 and 32,000
+tokens are -0.33 and -0.42. So on long texts a small loss is not ruled out ([how it was measured](precision/qwen4-35b-a3b.md)). If you work with contexts far beyond
 32,000 tokens, you can set `"prompt-attention": "accurate"`.
 
 | Inputs in 16 bits, on | KLD | at most | best token, points | at least |
