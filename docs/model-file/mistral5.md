@@ -5,7 +5,7 @@ The pack (`Mistral-5-Nano-Preview-MXFP4.basalt`) is built from Mistral's consoli
 `9cd610c3f4de49ebdaed5ca745acee74757713d6`, Mistral 5 Ecosystem Open-Weight License): `consolidated-*.safetensors`,
 `params.json` and `tekken.json`. The MTP drafter's block is in the release. [checkpoint_mistral5.py](../../tools/convert/checkpoint_mistral5.py)
 is what `convert.py --checkpoint` runs on a directory that holds `params.json` and `tekken.json`; `--drafter` and `--head`
-do not apply.
+do not apply there.
 
 The built pack is on Hugging Face:
 
@@ -179,3 +179,17 @@ What an old-GPU build needs, measured with the Q8_0 pack (49.66 GiB on disk) on 
   is the size to have. With less free, the rest of the experts are read from the pack while it runs, which is slower, and
   the start warns how many. One 11 GB card held all 44.6 GiB in RAM, and with the server loaded 48 of 62 GiB were in use.
 - **VRAM:** `peer` ran contexts up to 196,608 on 8 GB cards, with shorter prompt chunks the longer the context; 262,144 needs `split` there.
+
+### A drafter for the GGUF pack
+
+An old-GPU build drafts for this pack with a file beside it ([what it does](../models/mistral5.md#on-rtx-20-and-rtx-30-cards)):
+
+```sh
+uv tool run --from huggingface-hub hf download tlwu/NemoChonk-Nano-95B-A7B-DFlash2 --local-dir NemoChonk-DFlash2
+.venv/bin/python tools/convert/convert.py --drafter NemoChonk-DFlash2 --out models/NemoChonk-DFlash2.basalt
+```
+
+`--mtp models/NemoChonk-DFlash2.basalt` then loads it. The file has 0.55 GB: the projections as NVFP4 planes, the convolutions and the
+selector in BF16 as stored, and the tokens it may propose from `data/draft-vocab/mistral5-mtp.txt` (`--draft-vocab FILE` gives another list). Its
+`tap_mode` is `readout`: a target layer names the mixer whose normed input the drafter reads, and 72, the number of sublayers, what
+the output head reads. A drafter that reads layers' outputs is refused, as this one is by a model that gives those.

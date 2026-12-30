@@ -5,12 +5,16 @@
 // picture is encoded on the first card in the experts' last places, or on the CPU when they are too few, and its block of
 // rows ([IMG] rows the encoder's, [IMG_BREAK] after a line and [IMG_END] after the last from the token rows) stands in for
 // the token rows of its cells. The cells are placed as a text's, so a state names no picture.
+//
+// With --mtp a block drafter (drafter.hpp) proposes the tokens of a window. Its context is a part of a conversation's state.
 #pragma once
 
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
 #include "model/conversation_slots.hpp"
+#include "model/window_prices.hpp"
+#include "models/mistral5/oldgpu/drafter.hpp"
 #include "models/mistral5/oldgpu/pictures.hpp"
 #include "models/mistral5/oldgpu/stage.hpp"
 #include "oldgpu/cell_copies.hpp"
@@ -34,12 +38,14 @@ public:
     /// A buffer no queued chunk reads, or null with `err` when an earlier chunk failed.
     float* buffer(std::string& err);
     /// Runs the rows in the last buffer() behind the caller, and with `aside` from 0 on sets the state after them aside
-    /// in that copy (Stage::set_aside). Returns the chunk's number.
-    int64_t queue(int rows, int64_t pos, bool cores, int aside);
+    /// in that copy (Stage::set_aside). `follow`: the drafter takes them too. Returns the chunk's number.
+    int64_t queue(int rows, int64_t pos, bool cores, int aside, bool follow);
     bool settle(std::string& err);
     /// Waits for chunk `job` alone: the ones queued behind it run on.
     void settle_through(int64_t job);
+    int slot(const float* buffer) const { return buffer == streams_[1] ? 1 : 0; }
     Stage stage;
+    Drafter* drafter = nullptr;          ///< set before the first queue() with `follow`
 
 private:
     void work();
@@ -48,6 +54,7 @@ private:
         int64_t pos = 0;
         bool cores = false;
         int aside = -1;
+        bool follow = false;
     };
     float* streams_[2] = {nullptr, nullptr};
     int64_t queued_ = 0, done_ = 0;      ///< chunk i crosses in streams_[i % 2]
@@ -97,10 +104,21 @@ private:
     int fed_row(int row);
     bool shortlist(int row, int n, float temperature, model::ShortList& out) override;
     int window_rows() const override { return window_; }
+    int window_shape(double* check, double* rest, int n) const override { return prices_.shape(check, rest, n); }
+    bool drafts() const override { return drafter_ != nullptr; }
+    double draft_gain() const override { return drafter_ ? kDraftGain : 0.0; }
+    bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
+    void set_history(const int32_t* tokens, int64_t n) override { if (drafter_) drafter_->note(tokens, n); }
+    bool saving() override { return !drafter_ || (settle() && drafter_->settle(err_)); }
+    void restored_head(const uint8_t* head) override { if (drafter_) drafter_->restored(pos_, head); }
+    std::string state_form() const override { return drafter_ ? drafter_->form() : std::string(); }
     bool keep(int64_t position) override;
     double off_card_expert_share() const override;
     void running_state(core::RunningState& s) const override;
-    void restored(int64_t position) override { pos_ = position, last_rows_ = decoded_ = 0, read_to_ = 0; }
+    void restored(int64_t position) override {
+        pos_ = position, last_rows_ = decoded_ = 0, read_to_ = 0;
+        if (drafter_) drafter_->forget();
+    }
     bool hold(int64_t positions) override { return hold_kv(positions, false); }
     bool refused() const override { return refused_; }
     /// On two cards a checkpoint inside a prompt would wait for the second one, which runs a chunk behind: each card copies
@@ -129,10 +147,11 @@ private:
     bool end_pictures();
 
     static constexpr int kChunk = 4096, kLongChunk = 8192;   ///< a prompt's rows at a time; the longer where the context holds more
+    static constexpr double kDraftGain = 0.03;   ///< the policy drafts where it expects this much more: the prices it goes by are that uncertain
     static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gives back what a long one took
-    static constexpr int kWindow = 8;    ///< rows a decoded feed has at most
 
 public:
+    static constexpr int kWindow = 8;    ///< rows a decoded feed has at most
     static constexpr int kMostChats = 4;   ///< conversations side by side (--max-running)
 
 private:
@@ -145,10 +164,12 @@ private:
     int window_ = 1;                   ///< rows a decoded feed may hold (--spec)
     int64_t reading_ = 0;              ///< tokens the feeds read together
     bool rounded_ = false;             ///< in a long prompt's arithmetic
+    std::unique_ptr<Drafter> drafter_;   ///< with --mtp, on the card with the last block; it outlives the second card's thread
     std::unique_ptr<Stage> first_;
     std::unique_ptr<SecondStage> second_;
     std::unique_ptr<HeadPart> head_rest_;   ///< on the card that does not run the last block; it reads and writes the last stage's host memory
     std::vector<Stage*> stages_;         ///< first_ and the second card's
+    model::WindowPrices prices_;         ///< timed at the load with a drafter; else empty
     int64_t pos_ = 0;
     int64_t read_to_ = 0;              ///< where the read under way ends: its room is asked for once, before its first chunk
     int64_t written_ = 0;              ///< tokens decoded since the last prompt

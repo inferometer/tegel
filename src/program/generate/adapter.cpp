@@ -458,6 +458,8 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.vram_reserve_given = o.vram_reserve_given;
     lreq.spec = o.spec;
     lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
+    lreq.drafter_file = o.mtp;
+    lreq.reproducible = o.reproducible;
     lreq.drafter_device = o.drafter_device;
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     lreq.draft_experts = o.draft_experts;

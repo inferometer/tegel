@@ -1533,6 +1533,11 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   files of this repository, at least one tool result made up too; not real sessions), 1,418 tokens where a draft was possible: 7.3 % lie outside the list,
   the chat's own tokens bring back two thirds of those, 2.3 % could not be drafted. Those were nearly all in two long explanations, and most of
   them are ordinary words with ids below 80,000. Reading the whole matrix gains about 2 % at most before its cost (calculated): not built.
+- **A block drafter for NemoChonk (DFlash 2):** `--mtp FILE` too, from `convert.py --drafter`. It reads the normed inputs of the mixers 5, 21, 39 and 57
+  and of the output head. They cross with the streams where the layers divide, and only for the chunks that reach into a prompt's last 2,048 tokens.
+  494 MiB kept free with chunks of 8,192 tokens (calculated): its matrices in 4 bits, 36,864 rows of the output matrix (the list's and the
+  chat's own) and 11 MiB for a checkpoint's copy of its context. The windows' prices are timed at the start, every row with another token, since the
+  same tokens again would find their experts on the card. Code: `src/models/mistral5/oldgpu/drafter.*`, `src/model/window_prices.*`.
 - **A block drafter for Qwen4 (DFlash 2):** `--mtp FILE` also takes a block drafter as a pack of its own (0.42 GB; 224 MiB on the card with the
   head, its selector's codebooks stay in RAM). Code: `src/oldgpu/dflash2.*` (shared with Muse), `block_pack.*` and `block_span.hpp` there, `block_*` in Qwen4's runtime.
   The text is plain decode's. RTX 2070 SUPER alone, UD-IQ4_XS, prompts of 2,078 to 2,244 tokens, 256 written, two starts a side in the order A B B A

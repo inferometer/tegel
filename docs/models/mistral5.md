@@ -41,9 +41,18 @@ a GTX 10 card.
   encoder's kernels agree with plain loops on a small made-up tower (RTX 3070). On the release's weights the card's rows and the
   CPU's differ by at most 0.3 % of the largest value for a picture of 24 cells and 1.7 % for one of 108 cells (RTX 3070, noise as
   the picture, commit 63f92af94; the test allows 2 %). `--vision` warns at the start that pictures are untested with this model.
-- **No drafter:** the pack holds none. The server verifies up to 4 tokens a pass where a
+- **Lookup windows:** the server verifies up to 4 tokens a pass where a
   reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain
   decoding. `--spec N` sets the window (2 to 8), `--spec 0` or `--suffix-draft 0` turns it off.
+- **Drafter:** the pack holds none; `--mtp FILE` takes one from a file of its own, made from the public DFlash 2 drafter
+  ([tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2), under the model's license) as the
+  [model file](../model-file/mistral5.md#a-drafter-for-the-gguf-pack) page says. It proposes up to 7 tokens a pass, and the model checks them in one
+  window of up to 8 rows together with what the lookup finds. The tokens stay those of plain decoding: a row of a window has the bits of a
+  single row, and the recurrent state goes back to the last token that held. With one card or a helper the drafter lies on the first card, on
+  the split on the second, and takes the places of about 150 experts there (494 MiB kept free, calculated), those used least. The start times
+  a window of each width and a draft, and drafting pauses where it is not expected to pay by 3 %; `--reproducible` skips the timing. A kept
+  chat keeps the drafter's context; a checkpoint taken inside a long prompt on the split has none, and drafts then begin with the tokens that
+  follow it. With `--max-running` it drafts for a chat that writes alone. Without the flag nothing changes.
 - **Several chats at once:** one request runs at a time unless `--max-running N` (2 to 4, with `--serve`) asks for more; a
   larger N runs 4, with a warning. Each
   chat then has its own recurrent state on the cards (30 MiB), and as much is kept free for its checkpoint; the start line says
