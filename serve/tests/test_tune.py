@@ -117,7 +117,7 @@ def test_drafter_and_lookup_are_tried_alone_and_together(tmp_path):
     own = {"model": NEMO["pack"], "gpu": "0,1", "mtp": drafter}                                  # a file that the setup does not offer
     assert tried(NEMO, own, tmp_path, R3070, R2070, state=both)["Drafting"] == ["repeats from the chat alone", "the drafter alone"]
     assert "mtp" not in tune.drafting(NEMO, own, {}, tmp_path, both).others[0][1]
-    assert tried(NEMO, {"model": NEMO["pack"]}, tmp_path, R3070, state=both)["Drafting"] == ["none"]
+    assert tried(NEMO, {"model": NEMO["pack"]}, tmp_path, R3070, state=both)["Drafting"] == ["no drafting"]
     (tmp_path / drafter).unlink()
     assert tried(QWEN, {"model": QWEN["pack"]}, tmp_path, G1080, state=both)["Drafting"] == ["no drafting"]
     assert tried(MUSE, {"model": MUSE["pack"]}, tmp_path, R3070, state=alone)["Drafting"] == ["no drafting"]
