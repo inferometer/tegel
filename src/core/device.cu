@@ -202,6 +202,32 @@ DeviceRates device_rates(int ordinal) {
     return r;
 }
 
+std::string device_state_words(int ordinal) {
+    std::string name, detail, bus;
+    device_summary(ordinal, name, detail);
+    if (!device_pci_bus_id(ordinal, bus)) return name;
+    std::string words = name + " at " + bus;
+    const platform::DynLib lib = platform::DynLib::open_nvml();
+    if (!lib) return words;
+    const auto init = lib.sym<int (*)()>("nvmlInit_v2");
+    const auto shut = lib.sym<int (*)()>("nvmlShutdown");
+    const auto driver = lib.sym<int (*)(char*, unsigned)>("nvmlSystemGetDriverVersion");
+    const auto by_bus = lib.sym<int (*)(const char*, void**)>("nvmlDeviceGetHandleByPciBusId_v2");
+    const auto limit = lib.sym<int (*)(void*, unsigned*)>("nvmlDeviceGetEnforcedPowerLimit");
+    const auto width = lib.sym<int (*)(void*, unsigned*)>("nvmlDeviceGetCurrPcieLinkWidth");
+    if (!init || init() != 0) return words;
+    char version[96] = {0};
+    void* h = nullptr;
+    unsigned v = 0;
+    if (driver && driver(version, sizeof version) == 0) words += std::string(", driver ") + version;
+    if (by_bus && by_bus(bus.c_str(), &h) == 0) {
+        if (limit && limit(h, &v) == 0) words += ", limit " + std::to_string(v) + " mW";
+        if (width && width(h, &v) == 0) words += ", link x" + std::to_string(v);
+    }
+    if (shut) shut();
+    return words;
+}
+
 namespace {
 
 std::string device_fault(const char* call, cudaError_t e, int ordinal) {

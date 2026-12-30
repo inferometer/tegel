@@ -210,11 +210,12 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         basalt::log::info("basalt museglimmer", "drafter: DFlash 2 on card %d, %d layers, blocks of %d, %s", stages_.back()->device(), g.draft.layers, g.draft.block, gib(drafter_->bytes()).c_str());
     }
     // What a window costs depends on the file's types, the cards, where they divide the layers and the form of a row's inputs:
-    // it is timed, not written down.
+    // it is timed, not written down, and kept for the next start of the same.
     if (drafter_ && window_ > 1 && !req.reproducible) {
-        if (!model::time_windows(*this, window_, prices_)) return fail(err_);
-        basalt::log::info("basalt museglimmer", "window prices: a step with 1 to %d rows and the drafter's pass timed in %.2f s, two times of a width at most %.1f %% apart",
-                          window_, prices_.seconds, prices_.apart * 100.0);
+        const std::string placed = "museglimmer " + std::to_string(cut.first) + "/" + std::to_string(g.n_layers) + " hosted " + std::to_string(cut.hosted) + " chunk " + std::to_string(chunk_) +
+                                   " row inputs " + std::to_string(static_cast<int>(rows.form)) + (req.written_attention_cores ? " attention cores; " : "; ");
+        if (!model::window_prices(*this, window_, req.window_prices, placed + req.timed_on, prices_)) return fail(err_);
+        basalt::log::info("basalt museglimmer", "window prices: %s", model::prices_text(prices_, req.window_prices).c_str());
     }
     return {};
 }

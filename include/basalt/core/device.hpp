@@ -58,6 +58,10 @@ struct DeviceRates {
 };
 DeviceRates device_rates(int ordinal);
 
+// What a time measured on the device goes with, in words: its name and bus id, the driver's version, the power limit that applies
+// and the PCIe link's width. What the driver's management library does not say is left out.
+std::string device_state_words(int ordinal);
+
 // The free and total memory of `ordinal`'s card (negative: the current one). On failure `why` names the call, the error
 // and the card: "cudaMemGetInfo: out of memory (code 2), device 0 of 2".
 bool device_memory(int ordinal, uint64_t& free_bytes, uint64_t& total_bytes, std::string& why);
