@@ -173,7 +173,7 @@ public:
     /// `lent`: bytes the stage borrows for chunks over kOwn rows; 0: no chunk borrows. `kv_positions`: of a K/V that grows, 0: none;
     /// `two`: and of a second conversation's beside it. `tight`: a start that may be refused; `opened` says how it went.
     /// `link`: bytes a second to the card, 0: timed.
-    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0, bool two = false, uint64_t pictures = 0, bool tight = false, double prompt_use = 1.0, double link = 0.0, int long_ring = 0)
+    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0, bool two = false, uint64_t pictures = 0, bool tight = false, double prompt_use = 1.0, double link = 0.0, int long_ring = 0, std::vector<int> passes = {})
         : model_(model), section_(section), lent_(lent) {
         cudaSetDevice(main_card);
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
@@ -181,7 +181,7 @@ public:
         RoutedExperts::Setup s;
         s.model = &model, s.blobs = section.data(), s.file = basalt::core::FileRange(path, 0, model.section()), s.most_ram = most_ram;
         s.link[0] = link;
-        s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.full_chunks = lent == 0 || long_ring > 0, s.long_ring = long_ring, s.device = main_card, s.helper = helper, s.stream = stream, s.later_bytes = later_bytes, s.picture_bytes = pictures, s.prompt_use = prompt_use;
+        s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.full_chunks = lent == 0 || long_ring > 0, s.long_ring = long_ring, s.device = main_card, s.helper = helper, s.stream = stream, s.later_bytes = later_bytes, s.picture_bytes = pictures, s.prompt_use = prompt_use, s.passes = std::move(passes);
         for (int e = 0; e < kExperts; ++e)
             for (int l = 0; l < layers; ++l) s.ranked.emplace_back(l, e);
         if (kv_positions > 0) {
@@ -225,7 +225,7 @@ public:
         bool good = tier.ready(rows, need_, err, ring);
         if (need_ > 0) good = good && cudaMemsetAsync(tier.lent(), 0xff, need_, stream) == cudaSuccess;
         good = good && tier.begin(prompt, rounded, err);
-        for (int l = 0; good && l < static_cast<int>(model_.shape().layers.size()); ++l) {
+        for (int l = 0; good && l < std::min(layers, static_cast<int>(model_.shape().layers.size())); ++l) {
             int64_t hits[2] = {};
             for (int pass = 0; good && pass < 2; ++pass) {
                 Visit& v = visits_[pass];
@@ -262,6 +262,7 @@ public:
     std::mt19937 rng{5};
     int64_t again = 0;   ///< pairs that hit on the second visit and missed on the first
     int64_t first_hits = 0;   ///< pairs of the last forward that hit on the first visit of their layer: their experts had places before it
+    int layers = 1 << 30;     ///< a forward visits the first ones only
     const Traffic* traffic = nullptr;
     bool opened = false;
     bool late = false;   ///< `traffic` was still on at the last second visit
@@ -488,6 +489,25 @@ void prompt_use(const Named& model, const std::vector<uint8_t>& section, const s
     }
 }
 
+/// Experts of layers that a token passes more often take no places of the others', however much they are used: the first and
+/// the fourth of six layers have experts of one size.
+void passes(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
+    for (const bool told : {false, true}) {
+        Bench b(0, -1, model, section, path, 27.0, UINT64_MAX, 0, 0, 0, false, 0, false, 1.0, 0.0, 0, told ? std::vector<int>{2, 1, 1, 1, 1, 1} : std::vector<int>{});
+        const auto start = [](int j) { return j; };
+        bool ok = b.forward(1, false, false, start);
+        const int64_t all = b.first_hits;
+        b.layers = 1;
+        for (int round = 0; round < 6; ++round)
+            for (int first = kExperts - 2 * kUsed; first < kExperts; first += kUsed) ok &= b.forward(1, false, false, [first](int j) { return first + j; }) && b.landed();
+        const bool took = b.forward(1, false, false, [](int j) { return kExperts - 1 - j; }) && b.first_hits > 0;
+        b.layers = 1 << 30;
+        ok &= b.forward(1, false, false, start);
+        check(ok && took && (b.first_hits >= all - kUsed) == told, std::string(told ? "layers passed as often change places among themselves: " : "any layer's experts take any place: ") +
+                                                                       std::to_string(b.first_hits) + " of " + std::to_string(all) + " hits " + b.err);
+    }
+}
+
 /// A card without room for a long chunk's buffers beside its reserve still opens: they are taken, and no expert has a place.
 void no_room(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
     Bench b(0, -1, model, section, path, 2.5, UINT64_MAX, kLent);
@@ -667,6 +687,7 @@ int main() {
     uncounted(model, section, path.string());
     std::printf("the same in RAM's form, for cards that read the file's, and for cards that read RAM's\n");
     uncounted(Named(3, true), section, path.string()), uncounted(Named(3, true, true), section, path.string());
+    passes(large, section, path.string());
     prompt_use(model, section, path.string());
     std::printf("the same in RAM's form, for cards that read the file's, and for cards that read RAM's\n");
     uncounted(Named(3, true), section, path.string()), uncounted(Named(3, true, true), section, path.string());

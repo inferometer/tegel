@@ -360,6 +360,7 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     shape.n_in = g_.n_embd, shape.n_ff = g_.n_ff_exp, shape.n_expert = g_.n_expert, shape.n_used = g_.n_used, shape.gated = true;
     e.prompt_use = kPromptUse;
     for (int i = s_.first; i < s_.last; ++i) {
+        e.passes.push_back(g_.looped(i) ? g_.loop_passes : 1);
         const inkling2::ExpertLayer& p = s_.pack->experts[static_cast<size_t>(i)];
         if (!basalt::oldgpu::add_expert_layer(shape, i, p.up_type, p.d_type, p.offset, p.blob_bytes, err, p.gu_type)) return false;
     }

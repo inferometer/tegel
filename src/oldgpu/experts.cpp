@@ -131,13 +131,14 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
         return s_.kv->back(s_.kv_positions, *s_.kv_pool, s_.stream, refused, err);
     };
     if (n_layers_ == 0) return whole_kv() && (borrowed(s_, 0) == 0 || (lent_at_ = set_apart(s_.device, borrowed(s_, 0), err)) != nullptr);
-    const auto place = [&](int layer) { return place_bytes(layout(layer)); };
-    std::vector<int64_t> sizes;
-    for (int l = 0; l < n_layers_; ++l) sizes.push_back(place(l));
-    std::sort(sizes.begin(), sizes.end());
-    sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
-    std::vector<int32_t> layer_size;
-    for (int l = 0; l < n_layers_; ++l) layer_size.push_back(static_cast<int32_t>(std::lower_bound(sizes.begin(), sizes.end(), place(l)) - sizes.begin()));
+    // experts take places of their own size, and of layers that a token passes as often
+    const auto kind = [&](int l) { return std::pair(place_bytes(layout(l)), s_.passes.empty() ? 1 : s_.passes[static_cast<size_t>(l)]); };
+    std::vector<std::pair<int64_t, int>> kinds;
+    for (int l = 0; l < n_layers_; ++l) kinds.push_back(kind(l));
+    std::sort(kinds.begin(), kinds.end());
+    kinds.erase(std::unique(kinds.begin(), kinds.end()), kinds.end());
+    std::vector<int32_t> layer_kind;
+    for (int l = 0; l < n_layers_; ++l) layer_kind.push_back(static_cast<int32_t>(std::lower_bound(kinds.begin(), kinds.end(), kind(l)) - kinds.begin()));
     // the places from `first` on that `bytes` hold: the one behind them, and what they take
     const auto places_of = [&](int64_t first, int64_t bytes) {
         int64_t n = 0;
@@ -162,7 +163,7 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
         const int64_t n = places_of(0, left).second;
         int64_t every_kv = later;   // each conversation's K/V whole: only where all of them have room beside every expert
         for (const core::PooledKv* more : s_.more_kv) every_kv += static_cast<int64_t>(more->growth(s_.kv_positions));
-        if (n + every_kv <= left || n < later + static_cast<int64_t>(borrowed(s_, 0)) + kTailSpare + sizes.back()) {
+        if (n + every_kv <= left || n < later + static_cast<int64_t>(borrowed(s_, 0)) + kTailSpare + kinds.back().first) {
             if (every_kv > left && !s_.more_kv.empty())
                 return err = "card " + std::to_string(s_.device) + " lacks " + std::to_string((every_kv - left + (1 << 20) - 1) >> 20) + " MiB for the whole K/V of " +
                              std::to_string(1 + s_.more_kv.size()) + " conversations, and its experts' places are too few to lend it: fewer conversations or a shorter context fit", false;
@@ -184,7 +185,7 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
         apart.push_back(need > 0 && (n < need || left - n >= need) && !(i == 0 && later > 0));
         slots_ = apart.back() ? places_of(first, left - need).first : end;
     }
-    heat_.open(n_layers_, n_expert_, slots_, s_.ranked, layer_size, s_.half_life, sides_.size() > 1 ? sides_[1]->first : core::ExpertHeat::kNone, true);
+    heat_.open(n_layers_, n_expert_, slots_, s_.ranked, layer_kind, s_.half_life, sides_.size() > 1 ? sides_[1]->first : core::ExpertHeat::kNone, true);
     for (int64_t i = 0; i < slots_; ++i) owner_.push_back(key(s_.ranked[static_cast<size_t>(i)].first, s_.ranked[static_cast<size_t>(i)].second));
     std::vector<uint64_t> expert_bytes;
     for (int l = 0; l < n_layers_; ++l) expert_bytes.push_back(size(l).bytes);

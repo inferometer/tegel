@@ -46,6 +46,10 @@ public:
         /// What a use by a prompt's row counts beside a written token's. A read leaves its experts with hundreds of uses, and
         /// one the reply misses needs 1.5 times a resident's: under 1, a reply's own experts get on the card while it is written.
         double prompt_use = 1.0;
+        /// By layer, how often a token passes it; empty: once each. Experts of layers that differ in it take none of each other's
+        /// places. A read streams an expert off the card once a pass, so places that a reply moved from the looped layers to the
+        /// others made the next read longer.
+        std::vector<int> passes;
         int device = 0;
         int helper = -1;                                     ///< the helper card
         std::vector<std::pair<int32_t, int32_t>> ranked;     ///< (layer here, expert), most used first, every pair

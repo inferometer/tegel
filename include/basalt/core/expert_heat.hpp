@@ -30,8 +30,9 @@ public:
     /// `ranked`: (layer, expert), hottest first.  The first `slots` start resident, pair i in place i, and the order
     /// breaks ties until experts have been used.  `layer_size`: the size class of each layer's experts, 0 the smallest
     /// (empty: all alike); a place has the class of the expert it starts with.  `second_card`: the places from it on are
-    /// another card's (kNone: one card has them all).  `own_size`: an expert takes no place of a larger class, for a tier
-    /// that keeps the experts off the cards in RAM: what leaves a place then fits the room of what enters.
+    /// another card's (kNone: one card has them all).  `own_size`: an expert takes places of its class alone, for a tier
+    /// that keeps the experts off the cards in RAM: what leaves a place then fits the room of what enters. The classes may then
+    /// tell more than sizes apart.
     void open(int64_t n_layers, int64_t n_expert, int64_t slots, const std::vector<std::pair<int32_t, int32_t>>& ranked,
               std::vector<int32_t> layer_size = {}, double half_life = kHalfLife, int32_t second_card = kNone, bool own_size = false) {
         second_card_ = second_card;
