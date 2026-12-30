@@ -430,10 +430,9 @@ bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::s
             basalt::oldgpu::gqa::Cores c;
             c.q = a.q, c.pos0 = a.pos0, c.k_weight = a.k_norm, c.rope = a.rope, c.kv = a.kv;
             c.sh.n_head = sh.n_head, c.sh.n_kv = sh.n_kv, c.sh.hd = sh.hd, c.sh.rot = sh.rot, c.sh.window = sh.window;
-            if (!one_pass) {   // one pass has no scratch
-                const size_t a_row = cores_ ? basalt::oldgpu::gqa::cores_scratch_floats(c, 1) : attend_scratch_floats(1, sh.n_head, sh.hd, attend_parts(a, group));
-                group = static_cast<int>(std::clamp<size_t>(kScratch / 4 / a_row, 1, static_cast<size_t>(group)));
-            }
+            if (!cores_) group = attend_rows_at_once(a, group, kScratch / 4);
+            else if (!one_pass)   // one pass has no scratch
+                group = static_cast<int>(std::clamp<size_t>(kScratch / 4 / basalt::oldgpu::gqa::cores_scratch_floats(c, 1), 1, static_cast<size_t>(group)));
             Prepare p;
             p.q = q + static_cast<size_t>(at) * qd, p.k = k + static_cast<size_t>(at) * kd, p.v = v + static_cast<size_t>(at) * kd;
             p.q_norm = l.q_norm, p.k_norm = l.k_norm, p.eps = g_.rms_eps, p.pos0 = a.pos0, p.rope = l.rope, p.sh = sh, p.kv = l.kv;

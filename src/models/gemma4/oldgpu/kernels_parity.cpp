@@ -1,5 +1,5 @@
 // src/models/gemma4/oldgpu/kernels_parity.cpp - Gemma 4's old-card kernels on every visible card: the glue and prepare()
-// against their host twins bit for bit, attend() against a plain reference in double precision (window layers of the 26B
+// and attend() against their host twins bit for bit, attend() also against a plain reference in double precision (window layers of the 26B
 // and the 31B, full layers whose keys are their values, at depths that take one tile, several parts and several tiles a
 // part), each row with the same bits alone and among others, a drafter's row (queries turned at the anchor, keys up to
 // the position before), and every FP32 result of one card against the first card's.
@@ -26,6 +26,7 @@ namespace {
 using namespace basalt::models::gemma4::oldgpu;
 using basalt::models::gemma4::LayerShape;
 
+constexpr size_t kScratch = size_t{12} << 20;   ///< floats: the stage's
 int failures = 0;
 void expect(bool ok, const std::string& what) {
     if (!ok) ++failures;
@@ -226,16 +227,33 @@ void attention(const Layer& l, std::mt19937& rng) {
     Dev<float> out(q_last.size());
     Attend a;
     a.q = dq.p, a.pos0 = l.pos0, a.k_norm = dkn.p, a.rope = {dlo.p, dhi.p}, a.sh = sh, a.kv = {sh.one ? nullptr : dk.p, dv.p, l.cap}, a.out = out.p;
-    const int parts = attend_parts(a, l.rows);
-    Dev<float> scratch(attend_scratch_floats(l.rows, sh.n_head, hd, parts));
-    attend(a, l.rows, scratch.p, nullptr);
+    // in the calls a stage makes of a chunk's rows, which the scratch divides
+    Dev<float> scratch(std::max(attend_scratch_floats(sh), kScratch));
+    int calls = 0;
+    for (int r = 0; r < l.rows; ++calls) {
+        Attend b = a;
+        b.q += static_cast<size_t>(r) * qd, b.pos0 += r, b.out += static_cast<size_t>(r) * qd;
+        const int n = attend_rows_at_once(b, l.rows - r, scratch.n);
+        attend(b, n, scratch.p, nullptr);
+        r += n;
+    }
     const Floats got = out.host();
+    bool bits = true;
+    for (const int r : {0, l.rows / 3, l.rows - 1}) {
+        Floats one(static_cast<size_t>(qd));
+        Attend b = a;
+        b.q = hq_last.data() + static_cast<size_t>(r) * qd, b.pos0 = l.pos0 + r, b.out = one.data();
+        b.k_norm = k_norm.data(), b.rope = {lo.data(), hi.data()}, b.kv = {sh.one ? nullptr : hk.data(), hv.data(), l.cap};
+        attend_host(b, 1);
+        bits = bits && std::memcmp(one.data(), got.data() + static_cast<size_t>(r) * qd, one.size() * sizeof(float)) == 0;
+    }
+    expect(bits, "attend = host" + tag);
     Floats want(got.size());
     Attend ref = a;
     ref.q = hq_last.data(), ref.k_norm = k_norm.data(), ref.rope = {lo.data(), hi.data()}, ref.kv = {sh.one ? nullptr : hk.data(), hv.data(), l.cap}, ref.out = want.data();
     attend_reference(ref, l.rows);
     const double err = off(got, want);
-    expect(err < 2e-4, "attend against the reference, " + std::to_string(parts) + " parts" + tag + ": off by " + std::to_string(err) + " of the largest");
+    expect(err < 2e-4, "attend against the reference, " + std::to_string(calls) + " calls" + tag + ": off by " + std::to_string(err) + " of the largest");
     // each row alone: its own grid of parts, its own bits
     bool alone = true;
     for (const int r : {0, l.rows / 2, l.rows - 1}) {
@@ -348,6 +366,8 @@ void attentions() {
         {"31B window layer", window31, 1e4, 1536, 1300, 4},
         {"31B full layer", full31, 1e6, 2048, 900, 4},
         {"drafter over a window cache", draft_window, 1e4, 1536, 1100, 2},
+        {"26B full layer, keys from values", full26, 1e6, 20480, 16370, 14},    // up to where a part becomes two tiles
+        {"26B full layer, keys from values", full26, 1e6, 20480, 16360, 40},    // and across it
         // chunks: more rows than a block of the tensor-core kernel has (32 and 4 of the 26B's), and not whole blocks
         {"26B window layer, a chunk's group", window26, 1e4, 1536, 2000, 64},
         {"26B window layer, a chunk's first rows", window26, 1e4, 1536, 0, 50},

@@ -125,14 +125,22 @@ void gemma(const char* name, int n_head, int n_kv, int hd, int rot, int window, 
         for (int r = 0; r < rows; ++r) keys += static_cast<double>(window > 0 ? std::min<int64_t>(window, end - rows + r + 1) : end - rows + r + 1);
         return keys * n_head * hd * 2;
     };
-    float* scratch = nullptr;
-    size_t have = 0;
+    constexpr size_t kScratch = size_t{12} << 20;   // floats: the stage's
+    float* scratch = dev<float>(kScratch);
     const auto rows_fp32 = [&](int rows, int64_t end) {
-        a.pos0 = end - rows;
-        const size_t need = g4::attend_scratch_floats(rows, n_head, hd, g4::attend_parts(a, rows));
-        if (need > have) scratch = dev<float>(have = need);
-        line(name, rows, end, "base FP32 rows", us_of([&] { g4::attend(a, rows, scratch, nullptr); }), work(rows, end));
+        const auto all = [&] {   // in the calls a stage makes of them
+            for (int r = 0; r < rows;) {
+                g4::Attend b = a;
+                b.q += static_cast<size_t>(r) * qd, b.pos0 = end - rows + r, b.out += static_cast<size_t>(r) * qd;
+                const int n = g4::attend_rows_at_once(b, rows - r, kScratch);
+                g4::attend(b, n, scratch, nullptr);
+                r += n;
+            }
+        };
+        line(name, rows, end, "FP32", us_of(all), work(rows, end));
     };
+    if (g_prompts)
+        for (const int64_t end : kDepths) rows_fp32(kPrompt, end);
     for (const int64_t end : kWritten)
         for (const int rows : written) rows_fp32(rows, end);
     gqa::Cores c;
