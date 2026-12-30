@@ -194,11 +194,11 @@ def warning(f: dict, note: str = "") -> str:
     return ". ".join(filter(None, (NEAR if f.get("near") and f["fit"] != "no" else "", note)))
 
 
-def other_disk(models_dir: str, some: bool = False) -> str:
-    """`some`: other models have room."""
+def other_disk(models_dir: str, some: bool = False, web: bool = False) -> str:
+    """`some`: other models have room. `web`: it is read on the setup's page, so the command opens that again."""
     program = r"bin\tegel.exe" if os.name == "nt" else "bin/tegel"
     return (f"There is not enough free disk in {models_dir} for {'some of ' if some else ''}the models. Another disk can take them: end this "
-            f"setup and start it again with --models-dir and a folder on that disk, as in {program} setup --models-dir FOLDER")
+            f"setup and start it again with --models-dir and a folder on that disk, as in {program} setup{' --web' if web else ''} --models-dir FOLDER")
 
 
 def how_it_fits(f: dict) -> str:

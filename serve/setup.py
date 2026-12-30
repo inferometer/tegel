@@ -98,6 +98,7 @@ class Setup:
         self._read: dict[tuple, dict | None] = {}   # what each file in the folder is, by name, size and time
         self.progress: Progress | None = None
         self.port = PORT
+        self.web = False                        # the setup's page shows it, not the terminal
         self.tunable = False                    # `tegel tune` has something to measure for the settings
         self._answers: dict[str, dict] = {}     # the program's own, by preset, where the model has a dry run
         self._chat_drives: list[dict] | None = None     # of _chats(), once they were looked for
@@ -333,7 +334,7 @@ class Setup:
             out["basis"] = words.basis(table.CONTEXT, len(table.usable_cards(self.report)))
             out["found"] = self.found[0]["model"] if self.found else None
             out["names"] = {"here": words.HERE, "poor": words.POOR, "no_room": words.NO_ROOM, "not_here": words.NOT_HERE}
-            out["other_disk"] = words.other_disk(str(self.models_dir), any(m["size"] for m in rows)) if any(
+            out["other_disk"] = words.other_disk(str(self.models_dir), any(m["size"] for m in rows), self.web) if any(
                 s["disk_short"] for m in rows for s in m["sizes"]) else ""
             out["leftovers"] = [words.leftover(str(p), p.stat().st_size) for p in [*self._partials(), *self._orphans()]]
         if self.model:
@@ -674,7 +675,7 @@ class Setup:
     def _refuse(self, model: dict) -> None:
         if (fit := self._fit(model))["fit"] == table.NO:
             raise SetupError(f"{model['name']} {model['quant']} cannot be set up here. {words.verdict(fit)}" + (
-                f". {words.other_disk(str(self.models_dir))}" if fit["verdict"] == "disk" else ""))
+                f". {words.other_disk(str(self.models_dir), web=self.web)}" if fit["verdict"] == "disk" else ""))
 
     def _packs(self) -> dict[str, dict]:
         """The packs in the folder that this program runs, by file name. One with the name of the table's is that entry. One that is not

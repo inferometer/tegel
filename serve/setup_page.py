@@ -40,6 +40,7 @@ class Page:
     def __init__(self, setup: Setup):
         from serve.handler import Server
         self.setup, self.token, self.lock, self.seen = setup, secrets.token_urlsafe(32), threading.Lock(), time.monotonic()
+        setup.web = True
         self.httpd = Server(("127.0.0.1", 0), handler(self))
         self.port = self.httpd.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}/"
