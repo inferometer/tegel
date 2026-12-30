@@ -68,9 +68,9 @@ def asks(model: dict) -> bool:
 
 
 def with_pictures(model: dict) -> dict:
-    """The entry with the part for pictures in it, which waits in RAM."""
+    """The entry with the part for pictures in it, which waits in RAM. The models that have one read pictures with one chat only."""
     held = model["memory"]
-    return {**model, "memory": {**held, "table": held["table"] + download_bytes(model["pictures"])}}
+    return {**{k: v for k, v in model.items() if k != "chats"}, "memory": {**held, "table": held["table"] + download_bytes(model["pictures"])}}
 
 
 def bits(quant: str) -> int:
@@ -341,6 +341,8 @@ def details(model: dict, cards: list[dict], settings: dict) -> list[dict]:
                     "value": settings["gpu"], "choices": list(dict.fromkeys(choices))})
     if chats := model.get("chats"):
         each = f"each further one takes about {chats['card-mib'] / 1024:.1f} GB of card memory" + (f", measured {chats['measured']}" if "measured" in chats else "")
+        if "drafter" in chats and "mtp" in settings and len(cards) == 1 and (cards[0].get("vram_mib") or 0) < 10240:
+            each += "; " + chats["drafter"]
         out.append({"key": "max-running", "label": f"Chats that write at the same time ({each})", "value": settings.get("max-running", 1),
                     "min": 1, "max": chats["most"]})
     out += [{"key": "vram-reserve-mib", "label": "Card memory left free, in MiB (0: the model's own choice)",
