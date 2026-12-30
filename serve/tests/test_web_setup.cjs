@@ -52,5 +52,17 @@ const buttons = step => shown(step).filter(n => n.tag === "button").map(n => n.t
   }
   // what a link has brought is chosen in place of the first
   assert.deepEqual(chosen(await open(view([model("qwen4"), poor, model("a/b")], { found: "a/b" }))), ["a/b"]);
+  // what a size owes stands in the colour of a warning, only "Fits" in that of a good fit
+  const noted = await open(view([model("qwen36", { note: "Clearly less accurate" })]));
+  const spans = name => all(noted).filter(n => n.className === name).map(n => n.textContent);
+  assert.deepEqual([...new Set(spans("fits"))], ["Fits"]);
+  assert.ok(spans("but").includes("Clearly less accurate"));
+  assert.ok(words(noted).includes("19 GB RAM. Fits. Clearly less accurate"));
+  // a full disk: the way to another one, above the models that have no room, and no radio button for them
+  const full = await open(view([model("qwen4", { size: null, fit: "no", disk_short: true, why: "needs 38 GB of disk, 12 GB are free", sizes: [size("qwen4/1", { fit: "no" })] })],
+    { other_disk: "Another disk can take the models", names: { here: "", poor: "", no_room: "Not enough free disk", not_here: "Does not fit this PC" } }));
+  assert.match(words(full), /Another disk can take the models.*Not enough free disk.*needs 38 GB of disk, 12 GB are free/);
+  assert.ok(!words(full).includes("Does not fit this PC"));
+  assert.deepEqual(chosen(full), ["link"]);
   console.log("Web setup: passed");
 })().catch(e => { console.error(e); process.exit(1); });

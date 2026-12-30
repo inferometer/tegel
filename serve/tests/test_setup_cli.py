@@ -54,6 +54,17 @@ def test_without_a_terminal_it_says_so(monkeypatch, capsys):
 
 
 @posix
+def test_the_terminal_names_a_full_disk(pc, monkeypatch, capsys):
+    monkeypatch.setattr(pc, "_disk_free", lambda: 0)
+    pc.check()
+    pc.wait()
+    monkeypatch.setattr(setup_cli, "ask", lambda q: "")
+    assert setup_cli.choose_model(pc.view()) is None                        # nothing but the link is left to choose
+    shown = " ".join(capsys.readouterr().out.split())
+    assert "--models-dir FOLDER" in shown and "Not enough free disk Qwen4-35B-A3B" in shown and "Does not fit this PC" not in shown
+
+
+@posix
 def test_a_link_in_the_terminal(pc, monkeypatch, capsys):
     from serve import setup_fetch, setup_link
     asked = []

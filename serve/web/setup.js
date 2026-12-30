@@ -46,7 +46,8 @@
     return el("div", { className: "choice", role: "radiogroup" }, ...all.map(x => x.head || x.row));
   }
   const LINK = "link";
-  const need = x => el("p", {}, x.takes ? x.takes + ". " : null, el("span", { className: x.fit === "good" ? "fits" : "but", textContent: x.verdict }));
+  const need = x => el("p", {}, x.takes ? x.takes + ". " : null, el("span", { className: x.fit === "good" ? "fits" : "but", textContent: x.verdict }),
+    ...(x.note ? [". ", el("span", { className: "but", textContent: x.note })] : []));
   const num = text => el("span", { className: "num", textContent: text });
   function sizes(m) {
     return choice("size " + m.id, m.sizes.map(s => ({ id: s.id, title: s.title, tag: s.recommended ? "Recommended" : "", off: s.fit === "no",
@@ -57,6 +58,8 @@
   const steps = {
     choose(v) {
       const can = v.models.filter(m => m.size), cannot = v.models.filter(m => !m.size);
+      const left = (head, models) => models.length ? el("details", { open: !can.length }, el("summary", { textContent: head }),
+        ...models.map(m => el("p", {}, el("b", { textContent: m.name }), " \u00b7 " + m.title + ": " + m.why))) : null;
       const link = el("input", { type: "text", className: "link", value: typed, spellcheck: false, ariaLabel: v.link.text, oninput: () => { typed = link.value; } });
       const look = () => post("look", { link: link.value });
       link.onkeydown = e => { if (e.key === "Enter") look(); };
@@ -75,8 +78,8 @@
       const rows = can.filter(m => m.fit !== "poor").map(row), poor = can.filter(m => m.fit === "poor").map(row);
       rows.push({ id: LINK, title: v.link.title, below: [], more: [...lines([v.link.text]), link, bar(button(v.link.button, look))] });
       if (poor.length) rows.push({ head: v.names.poor }, ...poor);
-      return [pc(v), ...lines([v.basis]), choice("model", rows),
-        cannot.length ? el("details", { open: !can.length }, el("summary", { textContent: v.names.not_here }), ...cannot.map(m => el("p", {}, el("b", { textContent: m.name }), " \u00b7 " + m.title + ": " + m.why))) : null,
+      return [pc(v), ...lines(v.other_disk ? [v.other_disk] : [], "but"), ...lines([v.basis]), choice("model", rows),
+        left(v.names.no_room, cannot.filter(m => m.disk_short)), left(v.names.not_here, cannot.filter(m => !m.disk_short)),
         ...lines(v.leftovers, "note")];
     },
     confirm(v) {

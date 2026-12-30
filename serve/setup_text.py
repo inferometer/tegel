@@ -22,6 +22,9 @@ LINK = {"title": "Another model from Hugging Face", "text": "A link to a reposit
 HERE, POOR, NOT_HERE, NO = "On this PC", "Not recommended on this PC", "Does not fit this PC", "Does not fit: "     # the headings of the models
 DRIVES = {"nvme": "NVMe SSD", "sata": "SATA SSD", "hard": "Hard disk", "usb": "USB drive", "other": "Drive of a kind that Tegel cannot tell"}
 USES = {"code": "Coding", "chat": "Chat", "stories": "Writing stories", "mix": "A mix"}
+ANOTHER = "Another size of "                # before a model's name, where one of its sizes is on this PC already
+NO_ROOM = "Not enough free disk"            # the heading of those that would fit if the disk had room
+NEAR = "This is close to the limit: the start will tell for certain"
 GOES_ON = "What is downloaded stays: the download goes on where it was, also when Tegel or the PC was closed."
 
 
@@ -83,11 +86,13 @@ def takes(f: dict, cards: bool = False) -> str:
     return f"{memory(f['total'])} VRAM and RAM without the chat" if "total" in f else f"{memory(f['vram'])} VRAM{' over both cards' if cards else ''}, {memory(f['ram'])} RAM"
 
 
-def drafter(source: dict | None) -> dict:
-    """`source`: where a drafter with a file of its own comes from."""
+def drafter(source: dict | None, there: bool = False) -> dict:
+    """`source`: where a drafter with a file of its own comes from. `there`: that file is made already."""
     text = ("This model has a drafter: a small extra model that proposes the next words. The model checks each of them, so the answers stay the "
             "same and only the speed changes.")
-    if source:
+    if there:
+        text += " The drafter is on this PC already."
+    elif source:
         text += f" It is a download of its own, {source['repo']} on Hugging Face. {licence(source.get('licence'))}"
     return {"title": "Use the drafter", "text": text}
 
@@ -179,7 +184,19 @@ def better(name: str) -> str:
 
 
 def verdict(f: dict) -> str:
-    return how_it_fits(f) + (". This is close to the limit: the start will tell for certain" if f.get("near") and f["fit"] != "no" else "")
+    return ". ".join(filter(None, (how_it_fits(f), warning(f))))
+
+
+def warning(f: dict, note: str = "") -> str:
+    """What else to know of a size that runs, apart from how it fits. `note`: the table's."""
+    return ". ".join(filter(None, (NEAR if f.get("near") and f["fit"] != "no" else "", note)))
+
+
+def other_disk(models_dir: str, some: bool = False) -> str:
+    """`some`: other models have room."""
+    program = r"bin\tegel.exe" if os.name == "nt" else "bin/tegel"
+    return (f"There is not enough free disk in {models_dir} for {'some of ' if some else ''}the models. Another disk can take them: end this "
+            f"setup and start it again with --models-dir and a folder on that disk, as in {program} setup --models-dir FOLDER")
 
 
 def how_it_fits(f: dict) -> str:

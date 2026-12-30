@@ -172,7 +172,7 @@ def fit(model: dict, report: dict, disk_needed: int = 0, disk_free: int | None =
     steps = range(SHORTEST, out["context"], STEP)
     fitting = bisect.bisect_left(steps, True, key=lambda n: at(n)["fit"] == NO)
     if not fitting:
-        return out
+        return first if (first := at(steps[0]))["verdict"] == "disk" else out       # a shorter one would fit, but for the disk
     f = at(steps[fitting - 1])
     return shortened(f, out["context"])
 
