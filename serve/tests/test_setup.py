@@ -731,7 +731,11 @@ def test_a_full_disk_is_named_and_the_way_to_another_one(pc, monkeypatch):
     assert view["names"]["no_room"] == "Not enough free disk" and str(pc.models_dir) in view["other_disk"] and "--models-dir FOLDER" in view["other_disk"]
     assert [(m["id"], bool(m["size"])) for m in view["models"]] == [("qwen4", True), ("nemo", False)]
     assert view["models"][1]["disk_short"] and view["models"][1]["why"].startswith("needs 1.0 GB of disk, 100 MB are free")
-    with pytest.raises(guided.SetupError, match="--models-dir"):
+    with pytest.raises(guided.SetupError, match="setup --models-dir"):
+        pc._refuse(large)
+    pc.web = True                                                                        # the page's command opens the page again
+    assert "setup --web --models-dir FOLDER" in pc.view()["other_disk"]
+    with pytest.raises(guided.SetupError, match="setup --web --models-dir"):
         pc._refuse(large)
     monkeypatch.setattr(pc, "_disk_free", lambda: 0)
     assert not any(m["size"] for m in pc.view()["models"])
