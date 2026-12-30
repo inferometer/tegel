@@ -308,6 +308,10 @@ RAM and disk space are available. The limit reserves no memory.
 Zero disables queueing. A supported session can still write directly under memory pressure as described below.
 To disable disk caching, set `--conversation-cache-disk-mib 0`. Check the log for the limit that prevented a save.
 
+A program that is killed while a conversation is on its way to the disk loses that conversation's last turns: the next start takes no
+unfinished file for a whole one, and resumes from the copy stored before, if there is one. An unfinished file goes at a start an hour later
+or more. A normal end waits until the queue is written.
+
 A conversation that the RAM tier cannot hold goes to the writer's queue, and the next request waits only for the copy to RAM. Where the
 queue or free RAM above the guard does not take it either, Qwen3.8-Flash-Next writes it to the disk tier from the session a few MiB at a time, and reads one that does not fit whole in free RAM with
 its K/V going from the files straight into the session: neither needs RAM for the whole conversation, only for the write buffer or the
