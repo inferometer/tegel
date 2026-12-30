@@ -13,6 +13,7 @@
 #include "models/hy4flash/meta.hpp"
 #include "models/hy4flash/oldgpu/kernels.hpp"
 #include "models/hy4flash/oldgpu/layer_cells.hpp"
+#include "models/hy4flash/oldgpu/split_cut.hpp"
 #include "oldgpu/card_rates.hpp"
 #include "oldgpu/cells.hpp"
 #include "oldgpu/expert_ranking.hpp"
@@ -186,18 +187,19 @@ core::LayerCut quickest_cut(const Stage::Setup& all, int even, bool given, const
     const auto total = [](const std::vector<core::CutLayer>& v) { return std::accumulate(v.begin(), v.end(), 0.0, [](double t, const core::CutLayer& l) { return t + l.work; }); };
     // a card's room for its layers: without its buffers, the long chunk's among them, which lie in experts' places
     core::CutCard card[2];
-    for (int i = 0; i < 2; ++i) {
+    const auto need = [&](int i, int first, int last, CardNeed& out) {
         Stage::Setup s = all;
-        (i == 0 ? s.last : s.first) = even;
-        s.device = cards[static_cast<size_t>(i)].device, s.lends = s.chunk > Stage::kPiece, s.long_ring = ring_parts(p, s.first, s.last, paces[static_cast<size_t>(i)], s.chunk);
-        Stage::Need need;
+        s.first = first, s.last = last;
+        s.device = cards[static_cast<size_t>(i)].device, s.lends = s.chunk > Stage::kPiece, s.long_ring = ring_parts(p, first, last, paces[static_cast<size_t>(i)], s.chunk);
+        Stage::Need n;
         std::string none;
-        if (!Stage::need(s, need, none)) return plain;
-        double beside = static_cast<double>(need.main - need.lent) + static_cast<double>(need.later) + static_cast<double>(s.keep_free);
-        for (int l = s.first; l < s.last; ++l) beside -= layers[static_cast<size_t>(l)].dense + layers[static_cast<size_t>(l)].grows;
-        card[i].room = static_cast<double>(cards[static_cast<size_t>(i)].free) - beside, card[i].lent = card[i].keeps = static_cast<double>(need.lent);
-        card[i].speed = i == 0 ? 1.0 : total(layers) / total(beyond), card[i].link = i == 0 ? here.link : there.link;
-    }
+        if (!Stage::need(s, n, none)) return false;
+        out = {static_cast<double>(n.main) + static_cast<double>(n.later) + static_cast<double>(s.keep_free), static_cast<double>(n.lent)};
+        return true;
+    };
+    if (!cut_rooms(layers, even, {static_cast<double>(cards[0].free), static_cast<double>(cards[1].free)}, need, card)) return plain;
+    card[0].speed = 1.0, card[0].link = here.link;
+    card[1].speed = total(layers) / total(beyond), card[1].link = there.link;
     const core::LayerCut c = core::layer_cut(layers, card[0], card[1], given ? even : g.n_dense + 1, given ? even + 1 : g.n_layers, core::kCutNear);
     std::string rates;
     for (const auto& [type, rate] : here.product) {
