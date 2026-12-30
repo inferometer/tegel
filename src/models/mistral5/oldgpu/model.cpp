@@ -303,7 +303,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     bool rest = true;
     const auto cut = [&](Stage::Setup& a, Stage::Setup& b) {
         const std::vector<model::GpuCards::Card>& c = req.gpus.cards;
-        const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(c[0].free) / static_cast<double>(c[0].free + c[1].free);
+        const uint64_t rest_free = c[1].free - std::min<uint64_t>(c[1].free, a.drafter);   // the drafter lies on the second card
+        const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(c[0].free) / static_cast<double>(c[0].free + rest_free);
         b.first = a.last = cut_blocks(g, share);
         b.device = c[1].device;
         rest = open_rest(a.device);   // before the free memory is read
