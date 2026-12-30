@@ -240,7 +240,7 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.model = model_.get();
     e.blobs = s_.file + s_.pack->experts_range.offset;
     e.file = s_.pack->experts_range;
-    e.all_layers = s_.last == g_.n_layers;
+    e.all_layers = s_.last == g_.n_layers, e.divided = s_.first > 0 || !e.all_layers;
     e.log = "basalt nemotronh";
     e.max_rows = s_.chunk;
     e.ring = s_.ring;

@@ -365,6 +365,7 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     e.blobs = s_.file + s_.pack->experts_range.offset;
     e.file = s_.pack->experts_range;
     e.all_layers = s_.last == g_.n_layers;   // the stage behind a cut opens after the one before it
+    e.divided = s_.first > 0 || !e.all_layers;
     e.log = "basalt inkling2";
     e.max_rows = s_.chunk;
     e.full_chunks = s_.context > s_.chunk;

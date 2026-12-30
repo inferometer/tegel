@@ -175,7 +175,7 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.model = model_.get();
     e.blobs = s_.file != nullptr ? s_.file + s_.pack->experts_range.offset : nullptr;
     e.file = s_.pack->experts_range;
-    e.all_layers = last();
+    e.all_layers = last(), e.divided = s_.first > 0 || !last();
     e.log = "basalt qwen35";
     e.max_rows = s_.chunk;
     e.later_bytes = later_;

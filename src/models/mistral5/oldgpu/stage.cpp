@@ -407,7 +407,7 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.model = expert_model_.get();
     e.blobs = s_.file + s_.pack->experts_range.offset;
     e.file = s_.pack->experts_range;
-    e.all_layers = n_moe_ == g_.n_moe;
+    e.all_layers = n_moe_ == g_.n_moe, e.divided = !e.all_layers;
     e.log = "basalt mistral5";
     e.half_life = kUseHalfLife;
     e.max_rows = s_.chunk;

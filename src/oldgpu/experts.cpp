@@ -392,10 +392,12 @@ bool RoutedExperts::hold(std::string& err) {
     held_bytes_ = 0;
     for (const auto& [layer, e] : s_.ranked)
         if (const uint8_t* at = ram_.find(layer, e)) blobs_[key(layer, e)] = at, held_bytes_ += layout(layer).bytes;
-    if (const uint64_t rest = in_file_bytes(); rest > 0)
-        basalt::log::warn(s_.log, "RAM holds %.1f GiB of the experts off the card, and %.1f GiB are read from the SSD when a token needs them (%s): more free RAM or a second card makes it faster",
-                          static_cast<double>(held_bytes_) / 0x1p30, static_cast<double>(rest) / 0x1p30,
-                          ram_.refused().empty() ? "it has no room for more" : ("the driver locks no more of it: " + ram_.refused()).c_str());
+    // a few experts in the file cost nothing that shows
+    if (const double rest = static_cast<double>(in_file_bytes()) / 0x1p30; rest >= 0.1)
+        basalt::log::warn(s_.log, "RAM holds %.1f GiB of the experts off the card, and %.1f GiB are read from the SSD when a token needs them (%s): more free RAM%s makes it faster",
+                          static_cast<double>(held_bytes_) / 0x1p30, rest,
+                          ram_.refused().empty() ? "it has no room for more" : ("the driver locks no more of it: " + ram_.refused()).c_str(),
+                          !s_.divided && sides_.size() == 1 ? " or a second card" : "");
     return true;
 }
 
