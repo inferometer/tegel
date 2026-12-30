@@ -12,7 +12,7 @@ namespace basalt::oldgpu {
 void route(const float* logits, const float* bias, int rows, int n_expert, int k, float scale, int32_t* ids, float* weights,
            void* stream);
 /// out[r] = sum_j w[r][j] pair[r * k + j] over rows of n values, j in order. A pair is on the card (e) or, where `off` is
-/// set, in mapped host memory (host), at the same index. k at most 16.
+/// set, in mapped host memory (host), at the same index. k at most 16, n a multiple of 4, rows at 16-byte addresses.
 /// A router by its rule, for the models whose gate is not sigmoid + bias alone, and for a host that guesses routes ahead of
 /// the card (experts to read from the file): route_rows on the card and route_rows_host give the same bits, built from
 /// backend/common/expert_math.hpp. route() above keeps its own arithmetic for the runtimes that have it.

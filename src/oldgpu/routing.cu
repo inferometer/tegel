@@ -6,6 +6,8 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
@@ -22,7 +24,7 @@ __device__ __forceinline__ bool invalid_row(const float* logits, int n) {
         if (const int e = threadIdx.x + i * kThreads; e < n) bad |= basalt::kernels::magnitude_bits(logits[e]) >= basalt::kernels::kNoNumber;
     return __syncthreads_or(bad) != 0;
 }
-/// Up to here a combining kernel spreads a row over blocks (combine_grid). Measured on an RTX 3060 at widths 2,048 and 2,304:
+/// Up to here a combining kernel spreads a row over blocks (launch_combine). Measured on an RTX 3060 at widths 2,048 and 2,304:
 /// faster to 4 rows, slower from 8 on.
 constexpr int kFewRows = 4;
 
@@ -156,46 +158,56 @@ __global__ void route_rows_kernel(const float* __restrict__ logits, const float*
     }
 }
 
-/// The grid of a combining kernel. Up to kFewRows rows have a block for every kThreads values of a row, so that a written
-/// token's sum does not wait for one block's threads to go round the row; more rows fill the card with a block each.
-dim3 combine_grid(int rows, int n) { return dim3(static_cast<unsigned>(rows), rows <= kFewRows ? static_cast<unsigned>((n + kThreads - 1) / kThreads) : 1u); }
-
-// the host's rows are read straight over the link; a block has every gridDim.y-th run of kThreads values of its row
-__global__ void combine_kernel(const float* __restrict__ e, const float* __restrict__ host, const uint8_t* __restrict__ off,
-                               const float* __restrict__ w, int k, int n, float* __restrict__ out) {
+/// out[r] = the sum of row r's K pairs, and with Gated one more term. The host's rows are read straight over the link. Four
+/// values a thread; a block has every gridDim.y-th run of its threads' values of its row. K is known here so that a row's K
+/// reads are all under way before the first is used. With Gated a thread reads extra's values before it writes out's, so the
+/// two may be one buffer.
+template <int K, bool Gated>
+__global__ void combine_kernel(const float* __restrict__ e, const float* __restrict__ host, const uint8_t* __restrict__ off, const float* __restrict__ w,
+                               const float* __restrict__ gate, int gate_stride, const float* extra, int n, float* out) {
     const size_t r = blockIdx.x;
-    const float* from[kMost];
-    float wj[kMost];
-    for (int j = 0; j < k; ++j) {
-        const size_t p = r * k + j;
+    const float* from[K];
+    float wj[K];
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+        const size_t p = r * K + j;
         from[j] = (off[p] ? host : e) + p * n;
         wj[j] = w[p];
     }
-    for (int i = blockIdx.y * kThreads + threadIdx.x; i < n; i += gridDim.y * kThreads) {
-        float s = 0.0f;
-        for (int j = 0; j < k; ++j) s = fmaf(wj[j], from[j][i], s);
-        out[r * n + i] = s;
+    const float share = Gated ? 1.0f / backend::expert_math::one_plus_exp_neg(gate[r * static_cast<size_t>(gate_stride)]) : 0.0f;
+    const int threads = blockDim.x;
+    for (int i = 4 * (blockIdx.y * threads + threadIdx.x); i < n; i += 4 * gridDim.y * threads) {
+        float4 x[K], s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int j = 0; j < K; ++j) x[j] = *reinterpret_cast<const float4*>(from[j] + i);
+#pragma unroll
+        for (int j = 0; j < K; ++j)
+            s.x = fmaf(wj[j], x[j].x, s.x), s.y = fmaf(wj[j], x[j].y, s.y), s.z = fmaf(wj[j], x[j].z, s.z), s.w = fmaf(wj[j], x[j].w, s.w);
+        if constexpr (Gated) {
+            const float4 y = *reinterpret_cast<const float4*>(extra + r * n + i);
+            s.x = fmaf(share, y.x, s.x), s.y = fmaf(share, y.y, s.y), s.z = fmaf(share, y.z, s.z), s.w = fmaf(share, y.w, s.w);
+        }
+        *reinterpret_cast<float4*>(out + r * n + i) = s;
     }
 }
 
-// combine_kernel with the gated term; a thread reads extra's value before it writes out's, so the two may be one buffer
-__global__ void combine_gated_kernel(const float* __restrict__ e, const float* __restrict__ host, const uint8_t* __restrict__ off,
-                                     const float* __restrict__ w, const float* __restrict__ gate, int gate_stride, const float* extra, int k, int n,
-                                     float* out) {
-    const size_t r = blockIdx.x;
-    const float* from[kMost];
-    float wj[kMost];
-    for (int j = 0; j < k; ++j) {
-        const size_t p = r * k + j;
-        from[j] = (off[p] ? host : e) + p * n;
-        wj[j] = w[p];
-    }
-    const float share = 1.0f / backend::expert_math::one_plus_exp_neg(gate[r * static_cast<size_t>(gate_stride)]);
-    for (int i = blockIdx.y * kThreads + threadIdx.x; i < n; i += gridDim.y * kThreads) {
-        float s = 0.0f;
-        for (int j = 0; j < k; ++j) s = fmaf(wj[j], from[j][i], s);
-        out[r * n + i] = fmaf(share, extra[r * n + i], s);
-    }
+/// Up to kFewRows rows have a block for every 256 values of a row, so that a written token's sum does not wait for one
+/// block's threads to go round the row; more rows fill the card with a block each.
+template <bool Gated, int K = kMost>
+void launch_combine(const float* e, const float* host, const uint8_t* off, const float* w, const float* gate, int gate_stride, const float* extra, int rows, int k, int n,
+                    float* out, cudaStream_t s) {
+    if constexpr (K > 1)
+        if (k < K) return launch_combine<Gated, K - 1>(e, host, off, w, gate, gate_stride, extra, rows, k, n, out, s);
+    const bool few = rows <= kFewRows;
+    combine_kernel<K, Gated><<<dim3(static_cast<unsigned>(rows), few ? static_cast<unsigned>((n + 255) / 256) : 1u), few ? 64 : 128, 0, s>>>(e, host, off, w, gate, gate_stride,
+                                                                                                                                            extra, n, out);
+}
+
+/// Four values are read at once.
+bool in_fours(int n, std::initializer_list<const void*> all) {
+    uintptr_t any = static_cast<uintptr_t>(n % 4);
+    for (const void* p : all) any |= reinterpret_cast<uintptr_t>(p) % 16;
+    return any == 0;
 }
 
 }  // namespace
@@ -219,16 +231,17 @@ void route_rows(const RouteRule& u, const float* logits, int rows, int32_t* ids,
 void combine_pairs(const float* e, const float* host, const uint8_t* off, const float* w, int rows, int k, int n, float* out,
                    void* stream) {
     if (rows <= 0) return;
-    if (k > kMost) throw std::runtime_error("combine_pairs: too many experts a row");
-    combine_kernel<<<combine_grid(rows, n), kThreads, 0, (cudaStream_t) stream>>>(e, host, off, w, k, n, out);
+    if (k < 1 || k > kMost || !in_fours(n, {e, host, out})) throw std::runtime_error("combine_pairs: 1 to 16 experts a row, and rows of whole fours at 16-byte addresses");
+    launch_combine<false>(e, host, off, w, nullptr, 0, nullptr, rows, k, n, out, static_cast<cudaStream_t>(stream));
     check("combine_pairs");
 }
 
 void combine_pairs_gated(const float* e, const float* host, const uint8_t* off, const float* w, const float* gate, int gate_stride, const float* extra,
                          int rows, int k, int n, float* out, void* stream) {
     if (rows <= 0) return;
-    if (k > kMost || gate_stride < 1) throw std::runtime_error("combine_pairs_gated: too many experts a row, or no gate");
-    combine_gated_kernel<<<combine_grid(rows, n), kThreads, 0, (cudaStream_t) stream>>>(e, host, off, w, gate, gate_stride, extra, k, n, out);
+    if (k < 1 || k > kMost || gate_stride < 1 || !in_fours(n, {e, host, extra, out}))
+        throw std::runtime_error("combine_pairs_gated: 1 to 16 experts a row, a gate, and rows of whole fours at 16-byte addresses");
+    launch_combine<true>(e, host, off, w, gate, gate_stride, extra, rows, k, n, out, static_cast<cudaStream_t>(stream));
     check("combine_pairs_gated");
 }
 

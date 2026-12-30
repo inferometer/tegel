@@ -144,6 +144,14 @@ void glue() {
             router_logits_host(w.data(), x.data(), rows, experts, n, h.data());
             expect(same(out.host(), h), "router_logits = host" + tag);
             as_first_card("router" + tag, out.host());
+            // a prompt's rows take another kernel: these seven eleven times over, which is not whole tiles
+            constexpr int kTimes = 11;
+            Floats many, want;
+            for (int i = 0; i < kTimes; ++i) many.insert(many.end(), x.begin(), x.end()), want.insert(want.end(), h.begin(), h.end());
+            const Dev<float> dm(many);
+            Dev<float> out_many(want.size());
+            router_logits(dw.p, dm.p, kTimes * rows, experts, n, out_many.p, nullptr);
+            expect(same(out_many.host(), want), "router_logits of " + std::to_string(kTimes * rows) + " rows = host" + tag);
         }
     }
     const Floats gate = normal(rng, 100003, 4.0f), up = normal(rng, gate.size(), 4.0f);

@@ -3,6 +3,7 @@
 #include "models/gemma4/oldgpu/kernels.hpp"
 
 #include "models/gemma4/oldgpu/row_math.hpp"
+#include "oldgpu/warp_sums.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -83,6 +84,36 @@ __global__ void __launch_bounds__(kLanes) router_kernel(const float* __restrict_
     __shared__ float warp[kLanes / 32];
     const float total = block_total(row::lane_dot(w + static_cast<size_t>(blockIdx.x) * n, x + static_cast<size_t>(blockIdx.y) * n, n, threadIdx.x, kLanes), warp);
     if (threadIdx.x == 0) out[static_cast<size_t>(blockIdx.y) * n_expert + blockIdx.x] = total;
+}
+
+/// The same sums for many rows: a block has a tile of 8 rows and 4 experts, reads a row once for the four, and folds the
+/// lanes' 32 sums together. Every sum has router_kernel's terms and order.
+constexpr int kTileRows = 8, kTileExperts = 4, kManyRows = 32;
+__global__ void __launch_bounds__(kLanes) router_tile_kernel(const float* __restrict__ w, const float* __restrict__ x, int rows, int n_expert, int n, float* __restrict__ out) {
+    constexpr int kSums = kTileRows * kTileExperts;
+    static_assert(kSums == 32, "a lane ends with one row and expert");
+    __shared__ float warp[kLanes / 32][32];
+    const int lane = threadIdx.x & 31, r0 = blockIdx.y * kTileRows, e0 = blockIdx.x * kTileExperts;
+    float s[kSums] = {};
+    for (int i = threadIdx.x; i < n; i += kLanes) {
+        float xv[kTileRows], wv[kTileExperts];
+#pragma unroll
+        for (int r = 0; r < kTileRows; ++r) xv[r] = x[static_cast<size_t>(min(r0 + r, rows - 1)) * n + i];
+#pragma unroll
+        for (int e = 0; e < kTileExperts; ++e) wv[e] = w[static_cast<size_t>(min(e0 + e, n_expert - 1)) * n + i];
+#pragma unroll
+        for (int r = 0; r < kTileRows; ++r)
+#pragma unroll
+            for (int e = 0; e < kTileExperts; ++e) s[r * kTileExperts + e] = fma32(wv[e], xv[r], s[r * kTileExperts + e]);
+    }
+    basalt::oldgpu::warp_scatter_sum<kSums>(s, lane);
+    warp[threadIdx.x >> 5][lane] = s[0];
+    __syncthreads();
+    const int r = r0 + lane / kTileExperts, e = e0 + lane % kTileExperts;
+    if (threadIdx.x >= 32 || r >= rows || e >= n_expert) return;
+    float total = 0.0f;
+    for (int i = 0; i < kLanes / 32; ++i) total += warp[i][lane];
+    out[static_cast<size_t>(r) * n_expert + e] = total;
 }
 
 __global__ void __launch_bounds__(kLanes) ffn_end_kernel(FfnEnd f, int n) {
@@ -203,7 +234,9 @@ void softcap_values(float* x, int64_t count, float cap, void* stream) {
 
 void router_logits(const float* w, const float* x, int rows, int n_expert, int n, float* out, void* stream) {
     if (rows <= 0) return;
-    router_kernel<<<dim3(static_cast<unsigned>(n_expert), static_cast<unsigned>(rows)), kLanes, 0, static_cast<cudaStream_t>(stream)>>>(w, x, n_expert, n, out);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (rows < kManyRows) router_kernel<<<dim3(static_cast<unsigned>(n_expert), static_cast<unsigned>(rows)), kLanes, 0, st>>>(w, x, n_expert, n, out);
+    else router_tile_kernel<<<dim3(blocks_of(n_expert, kTileExperts), blocks_of(rows, kTileRows)), kLanes, 0, st>>>(w, x, rows, n_expert, n, out);
     launched("router_logits");
 }
 
