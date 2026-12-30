@@ -526,6 +526,16 @@ has the same bits beside any others, in any block and on any card of a run.
 - **Not for Muse Glimmer's prompt rows:** its own kernel takes four rows a block at the memory's rate (1.07 GB for 512 rows at 8,192
   keys in 2.0 to 2.3 ms); the plans tried here took 2.30 ms against 2.00 to 2.06 on an RTX A4000.
 - **Where:** `src/oldgpu/gqa_cores.*`; `tests/oldgpu/attention_bench.cpp` times it beside the FP32 kernels.
+- **Several warps for a tile of queries, on RTX 30** (`src/oldgpu/gqa_cores_teams.*`; heads of 512 whose keys come from the values, two terms,
+  no window, no gate). What its first form waited for on an RTX 3070, found by leaving parts out (of 12.75 ms for 512 rows at 8,192 keys): scores 4.6, the keys' angles 3.5, sums 3.2, copies 3.1, softmax 0.4. The angles' tables were read behind the next step's copies and
+  waited for them. Now the values go to shared memory without a register (`cp.async`), the copies start behind the tables' reads, and a key's
+  rotated quarter is derived once for four tiles of queries, two warps each. A single written row has four warps a block, each with 16 keys and a
+  quarter of the values. Every sum keeps its order, so the bits are the old plan's: the kernel test compares both for a prompt's rows, and a row
+  alone (new plan) with the same row in a window (old plan). Kernels alone, RTX 3070, us,
+  old plan to new: 512 rows at 2,048 / 8,192 / 16,384 keys 2,949 / 12,747 / 25,840 to 2,565 / 10,937 / 22,117, one written row at 304 / 8,192 /
+  32,768 keys 78 / 187 / 512 to 42 / 136 / 411. The instructions of the other plans are unchanged on sm_86.
+  Slower for a prompt: the copies started before the angles' reads (12,790 us at 8,192 keys), staged rows with a gap of eight values between them
+  in place of eights that change places (11,899), and two loads of values before their products in place of one (11,369).
 - **Output:** changes it. Gemma 4 takes both forms where every card of a run has the cores (GTX cards, and a run with one, keep FP32);
   no release had Gemma 4 before. Muse Glimmer's written rows take it with `--written-attention cores`, off by default. Both wait for
   their accuracy gates.
@@ -542,6 +552,13 @@ has the same bits beside any others, in any block and on any card of a run.
   bits beside any others. In Muse such a change can show: its 8-bit prompt products pass it on, and the last row's logits moved by a KL divergence
   of up to 0.1 at single positions, as they also did between two tile sizes of the new kernel. On average nothing is lost: 72 conversations, 9,216
   rows, both kernels forced on an RTX A4000, KL divergence to the BF16 model 0.11496 against 0.11517, one-sided bound of the difference +0.00007.
+- **Gemma 4, with the bits it had** (`src/models/gemma4/oldgpu/attend.cu`): its kernel gave each row, head and part of the keys a block of its
+  own, so 512 rows read the same keys 512 times. Now a block takes up to 32 queries of a key head through a part once: keys, queries and values
+  are staged a slice at a time, and the next slice of queries is asked for while this one is multiplied. The sums keep the old order (a score's
+  values rising, a tile's weights warp by warp, a value's keys rising), so nothing had to pass an accuracy gate. GTX 1080 (180 W, PCIe
+  3.0 x8), kernel alone, us, a full layer at 8,192 keys: 1 row 1,561 to 297, 8 rows 13,952 to 1,003; 512 rows take 57,700, and a window layer's
+  3,940. Tried and dropped: blocks of 64 queries (level), blocks of half the size for one row, so that two fit a
+  multiprocessor (297 to 364), and a kernel for a row or two that reads its keys from the card's memory without staging them (297 to 370).
 
 ### 15 One read of the weights for a few rows
 - **What:** a few rows of a draft window, or of a short turn, are multiplied in one pass over the weights: two to four, in Qwen4 and Flash-Next up to eight.
@@ -1065,6 +1082,8 @@ has the same bits beside any others, in any block and on any card of a run.
   2.68 / 2.87 / 3.70 with the gated sum (Qwen3.6-35B-A3B, width 2,048), 4.56 / 4.54 / 4.62 to 2.46 / 2.71 / 3.62 ungated at width 2,304
   (Inkling 2 Mini). With 8 rows the spread grid was slower (5.63 to 6.99 us) and with 16 three times slower, so more rows keep one block
   a row. What it brings in a written token of a model has not been timed yet.
+- **A prompt's rows too:** a thread adds four neighbouring values from one read of 16 bytes (`combine_kernel`, for widths that are a multiple of 4).
+  Gemma 4 on a GTX 1080, a trace of 8,192 tokens read: 49 to 12 us a token. The kernel is shared by every model with experts; no other was timed.
 - **Output:** same bits; every value's sum keeps its order.
 
 ### 46 Written tokens with inputs in 16 bits
@@ -1443,6 +1462,10 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 
   Writing is unchanged (Muse 45.4 to 47.2 ms a token in all four arms, the 27B 40.4 to 42.9). The gain is one layer's share less its keys
   and values: 1 of 52 and 1 of 64 layers.
+- **Gemma 4 too** (`Feed::long_unread` in `src/oldgpu/staged.hpp`: the shared driver passes the call on to a stage that says
+  `kKnowsUnread`). Its last layer is one of its five full layers, whose attention costs most at depth, so more than one layer's share falls
+  away; the router and the experts of the layer are skipped too. GTX 1080, 4,096 and 16,384 tokens read and 48 written: the logits of all
+  written rows have the hash they had. Its written tokens before and after: [GEMMA4.md](GEMMA4.md#measured).
 - **Not yet in the other models.** All of them read prompts through the same session, so the call reaches them. What each needs: with
   experts the last layer's MLP is skipped too, which changes the layer's heat counts and so the expert placement, to be measured on the
   first written tokens; Qwen4 and Flash-Next need the indexer's rows and cannot with MTP; Nemotron's last block keeps its scan state;
@@ -1483,6 +1506,8 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   4.59 to 3.23 ms and 12.77 to 7.13 ms. Tried and left: one chain a lane (three times as fast on the GTX 1080, 9 % more rms error),
   even and odd fours (1.8 times), an up product of 8 chains (5 % more error). The fold alone keeps the bits and is what the router's
   product of a chunk now uses (09c63ddb0: 2.11 to 1.09 ms on the RTX 3070).
+- **Gemma 4's router** takes a prompt's rows in tiles from 32 rows on, in the order of the kernel for few rows, so with its bits (`router_tile_kernel`
+  in `src/models/gemma4/oldgpu/kernels.cu`): 64.5 to 19.6 us a token in the same trace.
 - **How the bits were kept:** a hash of the old kernel's outputs in the kernel test, written before the kernel was changed.
 
 ## Memory for the chat
