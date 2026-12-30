@@ -34,7 +34,7 @@
   // a list to choose one from: the row's radio button, its title, what stands at the right, what stands below, and `more`,
   // shown while the row is chosen. A row with `off` cannot be chosen.
   function choice(name, rows, first) {
-    if (!rows.some(r => r.id === ticked[name] && !r.off)) ticked[name] = first || rows.find(r => r.id && !r.off).id;
+    if (!rows.some(r => r.id && r.id === ticked[name] && !r.off)) ticked[name] = first || rows.find(r => r.id && !r.off).id;
     const all = rows.map(r => {
       if (r.head) return { head: el("div", { className: "head", textContent: r.head }) };
       const input = el("input", { type: "radio", name, value: r.id, checked: r.id === ticked[name], disabled: !!r.off, onchange: () => { ticked[name] = r.id; mark(); } });
