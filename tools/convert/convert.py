@@ -418,7 +418,8 @@ def convert(a) -> None:
         die(f"{out.parent} does not exist")
     if not dry:
         pools = sum(p.planned_bytes() for p in (dense, mtp_gguf and mtp_gguf[0]) if p)
-        stored = [x[3] for x in tensors] + [arch.own_section_bytes(n, own[n]) for n in own]
+        stored = [x[3] for x in tensors] + [arch.own_section_bytes(n, own[n]) for n in own
+                                              if n in model.short or not getattr(a, "table_beside", False)]    # --table-beside leaves them in their GGUF
         stored += [e.total for e in (experts, mtp_gguf and mtp_gguf[1]) if e] + ([mtp.expert_bytes] if mtp else [])
         if base is not None:
             stored += [base.section(n)[1] for n in base.names() if n.startswith(("mtp/", "vision/", "dspark/")) or n in ("dfly", "dflash2")]

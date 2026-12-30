@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -222,6 +223,18 @@ class Hy4FlashTableBesideTest(Hy4FlashSmallTest):
         with open(self.gguf, "rb") as f:
             f.seek(b["file_offset"])
             self.assertEqual(f.read(b["bytes"]), self.raw["per_layer_token_embd.weight"])
+
+    def test_the_room_asked_for_is_without_the_table(self):
+        asked = []
+        with mock.patch.object(convert, "check_room", lambda out, n: asked.append(n)):
+            m = self.build()
+        size, table = (self.t / "out.basalt").stat().st_size, json.loads(m.read("meta"))["engram"]["bytes"]
+        self.beside = False
+        (self.t / "out.basalt").unlink()
+        with mock.patch.object(convert, "check_room", lambda out, n: asked.append(n)):
+            self.build()
+        self.assertEqual(asked[1] - asked[0], table)     # a pack that holds the table needs room for it
+        self.assertGreaterEqual(asked[0], size)
 
     def test_verify_misses_the_file_when_it_is_gone(self):
         self.build()
