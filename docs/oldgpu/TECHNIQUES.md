@@ -1545,6 +1545,11 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   checkpoint, ABBA: going back to a chat takes 53 to 387 ms less, of 528 to 924. The next long prompt may take up to 0.9 % longer, because its
   checkpoints find no page-locked block free.
 - **What comes back stays:** the RAM copy of a chat that returned is kept while there is room, and its next park copies only its new tokens.
+- **On its way to disk it does not hold up the next chat** (`src/program/serve/park_route.hpp`): a chat for which the RAM cache has no room is
+  copied to RAM all the same and written by the disk tier's thread, as long as its queue and the RAM above the reserve allow it. Before, the next
+  request waited for the drive. Flash-Next, RTX 3070 + RTX 2070 SUPER (split), context 49,152, two chats of 10,000 to 12,000 and 42,000 to 44,000
+  tokens in turns, 594 to 735 new tokens each, ABBA, the ten switches that wrote to the drive: 2.27 s until the first token before, 1.75 after.
+  Reading the new text beside the write takes 3.5 % longer, which is in the 1.75. The route by copy is Basalt's; when it is taken is Tegel's.
 - **How many:** eight chats share half of the RAM that is left after the load. One log of two days, in which several agents
   shared one slot, is the hard case: 717 of 752 requests went to another chat than the one before. The last chat alone in RAM would have served
   45 % of them, three 86 %, five 96 %. Who stays in one chat pays nothing: a chat is copied to RAM only when another one wants the card.
@@ -1840,6 +1845,24 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
     which went through the kernels for a few exact rows: read as a long prompt is (b02f152a6), the timing takes 2.5 to 2.6 s on this pair,
     8.0 to 8.5 s on the RTX 3070 alone (10.2 to 10.4 before) and 15.6 s on a GTX 1080 with 38 of the 52 MLPs in host memory (20.7 to 21.0
     before).
+  - **Kept for the next start.** `--window-prices FILE` (the server names one in the model's cache folder) holds a line of times for each
+    model file, set of cards with driver, power limit and link, CPU, program file and placement they were timed on
+    (`model::window_prices`). A start that finds its line reads it; any other one, also with a damaged line, times and writes its own. The
+    engine log says which it was. Muse IQ3_S with its drafter, 16,896 context, seconds from the start to ready:
+
+    | Cards | Before | First start | From the second on |
+    |---|---|---|---|
+    | GTX 1080, 38 of 52 MLPs in host memory | 27.9, 28.2 | 22.9 | 7.2, 7.2 |
+    | RTX 3070, 40 of 52 MLPs in host memory | not timed whole | 14.4 | 6.6, 6.6 |
+    | RTX 3070 with RTX 2070 SUPER | 11.8, 8.3 | 7.1, 9.1 | 3.0 to 3.2 |
+
+    The replies have the same tokens in every start of a setup. On two cards the times that the first card's work ahead goes by
+    (`WorkAhead`) come from the same windows and stand in the line too. Without them the first reply after a start that read the prices
+    was 5 % slower (200 tokens in 6.74 to 6.76 s against 6.35 to 6.43): it offered other widths and the drafter then rested for 16 rounds.
+    With them it takes 6.38 s after either start, and on two more texts 0.3 and 0.7 % longer than after a timed one (10ede98c0).
+    Why not one written table and the replies' own times: replayed on 1,562 logged steps, a table of other cards costs 0.5 to 8 % of the
+    writing time and the policy does not get over it, since it never tries a width that the table calls dear; no table at all, as before
+    the timing, costs 1 to 2.4 % and 3 to 5 % of the first 100 steps, after every start (calculated, not timed).
 - **The 27B's block drafter against llama.cpp, by text.** One RTX A4000 at its 140 W limit, Qwen3.8-27B UD-IQ3_XXS with the DFlash 2
   drafter, Tegel d15290d81dca with `--spec 8 --kv fp16` (the model's prices, above) against llama.cpp b13708 with its best count of
   drafts (5 a step). Twelve texts, 2,048 tokens read cold, then the same first 32 tokens of the reply given to both and 256 written; one

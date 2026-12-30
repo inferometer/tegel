@@ -23,6 +23,11 @@ TOKENIZER = {"vocab.json": b'{"a": 0}', "merges.txt": b"a a", "token_type.json":
              "chat_template.jinja": b"{{ messages }}"}
 
 
+def model_words(cfg, path):
+    """What every model's engine is given: its file, and where the window times of a load are kept, beside the log."""
+    return ["--model", path, "--window-prices", str(Path(cfg["log"]).parent / "window-prices.txt")]
+
+
 class Tmp(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
@@ -65,7 +70,9 @@ class Derivation(Tmp):
         path = self.build()
         cfg = modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
         self.assertEqual(cfg["engine_bin"], str(self.engine_bin))
-        self.assertEqual(cfg["args"], ["--model", path])
+        self.assertEqual(cfg["args"], model_words(cfg, path))
+        own = modelfile.model_config(modelfile.ModelSpec(path, engine_words=("--window-prices", "/x")), str(self.engine_bin))
+        self.assertEqual(own["args"], cfg["args"] + ["--window-prices", "/x"])   # the engine takes the later one
         self.assertEqual(cfg["model_name"], "tiny-basalt")
         self.assertEqual(cfg["sampling"], SAMPLING)
         self.assertTrue(cfg["log"].startswith(str(self.dir / "cache")))
@@ -120,13 +127,14 @@ class Derivation(Tmp):
 
         def args(*words):
             return modelfile.model_config(modelfile.ModelSpec(path, engine_words=tuple(words)), str(self.engine_bin))["args"]
-        self.assertEqual(args(), ["--model", path])
-        self.assertEqual(args("--conversation-cache-disk-mib", "0"), ["--model", path, "--conversation-cache-disk-mib", "0"])
-        self.assertEqual(args("--conversation-cache-dir", "/x"), ["--model", path, "--conversation-cache-dir", "/x"])
+        first = ["--model", path, "--window-prices", str(self.dir / "cache" / key / "window-prices.txt")]
+        self.assertEqual(args(), first)
+        self.assertEqual(args("--conversation-cache-disk-mib", "0"), first + ["--conversation-cache-disk-mib", "0"])
+        self.assertEqual(args("--conversation-cache-dir", "/x"), first + ["--conversation-cache-dir", "/x"])
         self.assertEqual(args("--conversation-cache-disk-mib", "32768"),
-                         ["--model", path, "--conversation-cache-disk-mib", "32768", "--conversation-cache-dir", conv])
+                         first + ["--conversation-cache-disk-mib", "32768", "--conversation-cache-dir", conv])
         self.assertEqual(args("--conversation-cache-disk-mib", "5", "--conversation-cache-dir", "/x"),
-                         ["--model", path, "--conversation-cache-disk-mib", "5", "--conversation-cache-dir", "/x"])
+                         first + ["--conversation-cache-disk-mib", "5", "--conversation-cache-dir", "/x"])
 
     def test_tokenizer_is_read_from_the_sections_and_nothing_is_written(self):
         path = self.build()
@@ -150,7 +158,7 @@ class Peer(Tmp):
         # the engine picks each card's role from --gpu, which the server passes after resolving it
         path = self.build()
         cfg = modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
-        self.assertEqual(cfg["args"], ["--model", path])
+        self.assertEqual(cfg["args"], model_words(cfg, path))
         self.assertEqual(gpus_in_play(cfg, cfg["args"]), [0])
 
     def test_vision_tells_the_engine(self):
@@ -167,19 +175,20 @@ class Peer(Tmp):
 
     def test_engine_words_follow_the_model_as_given(self):
         path = self.build()
-        args = modelfile.model_config(modelfile.ModelSpec(path, engine_words=tuple(["--spec", "0", "--mtp-max-t", "4", "--peer-exclusive"])), str(self.engine_bin))["args"]
-        self.assertEqual(args, ["--model", path, "--spec", "0", "--mtp-max-t", "4", "--peer-exclusive"])
-        args = modelfile.model_config(modelfile.ModelSpec(path, engine_words=tuple(["--control-vector-layer-range", "4", "44"])), str(self.engine_bin))["args"]
-        self.assertEqual(args, ["--model", path, "--control-vector-layer-range", "4", "44"])
+        cfg = modelfile.model_config(modelfile.ModelSpec(path, engine_words=("--spec", "0", "--mtp-max-t", "4", "--peer-exclusive")), str(self.engine_bin))
+        self.assertEqual(cfg["args"], model_words(cfg, path) + ["--spec", "0", "--mtp-max-t", "4", "--peer-exclusive"])
+        cfg = modelfile.model_config(modelfile.ModelSpec(path, engine_words=("--control-vector-layer-range", "4", "44")), str(self.engine_bin))
+        self.assertEqual(cfg["args"], model_words(cfg, path) + ["--control-vector-layer-range", "4", "44"])
 
     def test_plain_pack_gives_only_the_model(self):
         path = self.build()
-        self.assertEqual(modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))["args"], ["--model", path])
+        cfg = modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
+        self.assertEqual(cfg["args"], model_words(cfg, path))
 
     def test_engine_args_in_an_old_pack_are_ignored(self):
         path = self.build(meta={**META, "engine_args": ["--spec", "7", "--kv", "int8"]})
         cfg = modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
-        self.assertEqual(cfg["args"], ["--model", path])
+        self.assertEqual(cfg["args"], model_words(cfg, path))
         self.assertEqual(cfg["sampling"], SAMPLING)
 
 
@@ -226,7 +235,7 @@ class Vision(Tmp):
         path = self.build(vision=True)                      # no basalt-vision next to the engine
         cfg = modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
         self.assertEqual(cfg["vision"]["engine_bin"], cfg["engine_bin"])   # EngineVision gates its dir on the engine
-        self.assertEqual(cfg["args"], ["--model", path, "--vision"])
+        self.assertEqual(cfg["args"], model_words(cfg, path) + ["--vision"])
         self.assertNotIn("--vision", modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))["args"])
         with self.assertRaisesRegex(ValueError, "basalt-vision"):
             modelfile.model_config(modelfile.ModelSpec(path, vision="1"), str(self.engine_bin))
@@ -243,7 +252,7 @@ class Vision(Tmp):
         path = self.build(meta={"gguf_kv": kv})
         cfg = modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
         self.assertEqual(cfg["vision"]["mode"], "dynamic")
-        self.assertEqual(cfg["args"], ["--model", path, "--vision"])
+        self.assertEqual(cfg["args"], model_words(cfg, path) + ["--vision"])
         with self.assertRaisesRegex(ValueError, "dynamic"):
             modelfile.model_config(modelfile.ModelSpec(path, vision="cpu"), str(self.engine_bin))
 

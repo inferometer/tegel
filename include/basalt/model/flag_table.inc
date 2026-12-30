@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 8fd41f2367b8f3ebcb1897bce1a6df6c57158e4ee37280bce39b053ab7cc2d0f
+// table sha256 b4d96aefe34db572b4727560a0ca2917df446af34791eaa70d9ca04b59806422
 // models sha256 248d349094d13d75208990c8a03f089c450f515d6bf522fecce85e1d7af1394f
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -172,6 +172,7 @@ BASALT_FLAG(vram_elastic, "--vram-elastic", Switch, false, false, 0x1, 0x0, 0, "
 BASALT_FLAG(vram_reserve_mib, "--vram-reserve-mib", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(vram_segment_mib, "--vram-segment-mib", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(wait_stats, "--wait-stats", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(window_prices, "--window-prices", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(written_attention, "--written-attention", Choice, false, false, 0x400, 0x0, 0, "fp32|cores", "--written-attention: fp32 or cores, got '{value}'", "basalt")
 BASALT_FLAG(yarn_attn_factor, "--yarn-attn-factor", F64, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(yarn_beta_fast, "--yarn-beta-fast", F64, false, false, 0xd, 0x0, 0, "", "", "basalt")

@@ -108,7 +108,8 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     path = os.path.abspath(path)
     cdir = cache_dir(mf)
     words = with_conversation_dir(list(spec.engine_words), cdir)
-    args = ["--model", path]   # settings come from the engine defaults and the server
+    # settings come from the engine defaults and the server; the window times that a load may take are kept beside the log
+    args = ["--model", path, "--window-prices", str(cdir / "window-prices.txt")]
     args += words
     try:
         cdir.mkdir(parents=True, exist_ok=True)

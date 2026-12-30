@@ -113,6 +113,7 @@ private:
     /// the first card had computed the window ahead.
     bool go_ahead(int n, bool done);
     /// `token` is the text's at pos_: what became of the block's drafts up to there.
+    void read_clocks();   ///< the ended windows' times on each card, for plan_
     void judge(int32_t token);
 
     /// A chunk's rows between the cards: the residual, then the next layer's input.

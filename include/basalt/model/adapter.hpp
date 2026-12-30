@@ -126,6 +126,8 @@ struct LoadRequest {
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
     bool reproducible = false;        ///< --reproducible: no time taken at the start decides anything
+    std::string window_prices;        ///< --window-prices: the file where a model that times its windows at the load keeps the times (empty: nowhere)
+    std::string timed_on;             ///< what they depend on beside the model's own placement, in words: model file, cards, CPU threads, program
     bool draft = false;               ///< run the drafter the pack carries, if any
     std::string drafter_file;         ///< --mtp: a drafter as a pack of its own (empty: none)
     int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)

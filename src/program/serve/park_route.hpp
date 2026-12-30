@@ -20,14 +20,17 @@ enum class ParkModeRoute { Auto, Stream, Image };
 /// Which route a park asks for first.
 ///   can_stream: this model's KV can be written from the session a piece at a time (`streams_cells`);
 ///   tier_refuses: the RAM tier would not hold a park of this size, whatever it evicts;
-///   ram_admits: RAM admits a whole image of it, the guard floor and any park already in flight apart.
+///   ram_admits: RAM admits a whole image of it, the guard floor and any park already in flight apart;
+///   writer_takes: the writer's queue, the disk and RAM above the guard's floor take the image until it is written.
 /// `image` never streams.  `stream` streams wherever it can, whatever RAM could have held.  `auto` streams only
-/// where the park was never going to stay in RAM: a tier that refuses a park that size, or an image RAM cannot
-/// admit.  A model that copies its cells has no stream to ask for, so it always takes the image.
-constexpr ParkRoute park_route(ParkModeRoute mode, bool can_stream, bool tier_refuses, bool ram_admits) {
+/// where the park was never going to stay in RAM (a tier that refuses a park that size, or an image RAM cannot
+/// admit) and the writer cannot have it either: a stream holds up the request that waits for the session, an image
+/// is written behind it.  A model that copies its cells has no stream to ask for, so it always takes the image.
+constexpr ParkRoute park_route(ParkModeRoute mode, bool can_stream, bool tier_refuses, bool ram_admits,
+                               bool writer_takes) {
     if (!can_stream || mode == ParkModeRoute::Image) return ParkRoute::Image;
     if (mode == ParkModeRoute::Stream) return ParkRoute::Stream;
-    return (tier_refuses || !ram_admits) ? ParkRoute::Stream : ParkRoute::Image;
+    return (tier_refuses || !ram_admits) && !writer_takes ? ParkRoute::Stream : ParkRoute::Image;
 }
 
 /// Whether a stream that did not store the park leaves it to the route that was not chosen.  True only when the
