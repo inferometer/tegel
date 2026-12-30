@@ -97,7 +97,7 @@ function drawHero(live, hist, reqs, best, slots, total) {
   html($("#dec-k"), `${esc(BTI18N.t('hero.decode'))}${!liveDec && last != null ? `<span>${esc(BTI18N.t('hero.decodeLastRequest'))}</span>` : liveDec ? `${total > 1 ? `<span>${esc(BTI18N.t('hero.allSlots'))}</span>` : ""}<span>${esc(BTI18N.t('hero.last2s'))}</span>` : ""}`);
   fig($("#dec-v"), num(dec) ? dec.toFixed(1) : null, "tok/s");
   $("#dec-v").classList.toggle("idle", !liveDec);
-  $("#dec-v").style.color = liveDec ? heatAt(Math.max(.56, clamp(dec / heatTop(best.decode && best.decode.tok_s, dec), 0, 1))) : "";
+  $("#dec-v").style.color = liveDec ? heatAt(Math.max(.64, clamp(dec / heatTop(best.decode && best.decode.tok_s, dec), 0, 1))) : "";
   heroChart($("#dec-chart"), tail(hist.tok_s), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(239,118,122,.14)" : "rgba(154,164,173,.08)", dec);
   hoverChart($("#dec-chart"), tail(hist.tok_s));
   const bd = best.decode, bp = bestRead(best, reqs), conv = M.conversation;
@@ -114,7 +114,7 @@ function drawHero(live, hist, reqs, best, slots, total) {
   html($("#pre-k"), `${esc(BTI18N.t('hero.prefill'))}${!livePre && lastPre != null ? `<span>${rp === reqs[0] ? esc(BTI18N.t('hero.prefillLastRequest')) : esc(BTI18N.t('hero.lastRead'))}</span>` : ""}`);
   fig($("#pre-v"), num(pre) ? fmt(pre) : null, "tok/s");
   $("#pre-v").classList.toggle("idle", !livePre);
-  $("#pre-v").style.color = livePre ? heatAt(Math.max(.56, clamp(pre / heatTop(bp && bp.tok_s, pre), 0, 1))) : "";
+  $("#pre-v").style.color = livePre ? heatAt(Math.max(.64, clamp(pre / heatTop(bp && bp.tok_s, pre), 0, 1))) : "";
   const pa = tail(hist.prefill_tok_s_mean).map(v => v > 0 ? v : v === 0 ? 0 : null);
   heroChart($("#pre-chart"), pa, livePre ? "var(--accent)" : "var(--fg-2)", "rgba(154,164,173,.08)", pre);
   hoverChart($("#pre-chart"), pa);
