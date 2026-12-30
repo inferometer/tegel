@@ -203,6 +203,11 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 - **What:** while a layer's attention or recurrence runs, the link already brings the experts it will most likely use.
 - **Where:** `RoutedExperts::read_ahead()`; for dense MLPs in RAM `HostMlps::on_card()`, which brings the next MLP too.
 - **Measured:** room for all the uploads of a long chunk gave Flash-Next 5.7 % at 8,192 tokens, RTX 3070 with RTX 2070 SUPER (cfbd72eb7). Same bits.
+- **The upload ring must not fill up before the experts' turn.** A ring of 8 parts (128 experts) was full after a sixth of Hy4.1-flash's layer, the link then stood
+  still, and the experts' products waited for the rest. `RoutedExperts::Setup::long_ring` gives a card that computes its layers alone more parts, in lent places.
+  Copy `ring_parts()` in `src/models/hy4flash/oldgpu/model.cpp`: what the measured link brings while a layer computes beside its experts. Hy4.1-flash on the same pair,
+  8 parts (083e5048a, one run) against 24 (two runs, with c9318c2ea): 2,048 tokens read at 440 and 520 tok/s, 8,192 at 635 and 766, 32,768 at 757 and 919; a token written
+  after them 51.9 and 51.2 ms, 49.9 and 48.9, 52.4 and 51.2. Same texts. Where a layer lacks fewer experts than the ring holds (Inkling, Nemotron) it changes nothing.
 
 ### 5 Lend expert places to long chunks
 - **What:** the buffers of a chunk over 512 rows lie in places that hold experts while the model writes.

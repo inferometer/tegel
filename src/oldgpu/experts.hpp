@@ -51,6 +51,9 @@ public:
         std::vector<std::pair<int32_t, int32_t>> ranked;     ///< (layer here, expert), most used first, every pair
         cudaStream_t stream = nullptr;                       ///< the stage's
         int ring = 0;                                        ///< the main card's upload ring has at most so many parts; 0: as many as suit it
+        /// Parts of a card's upload ring in a long chunk when it computes its layers alone; 0: kRing. More of them, in lent places,
+        /// where the rest of a layer lasts longer than the link needs to fill the usual ring (read_ahead).
+        int long_ring = 0;
         uint64_t later_bytes = 0;                            ///< what the owner still takes on the main card after fill()
         core::PooledKv* kv = nullptr;                        ///< the main card's K/V, which grows into the experts' places (hold_kv); it outlives them
         core::SharedKvPool* kv_pool = nullptr;

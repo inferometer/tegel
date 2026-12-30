@@ -74,6 +74,8 @@ public:
         uint64_t keep_free = 0;
         double cpu_share = -1.0;
         bool lends = false;                ///< chunks over kPiece rows borrow places of experts; open() decides it
+        int long_ring = 0;                 ///< RoutedExperts::Setup::long_ring at most: open() takes what the card has the room for
+        double link = 0.0;                 ///< RoutedExperts::Setup::link of the card; 0: not timed yet
         bool half_cores = true;
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
         std::set<std::string> exact_bf16;                  ///< the pack's FP32 matrices that hold BF16 values only (oldgpu::exact_bf16): read as BF16, same bits
@@ -93,6 +95,8 @@ public:
     static size_t engram_floats(const Pack& p, int chunk);
     static size_t across_floats(const Pack& p, int chunk);
     static bool need(const Setup& s, Need& n, std::string& err);
+    /// The most cells a row of a sparse layer attends.
+    static int sparse_cells(const Geometry& g);
 
     bool open(const Setup& s, std::string& err);
     bool reset(std::string& err);
@@ -176,7 +180,8 @@ private:
     basalt::oldgpu::mla::Shape mla_shape(const Layer& l) const;
     basalt::oldgpu::index::Shape index_shape() const;
     /// Groups a sparse row keeps beside its own: where the model counts the row's own group among top_k, one less.
-    int keep_groups() const { return g_.idx_top_k / g_.idx_pool - (g_.idx_select_tail ? 1 : 0); }
+    static int keep_groups(const Geometry& g) { return g.idx_top_k / g.idx_pool - (g.idx_select_tail ? 1 : 0); }
+    int keep_groups() const { return keep_groups(g_); }
 
     void copy_engram(float* to, const float* from, int rows) const;
     bool engram(const Layer& l, int rows, bool cores, std::string& err);

@@ -80,6 +80,7 @@ size_t Stage::engram_floats(const Pack& p, int chunk) {
 size_t Stage::across_floats(const Pack& p, int chunk) {
     return static_cast<size_t>(chunk) * hyper::kStreams * static_cast<size_t>(p.geo.n_embd) + engram_floats(p, chunk);
 }
+int Stage::sparse_cells(const Geometry& g) { return index::most_cells(keep_groups(g), g.idx_pool); }
 size_t Stage::kv_row_bytes() const { return mla::row_bytes(s_.fp8_kv ? mla::Row::fp8 : mla::Row::fp16, g_.kv_lora, g_.rope_dim); }
 
 mla::Shape Stage::mla_shape(const Layer& l) const {
@@ -252,7 +253,7 @@ bool Stage::buffers(std::string& err) {
         !mem_.take(raw_gates_, std::max<size_t>(static_cast<size_t>(n_sparse_) * kRawRing * D, 4), "the indexer's rows", err))
         return false;
     // a row reads at most keep groups and its own: idx_top_k cells where the tail counts among the top_k, idx_pool more where not
-    cells_stride_ = index::most_cells(keep_groups(), g_.idx_pool);
+    cells_stride_ = sparse_cells(g_);
     score_cap_ = std::max<int64_t>(s_.context / g_.idx_pool + 8, int64_t{4} << 20);
     const size_t most_cells = static_cast<size_t>(std::max(g_.window, cells_stride_));
     const size_t big1 = std::max<size_t>({2 * static_cast<size_t>(most_ff_), has_engram_ ? (hyper::kStreams + 1) * E : 0, E});
@@ -294,6 +295,8 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.max_rows = s_.chunk;
     if (s_.lends) e.own_rows = kPiece, e.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
     e.full_chunks = s_.context > s_.chunk;
+    e.long_ring = s_.lends ? s_.long_ring : 0;
+    e.link[0] = s_.link;
     e.device = s_.device;
     e.helper = s_.helper;
     e.stream = expert_stream_;
@@ -333,9 +336,13 @@ bool Stage::open(const Setup& s, std::string& err) try {
     constexpr uint64_t kRounding = 8 * backend::WeightMemory::kPage;
     size_t room = 0, all = 0;
     Need n;
-    s_.lends = s.chunk > kPiece;
+    s_.lends = s.chunk > kPiece, s_.long_ring = 0;
     if (!good(cudaMemGetInfo(&room, &all), "free memory", err) || !need(s_, n, err)) return false;
     s_.lends = s_.lends && n.main + n.later + kRounding + s.keep_free <= room;
+    // the ring, as long as the model asks for and the card has the room for; it lies in places of experts too
+    for (s_.long_ring = s.long_ring; s_.lends && s_.long_ring > RoutedExperts::kRing; --s_.long_ring)
+        if (!need(s_, n, err)) return false;
+        else if (n.main + n.later + kRounding + s.keep_free <= room) break;
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
         !good(cudaStreamCreateWithFlags(&expert_stream_, cudaStreamNonBlocking), "a stream", err))
         return false;

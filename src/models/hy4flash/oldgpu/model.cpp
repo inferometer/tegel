@@ -11,13 +11,18 @@
 #include "models/hy4flash/engram.hpp"
 #include "models/hy4flash/meta.hpp"
 #include "models/hy4flash/oldgpu/kernels.hpp"
+#include "oldgpu/card_rates.hpp"
 #include "oldgpu/cells.hpp"
 #include "oldgpu/expert_ranking.hpp"
 #include "oldgpu/lay.hpp"
 #include "oldgpu/token_rows.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <map>
+#include <numeric>
+#include <thread>
 #include <utility>
 
 namespace basalt::models::hy4flash::oldgpu {
@@ -26,6 +31,7 @@ namespace {
 
 constexpr int64_t kContext = 32768;   // without --max-context
 constexpr int kLeastChunk = 512;      // a card too small for this many rows of a prompt at a time is refused
+constexpr int kBf16 = 30;             // the type id of BF16 weights
 constexpr int kReserveMib = 512;      // the room the expert tier never grows into; NemoChonk's figure, not measured for this model
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 
@@ -69,6 +75,77 @@ std::set<std::string> exact_matrices(const Pack& pack, const uint8_t* file) {
                 exact.insert("blk." + std::to_string(l) + "." + name);
         }
     return exact;
+}
+
+/// The weights a prompt's row meets in layer `l`, by their type. The products per head and the router, whose kernels are their
+/// own, count as BF16 matrices. Without the routed experts.
+std::map<int, double> layer_weights(const Pack& p, int l) {
+    const std::string b = "blk." + std::to_string(l) + ".";
+    std::map<int, double> n;
+    for (const auto& [name, t] : p.tensors) {
+        if (name.rfind(b, 0) != 0 || t.shape.size() < 2 || (name.compare(b.size(), 5, "attn_") != 0 && name.compare(b.size(), 4, "ffn_") != 0)) continue;
+        n[t.type == 0 ? kBf16 : t.type] += std::accumulate(t.shape.begin(), t.shape.end(), 1.0, [](double a, uint64_t d) { return a * static_cast<double>(d); });
+    }
+    return n;
+}
+
+/// What a card does with a long prompt, timed at the start (oldgpu/card_rates.hpp).
+struct Pace {
+    double link = 0.0;                    ///< bytes a second from the host
+    std::map<int, double> product;        ///< weights times rows a second, by the weights' type
+    double window = 0.0, sparse = 0.0;    ///< rows a second through a window layer's and a sparse layer's attention
+    bool known = false;                   ///< every rate
+};
+Pace pace_of(const Pack& p, const uint8_t* file, int device, bool half_cores) {
+    const Geometry& g = p.geo;
+    const core::OnDevice on(device);
+    Pace r;
+    r.link = basalt::oldgpu::link_rate(nullptr);
+    double warm = basalt::oldgpu::kClockWait;   // once
+    const auto time = [&](int type, uint64_t offset, int n_out, int n_in) {
+        double& rate = r.product[type];
+        if (rate == 0.0) rate = basalt::oldgpu::product_rate(nullptr, type, file + offset, n_out, n_in, true, half_cores, std::exchange(warm, 0.0));
+    };
+    for (int l = 0; l < g.n_layers; ++l) {
+        for (const char* name : {"attn_output.weight", "attn_gate.weight", "attn_q_b.weight", "attn_q_a.weight"})
+            if (const TensorRef* t = p.find(l, name); t != nullptr && t->shape.size() == 2) time(t->type, t->offset, static_cast<int>(t->shape[1]), static_cast<int>(t->shape[0]));
+    }
+    for (int l = 0; l < g.n_layers; ++l) {
+        const bool window = g.swa[static_cast<size_t>(l)];
+        double& rate = window ? r.window : r.sparse;
+        if (rate > 0.0) continue;
+        basalt::oldgpu::mla::Shape s;
+        s.heads = g.heads[static_cast<size_t>(l)], s.plain = g.qk_dim - g.rope_dim, s.rot = g.rope_dim, s.rank = g.kv_lora, s.eps = g.rms_eps;
+        rate = basalt::oldgpu::attention_rate(nullptr, s, window ? g.window : Stage::sparse_cells(g), Stage::kAttend, half_cores);
+    }
+    r.known = r.link > 0.0 && r.window > 0.0 && r.sparse > 0.0 && std::all_of(r.product.begin(), r.product.end(), [](const auto& t) { return t.second > 0.0; });
+    return r;
+}
+
+/// Seconds a card of pace `on` computes for a prompt's row in layer `l` beside the routed experts.
+/// kBeside: with the norms, the streams, the indexer, the experts' gathering and their smaller launches. A trace had 120 and 172 ms a
+/// layer and 4,096 rows on an RTX 3070 and an RTX 2070 SUPER, 1.44 and 1.46 times what the rates alone give.
+constexpr double kBeside = 1.45;
+double row_seconds(const Pack& p, int l, const Pace& on) {
+    double row = 1.0 / (p.geo.swa[static_cast<size_t>(l)] ? on.window : on.sparse);
+    for (const auto& [type, n] : layer_weights(p, l))
+        if (const auto rate = on.product.find(type); rate != on.product.end()) row += n / rate->second;
+    return kBeside * row;
+}
+
+/// Parts of the upload ring for a long chunk on a card with the layers [first, last): what its link brings while a layer computes
+/// beside its experts, at most a layer's experts. A shorter ring is full before that, and the experts' products then wait.
+int ring_parts(const Pack& p, int first, int last, const Pace& on, int chunk) {
+    double seconds = 0.0, part = 0.0;
+    int layers = 0;
+    for (int l = first; l < last; ++l)
+        if (const ExpertLayer& e = p.experts[static_cast<size_t>(l)]; e.present) {
+            seconds += chunk * row_seconds(p, l, on), part += static_cast<double>(core::ExpertCard::kPartExperts * e.blob_bytes);
+            ++layers;
+        }
+    if (!on.known || layers == 0) return RoutedExperts::kRing;
+    const int all = (p.geo.n_expert + core::ExpertCard::kPartExperts - 1) / core::ExpertCard::kPartExperts;
+    return std::clamp(static_cast<int>(std::ceil(on.link * seconds / part)), std::min(RoutedExperts::kRing, all), all);
 }
 
 }  // namespace
@@ -140,6 +217,14 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (devices.empty()) devices.push_back(s.device);
     s.half_cores = core::devices_tensor_cores(devices);
 
+    // what the cards do in a second, all at once: each waits for its clock
+    std::vector<Pace> paces(devices.size());
+    {
+        std::vector<std::thread> timers;
+        for (size_t i = 0; i < devices.size(); ++i) timers.emplace_back([&, i] { paces[i] = pace_of(pack_, map_.data(), devices[i], s.half_cores); });
+        for (std::thread& t : timers) t.join();
+    }
+
     basalt::oldgpu::LayAsk ask;
     ask.chunk = static_cast<int>(std::min<int64_t>(req.prompt_chunk > 0 ? req.prompt_chunk : kChunk, context_));   // --prefill
     ask.least_chunk = std::min(kLeastChunk, ask.chunk);
@@ -168,6 +253,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     for (const std::string& l : laid.warned) basalt::log::warn("basalt hy4flash", "%s", l.c_str());
     chunk_ = laid.chunk;
     const bool split = laid.cards == basalt::oldgpu::Laid::Cards::split;
+    s.link = paces[0].link, s.long_ring = ring_parts(pack_, s.first, s.last, paces[0], chunk_);
+    if (split) later.link = paces[1].link, later.long_ring = ring_parts(pack_, later.first, later.last, paces[1], chunk_);
     two_cards_ = split ? "split:" + std::to_string(later.first) + "/" + std::to_string(g.n_layers) : laid.cards == basalt::oldgpu::Laid::Cards::peer ? "peer" : "";
     if (const TensorRef* t = pack_.find("token_embd.weight")) trunk_host_ = t->bytes;
     if (req.hold_checkpoints) {
@@ -180,10 +267,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     }
     if (!open_stages(s, split ? &later : nullptr, Stage::across_floats(pack_, chunk_), err_)) return fail(err_);
     for (const Stage* t : stages_)
-        basalt::log::info("basalt hy4flash", "card %d: %d layers, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, %s KV %.2f of %.2f GiB, prompt chunks of %d",
+        basalt::log::info("basalt hy4flash", "card %d: %d layers, experts: %lld of %lld in VRAM (%.2f GiB), %.2f GiB held in RAM, context %lld, %s KV %.2f of %.2f GiB, prompt chunks of %d, %d parts of the upload ring",
                           t->device(), t->layers(), static_cast<long long>(t->experts().slots()), static_cast<long long>(t->experts().total()),
                           static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_),
-                          t->fp8_kv() ? "fp8" : "fp16", static_cast<double>(t->kv_bytes()) / kGiB, static_cast<double>(t->most_kv_bytes()) / kGiB, chunk_);
+                          t->fp8_kv() ? "fp8" : "fp16", static_cast<double>(t->kv_bytes()) / kGiB, static_cast<double>(t->most_kv_bytes()) / kGiB, chunk_,
+                          t->experts().sides().empty() ? 0 : t->experts().sides().front()->ring());
     return {};
 }
 

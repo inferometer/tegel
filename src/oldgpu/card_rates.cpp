@@ -3,7 +3,10 @@
 
 #include "oldgpu/dense.hpp"
 
+#include <exception>
+#include <iterator>
 #include <string>
+#include <vector>
 
 namespace basalt::oldgpu {
 
@@ -49,6 +52,40 @@ double product_rate(cudaStream_t s, int type, const uint8_t* host, int n_out, in
     }
     (void) cudaFree(d);
     return best;
+}
+
+double attention_rate(cudaStream_t s, const mla::Shape& shape, int cells, int rows, bool cores) try {
+    constexpr int kRounds = 8, kTimes = 8;
+    const size_t R = static_cast<size_t>(rows), H = static_cast<size_t>(shape.heads), W = static_cast<size_t>(shape.rank + shape.rot);
+    const auto up = [](size_t n) { return (n + 255) / 256 * 256; };
+    // the cells, the rows' queries, the sinks, each row's first cell and count, the scratch, the sums
+    const size_t at[] = {up(static_cast<size_t>(cells) * mla::row_bytes(mla::Row::fp16, shape.rank, shape.rot)), up(R * H * W * 4), up(H * 4), up(R * 4), up(R * 4),
+                         up(mla::attend_work_bytes(shape.heads, cells, rows)), up(R * H * static_cast<size_t>(shape.rank) * 4)};
+    size_t all = 0;
+    for (const size_t n : at) all += n;
+    uint8_t* d = nullptr;
+    if (cudaMalloc(reinterpret_cast<void**>(&d), all) != cudaSuccess) return 0.0;
+    uint8_t* p[std::size(at)];
+    for (size_t i = 0, to = 0; i < std::size(at); to += at[i++]) p[i] = d + to;
+    double best = 0.0;
+    try {
+        const std::vector<int32_t> count(R, cells);
+        mla::Cache c;
+        c.rows = p[0];
+        const mla::Cells k{reinterpret_cast<const int32_t*>(p[3]), reinterpret_cast<const int32_t*>(p[4]), nullptr, 0};
+        const auto group = [&] {
+            for (int i = 0; i < kTimes; ++i)
+                (cores && mla::attend_cores_ok(c) ? mla::attend_cores : mla::attend)(shape, c, reinterpret_cast<const float*>(p[1]), k, reinterpret_cast<const float*>(p[2]), rows, cells, p[5],
+                                                                                    reinterpret_cast<float*>(p[6]), s);
+            return true;
+        };
+        if (cudaMemsetAsync(d, 0, all, s) == cudaSuccess && cudaMemcpyAsync(p[4], count.data(), R * 4, cudaMemcpyHostToDevice, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess)
+            best = best_rate(s, static_cast<double>(kTimes) * rows, kRounds, group);
+    } catch (const std::exception&) {}   // a card that cannot run it has no rate
+    (void) cudaFree(d);
+    return best;
+} catch (const std::exception&) {
+    return 0.0;
 }
 
 }  // namespace basalt::oldgpu

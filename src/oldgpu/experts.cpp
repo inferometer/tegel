@@ -62,7 +62,7 @@ std::vector<ExpertSide::Setup> RoutedExperts::sides_of(const Setup& s) {
     for (const int d : cards) {
         e.device = d, e.reader = s.device, e.helper = !sides.empty();
         // full chunks keep the main card's experts waiting for the layer's other work, so its link runs further ahead
-        e.parts = s.full_chunks && cards.size() > 1 && !e.helper ? kLongRing : kRing;
+        e.parts = e.helper || !s.full_chunks ? kRing : cards.size() > 1 ? kLongRing : s.long_ring > 0 ? s.long_ring : kRing;
         if (s.ring > 0 && !e.helper) e.parts = std::min(e.parts, s.ring);
         sides.push_back(e);
     }
@@ -489,7 +489,9 @@ bool RoutedExperts::read_ahead(int layer, int rows, std::string& err) {
     // as many as the links took of the last layer's when the CPU had its share (beside()): what is sent now cannot go to the
     // CPU any more, and an expert the layer does not use is sent for nothing
     const size_t fit = static_cast<size_t>(sides_[0]->card.fit(size(layer)));
-    const size_t n = std::min({e.size(), sides_.size() * kLongRing * fit, ahead_rows_ == rows ? static_cast<size_t>(ahead_) : e.size()});
+    size_t rings = 0;
+    for (const auto& side : sides_) rings += static_cast<size_t>(side->card.parts());
+    const size_t n = std::min({e.size(), rings * fit, ahead_rows_ == rows ? static_cast<size_t>(ahead_) : e.size()});
     std::partial_sort(e.begin(), e.begin() + static_cast<std::ptrdiff_t>(n), e.end(), [&](int32_t a, int32_t b) {
         const double x = heat_.heat(layer, a), y = heat_.heat(layer, b);
         return x != y ? x > y : a < b;
