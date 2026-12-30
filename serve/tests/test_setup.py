@@ -349,6 +349,8 @@ def test_changes_are_checked():
     for bad in ({"gpu": "7"}, {"max-context": "8k"}, {"max-context": 1}, {"port": 80}, {"model": "/etc/passwd"}, {"idle-unload": True}):
         with pytest.raises(ValueError):
             table.changed(settings, fields, bad)
+    with pytest.raises(ValueError, match=r": 0,1 or 0 or 1$"):
+        table.changed(settings, fields, {"gpu": "7"})
 
 
 def test_several_chats_are_offered_where_the_runtime_writes_them_together():
@@ -678,8 +680,6 @@ def test_a_size_that_is_there_is_not_listed_among_the_others(pc, tmp_path, monke
     assert here["size"] == "qwen4/UD-IQ3_XXS" and [s["id"] for s in others["sizes"] if s["recommended"]] == ["qwen4/UD-IQ4_XS"] == [others["size"]]
 
 
-def test_the_command_for_later_is_short(tmp_path):
-    def command(engine, config):
 def test_packs_that_fit_equally_stand_in_the_order_of_the_table(pc, tmp_path, monkeypatch):
     names = {"qwen4/UD-IQ1_S": "z1", "qwen4/UD-IQ3_XXS": "z2", "qwen4/UD-IQ4_XS": "z3", "nemochonk/UD-Q4_K_XL": "a"}
     entries = [{**m, "pack": names[m["id"]] + ".basalt"} for m in table_as_shipped() if m["id"] in names]
@@ -695,6 +695,8 @@ def test_packs_that_fit_equally_stand_in_the_order_of_the_table(pc, tmp_path, mo
     assert order == sorted(order)
 
 
+def test_the_command_for_later_is_short(tmp_path):
+    def command(engine, config):
         return guided.Setup(str(engine), tmp_path, config)._later()
     assert command(ROOT / "bin/tegel", ROOT / "basalt_config.json") == (
         "basalt_config.json", str(ROOT), [os.path.join("bin", "tegel"), "serve", "--config", "basalt_config.json"])

@@ -349,7 +349,7 @@ def changed(settings: dict, fields: list[dict], changes: dict) -> dict:
             raise ValueError(f"{key} cannot be changed here")
         if "choices" in field:
             if value not in field["choices"]:
-                raise ValueError(f"{field['label']}: one of {', '.join(field['choices'])}")
+                raise ValueError(f"{field['label']}: {' or '.join(field['choices'])}")
         elif not isinstance(value, int) or isinstance(value, bool) or not field["min"] <= value <= field["max"]:
             raise ValueError(f"{field['label']}: a whole number from {field['min']:,} to {field['max']:,}")
         out[key] = value
