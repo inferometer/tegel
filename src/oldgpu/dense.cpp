@@ -96,7 +96,19 @@ bool find_top(const uint8_t* host, Matrix& m) {
     return true;
 }
 
+bool few_takes(uint64_t types, int type, int64_t n_in) {
+    return type >= 0 && type < 64 && ((types >> type) & 1) != 0 && q8_rows_take(static_cast<backend::QuantFormat>(type), n_in);
+}
+
+int Dense::Room::rounded() const {
+    int n = 0;
+    for (int type = 0; few > 0 && type < 64; ++type) n += ((few_types >> type) & 1) != 0 ? takes[type] : 0;
+    return n;
+}
+
 void Dense::Room::need(int type, int width) {
+    ++matrices;
+    if (few_takes(~uint64_t{0}, type, width)) ++takes[type];
     n_in = std::max(n_in, width);
     half = half || on_half(type);
     codes = codes || !on_half(type);
@@ -171,8 +183,7 @@ bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out
         if (e != cudaSuccess) err = std::string("a product by columns: ") + cudaGetErrorString(e);
         return e == cudaSuccess;
     }
-    if (!cores && few_rows_ > 0 && !(few_fine_ && m.on_cpu) && m.type >= 0 && m.type < 64 && ((few_types_ >> m.type) & 1) != 0 && q8_rows_take(static_cast<backend::QuantFormat>(m.type), m.n_in))
-        return few_codes(s, m, x, out, rows, err, same_x, ld_out);
+    if (!cores && few_rows_ > 0 && few_takes(few_types_, m.type, m.n_in)) return few_codes(s, m, x, out, rows, err, same_x, ld_out);
     if ((m.on_cpu && !cores) || (!on_half(m.type) && !(cores && m.int8))) {
         if (m.type == kQ8 && !m.on_cpu && rows > 1) {   // one read of the weights for the rows
             const cudaError_t e = q8_window(s, m.w, m.n_out, m.n_in, x, out, ld, rows);
@@ -184,6 +195,11 @@ bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out
         const float scale = row_product_scales(type) ? by : 1.0f;   // at the kernel's store: a launch less
         if (row_product_scales(type)) by = 1.0f;
         return row_product(s, type, m.w, m.n_out, m.n_in, x, out, ld_out, rows, err, scale);
+    }
+    if (!cores && m.type == kMxfp8 && rows > 1) {   // as Q8_0 above
+        const cudaError_t e = mxfp8_window(s, m.w, m.n_out, m.n_in, x, out, ld, rows);
+        if (e != cudaSuccess) err = std::string("a window's product: ") + cudaGetErrorString(e);
+        return e == cudaSuccess;
     }
     if (!cores) return m.type == kBf16 ? mx::bf16_rows(s, bf16(m), x, out, rows, err, ld) : mx::mxfp8_rows(s, mxfp8(m), x, out, rows, err, ld);
     const int layout = on_half(m.type) ? -1 : 2 * mmq::activation_layout(m.type) + (on_wide(m.type) ? 1 : 0);

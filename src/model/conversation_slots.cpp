@@ -55,6 +55,7 @@ public:
     int next_rows(int64_t left) const override { return on() ? c_.next_rows(left) : 1; }
     void reading(int64_t tokens, bool rounded) override { if (on()) c_.reading(tokens, rounded); }
     void coming(std::span<const int32_t> tokens) override { if (on()) c_.coming(tokens); }
+    void no_logits() override { if (on()) c_.no_logits(); }
     bool feed(const int32_t* tokens, int n, bool prompt) override { return on() && c_.feed(tokens, n, prompt); }
     bool settle() override { return on() && c_.settle(); }
     bool logits(int row, std::vector<float>& out) override { return on() && c_.logits(row, out); }

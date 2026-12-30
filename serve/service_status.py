@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 
+from serve.benchinfo import drafter_method
 from serve.engine.console import engine_facts, hardware_view
 from serve.service_core import (BEST_MAX_READ_TOK_S, BEST_MIN_OUT, BEST_MIN_READ, RATE_MIN_SPAN_S, RATE_WINDOW_S,
                                 REQUESTS_SHOWN, spill_of)
@@ -356,7 +357,9 @@ class ServiceStatus:
                          elastic=bool(info.get("vram_elastic")),
                          **self.vram_state()),
             "two_cards": info.get("two_cards"),           # what the engine makes of them: "peer", or "split:A/B" in the parts of gpu-share
-            "drafting": {"window": info.get("spec"), "lookup": info.get("lookup")},     # rows at once, and suffix-draft as it is in force (0: off)
+            # rows at once, suffix-draft as it is in force (0: off), and what an --mtp file drafts with (None: no such file)
+            "drafting": {"window": info.get("spec"), "lookup": info.get("lookup"),
+                         "drafter": drafter_method((getattr(self.engine, "spawn", None) or (None, []))[1], info)},
             "rounding": [flag for flag in str(info.get("rounding") or "").split(",") if flag],     # the options in force that change output a little
             "machine": {
                 "at": int(time.time()),

@@ -1,6 +1,7 @@
 // src/models/qwen4exp/oldgpu_prompt_rows.cpp - see oldgpu_prompt_rows.hpp.
 #include "models/qwen4exp/oldgpu_prompt_rows.hpp"
 
+#include "basalt/core/progress.hpp"
 #include "oldgpu/parts.hpp"
 
 #include <algorithm>
@@ -56,6 +57,7 @@ bool PromptRows::fetch(Chunk& c, bool parts, bool ask, std::string& err) {
             if (!take_(&c.rows[first], n, &c.bytes[first * row_bytes_], e)) return false;
             missed += drive_() - before;
             rows += n;
+            core::progress_beat();   // these rows are here: a layer that waits for a slow drive is no stall
         }
         return true;
     };

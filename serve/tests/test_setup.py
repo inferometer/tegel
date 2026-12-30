@@ -26,7 +26,7 @@ def card(index, name, arch, gib=8):
 
 def report(*cards, ram=64, free=50, usable=None):
     return {"gpus": list(cards), "usable_gpus": [c["index"] for c in cards] if usable is None else usable,
-            "models": ["qwen4exp", "qwen35", "inkling2", "mistral5", "museglimmer", "nemotronh"],
+            "models": ["qwen4exp", "qwen35", "qwen35moe", "inkling2", "mistral5", "museglimmer", "nemotronh"],
             "expert_types": [["Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS",
                               "IQ4_NL", "Q2_0", "MXFP4"], ["NVFP4"]],
             "ram": {"total_mib": ram * 1024, "available_mib": int(free * 1024)}, "checks": [{"id": "driver", "status": "ok", "message": ""}]}
@@ -136,6 +136,35 @@ def test_a_model_that_runs_only_with_short_chats_is_offered_and_not_recommended(
     advice = words.against("Qwen3.8-27B", f, table.whole(big, pc))
     assert f"only with chats of up to {f['context'] >> 10}K tokens" in advice and "GB of it run from RAM, and it writes very slowly." in advice
     assert table.fit(by_id("qwen38-27b/UD-Q3_K_XL"), report(G1660))["fit"] == table.NO                     # not even a short one
+
+
+@pytest.mark.parametrize("context", [4096, table.SHORTEST, table.SHORTEST + 1])
+def test_a_model_whose_own_longest_context_is_short_and_does_not_fit_is_refused(context):
+    """Such a file can only come from a link or from the models folder: every model of the table has a longer one."""
+    f = table.fit({**by_id("qwen38-27b/UD-IQ3_XXS"), "context": context}, report(G1660, free=3))
+    assert (f["fit"], f["verdict"], f["context"]) == (table.NO, "ram", context)
+    assert words.verdict(f).startswith("Does not fit: needs 13 GB RAM for a chat of ")
+
+
+def test_qwen36_stands_behind_the_other_models_that_run_while_its_long_chats_are_untested(tmp_path):
+    def rows(*cards, **more):
+        s = guided.Setup("no-engine", tmp_path / "models", tmp_path / "c.json")
+        s.report, s.state, s._disk_free = report(*cards, **more), "choose", lambda: 10**12
+        return s.view()["models"]
+    model = by_id("qwen36/UD-IQ3_XXS")
+    assert model["unproven"] and model["pack"] == "Qwen3.6-35B-A3B-UD-IQ3_XXS.basalt" and table.download_bytes(model) == 13211155424
+    assert table.runs(model, report(R3070)) and not table.runs(model, {**report(R3070), "models": ["qwen4exp", "qwen35"]})
+    for cards, ram, free, fit, hosted in (((6,), 16, 13, table.SLOW, 10.1), ((8,), 16, 13, table.GOOD, 8.1), ((12,), 16, 13, table.GOOD, 4.1),
+                                          ((16,), 16, 13, table.GOOD, 0.1), ((8, 8), 16, 13, table.GOOD, 1.9), ((24,), 16, 13, table.GOOD, 0)):
+        f = table.fit(model, report(*(card(i, "RTX", "8.6", g) for i, g in enumerate(cards)), ram=ram, free=free))
+        assert (f["fit"], f["context"], round(f["hosted"] / table.GIB, 1)) == (fit, table.CONTEXT, hosted), cards
+    for cards, fit in (((R3070,), table.GOOD), ((G1080,), table.GOOD), ((R3070, R2070), table.GOOD), ((G1660,), table.SLOW)):
+        shown = rows(*cards)
+        at = [r["id"] for r in shown].index("qwen36")
+        assert shown[at]["fit"] == fit and shown[at]["sizes"][0]["note"].endswith(model["note"]) and not shown[at]["sizes"][0]["recommended"]
+        assert all(r["fit"] != table.NO for r in shown[:at]) and all(r["fit"] == table.NO for r in shown[at + 1:])
+    assert any(r["fit"] in (table.SLOW, table.POOR) for r in rows(R3070)[:-1])       # it fits, and they stand before it all the same
+    assert [r["fit"] for r in rows(G1660, ram=8, free=5)][-2:] == [table.NO, table.NO]                      # one that does not run is last as ever
 
 
 def test_a_model_that_would_crawl_is_advised_against_with_one_that_fits(tmp_path):
@@ -250,6 +279,19 @@ def test_the_size_to_recommend():
     assert of(Q6_K=good, Q8_0=good) == ("Q6_K", False) and of(Q4_K_M=slow, Q8_0=slow) == ("Q4_K_M", False)
 
 
+def test_a_1_bit_file_is_not_taken_unasked_where_only_the_disk_is_short(tmp_path):
+    def qwen4(disk, *cards, **more):
+        s = guided.Setup("no-engine", tmp_path / "models", tmp_path / "c.json")
+        s.report, s.state, s._disk_free = report(*cards, **more), "choose", lambda: disk
+        rows = {m["name"]: m for m in s.view()["models"]}
+        row = rows["Qwen4-35B-A3B"]
+        return row["size"], next(s for s in row["sizes"] if s["id"] == row["size"])["ask"]
+    size, ask = qwen4(49 * 10**9, R3070)
+    assert size == "qwen4/UD-IQ1_S" and ask.startswith("Qwen4-35B-A3B UD-IQ1_S is clearly less accurate than the larger files. This PC can run a larger one, ")
+    assert "GB of disk, and 49 GB are free." in ask and "Qwen4-35B-A3B fits this PC" not in ask and ask.endswith(" fits this PC.")
+    assert qwen4(10**12, R3070) == ("qwen4/UD-IQ4_XS", "")
+
+
 CLOSE = "This is close to the limit: the start will tell for certain"
 
 
@@ -328,6 +370,8 @@ def test_changes_are_checked():
     for bad in ({"gpu": "7"}, {"max-context": "8k"}, {"max-context": 1}, {"port": 80}, {"model": "/etc/passwd"}, {"idle-unload": True}):
         with pytest.raises(ValueError):
             table.changed(settings, fields, bad)
+    with pytest.raises(ValueError, match=r": 0,1 or 0 or 1$"):
+        table.changed(settings, fields, {"gpu": "7"})
 
 
 def test_several_chats_are_offered_where_the_runtime_writes_them_together():
@@ -549,6 +593,7 @@ def test_from_the_check_to_the_settings(pc, tmp_path):
     assert sorted(p.name for p in (tmp_path / "models").iterdir()) == [".setup.lock", "p.basalt"]
     pc.save("longer", {"max-context": 65536, "port": 9000})
     written = json.loads((tmp_path / "basalt_config.json").read_text())
+    assert 2048 < written["models"][0].pop("ram-reserve-mib") <= 64 * 1024 // 10            # 25 of 64 GB free: what the model leaves, a tenth at most
     assert written == {"version": 2, "models": [{"model": "models/p.basalt", "alias": "qwen4-35b-a3b", "gpu": "0", "max-context": 65536}],
                        "server": {"port": 9000}}
     assert pc.view()["state"] == "ready" and pc.launch_command()[1:5] == ["serve", "--config", str(tmp_path / "basalt_config.json"), "--python"]
@@ -576,6 +621,7 @@ def test_a_drafter_is_downloaded_and_set_where_it_is_wanted(drafts, tmp_path):
     pc.back()
     pc.begin("qwen4/UD-IQ4_XS")                                              # the model is there now: only its drafter is still to come
     assert pc.view()["downloads"][0][0] == "" and "1 MB" in pc.view()["downloads"][1][0]
+    assert "download of its own" in pc.view()["drafter"]["text"]
     pc.answer("code", True)
     assert [line.split(" ")[0] for line in arrive(pc, "settings")["can_delete"]] == ["D/0", "D/1"]
     assert (folder / "d.basalt").read_bytes() == DATA[0]
@@ -585,6 +631,9 @@ def test_a_drafter_is_downloaded_and_set_where_it_is_wanted(drafts, tmp_path):
     assert json.loads(pc.config.read_text())["models"][0]["mtp"] == "models/d.basalt"
     again = another(pc)
     assert [m["id"] for m in again.view()["models"] if m["installed"]] == ["qwen4/UD-IQ4_XS"]         # the drafter is no model
+    again.begin("qwen4/UD-IQ4_XS")
+    text = arrive(again, "use")["drafter"]["text"]
+    assert text.endswith("The drafter is on this PC already.") and "Hugging Face" not in text
 
 
 @posix
@@ -635,15 +684,37 @@ def test_a_pack_that_is_there_comes_first(pc, tmp_path, monkeypatch):
     assert not any(m["installed"] for m in pc.view()["models"])
 
 
-def test_a_size_that_is_there_is_marked_among_the_others(pc, tmp_path, monkeypatch):
+def test_a_size_that_is_there_is_not_listed_among_the_others(pc, tmp_path, monkeypatch):
     sizes = [{**m, "pack": f"{m['quant']}.basalt"} for m in table_as_shipped() if m["model"] == "qwen4"]
     monkeypatch.setattr(table, "load", lambda: sizes)
     (tmp_path / "models").mkdir()
     (tmp_path / "models/UD-IQ4_XS.basalt").write_bytes(b"ready")
+    monkeypatch.setattr(pc, "_disk_free", lambda: 10**12)
     pc.check()
     here, others = arrive(pc, "choose")["models"]
-    assert here["installed"] and "On this PC" not in here["verdict"]
-    assert others["size"] == "qwen4/UD-IQ4_XS" and others["verdict"].endswith(". On this PC")
+    assert here["installed"] and [s["id"] for s in here["sizes"]] == ["qwen4/UD-IQ4_XS"]
+    assert others["name"] == "Another size of " + here["name"] and not others["installed"]
+    assert "qwen4/UD-IQ4_XS" not in [s["id"] for s in others["sizes"]] and len(others["sizes"]) == len(sizes) - 1
+    assert others["size"] in [s["id"] for s in others["sizes"]]                         # one of them is chosen, but the one to recommend is here
+    assert not any(s["recommended"] or s["installed"] for s in others["sizes"])
+    (tmp_path / "models/UD-IQ4_XS.basalt").rename(tmp_path / "models/UD-IQ3_XXS.basalt")
+    here, others = pc.view()["models"]
+    assert here["size"] == "qwen4/UD-IQ3_XXS" and [s["id"] for s in others["sizes"] if s["recommended"]] == ["qwen4/UD-IQ4_XS"] == [others["size"]]
+
+
+def test_packs_that_fit_equally_stand_in_the_order_of_the_table(pc, tmp_path, monkeypatch):
+    names = {"qwen4/UD-IQ1_S": "z1", "qwen4/UD-IQ3_XXS": "z2", "qwen4/UD-IQ4_XS": "z3", "nemochonk/UD-Q4_K_XL": "a"}
+    entries = [{**m, "pack": names[m["id"]] + ".basalt"} for m in table_as_shipped() if m["id"] in names]
+    monkeypatch.setattr(table, "load", lambda: entries)
+    (tmp_path / "models").mkdir()
+    for name in names.values():
+        (tmp_path / f"models/{name}.basalt").write_bytes(b"ready")
+    pc.check()
+    arrive(pc, "choose")
+    here = [m for m in pc.view()["models"] if m["installed"]]
+    assert len(here) == 4 and here[0]["id"] == "qwen4/UD-IQ4_XS"                          # what Enter takes, and not the first by file name
+    order = [("good", "slow", "poor", "no").index(m["fit"]) * 10 + (m["name"] != here[0]["name"]) for m in here]
+    assert order == sorted(order)
 
 
 def test_the_command_for_later_is_short(tmp_path):
@@ -674,7 +745,35 @@ def test_a_chat_that_lies_in_ram_is_in_the_settings_file(pc, tmp_path):
 def test_a_size_says_what_else_to_know_of_it(pc, monkeypatch):
     monkeypatch.setitem(table.load()[0], "note", by_id_as_shipped("qwen4/UD-IQ1_S")["note"])
     pc.check()
-    assert arrive(pc, "choose")["models"][0]["sizes"][0]["verdict"] == "Fits. Clearly less accurate, for PCs where nothing larger starts"
+    row = arrive(pc, "choose")["models"][0]
+    for m in (row, row["sizes"][0]):
+        assert (m["verdict"], m["note"]) == ("Fits", "Clearly less accurate, for PCs where nothing larger starts")
+    assert words.warning({"near": True, "fit": "good"}, "x") == "This is close to the limit: the start will tell for certain. x"
+
+
+@posix
+def test_a_full_disk_is_named_and_the_way_to_another_one(pc, monkeypatch):
+    small, large = table.load()[0], {**table.load()[0], "id": "nemo/1", "model": "nemo", "pack": "l.basalt", "pack-bytes": 10**9}
+    monkeypatch.setattr(table, "load", lambda: [small, large])
+    pc.check()
+    assert arrive(pc, "choose")["other_disk"] == ""
+    monkeypatch.setattr(pc, "_disk_free", lambda: 10**8)                                 # room for one of the two
+    view = pc.view()
+    assert view["names"]["no_room"] == "Not enough free disk" and str(pc.models_dir) in view["other_disk"] and "--models-dir FOLDER" in view["other_disk"]
+    assert [(m["id"], bool(m["size"])) for m in view["models"]] == [("qwen4", True), ("nemo", False)]
+    assert view["models"][1]["disk_short"] and view["models"][1]["why"].startswith("needs 1.0 GB of disk, 100 MB are free")
+    with pytest.raises(guided.SetupError, match="setup --models-dir"):
+        pc._refuse(large)
+    pc.web = True                                                                        # the page's command opens the page again
+    assert "setup --web --models-dir FOLDER" in pc.view()["other_disk"]
+    with pytest.raises(guided.SetupError, match="setup --web --models-dir"):
+        pc._refuse(large)
+    monkeypatch.setattr(pc, "_disk_free", lambda: 0)
+    assert not any(m["size"] for m in pc.view()["models"])
+    pc.report["gpus"][0]["vram_mib"] = 1024                                              # the card is too small as well: not the disk's fault
+    assert not any(m["disk_short"] for m in pc.view()["models"]) and pc.view()["other_disk"] == ""
+    dense = by_id_as_shipped("qwen38-27b/UD-IQ3_XXS")                                     # fits with shorter chats: only the disk is in the way
+    assert table.fit(dense, report(R3070), 10**10, 10**12)["verdict"] == "short" and table.fit(dense, report(R3070), 10**10, 10**9)["verdict"] == "disk"
 
 
 @posix
@@ -817,3 +916,20 @@ def test_a_server_that_ends_says_why_and_the_settings_come_back(pc, tmp_path, mo
     assert "no such card" in arrive(pc, "failed")["error"]
     pc.back()
     assert pc.view()["state"] == "settings"
+
+
+def test_the_reserve_of_ram_is_what_the_model_leaves_up_to_a_tenth():
+    def of(rep, name="qwen4/UD-IQ4_XS"):
+        f = table.fit(by_id(name), rep)
+        return f, table.ram_reserve(rep, f), words.rest({"fit": f, "ram-left": table.ram_reserve(rep, f)})
+    f, leave, text = of(report(R3070))                                    # 64 GB, 50 free, 19 needed: a tenth of the machine
+    assert (f["verdict"], leave) == ("fits", 64 * 1024 // 10) and "stay for other programs" not in text
+    f, leave, text = of(report(R3070, free=25))                           # 64 GB, 25 free: still a tenth beyond the need
+    assert (f["verdict"], leave) == ("fits", 64 * 1024 // 10) and "stay for other programs" not in text
+    f, leave, text = of(report(R3070, free=22))                           # 22 free: what the model and the program's 2 GiB leave
+    assert f["verdict"] == "fits" and 4096 < leave < 64 * 1024 // 10 and leave == (f["ram_free"] - f["ram"]) // table.MIB + 2048
+    f, leave, text = of(report(R3070, ram=32, free=19))                   # 32 GB where it just fits: no expert goes to the SSD for a reserve
+    assert (f["verdict"], leave) == ("fits", 2048) and text.endswith("About 2 GB of RAM stay for other programs")
+    f, leave, text = of(report(R3070, ram=15.5, free=13))                 # too little RAM: the program's own 2 GiB
+    assert (f["verdict"], leave) == ("ssd", 2048)
+    assert table.ram_reserve({}, {"ram_free": 0}) == 2048                 # a fit without a sum of RAM

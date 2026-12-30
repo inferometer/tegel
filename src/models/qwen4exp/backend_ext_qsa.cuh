@@ -31,6 +31,7 @@ using math::finite_f32;
 using math::fp16_bits_to_f32;
 using math::max_f32;
 using math::order_key;
+using math::max_magnitude;
 using math::q8_group_code;
 using math::q8_group_quant;
 using math::rope_neox_pair;

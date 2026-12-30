@@ -15,7 +15,8 @@ browser, as long as there is no `basalt_config.json` in Tegel's folder; with one
    straight to step 5, or to step 3 if it has a drafter or can read pictures. A `.basalt` file you made yourself is listed too, if its model family is one that setup knows. Below that, each
    model comes in one or more sizes, called quants, with the Hugging Face account that made the file. Each size shows its download, what it
    takes of this PC's VRAM and RAM for a chat of up to 128K tokens, and whether it fits. [Which one is recommended](#which-size-is-recommended).
-   A model that Tegel cannot run on your cards is not in the list.
+   A model that Tegel cannot run on your cards is not in the list. A model that still owes a test stands behind all the others that
+   run, and its line says which: now [Qwen3.6-35B-A3B](oldgpu/QWEN36_35B.md#ud-iq3_xxs), not measured in chats past 6,000 tokens.
 3. **What it is for,** only for a model with a drafter: coding, chat, writing stories or a mix. The answer sets whether the
    [drafter](#the-drafter) is recommended; the next question lets you change that. For Qwen4-35B-A3B and Qwen3.8-Flash-Next this step
    also asks whether the model is to read [pictures](#pictures).
@@ -44,7 +45,8 @@ of its experts fit in VRAM, so it writes slower.
 
 A file under 3 bits, such as UD-IQ1_S of Qwen4, is never recommended: it is clearly less accurate. Where no larger file fits well, setup
 selects the smallest one of 3 bits or more that starts, without recommending it, and says how much of it is read from the SSD. Only where
-none of those starts does it select the smaller one.
+none of those starts does it select the smaller one. If a larger one would start and only the disk has no room for it, setup says so and asks
+before it takes the smaller one.
 
 For Qwen4-35B-A3B that means (calculated for a chat of 128K tokens, with 13 of 16 GB of RAM free, 20.5 of 24, or 27 of 32):
 
@@ -122,7 +124,8 @@ This is UD-IQ4_XS with K/V in fp16, 28 December 2026, commit 6ef65dda2, on the G
 
 Qwen4-35B-A3B and Qwen3.8-Flash-Next can read pictures that you send them. Setup asks whether you want that; Enter alone means no. For a yes it
 downloads one more file of 0.9 GB, the BF16 `mmproj` of the model's repository, adds it to the model's own file and sets `vision` to `dynamic`.
-Nothing else in that file changes. If the step is cut off, setup puts the file back as it was, at the latest the next time you set this model up.
+Nothing else in that file changes. If the model's file in the models folder is a symbolic link, the file it points to is the one that changes:
+the question says so and names it. If the step is cut off, setup puts the file back as it was, at the latest the next time you set this model up.
 
 The added part stays in RAM. It takes card memory only while a picture is read: the experts lend it about 215 MiB for a picture of 256 tokens,
 340 MiB for one of 1,024 and 832 MiB for one of 3,995; the largest has 4,096. The last was measured with Qwen4 only. [Pictures](oldgpu/PICTURES.md)
@@ -160,7 +163,11 @@ that changes nothing on this PC, is not run again.
 
 - **Coding and a mix:** a question with about 4,000 new tokens in a chat of about 16,000. With `--full` it is 12,000 new tokens in a chat of
   60,000, which is what agents send most. For a mix it is one turn each of code, chat and story, and the last two bring about 300 tokens.
-- **Chat and stories:** a new chat of about 2,000 tokens.
+- **Chat and stories:** the next turn of about 300 tokens in a chat of about 4,000, which is what a chat mostly consists of, and a new
+  chat of about 2,000 tokens.
+- **The four settings about cards:** the first reading of the kept chat counts in the turn too, read anew by every start: 16,000 tokens
+  for coding and a mix (60,000 with `--full`), 4,000 for chat and stories. Two cards can read a short prompt slower than one of them
+  and a long one or a next turn faster ([measured](oldgpu/SPEED.md) on an unequal pair).
 - It writes 256 tokens after each, fewer on a slow PC, and 480 with `--full`.
 - **N-gram table:** each start first reads about 30,000 tokens of other text, so that the system's page cache holds what earlier chats leave
   there. The result says how much RAM the table keeps.
@@ -172,18 +179,20 @@ the settings above changes the model or its precision. With other cards an answe
 ### Settings that round more
 
 Some options of the engine are faster on one card and not on another, and change what the model writes a little. Tune measures them last,
-in the same way, on the settings that won. One that only speeds reading is judged by the reading time, with the same rule and all four
-runs, and the turn may not get longer by more than its runs differ. Tune never switches one on by itself:
+in the same way, on the settings that won. Tune never switches one on by itself:
 
 | Setting | Choices | Tried where |
 |---|---|---|
-| Prompt attention (`prompt-attention`) | two roundings to FP16, or one (`fast`) | Qwen4-35B-A3B, every card of the run an RTX |
 | Output matrix (`head-shortlist`) | every word scored, or an estimate first and the exact score of the likeliest only | Qwen4-35B-A3B with an output matrix in Q6_K |
 
+- The options that a model's defaults already contain are not tried: Qwen4-35B-A3B rounds a long prompt's attention once on RTX cards
+  (`prompt-attention`, [figures](oldgpu/PROMPT_ATTENTION.md)) and a written token's inputs to 16 bits on RTX 30 cards (`row-inputs`). A value
+  that your settings name stays as it is. Tune asked about the first one before 0.16.0. A "no" from then is not in the settings: to keep
+  two roundings, set `"prompt-attention": "accurate"`.
 - Where one is clearly faster, tune shows the turn with reading and writing apart, says in a sentence what the model's accuracy test found,
   and asks. Enter alone keeps the exact form; `?` shows the figures below.
 - Without a terminal, as in a script, it only reports. `--allow-rounding` is the yes in advance. The answer stands in `basalt_config.tune.json`.
-- The server says which of them are in force (`rounding` in `/v1/status`). If it does not name the one that is tried, that one is dropped.
+- The server says which are in force, defaults too (`rounding` in `/v1/status`). If it does not name the one that is tried, that one is dropped.
 - A model has such a setting only with an accuracy test that passed on chats (`rounding` in `data/setup-models.toml`). With a file of
   another size or maker the speed is still measured on your file, and tune says that the accuracy was measured with another.
 
@@ -196,7 +205,8 @@ What the tests measured, Qwen4-35B-A3B `UD-IQ4_XS`: the option minus the exact f
 | 9 texts at 32,000 tokens | -0.0008 | +0.0006 | +0.16 | -0.21 |
 | 8 texts at 60,000 tokens | +0.0016 | **+0.0030** | -0.04 | **-0.38** |
 
-So at 60,000 tokens a small loss is not ruled out ([how it was measured](precision/qwen4-35b-a3b.md)).
+So at 60,000 tokens a small loss is not ruled out ([how it was measured](precision/qwen4-35b-a3b.md)). If you work with contexts far beyond
+32,000 tokens, you can set `"prompt-attention": "accurate"`.
 
 | Inputs in 16 bits, on | KLD | at most | best token, points | at least |
 |---|---:|---:|---:|---:|
@@ -252,6 +262,7 @@ It is off unless you turn it on, and setup says first what it costs:
 - for every drive with enough free room: its kind (NVMe SSD, SATA SSD, hard disk, USB drive), how long a chat of 100,000 tokens takes to
   come back at the usual speed of such a drive, and how many years of such writing an SSD of this size is rated for. Makers of common
   ones rate them for 600 TB for each TB; your drive's own figure is on its data sheet
+- a chat of less than 8,192 tokens is not saved: after a restart it is read again
 - the files hold the chats, not encrypted. On Linux only your account can read them, on Windows only below your user folder. For another
   folder there, and for a drive with a Windows file system on Linux, setup says that other accounts of the PC may be able to
 

@@ -98,6 +98,7 @@ class Setup:
         self._read: dict[tuple, dict | None] = {}   # what each file in the folder is, by name, size and time
         self.progress: Progress | None = None
         self.port = PORT
+        self.web = False                        # the setup's page shows it, not the terminal
         self.tunable = False                    # `tegel tune` has something to measure for the settings
         self._answers: dict[str, dict] = {}     # the program's own, by preset, where the model has a dry run
         self._chat_drives: list[dict] | None = None     # of _chats(), once they were looked for
@@ -239,6 +240,8 @@ class Setup:
             if answer is None and (no := table.refused(self.model, self.report, settings)):
                 raise SetupError(words.verdict(no))
         settings |= self._chats_kept(chats)
+        if "ram-reserve-mib" not in settings and (leave := self._chosen(preset)["ram-left"]) != 2048:    # a desktop's share; the program's own default needs no line
+            settings["ram-reserve-mib"] = leave
         if self.config.exists():
             if existing not in ("replace", "beside"):
                 raise ConfigExists(words.config_exists(str(self.config), "")["text"])
@@ -328,11 +331,13 @@ class Setup:
                          "ram_mib": ram.get("total_mib"), "ram_free_mib": ram.get("available_mib"), "disk_free_bytes": free}
             out["pc"]["lines"] = words.pc(out["pc"], str(self.models_dir))
         if state in (CHOOSE, FAILED) and self.report.get("usable_gpus"):
-            out["models"] = self._rows()
+            out["models"] = rows = self._rows()
             out["link"] = words.LINK
             out["basis"] = words.basis(table.CONTEXT, len(table.usable_cards(self.report)))
             out["found"] = self.found[0]["model"] if self.found else None
-            out["names"] = {"here": words.HERE, "poor": words.POOR, "not_here": words.NOT_HERE}
+            out["names"] = {"here": words.HERE, "poor": words.POOR, "no_room": words.NO_ROOM, "not_here": words.NOT_HERE}
+            out["other_disk"] = words.other_disk(str(self.models_dir), any(m["size"] for m in rows), self.web) if any(
+                s["disk_short"] for m in rows for s in m["sizes"]) else ""
             out["leftovers"] = [words.leftover(str(p), p.stat().st_size) for p in [*self._partials(), *self._orphans()]]
         if self.model:
             out["model"] = {k: self.model[k] for k in ("id", "name", "quant", "pack")}
@@ -342,9 +347,10 @@ class Setup:
             out["chosen"] = self._size(self.model, self._fit(self.model), self._pack().exists())
             if drafter := self.model.get("drafter"):
                 out["uses"] = words.uses(drafter.get("measured") and table.gains(self.model, self._cards()))
-                out["drafter"] = words.drafter(drafter.get("source"))
+                out["drafter"] = words.drafter(drafter.get("source"), "source" in drafter and self._pack(drafter).exists())
             if part := self.model.get("pictures"):
-                out["pictures"] = words.pictures(table.download_bytes(part), part["card-mib"], setup_packs.reads_pictures(self._pack()))
+                out["pictures"] = words.pictures(table.download_bytes(part), part["card-mib"], setup_packs.reads_pictures(self._pack()),
+                                                setup_packs.linked_to(self._pack()))
             out["downloads"] = [[self._download_text(drafts, pictures) for pictures in (False, True)] for drafts in (False, True)]
         if state in WORKING and self.progress:
             out["progress"] = self.progress.view()
@@ -497,7 +503,16 @@ class Setup:
         return plan.ask(self.engine_bin, self._named(self._pack()), settings, self.config.parent, self.report)
 
     def _presets(self) -> list[dict]:
-        return table.confirmed(self.model, self.report, table.presets(self.model, self.report), self._answers)
+        """The choices of settings, each with `ram-left`: the MiB of RAM its start leaves to other programs (--ram-reserve-mib)."""
+        offered = table.confirmed(self.model, self.report, table.presets(self.model, self.report), self._answers)
+        return [{**p, "ram-left": table.ram_reserve(self.report, p["fit"])} for p in offered]
+
+    def _chosen(self, preset: str) -> dict:
+        presets = self._presets()
+        found = presets[0] if preset == OWN else next((p for p in presets if p["id"] == preset), None)
+        if found is None:
+            raise SetupError("there is no such choice of settings")
+        return found
 
     def _download(self, part: dict) -> None:
         source = part["source"]
@@ -600,10 +615,7 @@ class Setup:
         self.state = RUNNING
 
     def _settings(self, preset: str) -> dict:
-        presets = self._presets()
-        found = presets[0] if preset == OWN else next((p for p in presets if p["id"] == preset), None)
-        if found is None:
-            raise SetupError("there is no such choice of settings")
+        found = self._chosen(preset)
         drafter = self.model.get("drafter", {}).get("on" if self.drafts else "off", {})
         drafter = {k: self._named(self.models_dir / v) if k == "mtp" else v for k, v in drafter.items()}
         return {**found["settings"], **drafter, **({"vision": "dynamic"} if self.pictures else {}), "port": self.port}
@@ -670,7 +682,8 @@ class Setup:
 
     def _refuse(self, model: dict) -> None:
         if (fit := self._fit(model))["fit"] == table.NO:
-            raise SetupError(f"{model['name']} {model['quant']} cannot be set up here. {words.verdict(fit)}")
+            raise SetupError(f"{model['name']} {model['quant']} cannot be set up here. {words.verdict(fit)}" + (
+                f". {words.other_disk(str(self.models_dir), web=self.web)}" if fit["verdict"] == "disk" else ""))
 
     def _packs(self) -> dict[str, dict]:
         """The packs in the folder that this program runs, by file name. One with the name of the table's is that entry. One that is not
@@ -698,8 +711,9 @@ class Setup:
         return [*(m for m in table.load() if table.runs(m, self.report)), *found]
 
     def _rows(self) -> list[dict]:
-        """What there is to choose from: the packs that are here, then the models, each with its sizes; of both the ones that fit best
-        first, the model behind the link last."""
+        """What there is to choose from: the packs that are here, then the models, each with the sizes that are not
+        here; of both the ones that fit best first and of equal ones in the order of the table, a model that still owes a test (`unproven`)
+        behind the others that run, the model behind the link last."""
         packs = self._packs()
         models, found = self._models(packs), self.found[0]["model"] if self.found else None
         here = [self._row(m["id"], [m], packs) | {"about": m["pack"] if self._pack(m).exists() else words.unchecked(m["pack"]),
@@ -708,30 +722,54 @@ class Setup:
         for name in dict.fromkeys(m["model"] for m in models):
             entries = sorted((m for m in models if m["model"] == name), key=table.download_bytes)
             if name == found or any(m["pack"] not in packs for m in entries):
-                source, row = entries[0]["source"], self._row(name, entries, packs)
-                if name != found and any(s["installed"] and s["id"] == row["size"] for s in row["sizes"]):
-                    row["verdict"] += f". {words.HERE}"
+                source, row = entries[0]["source"], self._row(name, entries, packs, name != found)
                 out.append(row | {"about": entries[0]["about"], "page": f"{fetching.HUB}/{source['repo']}",
                                                               "licence_text": words.licence(source.get("licence")), "installed": False})
         rank = (table.GOOD, table.SLOW, table.POOR, table.NO)
-        good = next((r for r in [*out, *here] if r["fit"] == table.GOOD), None)
+        good = next((r for r in [*out, *here] if r["fit"] == table.GOOD and not next(s["ask"] for s in r["sizes"] if s["id"] == r["size"])), None)
         for s in (s for r in [*here, *out] for s in r["sizes"] if good and s["ask"]):
             s["ask"] += words.better(good["name"])
-        return [*sorted(here, key=lambda m: rank.index(m["fit"])), *sorted(out, key=lambda m: len(rank) if m["id"] == found else rank.index(m["fit"]))]
+        for r in out:
+            if r["id"] != found and any(m["model"] == r["id"] and m["pack"] in packs for m in models):
+                r["name"] = words.ANOTHER + r["name"]
+        late = {m["model"] for m in models if m.get("unproven")}          # behind every other model that runs: a test of it is owed
+        place = self._places(packs)
+        return [*sorted(here, key=lambda m: (rank.index(m["fit"]), *place[m["id"]])),
+                *sorted(out, key=lambda m: len(rank) if m["id"] == found else max(rank.index(m["fit"]), len(rank) - 1.5 if m["id"] in late else 0))]
 
-    def _row(self, name: str, entries: list[dict], packs: dict[str, dict]) -> dict:
+    def _places(self, packs: dict[str, dict]) -> dict[str, tuple[int, bool]]:
+        """By id, what sorts the packs that are here and fit equally: the place of the model in the table, one that is not in it last, then
+        whether another size of the model that is here would be chosen before this one."""
+        models = list(dict.fromkeys(m["model"] for m in table.load()))
+        out = {}
+        for m in packs.values():
+            sizes = sorted((s for s in packs.values() if s["model"] == m["model"]), key=table.download_bytes)
+            pick, _ = table.preselected([(s, self._fit(s)) for s in sizes])
+            out[m["id"]] = models.index(m["model"]) if m["model"] in models else len(models), m is not pick
+        return out
+
+    def _row(self, name: str, entries: list[dict], packs: dict[str, dict], missing: bool = False) -> dict:
+        """`missing`: only with the sizes that are not in the folder. What is recommended is said of all."""
         fits = [self._fit(m) for m in entries]
         sizes = [self._size(m, f, m["pack"] in packs) for m, f in zip(entries, fits)]
         pick, recommend = table.preselected(list(zip(entries, fits)))
         for s in sizes:
             s["recommended"] = recommend and len(sizes) > 1 and s["id"] == pick["id"]
-        first = next(s for s in sizes if s["id"] == (pick or entries[0])["id"])
+        if missing:
+            sizes = [s for s in sizes if not s["installed"]]
+            if pick and pick["pack"] in packs:
+                pick, _ = table.preselected([(m, f) for m, f in zip(entries, fits) if m["pack"] not in packs])
+        first = next((s for s in sizes if pick and s["id"] == pick["id"]), sizes[0])
+        if pick and table.bits(pick["quant"]) < table.LEAST and (larger := [
+                f for m, f in zip(entries, fits) if f["verdict"] == "disk" and table.bits(m["quant"]) >= table.LEAST]):
+            first["ask"] = " ".join(filter(None, (first["ask"], words.tiny(pick, min(larger, key=lambda f: f["disk"])))))
         return {"id": name, "name": entries[0]["name"], "size": pick and pick["id"], "sizes": sizes, "why": first["verdict"].removeprefix(words.NO),
-                **{k: first[k] for k in ("title", "fit", "takes", "verdict")}}
+                **{k: first[k] for k in ("title", "fit", "takes", "verdict", "note", "disk_short")}}
 
     def _size(self, model: dict, fit: dict, installed: bool) -> dict:
         row = {"id": model["id"], "name": model["name"], "quant": model["quant"], "title": words.size_title(model["quant"], model["source"]["repo"]),
-               "fit": fit["fit"], "takes": words.takes(fit), "verdict": words.verdict(fit) + (f". {model['note']}" if "note" in model else ""), "installed": installed,
+               "fit": fit["fit"], "takes": words.takes(fit), "verdict": words.how_it_fits(fit), "note": words.warning(fit, model.get("note", "")),
+               "installed": installed, "disk_short": fit["verdict"] == "disk",
                "ask": words.against(model["name"], fit, table.whole(model, self.report)) if fit["fit"] == table.POOR else "",
                "estimate": bool(model.get("estimate")), "asks": table.asks(model),
                "download_bytes": self._to_download(model), "pack_bytes": model["pack-bytes"]}

@@ -114,6 +114,16 @@ def usable_cards(report: dict) -> list[dict]:
     return sorted(cards, key=lambda c: (-round((c.get("vram_mib") or 0) / 1024), -float(c["arch"]), c["index"]))
 
 
+def ram_reserve(report: dict, f: dict) -> int:
+    """--ram-reserve-mib as setup writes it for the settings with the fit `f`, in MiB: the free RAM that the model and the program do not
+    need, a tenth of the machine's RAM at most and the program's own 2 GiB at least. So a desktop keeps a tenth where everything fits with
+    room, and where it just fits no expert goes to the SSD for the sake of a reserve."""
+    if "ram" not in f:
+        return 2048
+    left = (f["ram_free"] - f["ram"]) // MIB + 2048         # PROGRAM has counted 2 GiB of it as left free
+    return int(max(2048, min(((report.get("ram") or {}).get("total_mib") or 0) // 10, left)))
+
+
 def free_vram(card: dict) -> int:
     return max(0, (card.get("vram_mib") or 0) * MIB - DRIVER)
 
@@ -170,9 +180,11 @@ def fit(model: dict, report: dict, disk_needed: int = 0, disk_free: int | None =
     if context or out["verdict"] not in ("vram", "ram"):
         return out
     steps = range(SHORTEST, out["context"], STEP)
+    if not steps:                                                                   # the model's own longest context is no longer than that
+        return out
     fitting = bisect.bisect_left(steps, True, key=lambda n: at(n)["fit"] == NO)
     if not fitting:
-        return out
+        return first if (first := at(steps[0]))["verdict"] == "disk" else out       # a shorter one would fit, but for the disk
     f = at(steps[fitting - 1])
     return shortened(f, out["context"])
 
@@ -349,7 +361,7 @@ def changed(settings: dict, fields: list[dict], changes: dict) -> dict:
             raise ValueError(f"{key} cannot be changed here")
         if "choices" in field:
             if value not in field["choices"]:
-                raise ValueError(f"{field['label']}: one of {', '.join(field['choices'])}")
+                raise ValueError(f"{field['label']}: {' or '.join(field['choices'])}")
         elif not isinstance(value, int) or isinstance(value, bool) or not field["min"] <= value <= field["max"]:
             raise ValueError(f"{field['label']}: a whole number from {field['min']:,} to {field['max']:,}")
         out[key] = value

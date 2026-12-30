@@ -71,13 +71,18 @@ The model has run on these cards:
 ## A longer chat than the card holds
 
 `--kv zha` (experimental, off by default) is for a chat too long for the card with int8, for one who accepts the loss it brings, most of all in
-dialogue. **int8 stays the recommendation** wherever it fits; the start says so. There zha gains little speed, on an 8 GB card least.
+dialogue. **int8 stays the recommendation** wherever it starts; a start with zha then says so, and what int8 costs there. Where int8 fits
+well, zha gains little speed, on an 8 GB card least.
 
 - **What it does:** the full layers' keys and values lie in RAM in 4 bits, and the card holds the last 1,024 to 1,087 of them in 8 bits and four
   summaries of every 64. A token reads the recent ones, the first 64 and up to 256 of the other chunks of 64, those that their summaries rank
   best: all of them in a chat of up to about 17,000 tokens, a sixth at 100,000. Every other chunk counts as its best summary. The windows stay
   in fp16.
 - **Memory (calculated):** RAM 1.1 GiB at 131,072 tokens and 2.3 GiB at 262,144. On the card about 0.5 and 0.6 GiB, where int8 takes 2.1 and 4.2.
+- **262,144 tokens on one 8 GB card** (RTX 2070 SUPER, one start each, a prompt of 300 tokens): both formats start. With int8 1,102 of 3,072
+  experts are on the card at first, about 140 once the context is full (calculated), and prompts are read in shorter chunks, 2,560 tokens;
+  with zha it is 935 throughout. A chat that comes near this length was not run: neither its speed nor zha's accuracy beyond 123,900
+  tokens is known, so nothing is recommended there.
 - **Accuracy in the long chats it is meant for (measured):** 3 times as far from fp16 as int8 in a coding agent's chat and 15 times in a
   dialogue between people, and the replies' likelihood gets measurably worse in both. Up to about 38,000 tokens it is 1.5 to 2.7 times as far,
   without a measurable loss. KL divergence from fp16 on an RTX A4000 (3dfa94465; int8 of the first four rows 1bd090a43), +- 95 % bounds:

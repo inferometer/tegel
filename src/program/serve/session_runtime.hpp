@@ -328,7 +328,7 @@ public:
                                           std::min<int64_t>(runtime_.o.max_context - pos, max_new - produced_n), sbuf_.data()))
                 return true;
         }
-        const int n = rt_.policy->drafts(drafts_ahead(T - e0, max_window()), max_window() - 1);   // forced prompt rows are not drafts the window used
+        const int n = rt_.policy->drafts(drafts_ahead(T - e0, max_window()), max_window() - 1, std::max(0, a - e0));   // forced prompt rows are not drafts the window used
         const Clock::time_point d0 = Clock::now();
         rt_.session().set_draft_launch_hook(&hook);
         const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
@@ -432,7 +432,7 @@ private:
     double drafter_ms_ = 0.0;                               // and what it took after it
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<int32_t> unused_copy_;   // the lookup's proposal where the policy chose another window
-    basalt::spec::WideCopy wide_copy_;   // how wide the request's copies go while it samples or a grammar holds it
+    basalt::spec::WideCopy wide_copy_;   // how wide the request's copies go, by how its own held
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
     FILE* draft_log_ = nullptr;

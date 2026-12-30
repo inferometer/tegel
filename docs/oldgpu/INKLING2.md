@@ -86,9 +86,9 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   before and 1,567 ms after.
   A chunk borrows the places its own rows need, in pieces of 512: a turn of 600 tokens in a chat takes the places of 1,024 rows, not of
   the longest chunk, so fewer experts leave the card and come back.
-  When the loan ends, all the places a loan can take are given out anew, to the experts the reply misses first: a reply's first hundred
-  tokens then find 2 to 5 points more of their experts on the card (RTX 2070, turns of 762 to 2,400 new tokens), and a conversation of
-  six turns with 256 tokens written each is 1 to 4 % shorter ([lent places](TECHNIQUES.md#5-lend-expert-places-to-long-chunks)).
+  Where experts take each other's places, a prompt row's use counts 0.3 of a written token's, so a reply's own experts get on the
+  card while it is written: on an RTX 2070 turns with 64 written tokens are 1.4 % shorter, a conversation of short questions 2.6 %,
+  and no read is slower ([expert swaps](TECHNIQUES.md#7-expert-swaps-and-a-start-profile)).
 - 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime; `--vram-reserve-mib` changes it.
   Another 244 MiB of the first card are left for a copy of the conversation's state, which only the server takes.
 
@@ -279,7 +279,8 @@ encoder borrows the room from the experts' last places only while the picture is
 up to 1.4 GiB more where the card holds every expert; the start's log line gives the limit, the room and the copies. A card whose
 experts have less room gets a lower limit, the most cells that fit, and a larger picture is scaled down to it in the way the
 release scales one over its own limit; the engine's log says so. `--image-full-size` reads such a picture at its own size on the
-CPU instead: 199 s for 4,480 cells, 17 minutes for 10,530 (Core i7-13700). Where no card can lend room at all the CPU encodes,
+CPU instead: 199 s for 4,480 cells, 17 minutes for 10,530 (Core i7-13700). Such a read cannot be stopped once it has begun,
+not when its request is given up either, and other requests wait until it ends. Where no card can lend room at all the CPU encodes,
 and a picture of more than 1,024 cells is scaled down.
 
 Measured on an RTX A4000 (commit 4edb0d3d1), the encoder alone: 1.35 s for 4,480 cells, 2.3 s for 6,400, 3.05 s for 7,500, 4.25 s

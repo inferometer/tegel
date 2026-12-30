@@ -425,7 +425,8 @@ int disk_rotational(const std::string& path, std::string& dev) {
         int r = -1;
         if (q >> r) {
             dev = p.filename().string();
-            return r;
+            // TEGEL: under WSL2 every drive is a virtual disk that says 1, whatever lies below it: that says nothing
+            return r == 1 && host_os_name() == "WSL2" ? -1 : r;
         }
     }
     return -1;

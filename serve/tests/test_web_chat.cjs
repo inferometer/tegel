@@ -2,6 +2,10 @@
 (async () => {
 const assert = require("node:assert/strict");
 const fs = require("node:fs"), path = require("node:path");
+// topbar.js is loaded before chat.js on the page: its helpers are globals there
+const topbar = fs.readFileSync(path.join(__dirname, "../web/topbar.js"), "utf8");
+const helpers = require("node:vm").runInNewContext(topbar.slice(0, topbar.indexOf("const BTBar =")) + "; ({ ctxText, peerCards, realRead, readRate, bestRead })");
+Object.assign(globalThis, helpers);
 const { chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens,
   chatTools, chatToolDeltas, chatCalls, chatRun, chatLiveState, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND } = require("../web/chat.js");
 
@@ -196,6 +200,21 @@ assert.ok(!BAD.test(full), full);
 const pooled = chatSnapshot(chatSnapshotInput({ ...state, replicas: [{ gpu: 0 }, { gpu: 1 }] }, null, "12:00:00"));
 assert.doesNotMatch(pooled, /peer card/i);
 assert.match(pooled, /VRAM 60%, over PCIe 25%, CPU\/RAM 15%/);
+// one card, or a second one that the engine does not use: no peer card served anything
+const lone = chatSnapshot(chatSnapshotInput({ ...state, engine: { ...state.engine, cards: undefined, gpus: "0000:0a:00.0" },
+  hardware_static: { gpus: [{ ...state.hardware_static.gpus[0], index: 0, bus: "00000000:0A:00.0" }, { ...state.hardware_static.gpus[1], index: 1, bus: "00000000:0B:00.0" }] } }, null, "12:00:00"));
+assert.doesNotMatch(lone, /peer card/i);
+assert.match(lone, /VRAM 60%, over PCIe 25%, CPU\/RAM 15%/);
+// a short reply, finished or still running, is not set beside the best
+const shortReply = { prompt_tokens: 900, reused: 0, prompt_ms: 900, decode_tok_s: 62, output_tokens: 45 }, longReply = { ...shortReply, decode_tok_s: 51.2, output_tokens: 600 };
+const decode = more => chatSnapshot(chatSnapshotInput({ ...state, best: { decode: { tok_s: 52.6 } }, ...more }, null, "12:00")).split("\n").filter(l => /^(Decode|Newest reply)/.test(l));
+const note = "Newest reply: 62.0 tok/s over 45 tokens, too short to compare (the best counts replies of 256 tokens or more)";
+assert.deepEqual(decode({ requests: [shortReply, longReply] }), ["Decode: recent 51.2 tok/s, best 52.6 tok/s", note]);
+assert.deepEqual(decode({ requests: [shortReply] }), ["Decode: best 52.6 tok/s", note]);
+assert.deepEqual(decode({ requests: [longReply, shortReply] }), ["Decode: recent 51.2 tok/s, best 52.6 tok/s"]);
+assert.deepEqual(decode({ live: { state: "generating", tok_s: 62, generated: 45 }, requests: [longReply] }), ["Decode: recent 51.2 tok/s, best 52.6 tok/s", note]);
+assert.deepEqual(decode({ live: { state: "generating", tok_s: 50, generated: 300 }, requests: [shortReply] }), ["Decode: recent 50.0 tok/s, best 52.6 tok/s"]);
+assert.ok(note.includes(` ${/^BEST_MIN_OUT = (\d+)/m.exec(fs.readFileSync(path.join(__dirname, "../service_core.py"), "utf8"))[1]} tokens`), "the server's rule for the best");
 for (const empty of [null, undefined, {}, { engine: {} }, { build: { version: null, commit: null }, engine: { model: "m", max_context: NaN }, live: { slots: {} }, hardware: { gpus: [{}] },
     requests: [{ prompt_tokens: 0 }, null].slice(0, 1), best: { decode: { tok_s: NaN } } }]) {
   const txt = chatSnapshot(chatSnapshotInput(empty, "{not json", "12:00"));
@@ -213,7 +232,7 @@ for (const want of ["The chat talks to: qwen4", "Other configured models:\n- gem
 assert.ok(!/- qwen4|Combined|Recent requests/.test(single) && !BAD.test(single), single);
 // two loaded: every model listed with its own status, cards, slots and rate; the sum on its own line; the shown model's details
 const two = { ...state, live: { state: "generating", tok_s: 120.5, slots: { total: 2, active: 1 },
-    models: [{ model: "qwen4", state: "generating", tok_s: 80.2, generated: 50, elapsed_s: 1 }, { model: "gemma", state: "generating", tok_s: 40.3 }] },
+    models: [{ model: "qwen4", state: "generating", tok_s: 80.2, generated: 500, elapsed_s: 6 }, { model: "gemma", state: "generating", tok_s: 40.3 }] },
   models: [{ id: "qwen4", status: { value: "loaded" }, context_length: 8192, running: 1, queued: 0, basalt: { gpus: 1, gpu_ids: [0], slots: 2 } },
     { id: "gemma", status: { value: "loaded" }, context_length: 4096, running: 1, queued: 2, basalt: { gpus: 2, gpu_ids: [1, 0] } },
     { id: "nap", status: { value: "loaded" }, asleep: true, running: 0, queued: 0 }, { id: "off", status: { value: "unloaded" } }, { id: "up", status: { value: "loading" } }],
@@ -334,7 +353,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
       requestAnimationFrame(fn) { const id = ++rafId; rafs.push({ id, fn }); return id; },
       cancelAnimationFrame(id) { for (let i = rafs.length - 1; i >= 0; i--) if (rafs[i].id === id) rafs.splice(i, 1); },
       sessionStorage: sessionStorage || { getItem: k => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) },
-      BTI18N: makeI18n(),
+      ...helpers, BTI18N: makeI18n(),
       BTBar: { model: () => "qwen", snapshot: () => ({ engine: { max_context: 8192 } }), refresh() {}, copy: async () => true },
       fetch: onFetch || (async () => ({ ok: true, status: 200, json: async () => ({ results: [] }) })),
     };

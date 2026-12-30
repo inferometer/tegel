@@ -25,6 +25,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace basalt::models::qwen4exp::oldgpu {
@@ -129,24 +130,32 @@ inline constexpr int64_t kChunkRows = 8192, kSplitChunkRows = 2048;   ///< the m
 inline constexpr int64_t kPieceRows = 512;    ///< rows the dense stages take at a time
 /// The same inside a chunk whose buffers lie in lent expert places, where the stages' own buffers lie too
 inline constexpr int64_t kLongPieceRows = 2048;
-/// Whether a long prompt's dense products take their rows in 8-bit codes: the 35B-A3B (32 GDN value heads), whose outputs
-/// it left where they were (docs/precision/qwen4-35b-a3b.md). Flash-Next keeps 16-bit codes until its own outputs are
-/// measured with 8.
-inline constexpr bool dense_rows_8bit(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
-/// Whether a long prompt's GDN recurrence takes 16 rows at once on RTX cards: the 35B-A3B, for the same reason. Flash-Next
-/// keeps a row after the other until its own outputs are measured.
+/// Whether --prompt-products fast exists for the model: Flash-Next. The 35B-A3B (32 GDN value heads) has that arithmetic unasked.
+inline constexpr bool products_fast_offered(int64_t gdn_value_heads) { return gdn_value_heads != 32; }
+/// Whether a long prompt's dense products take their rows in 8-bit codes, not 16-bit ones, and its hyper-connections and other
+/// BF16 matrices run on the FP16 tensor cores of the cards that have them: the 35B-A3B, whose outputs came no further from the
+/// reference with them, and Flash-Next with `fast`, a choice with a measured price (docs/precision/qwen38-flash-next.md).
+inline constexpr bool rounded_products(int64_t gdn_value_heads, bool fast) { return gdn_value_heads == 32 || fast; }
+/// Whether a long prompt's GDN recurrence takes 16 rows at once on RTX cards: the 35B-A3B (32 GDN value heads), whose outputs
+/// it left where they were. Flash-Next keeps a row after the other: with the chunks two of 34 conversations had rows far from
+/// their FP32 ones, without them none (docs/precision/qwen38-flash-next.md).
 inline constexpr bool gdn_in_chunks(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
 /// Whether --prompt-attention fast exists for the model: a long prompt's attention then rounds queries and softmax weights
-/// to FP16 once on RTX cards, where it keeps two halves. The 35B-A3B, as a choice with a measured price: against the exact
-/// arithmetic it held at 16,000 and 32,000 tokens and not at 60,000. Flash-Next did not hold at 32,000
-/// (docs/oldgpu/TECHNIQUES.md) and has no such choice.
+/// to FP16 once on RTX cards, where accurate keeps two halves. The 35B-A3B alone: against the exact arithmetic it held at
+/// 16,000 and 32,000 tokens and not at 60,000. Flash-Next did not hold at 32,000 (docs/oldgpu/TECHNIQUES.md).
 inline constexpr bool attention_once_offered(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
-/// Whether a long prompt's hyper-connection products run on the FP16 tensor cores of RTX cards: the 35B-A3B, whose
-/// outputs came closer to the reference with them. Flash-Next keeps the integer products until measured.
-inline constexpr bool hc_on_cores(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
-/// Whether a long prompt's products with BF16 matrices (router, GDN gates, indexer, n-gram embedding) run on those cores
-/// too: the 35B-A3B. Flash-Next keeps FP32 until measured.
-inline constexpr bool bf16_on_cores(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
+/// Whether a run's long prompts do so. `setting` (--prompt-attention): fast, accurate or auto, which is fast for a model that
+/// has it. half_cores: every card of the run has FP16 tensor cores; without them the attention is FP32 whatever is asked for.
+inline constexpr bool attention_once(std::string_view setting, int64_t gdn_value_heads, bool half_cores) {
+    return half_cores && attention_once_offered(gdn_value_heads) && setting != "accurate";
+}
+/// Whether a run reads the inputs of its written tokens' large products in 16 bits, for all of its cards and the CPU alike: the bits are
+/// then the same wherever a product is computed. `setting` (--row-inputs): int16, fp32 or auto. auto is by what was measured
+/// (docs/oldgpu/TECHNIQUES.md, 46): the 35B-A3B with every card an RTX 30. Flash-Next keeps FP32 until its own outputs are measured.
+/// least_cc_major: the oldest card's compute capability.
+inline constexpr bool rows_in_int16(std::string_view setting, int64_t gdn_value_heads, int least_cc_major) {
+    return setting == "int16" || (setting == "auto" && gdn_value_heads == 32 && least_cc_major >= 8);
+}
 inline constexpr int kStreamBlobs = 16;       ///< experts in a part of an upload or read buffer
 inline constexpr int kOwnParts = 3;           ///< parts of the upload buffer beside the experts' places
 inline constexpr int64_t kHistoryCells = 20480;   ///< of a layer's K/V on the card at least when the history lies in RAM

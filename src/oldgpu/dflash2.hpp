@@ -34,7 +34,7 @@ public:
     /// The tokens' rows of the target's embedding, to host memory.
     using Embed = std::function<bool(const int32_t* tokens, int rows, float* out, std::string& err)>;
     /// The target's head over x [rows][width] on the card: logits [rows][n], n at most `head_rows`; `ids` the tokens of its
-    /// columns in host memory (null: the column is the token).
+    /// columns in host memory (null: the column is the token; below 0: a column of no token).
     using Score = std::function<bool(const float* x, int rows, float* logits, int64_t& n, const int32_t*& ids, std::string& err)>;
 
     struct Setup {
@@ -55,7 +55,8 @@ public:
         int64_t head_rows = 0;            ///< the most columns `score` gives (0: the vocabulary)
         Embed embed;
     };
-    static bool need(const Setup& s, uint64_t& bytes, std::string& err);
+    /// The card's bytes for open() and for a saved state's copy of the context, which has `context` bytes.
+    static bool need(const Setup& s, uint64_t& bytes, std::string& err, uint64_t* context = nullptr);
     bool open(const Setup& s, std::string& err);
 
     /// Rows [row0, row0 + rows) of a forward's rows for tap j, on this card and its stream; from another card, on that card's
@@ -63,7 +64,7 @@ public:
     /// calls it for its taps in order. `cores`: in the prompt arithmetic.
     bool tap(int j, const float* x, int row0, int rows, bool cores, cudaStream_t from, int slot, std::string& err);
     /// Before the first tap on this card, once the cards before it have given theirs (`after`; null: nothing to wait for).
-    /// `spare`: room for the forward's rows on this card.
+    /// `spare`: room for the forward's rows on this card; null, with Setup::hold: they go through the drafter's own in pieces.
     bool begin(int rows, bool cores, cudaEvent_t after, float* spare, int slot, std::string& err);
     /// After the last tap: the rows, at positions pos0 on, join the context. With Setup::hold the rows of a forward no
     /// longer than a block wait on the card: one pass takes them all before the next draft, or when no more fit. While no
@@ -142,6 +143,7 @@ private:
     void* scratch_ = nullptr;
     gqa::TopPart *top_ = nullptr, *top_h_ = nullptr;
     float *emb_h_ = nullptr, *sel_h_ = nullptr;
+    bool told_invalid_ = false;   ///< an invalid number in its logits has been logged
     float* masks_ = nullptr;              ///< the rows after the anchor's, the same in every block
 };
 

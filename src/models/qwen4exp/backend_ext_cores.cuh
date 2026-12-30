@@ -5,6 +5,8 @@
 // kernel brings its own rows and weights into the tile and takes the sums from the accumulators.
 #pragma once
 
+#include "basalt/kernels/q8_1_finite.hpp"
+
 #include <cuda_fp16.h>
 
 #include <cstdint>
@@ -44,7 +46,7 @@ __device__ __forceinline__ uint32_t halves(float lo, float hi) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 /// The same for values that may lie beyond FP16.
-__device__ __forceinline__ uint32_t halves_within(float lo, float hi) { return halves(fminf(fmaxf(lo, -kMost), kMost), fminf(fmaxf(hi, -kMost), kMost)); }
+__device__ __forceinline__ uint32_t halves_within(float lo, float hi) { return halves(basalt::kernels::half_held(lo), basalt::kernels::half_held(hi)); }
 
 /// The step's products of the warp's 16 rows by the first `groups` groups of eight of the tile's outputs join `acc`.
 template <int kGroups, int kRows = kTileRows>

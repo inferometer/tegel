@@ -121,6 +121,8 @@ struct CommonOptions {
     bool stop_eos = false;
     /// --ram-reserve-mib: the RAM left free for the rest of the system (platform::ram_reserve); 0 turns the guard off.
     int64_t ram_reserve_mib = model::flag_default::ram_reserve_mib;
+    /// The RAM available when the flags were read, before anything is loaded, in bytes: the start's line about the RAM it leaves.
+    uint64_t ram_at_start = 0;
     std::vector<int64_t> eos_ids;
     /// --gpu, --gpu-mode, --gpu-share: the cards this run uses, what they do together and their shares (gpu_select.hpp);
     /// empty = GPU 0 alone.  --gpu-plan prints the choice and exits.
@@ -158,6 +160,7 @@ struct CommonOptions {
     /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
     /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.
     bool reproducible = false;
+    std::string mtp;                   ///< --mtp, the drafter as a pack of its own, or the model's file when that has one; empty: no drafter
     std::string spec_oracle;
     int draft_experts = model::flag_default::draft_experts;   ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
     int drafter_device = model::flag_default::diag_drafter_gpu;   ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)

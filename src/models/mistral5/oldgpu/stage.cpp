@@ -163,7 +163,7 @@ bool Stage::load(std::string& err) {
         const mistral5::Block& src = g_.blocks[static_cast<size_t>(i)];
         const std::string b = "blk." + std::to_string(src.layer) + ".";
         Block w;
-        w.kind = src.kind;
+        w.kind = src.kind, w.layer = src.layer;
         if (w.kind != Kind::Mlp && (!f32(b + "attn_norm", E, w.attn_norm, err) || !port(b, "attn", w.attn, err))) return false;
         if (w.kind == Kind::Gdp) {
             w.state = n_gdp_++;
@@ -209,7 +209,7 @@ bool Stage::load(std::string& err) {
         }
         blocks_.push_back(w);
     }
-    if (s_.last != static_cast<int>(g_.blocks.size())) return true;
+    if (!has_last()) return true;
     return matrix("output", g_.n_vocab, E, head_, err, s_.head_rows) && f32("output_norm", E, output_norm_, err) && f32("readout", kStreams, readout_, err);
 }
 
@@ -304,12 +304,7 @@ bool Stage::buffers(std::string& err) {
             (!counting_ && !good(cudaMemsetAsync(chat.state, 0, state * sizeof(float), stream_), "clearing a further conversation's state", err)))
             return false;
     }
-    if (s_.window > 1) {
-        const size_t records = static_cast<size_t>(n_gdp_) * s_.window;
-        if (!(take(before_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float), "a window's state", err) && take(rec_in_, records * cc, "a window's state", err) &&
-              take(rec_conv_, records * cc, "a window's state", err) && take(rec_ab_, records * d.heads * (1 + d.n), "a window's state", err)))
-            return false;
-    }
+    if (s_.window > 1 && !take(before_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float), "a window's state", err)) return false;
     if (before_ != nullptr && s_.last - s_.first < static_cast<int>(g_.blocks.size())) {
         // of two cards: a second copy set aside, so that checkpoints at two chunk ends in a row both have one. need() counts
         // it; a card that refuses it all the same goes on with one.
@@ -322,11 +317,15 @@ bool Stage::buffers(std::string& err) {
     // the attention's rows: enough scores for one row over the whole context
     score_cap_ = std::max<int64_t>(s_.context, int64_t{4} << 20);
     const int own = s_.lends ? kPiece : s_.chunk;
-    if (!(take(own_rows_, chunk_rows(nullptr, own).bytes, what, err) && take(proj_, P * widest, what, err) && take(conv_, P * cc, what, err) &&
-          take(ab_, P * d.heads * (1 + d.n), what, err) && take(mix_, P * std::max(q, static_cast<size_t>(d.out_cols())) * 2, what, err) &&
+    // what the recurrence read of a window (keep) lies in a piece's rows behind those a decoded feed uses: 32 mixers with 16 rows
+    // each need 16 rows more than a piece has, the blocks of one of two cards none
+    const size_t decoded = static_cast<size_t>(logit_rows(s_)), Q = s_.window > 1 ? std::max(P, decoded + static_cast<size_t>(n_gdp_) * s_.window) : P;
+    if (!(take(own_rows_, chunk_rows(nullptr, own).bytes, what, err) && take(proj_, Q * widest, what, err) && take(conv_, Q * cc, what, err) &&
+          take(ab_, Q * d.heads * (1 + d.n), what, err) && take(mix_, P * std::max(q, static_cast<size_t>(d.out_cols())) * 2, what, err) &&
           (counting_ || dense_.open(dense_room_, err))))
         return false;
     use_rows(chunk_rows(own_rows_, own));
+    rec_in_ = conv_ + decoded * cc, rec_conv_ = proj_ + decoded * widest, rec_ab_ = ab_ + decoded * d.heads * (1 + d.n);
     codes_ = mix_ + P * std::max(q, static_cast<size_t>(d.out_cols()));
     piece_[0].proj = proj_, piece_[0].conv = conv_, piece_[0].ab = ab_, piece_[0].mix = mix_, piece_[0].codes = codes_;
     if (n_sdsa_ > 0) {
@@ -339,7 +338,8 @@ bool Stage::buffers(std::string& err) {
             return false;
         top_scratch_ = a, attend_scratch_ = b;
     }
-    if (head_.w && (!take(logits_, static_cast<size_t>(head_.n_out), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) || !take_host(normed_h_, E, err) ||
+    const size_t H = static_cast<size_t>(logit_rows(s_));
+    if (head_.w && (!take(logits_, H * static_cast<size_t>(head_.n_out), what, err) || !take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) || !take_host(normed_h_, H * E, err) ||
                     !take(list_.scratch, basalt::oldgpu::kTopScratch, what, err) || !take(list_.card, kListed, what, err) || !take_host(list_.host, kListed, err)))
         return false;
     if (s_.first == 0 && !take_host(emb_h_, R * matrix_bytes(kBf16, 1, g_.n_embd), err)) return false;
@@ -411,8 +411,9 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.log = "basalt mistral5";
     e.half_life = kUseHalfLife;
     e.max_rows = s_.chunk;
-    // the server's own copy of each conversation's state, which a checkpoint leaves by
-    e.later_bytes = static_cast<uint64_t>(n_gdp_) * state_at_.block() * sizeof(float) * static_cast<uint64_t>(std::max(1, s_.chats));
+    // the server's own copy of each conversation's state, which a checkpoint leaves by, and the drafter
+    e.later_bytes = static_cast<uint64_t>(n_gdp_) * state_at_.block() * sizeof(float) * static_cast<uint64_t>(std::max(1, s_.chats)) + drafter_bytes(false);
+    e.helper_later_bytes = drafter_bytes(true);
     if (s_.lends) e.own_rows = kPiece, e.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
@@ -434,11 +435,11 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     t.s_ = s, t.g_ = s.pack->geo;
     if (!t.load(err) || !t.buffers(err)) return false;
     const RoutedExperts::Setup e = t.experts_setup();
-    n.main = t.counted_.bytes() + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1);
+    n.main = t.counted_.bytes() + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1) + e.helper_later_bytes;
     // what fill() keeps free for the server, and what the driver rounds each of the tier's allocations up to. One
     // conversation whose chunks do not borrow is planned without them, as it always was: fill() takes them from the reserve
     constexpr uint64_t kRounding = 8 * backend::WeightMemory::kPage;
-    if (s.lends || s.chats > 1) n.main += e.later_bytes + kRounding;
+    n.main += s.lends || s.chats > 1 ? e.later_bytes + kRounding : t.drafter_bytes(false);
     return true;
 }
 
@@ -679,7 +680,7 @@ bool Stage::experts_done(const Block& b, int rows, bool prompt, bool cores, std:
     return dense_.run(stream_, b.lat_up, lat_, routed_, rows, cores, err);
 }
 
-bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops, std::span<const ChatRows> chats) try {
+bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops, std::span<const ChatRows> chats, const Tap& tap) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > rows_ || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
     int of_chats = 0;
@@ -694,7 +695,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
     if (!lay_downs(cores, err)) return false;
     decoded_ = prompt || !chats.empty() ? 0 : rows;
     if (decoded_ > 1 && !copy_state(false, err)) return false;
-    logits_row_ = -1;
+    written_ = prompt ? 0 : rows, logit_rows_ = 0;
     for (int r = 0; r < rows; ++r) pos_h_[r] = static_cast<int32_t>(pos0 + r);
     for (int r = 0; const ChatRows& c : chats)
         for (int i = 0; i < c.rows; ++i) pos_h_[r++] = static_cast<int32_t>(c.pos + i);
@@ -727,6 +728,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
             } else {
                 step({read(b.attn.read, b.attn_norm, xa_)});
             }
+            if (tap && !tap(b.layer, xa_, rows, err)) return false;
             const bool beside = b.kind == Kind::Gdp && cores && rows > kPiece && piece_[1].proj != nullptr;
             const auto mixer = [&](size_t at, int n, int64_t p) {
                 return b.kind == Kind::Gdp ? gdp(b, xa_ + at, upd_ + at, n, cores, err) : attention(b, xa_ + at, upd_ + at, n, p, static_cast<int>(at / E), cores, err);
@@ -747,7 +749,12 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
         if (b.moe >= 0 && !experts_done(b, rows, prompt, cores, err)) return false;
         upd = upd_, upd2 = b.moe >= 0 ? routed_ : nullptr, to = b.ffn;
     }
-    if (upd != nullptr) step({});
+    if (tap && readout_ != nullptr) {
+        step({read(readout_, output_norm_, xa_)});
+        if (!tap(static_cast<int>(g_.pattern.size()), xa_, rows, err)) return false;
+    } else if (upd != nullptr) {
+        step({});
+    }
     experts_.end(rows);
     return good(cudaGetLastError(), "the forward", err);
 } catch (const std::exception& e) {
@@ -776,7 +783,7 @@ void Stage::aside_state(int copy, std::vector<core::DeviceRegion>& r) const {
 bool Stage::keep(int kept, std::string& err) try {
     if (kept < 1 || kept > decoded_) return err = "rows to keep that the last forward did not decode", false;
     if (kept == decoded_) return true;
-    decoded_ = kept;
+    decoded_ = written_ = kept;
     const core::OnDevice on(s_.device);
     const GdpShape& d = g_.gdp;
     if (!copy_state(true, err)) return false;
@@ -791,25 +798,29 @@ bool Stage::keep(int kept, std::string& err) try {
     return false;
 }
 
-/// Starts the output head over a row of the last forward, unless its logits are on the cards.
+/// Starts the output head over a row of the last forward, or over the written rows around it, which share one read of the
+/// matrix, unless their logits are on the cards.
 bool Stage::head(int row, HeadPart* rest, std::string& err) {
-    if (logits_row_ == row) return true;
-    const size_t at = static_cast<size_t>(row) * g_.n_embd;
+    if (row >= logit_first_ && row < logit_first_ + logit_rows_) return true;
+    const int most = logit_rows(s_), first = row < written_ ? row / most * most : row, rows = row < written_ ? std::min(most, written_ - first) : 1;
+    const size_t at = static_cast<size_t>(first) * g_.n_embd;
     StreamRead r;
     r.logit = readout_, r.norm = output_norm_, r.out = xa_;
-    stream_step(streams_ + at * kStreams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &r, 1, g_.rms_eps, 1, g_.n_embd, stream_);
-    if (rest != nullptr && (!good(cudaMemcpyAsync(normed_h_, xa_, static_cast<size_t>(g_.n_embd) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
-                            !good(cudaEventRecord(normed_ev_, stream_), "the logits", err) || !rest->start(normed_h_, 1, normed_ev_, err)))
+    stream_step(streams_ + at * kStreams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &r, 1, g_.rms_eps, rows, g_.n_embd, stream_);
+    if (rest != nullptr && (!good(cudaMemcpyAsync(normed_h_, xa_, static_cast<size_t>(rows) * g_.n_embd * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
+                            !good(cudaEventRecord(normed_ev_, stream_), "the logits", err) || !rest->start(normed_h_, rows, normed_ev_, err)))
         return false;
-    if (!dense_.run(stream_, head_, xa_, logits_, 1, false, err)) return false;
-    logits_row_ = row;
+    if (!dense_.run(stream_, head_, xa_, logits_, rows, false, err)) return false;
+    logit_first_ = first, logit_rows_ = rows;
     return true;
 }
 
 bool Stage::logits(int row, HeadPart* rest, float* host, std::string& err) try {
     const core::OnDevice on(s_.device);
-    if (!head(row, rest, err) || (rest != nullptr && !rest->give(0, logits_h_, err)) ||
-        !good(cudaMemcpyAsync(logits_h_, logits_, static_cast<size_t>(head_.n_out) * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
+    if (!head(row, rest, err)) return false;
+    const size_t V = static_cast<size_t>(head_.n_out), at = static_cast<size_t>(row - logit_first_);
+    if ((rest != nullptr && !rest->give(row - logit_first_, logits_h_, err)) ||
+        !good(cudaMemcpyAsync(logits_h_, logits_ + at * V, V * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) ||
         !good(cudaStreamSynchronize(stream_), "the logits", err) || (rest != nullptr && !rest->wait(err)))
         return false;
     std::memcpy(host, logits_h_, static_cast<size_t>(g_.n_vocab) * 4);
@@ -823,8 +834,10 @@ bool Stage::shortlist(int row, HeadPart* rest, int n, float temperature, model::
     out = {};
     if (n > basalt::oldgpu::most_top(head_.n_out) || (rest != nullptr && n > basalt::oldgpu::most_top(rest->rows()))) return true;
     const core::OnDevice on(s_.device);
-    if (!head(row, rest, err) || (rest != nullptr && !rest->list(0, n, temperature, err)) ||
-        !good(list_.queue(logits_, head_.n_out, n, temperature, stream_), "the highest logits", err) ||
+    if (!head(row, rest, err)) return false;
+    const float* mine = logits_ + static_cast<size_t>(row - logit_first_) * static_cast<size_t>(head_.n_out);
+    if ((rest != nullptr && !rest->list(row - logit_first_, n, temperature, err)) ||
+        !good(list_.queue(mine, head_.n_out, n, temperature, stream_), "the highest logits", err) ||
         !good(cudaStreamSynchronize(stream_), "the highest logits", err) || (rest != nullptr && !rest->wait(err)))
         return false;
     if (!basalt::oldgpu::add_listed(list_.host, n, 0, out) || (rest != nullptr && !rest->add_listed(n, out))) out = {};

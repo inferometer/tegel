@@ -1,5 +1,6 @@
 """The DFlash 2 drafter's rounding for the section: which tensors take which type, the Q8_0 bytes and the NVFP4 planes."""
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -196,6 +197,44 @@ class Rope(unittest.TestCase):
                     {"rope_theta": 1e4, "partial_rotary_factor": 0.5}):
             with self.assertRaises(SystemExit):
                 D.rope_theta(cfg)
+
+
+class Record(unittest.TestCase):
+    """meta.dflash2 of a small drafter: which layers it reads, and what it is refused for."""
+    H = 64
+
+    def record(self, targets, n_layers, **extra):
+        cfg = {"architectures": ["DFlash2DraftModel"], "num_hidden_layers": 1, "hidden_size": self.H, "vocab_size": 100, "rope_theta": 1e4,
+               "layer_types": ["sliding_attention"], "sliding_window": 32, "num_attention_heads": 4, "num_key_value_heads": 1, "head_dim": 16,
+               "intermediate_size": 128, "is_causal": True,
+               "dflash_config": {"block_size": 4, "mask_token_id": 9, "target_layer_ids": targets, "conv_kernel_size": 2, "conv_group_size": 16,
+                                 "selector_rank": 8, "selector_top_k": 4} | extra}
+        head, at = {}, 0
+        for name in sorted(D.wanted(1)):
+            shape = [self.H, self.H * len(targets)] if name == "fc.weight" else [2]
+            n = 2 * int(np.prod(shape))
+            head[name] = {"dtype": "BF16", "shape": shape, "data_offsets": [at, at + n]}
+            at += n
+        text = json.dumps(head).encode()
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "model.safetensors"
+            src.write_bytes(len(text).to_bytes(8, "little") + text + bytes(at))
+            return D.dflash2_record(src, cfg, self.H, 100, n_layers)
+
+    def test_layer_outputs(self):
+        rec = self.record([5, 21], 23)
+        self.assertEqual(rec["target_layers"], [5, 21])
+        self.assertNotIn("tap_mode", rec)
+        with self.assertRaises(SystemExit):   # the last layer's output has no layer after it that reads it
+            self.record([5, 22], 23)
+
+    def test_readouts(self):
+        rec = self.record([5, 72], 72, tap_mode="readout")
+        self.assertEqual((rec["target_layers"], rec["tap_mode"]), ([5, 72], "readout"))
+        for targets, mode in (([5, 73], "readout"), ([5], "hidden")):
+            with self.assertRaises(SystemExit):
+                self.record(targets, 72, tap_mode=mode)
+
 
 class Staged(unittest.TestCase):
     def test_read_by_name_then_removed(self):

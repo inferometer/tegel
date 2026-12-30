@@ -85,6 +85,12 @@ versions. v0.10.0-tegel.1 read the same prompts at 1,736 and 1,678 tok/s (RTX 20
 (both). fe9596796 rounded the attention once and read them 0 to 8 % faster, but missed the accuracy limits at 60,000 tokens
 ([techniques](TECHNIQUES.md)).
 
+A short prompt read cold is the one case in which this unequal pair lost to its faster card: with Qwen4 UD-IQ4_XS the two cards
+read about 2,000 tokens 9 to 14 % slower than the RTX 3070 alone. 1,911 tokens through the server: 1,464 tok/s against 1,607
+(9e15374ac and b99933a3a alike). 2,047 tokens: 1,211 ms to the first token against 1,065 (b79ed9a39, context 8,960, two runs
+each). With 3,048 tokens the pair was level or ahead (1,373 against 1,402 ms), a new turn of 134 to 704 tokens in a kept chat came
+3 to 20 % sooner, and it wrote faster in every row above. `tegel tune` measures both ways on the cards it runs on.
+
 The rows of 103acc477 on the Tesla P100 and the Tesla V100 (29 December 2026, rented, in containers): the legacy build for sm_60 to
 sm_86, prompts read cold through the engine without the server, two starts each. The clock in the row is the card's highest; the
 V100 ran at 1,472 to 1,530 MHz and up to 79 C under load, the P100 at 1,480 MHz, its link at x8 of 16 lanes. Qwen4: context 17,000,

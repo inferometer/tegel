@@ -803,10 +803,36 @@ void test_required_ops_without_ple_geometry() {
     if (!p.supported) std::printf("%s", p.reason.c_str());
 }
 
+/// --prompt-attention: auto is fast for the 35B-A3B where every card has FP16 tensor cores (RTX 20 and 30, also together), a
+/// named form is taken, and a run with a GTX card is FP32 whatever is asked for.
+void test_prompt_attention() {
+    constexpr int64_t k35B = 32, kFlashNext = 48;   // GDN value heads
+    constexpr bool kRtx = true, kWithGtx = false;   // half_cores: the run's cards together
+    check(shape::attention_once("auto", k35B, kRtx), "prompt attention: auto rounds the 35B-A3B's once on RTX cards");
+    check(shape::attention_once("fast", k35B, kRtx) && !shape::attention_once("accurate", k35B, kRtx), "prompt attention: a named form wins");
+    check(!shape::attention_once("auto", kFlashNext, kRtx) && !shape::attention_once_offered(kFlashNext), "prompt attention: Flash-Next keeps two halves and has no fast");
+    for (const char* setting : {"auto", "accurate", "fast"})
+        for (const int64_t heads : {k35B, kFlashNext})
+            check(!shape::attention_once(setting, heads, kWithGtx), "prompt attention: FP32 with a GTX card in the run");
+}
+
+/// --row-inputs: auto rounds only for the model it was measured with, and there with RTX 30 cards alone.
+void test_row_inputs() {
+    constexpr int64_t k35B = 32, kFlashNext = 48;   // GDN value heads
+    for (const int cc : {6, 7, 8}) {
+        check(shape::rows_in_int16("auto", k35B, cc) == (cc == 8), "row inputs: auto rounds the 35B-A3B's on RTX 30 cards alone");
+        check(!shape::rows_in_int16("auto", kFlashNext, cc), "row inputs: auto keeps Flash-Next's in FP32");
+        for (const int64_t heads : {k35B, kFlashNext})
+            check(shape::rows_in_int16("int16", heads, cc) && !shape::rows_in_int16("fp32", heads, cc), "row inputs: a named form is taken for both models");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_abi_metadata();
+    test_prompt_attention();
+    test_row_inputs();
     test_extension_lookup_through_device();
     test_experts_layout_parser();
     test_planner_refusals();

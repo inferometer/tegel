@@ -1454,12 +1454,12 @@ double micros(const std::function<void()>& f, int reps) {
 }
 
 /// The hyper-connection read in the prompt arithmetic against the same rows out of it.  Runs with the prompt products ready.
-/// `coarse`: 8-bit codes.
-void test_prompt_hc(bool coarse, bool cores = false) {
+/// `coarse`: 8-bit codes.  `bf16`: Flash-Next's matrices, else the 35B-A3B's.
+void test_prompt_hc(bool coarse, bool cores = false, bool bf16 = false) {
     inputs_of("prompt hc");
-    const int rows = cores ? 300 : 130, hc = 4, N = 2048, LR = 256, D = hc * N;
-    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR),
-               inj = mat(QuantFormat::Q8_0, hc, D);
+    const int rows = cores ? 300 : 130, hc = 4, N = bf16 ? 2560 : 2048, LR = bf16 ? 320 : 256, D = hc * N;
+    const QuantFormat wide = bf16 ? QuantFormat::BF16 : QuantFormat::Q8_0;
+    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(wide, LR, D), up = mat(bf16 ? wide : QuantFormat::Q6_K, D, LR), inj = mat(wide, hc, D);
     float* R = dev(randn(static_cast<size_t>(rows * D)));
     const uint64_t sb = ext::hc_scratch_bytes(rows, hc, N);
     ext::HcPlan p;
@@ -1502,15 +1502,31 @@ void test_prompt_hc(bool coarse, bool cores = false) {
         // the worst value too: 1.4e-3 measured, on `mixed`, where the errors of two products meet
         compare(what, got[i], want[i], 2e-3);
     }
+    if (!cores) {   // the inject matrix right behind the down matrix: one launch for both, the same bits
+        std::vector<uint8_t> both = down->raw;
+        both.insert(both.end(), inj->raw.begin(), inj->raw.end());
+        const uint8_t* w = dev(both);
+        ext::detail::MatView d, j;
+        std::string why;
+        check(ext::detail::make_plan_view(p.down, d, why, "down") && ext::detail::make_plan_view(p.inject, j, why, "inject"), "views of the matrices");
+        check(!ext::cuda::prompt_hc_in_one(d, j, rows), "matrices apart take two launches");
+        p.down.data = w, p.inject.data = w + down->raw.size();
+        d.data = w, j.data = w + down->raw.size();
+        check(ext::cuda::prompt_hc_in_one(d, j, rows), "matrices side by side take one launch");
+        for (const int step : {rows, 35, 3}) {
+            const auto one = read(step);
+            for (size_t i = 0; i < 3; ++i) same("prompt hc_read in one launch, " + std::to_string(step) + " rows, " + names[i], one[i], got[i]);
+        }
+    }
     free_all();
 }
 
 /// `coarse`: the dense products take 8-bit codes (PromptProductsArgs::dense8), else 16-bit ones.
-/// A piece's read of the hyper-connections at the 35B-A3B's sizes.
-void bench_prompt_hc(const char* how, int rows = 512, bool pending = false) {
-    const int hc = 4, N = 2048, LR = 256, D = hc * N;
-    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR),
-               inj = mat(QuantFormat::Q8_0, hc, D);
+/// A piece's read of the hyper-connections at the 35B-A3B's sizes, or with `bf16` Flash-Next's.
+void bench_prompt_hc(const char* how, int rows = 512, bool pending = false, bool bf16 = false) {
+    const int hc = 4, N = bf16 ? 2560 : 2048, LR = bf16 ? 320 : 256, D = hc * N;
+    const QuantFormat wide = bf16 ? QuantFormat::BF16 : QuantFormat::Q8_0;
+    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(wide, LR, D), up = mat(bf16 ? wide : QuantFormat::Q6_K, D, LR), inj = mat(wide, hc, D);
     const uint64_t sb = ext::hc_scratch_bytes(rows, hc, N);
     ext::HcPlan p;
     p.norm = norm->d, p.down = down->d, p.up = up->d, p.inject = inj->d;
@@ -1527,7 +1543,7 @@ void bench_prompt_hc(const char* how, int rows = 512, bool pending = false) {
     uint64_t bits = 1469598103934665603ull;
     for (const std::vector<float>& v : {fetch(a.mixed, static_cast<size_t>(rows) * N), fetch(a.lo, static_cast<size_t>(rows) * LR), fetch(a.inject_out, static_cast<size_t>(rows) * hc)})
         for (const float f : v) bits = (bits ^ std::bit_cast<uint32_t>(f)) * 1099511628211ull;
-    std::printf("  bench prompt hc_read %d rows, %s: %9.1f us, bits %016llx\n", rows, how, us, static_cast<unsigned long long>(bits));
+    std::printf("  bench prompt hc_read %d rows of %d, %s: %9.1f us, bits %016llx\n", rows, N, how, us, static_cast<unsigned long long>(bits));
     ext::cuda::prompt_arithmetic(false);
     free_all();
 }
@@ -1540,6 +1556,10 @@ void test_prompt_hc_cores() {
     if (!ops->prompt_products(*device, sizes).ok()) return;
     test_prompt_hc(true, true);
     bench_prompt_hc("FP16 rows on the tensor cores");
+    test_prompt_hc(true, true, true);
+    bench_prompt_hc("FP16 rows and BF16 weights on the tensor cores", 512, false, true);
+    sizes.hc_cores = false;
+    if (ops->prompt_products(*device, sizes).ok()) bench_prompt_hc("FP32", 512, false, true);
 }
 
 /// A long prompt's products with BF16 matrices on the FP16 tensor cores: few outputs (the inputs divided among blocks)

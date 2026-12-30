@@ -47,7 +47,8 @@ Inputs
   --mtp-dense FILE   a tuned `mtp/dense` section (raw bytes, same layout as the source; needs --mtp-source); the packs
                      with a self-distilled MTP layer carry one. Its size is checked and its SHA-256 goes to meta.mtp.
                      With --sections-from and --checkpoint it replaces the mtp/dense copied from BASE (same size required)
-  --draft-vocab FILE the token subset the draft head may propose (int32 ids; needs --mtp-source)
+  --draft-vocab FILE the token subset the draft head may propose (raw int32 ids, not text; needs --mtp-source, --mtp-only or --drafter
+                     with --out)
   --drafter FILE     with a qwen35 --gguf: the model's DFlash 2 block drafter as a GGUF (general.architecture `dflash`,
                      e.g. z-lab/Qwen3.8-27B-DFlash2-GGUF), added as dflash.* tensors, every byte as stored, with its
                      settings as qwen35.dflash.*; --verify takes the same --drafter FILE
@@ -215,7 +216,7 @@ from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, SMALL_SECTIONS_BYTE
                          mtp_lost_matrices, mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
-from convert_sources import from_checkpoint, from_exl3, qwen4_draft_vocab, requant_dense  # noqa: E402
+from convert_sources import from_checkpoint, from_exl3, requant_dense, shipped_draft_vocab  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
 
 
@@ -708,7 +709,8 @@ def main():
     ap.add_argument("--mtp-only", action="store_true",
                     help="with a qwen4exp --gguf and --out: only the GGUF's next-n draft layer, as a pack for the engine's --mtp")
     ap.add_argument("--mtp-dense", metavar="FILE", help="a tuned (self-distilled) mtp/dense section to embed (needs --mtp-source)")
-    ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source or --mtp-only)")
+    ap.add_argument("--draft-vocab", metavar="FILE", help="the token ids the draft head may propose, as raw int32 values, not text (needs --mtp-source, --mtp-only or "
+                    "--drafter with --out)")
     ap.add_argument("--name")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
@@ -885,6 +887,10 @@ def main():
     if a.into or a.roll_back or a.undo_dir:
         if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + bool(a.dmtp) + bool(a.mmproj) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
             ap.error("--into takes --undo-dir and one of --dspark, --dfly, --drafter, --dmtp, --mmproj or --roll-back, and nothing else")
+        if not a.roll_back and Path(a.undo_dir).exists():
+            die(f"--undo-dir {a.undo_dir} exists already: it holds what --roll-back needs for a section added earlier. Name a "
+                f"new folder, or remove this one if its pack is gone or keeps that section for good; to take that section out "
+                f"again, run --roll-back --into PACK --undo-dir {a.undo_dir} first.")
         if a.mmproj:
             from vision_attach import add_vision
             add_vision(a, source_record, die)
@@ -936,7 +942,7 @@ def main():
             ap.error("--drafter with --out alone takes a DFlash 2 drafter's directory, --draft-vocab, --name and --force: the drafter as a pack of its own")
         from dflash2_attach import write_pack
         try:
-            write_pack(a, source_record, (lambda n: S.draft_vocab_bytes(a.draft_vocab, n)) if a.draft_vocab else qwen4_draft_vocab)
+            write_pack(a, source_record, (lambda arch, n: S.draft_vocab_bytes(a.draft_vocab, n)) if a.draft_vocab else shipped_draft_vocab)
         except S.ConvertError as e:
             die(str(e))
         return

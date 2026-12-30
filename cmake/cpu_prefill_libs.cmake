@@ -162,7 +162,8 @@ if(BUILD_TESTING)
 endif()
 # MMQ (ggml-cuda) for the prompt path's experts: the kernel, one instance per format the packs use, and the
 # activation quantizer; mmq_host.cu holds its few host symbols
-set(_mmq_types q2_0 iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs mxfp4 q8_0 q4_0 q4_1 q5_0 q5_1 q2_k q3_k q4_k q5_k q6_k nvfp4)
+set(_mmq_types q2_0 iq1_s iq1_m iq2_xxs iq2_xs iq2_xs_bytes iq2_s iq2_s_bytes iq3_xxs iq3_s iq4_nl iq4_xs mxfp4 q8_0 q4_0 q4_1 q5_0 q5_1 q2_k
+    q2_k_bytes q3_k q4_k q5_k q6_k nvfp4)
 # the Q2_0 pack's prompt experts on the engine's own int8 kernels (moe_fused.cu)
 set(_mmq_fast_srcs src/prefill/moe_mmq.cu
             src/prefill/mmq/mmq_host.cu src/prefill/mmq/quantize.cu)
@@ -183,10 +184,6 @@ target_link_libraries(mmq PUBLIC ggml_quants core ${_gpu_runtime_target})
 # TEGEL-BEGIN: every profile arch
 if(BASALT_TEGEL_OLDGPU)
   set_target_properties(mmq PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}" TEGEL_KEEP_PROFILE_ARCHS TRUE)
-  # no card of the legacy profile has int8 tensor cores: its tiles stay in the layouts of the byte dot products
-  if(TEGEL_PROFILE_RESOLVED STREQUAL "legacy")
-    target_compile_definitions(mmq PUBLIC MMQ_KEEP_LAYOUTS)
-  endif()
   # sm_75 cards without tensor cores (GTX 16): the instances again with byte dot products, in modules that only such a card loads
   set(_mmq_archs ${CMAKE_CUDA_ARCHITECTURES})
   list(FILTER _mmq_archs INCLUDE REGEX "^75(-|$)")

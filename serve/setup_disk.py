@@ -14,6 +14,7 @@ from serve import setup_models as table
 SIZES = (16, 32, 64, 128)                   # GiB, the choices
 SPARE = 8 << 30                             # stays free on the drive beside the budget; the program itself leaves 4 GiB
 CHAT = 100_000                              # tokens of the chat that the texts take as their example
+SHORT = 8192                                # shorter chats are not saved: ModelSession::disk_min_tokens(), the same for every model here
 STATES = 3                                  # running states that are saved with a chat
 # New tokens a day that are written: two chats of CHAT tokens, and agents at work all day, calculated from two days of one user's log.
 LIGHT, HEAVY = 2 * CHAT, 11_000_000
@@ -46,6 +47,7 @@ def kind(device: str, sys: Path = Path("/sys")) -> str:
         rotating = (block / "queue/rotational").read_text().strip() == "1"
     except OSError:
         return OTHER
+    rotating = rotating and not wsl()           # its drives are virtual disks that all say so, whatever lies below them
     if "/usb" in str(block):
         return USB
     return HARD if rotating else NVME if block.name.startswith("nvme") else SATA if "/ata" in str(block) else OTHER
@@ -53,6 +55,14 @@ def kind(device: str, sys: Path = Path("/sys")) -> str:
 
 def windows() -> bool:
     return os.name == "nt"
+
+
+def wsl() -> bool:
+    try:
+        release = Path("/proc/sys/kernel/osrelease").read_text().lower()
+    except OSError:
+        return False
+    return "microsoft" in release or "wsl" in release
 
 
 def folders(models_dir: Path) -> list[Path]:

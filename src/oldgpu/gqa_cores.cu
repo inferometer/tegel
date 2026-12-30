@@ -58,23 +58,26 @@ struct Parts {
     int count = 0;
 };
 
-/// HD the head's width, NT a warp's tiles of 8 queries, W the warps, S a step's keys, QS the queries in shared memory
-/// (else in registers), ONE keys from values, TWO queries, softmax weights and derived keys as two FP16 terms each (the
+/// HD the head's width, NT a warp's tiles of 8 queries, W the warps, S a step's keys, QS where the queries lie (0 in
+/// registers; 1 in shared memory; 2 in the queries' own place of the output, in the order the cores' registers take them,
+/// until the sums go there: the block's shared memory then holds a step's keys and values only, and no bit changes), ONE
+/// keys from values, TWO queries, softmax weights and derived keys as two FP16 terms each (the
 /// value and what its rounding left), a product for each: within FP32's own error of the unrounded sums.
-template <int HD, int NT, int W, int S, bool QS, bool ONE, bool TWO>
+template <int HD, int NT, int W, int S, int QS, bool ONE, bool TWO>
 struct Plan {
     static constexpr int T = W * 32, QB = W * NT * 8, H = HD / 2, ROT = HD / 8;
     static constexpr int LD = HD + 8, LR = 2 * ROT + 8;   ///< a staged row's halves: eight neighbouring rows reach different banks
-    static constexpr int kValues = S * LD, kKeys = ONE ? (TWO ? 2 : 1) * S * LR : S * LD, kQueries = QS ? (TWO ? 2 : 1) * QB * LD : 0;
+    static constexpr int kValues = S * LD, kKeys = ONE ? (TWO ? 2 : 1) * S * LR : S * LD, kQueries = QS == 1 ? (TWO ? 2 : 1) * QB * LD : 0;
     static constexpr size_t kShared = static_cast<size_t>(kValues + kKeys + kQueries) * sizeof(uint16_t);
     // pieces of 16 bytes a thread stages a step
     static constexpr int kPieces = ONE ? 0 : S * (HD / 8) / T;                  ///< of the values, and as many of the keys
     static constexpr int kTurned = ONE ? (S * (ROT / 8) + T - 1) / T : 0;       ///< pairs of pieces a rotated eighth-of-a-key is derived from
     static constexpr int kPlain = ONE ? S * (HD / 8 - 2 * (ROT / 8)) / T : 0;   ///< the values' other pieces
+    static_assert(QS >= 0 && QS <= 2);
     static_assert(S % 16 == 0 && HD % 32 == 0 && (ONE || S * (HD / 8) % T == 0) && (!ONE || S * (HD / 8 - 2 * (ROT / 8)) % T == 0));
 };
 
-template <int HD, int NT, int W, int S, bool QS, bool ONE, bool TWO>
+template <int HD, int NT, int W, int S, int QS, bool ONE, bool TWO>
 __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts parts, float* __restrict__ scratch) {
     using P = Plan<HD, NT, W, S, QS, ONE, TWO>;
     constexpr int T = P::T, QB = P::QB, H = P::H, ROT = P::ROT, LD = P::LD, LR = P::LR;
@@ -103,7 +106,7 @@ __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts 
     // ---- the queries ----
     uint32_t qr[QS ? 1 : NT][QS ? 1 : HD / 8];   // registers: tile nt's query g, values 8 d + 2 l and the next
     uint32_t qr2[QS || !TWO ? 1 : NT][QS || !TWO ? 1 : HD / 8];
-    if constexpr (QS) {
+    if constexpr (QS == 1) {
         for (int i = t; i < QB * (HD / 4); i += T) {
             const int h = i / (HD / 4), col = i % (HD / 4) * 4;
             float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -118,6 +121,25 @@ __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts 
             split(x.x, x.y, hi.x, lo.x), split(x.z, x.w, hi.y, lo.y);
             *reinterpret_cast<uint2*>(qs + h * LD + col) = hi;
             if constexpr (TWO) *reinterpret_cast<uint2*>(qs2 + h * LD + col) = lo;
+        }
+    } else if constexpr (QS == 2) {
+        // This form has code of its own, apart from the one above: written as one loop with it, the compiler made a slower
+        // kernel of the form above (5 % on an RTX 3070 in two terms), with the same plan and the same bits.
+        for (int i = t; i < QB * (HD / 4); i += T) {
+            const int h = i / (HD / 4), col = i % (HD / 4) * 4;
+            if (first + h >= all) continue;
+            float4 x = *reinterpret_cast<const float4*>(a.q + place(first + h) + col);
+            if (ONE && col % H >= ROT) {   // a key's plain values are V * k_weight: the weight goes into the query
+                const float4 n = *reinterpret_cast<const float4*>(a.k_weight + col);
+                x.x *= n.x, x.y *= n.y, x.z *= n.z, x.w *= n.w;
+            }
+            uint2 hi, lo;
+            split(x.x, x.y, hi.x, lo.x), split(x.z, x.w, hi.y, lo.y);
+            // as load4 hands a tile out: values 32 n + 8 m + 2 l and the next are word 16 n + 4 l + m, the second terms H words on
+            // (the blocks of a few rows' parts each write the same words there, before they read them)
+            uint32_t* const to = reinterpret_cast<uint32_t*>(a.out + place(first + h)) + col / 32 * 16 + col % 32 / 8;
+            to[col % 8 * 2] = hi.x, to[col % 8 * 2 + 4] = hi.y;
+            if constexpr (TWO) to[H + col % 8 * 2] = lo.x, to[H + col % 8 * 2 + 4] = lo.y;
         }
     } else {
 #pragma unroll
@@ -287,13 +309,24 @@ __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts 
         uint32_t qb[NT][4], qb2[NT][4];
 #pragma unroll
         for (int d = 0; d < HD / 16; ++d) {
-            if constexpr (QS) {
+            if constexpr (QS != 0) {
                 if (d % 2 == 0)
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) {
-                        const int at = ((warp * NT + nt) * 8 + (lane & 7)) * LD + 16 * d + (lane >> 3) * 8;
-                        load4(qb[nt], qs + at);
-                        if constexpr (TWO) load4(qb2[nt], qs2 + at);
+                        if constexpr (QS == 1) {
+                            const int at = ((warp * NT + nt) * 8 + (lane & 7)) * LD + 16 * d + (lane >> 3) * 8;
+                            load4(qb[nt], qs + at);
+                            if constexpr (TWO) load4(qb2[nt], qs2 + at);
+                        } else {
+                            const int h = first + (warp * NT + nt) * 8 + g;
+                            const uint4* const from = reinterpret_cast<const uint4*>(a.out + place(min(h, all - 1)) + d / 2 * 16 + 4 * l);
+                            const uint4 x = h < all ? from[0] : make_uint4(0u, 0u, 0u, 0u);
+                            qb[nt][0] = x.x, qb[nt][1] = x.y, qb[nt][2] = x.z, qb[nt][3] = x.w;
+                            if constexpr (TWO) {
+                                const uint4 y = h < all ? from[H / 4] : make_uint4(0u, 0u, 0u, 0u);
+                                qb2[nt][0] = y.x, qb2[nt][1] = y.y, qb2[nt][2] = y.z, qb2[nt][3] = y.w;
+                            }
+                        }
                     }
             }
             const bool turned = ONE && 16 * d % H < ROT;
@@ -471,7 +504,7 @@ size_t shared_room() {
     return p.sharedMemPerBlockOptin;
 }
 
-template <int HD, int NT, int W, int S, bool QS, bool ONE, bool TWO>
+template <int HD, int NT, int W, int S, int QS, bool ONE, bool TWO>
 bool launch(const Cores& a, int rows, const Parts& parts, float* scratch, size_t most, cudaStream_t s) {
     using P = Plan<HD, NT, W, S, QS, ONE, TWO>;
     if (P::kShared > most) return false;
@@ -482,21 +515,37 @@ bool launch(const Cores& a, int rows, const Parts& parts, float* scratch, size_t
     return true;
 }
 
-/// A prompt's rows with one rounding.
-void launch_prompt(const Cores& a, int rows, cudaStream_t s) {
+/// Whether a block may keep its queries where its sums go later: that place holds nothing the call still reads.
+bool out_is_free(const Cores& a, int rows) {
+    const size_t floats = static_cast<size_t>(rows) * a.sh.n_head * a.sh.hd;
+    return a.gate == nullptr && (a.out + floats <= a.q || a.q + floats <= a.out);
+}
+/// Heads of 512: the queries in shared memory where a block has room for 8 warps of them with one rounding and 4 with two
+/// terms (100 KB a block: RTX 30). With less (64 KB: RTX 20) 4 and 2 warps would fit, and 8 warps with the queries in the
+/// output's place are faster: measured on an RTX 2070 at 8,192 keys, 28 to 24 us a row with one rounding and 110 to 44 with
+/// two terms; on an RTX 3070 the same plan took 10 to 12 and 26 to 42, so it keeps the queries in shared memory.
+template <bool TWO>
+void launch_512(const Cores& a, int rows, const Parts& parts, float* scratch, cudaStream_t s) {
     const size_t most = shared_room();
-    const Parts none;
-    if (a.sh.hd == 256) (void) launch<256, 1, 8, 32, false, false, false>(a, rows, none, nullptr, most, s);
-    else (void) (launch<512, 1, 8, 16, true, true, false>(a, rows, none, nullptr, most, s) || launch<512, 1, 4, 16, true, true, false>(a, rows, none, nullptr, most, s));
+    constexpr int kWide = TWO ? 4 : 8;
+    if (launch<512, 1, kWide, 16, 1, true, TWO>(a, rows, parts, scratch, most, s)) return;
+    if (out_is_free(a, rows) && launch<512, 1, 8, 16, 2, true, TWO>(a, rows, parts, scratch, most, s)) return;
+    (void) launch<512, 1, kWide / 2, 16, 1, true, TWO>(a, rows, parts, scratch, most, s);
 }
 /// A few rows: two terms.
 void launch_few(const Cores& a, int rows, const Parts& parts, float* scratch, cudaStream_t s) {
     const size_t most = shared_room();
-    if (a.sh.hd == 128) (void) launch<128, 1, 16, 64, false, false, true>(a, rows, parts, scratch, most, s);
-    else if (a.sh.hd == 256) (void) launch<256, 1, 8, 32, false, false, true>(a, rows, parts, scratch, most, s);
-    else (void) (launch<512, 1, 4, 16, true, true, true>(a, rows, parts, scratch, most, s) || launch<512, 1, 2, 16, true, true, true>(a, rows, parts, scratch, most, s));
+    if (a.sh.hd == 128) (void) launch<128, 1, 16, 64, 0, false, true>(a, rows, parts, scratch, most, s);
+    else if (a.sh.hd == 256) (void) launch<256, 1, 8, 32, 0, false, true>(a, rows, parts, scratch, most, s);
+    else launch_512<true>(a, rows, parts, scratch, s);
 }
-
+/// A prompt's rows: with one rounding, or in two terms as a few rows have them, without parts: every row's keys in one pass.
+void launch_prompt(const Cores& a, int rows, bool two, cudaStream_t s) {
+    const Parts none;
+    if (two) launch_few(a, rows, none, nullptr, s);
+    else if (a.sh.hd == 256) (void) launch<256, 1, 8, 32, 0, false, false>(a, rows, none, nullptr, shared_room(), s);
+    else launch_512<false>(a, rows, none, nullptr, s);
+}
 /// The parts of a row at `pos`: kPartKeys keys each, doubled until the row has at most kMostParts.
 constexpr int64_t kPartKeys = 256;
 Parts parts_of(const Cores& a, int64_t pos) {
@@ -532,7 +581,7 @@ bool cores_can(const Cores& a, const char*& why) {
     else if (one != (sh.hd == 512) || (one && (sh.rot * 8 != sh.hd || a.k_weight == nullptr || a.rope.lo == nullptr)))
         why = "heads of 512 only with keys from the values and an eighth of the width rotated, narrower ones only with keys of their own";
     else if (a.kv.cap < 64) why = "a cache of fewer than 64 cells";
-    else if (sh.hd == 512 && shared_room() < std::max(Plan<512, 1, 4, 16, true, true, false>::kShared, Plan<512, 1, 2, 16, true, true, true>::kShared)) why = "too little shared memory a block";
+    else if (sh.hd == 512 && shared_room() < std::max(Plan<512, 1, 4, 16, 1, true, false>::kShared, Plan<512, 1, 2, 16, 1, true, true>::kShared)) why = "too little shared memory a block";
     return why == nullptr;
 }
 
@@ -541,8 +590,7 @@ void attend_on_cores(const Cores& a, int rows, bool two, void* stream) {
     const char* why = nullptr;
     if (!cores_can(a, why)) throw std::invalid_argument(std::string("oldgpu gqa attend_on_cores: ") + why);
     if (a.sh.hd == 128) throw std::invalid_argument("oldgpu gqa attend_on_cores: no plan for heads of 128 values");
-    if (two) launch_few(a, rows, Parts{}, nullptr, static_cast<cudaStream_t>(stream));   // without parts: every row's keys in one pass
-    else launch_prompt(a, rows, static_cast<cudaStream_t>(stream));
+    launch_prompt(a, rows, two, static_cast<cudaStream_t>(stream));
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string("oldgpu gqa attend_on_cores: ") + cudaGetErrorString(e));
 }
 

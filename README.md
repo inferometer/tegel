@@ -26,9 +26,9 @@ computes with them. A second card can take part of the work.
 | [Qwen3.8-27B](docs/oldgpu/QWEN38_27B.md) | GTX 10, RTX 20 and RTX 30 | Not a mixture of experts, so it should fit in VRAM: two 8 GB cards wrote 21 tok/s, 34 with drafting; one wrote 5 to 8 |
 | [Muse Glimmer 1.5](docs/models/museglimmer.md#cards-without-fp4-tensor-cores) | GTX 10, RTX 20 and RTX 30 | The same: two 8 GB cards wrote 21 tok/s, 37 with drafting on code; one wrote 4 to 8 |
 
-Qwen4-35B-A3B and Qwen3.8-Flash-Next also read [pictures and video](docs/oldgpu/PICTURES.md). Inkling 2 Mini reads [pictures](docs/oldgpu/INKLING2.md#pictures): three drawn test pictures were answered right on RTX A4000 cards, none has been read on a GTX 10 or RTX 20 yet. NemoChonk's pictures are written and have not run with the model. The other models above read text only.
+Qwen4-35B-A3B and Qwen3.8-Flash-Next also read [pictures and video](docs/oldgpu/PICTURES.md). Inkling 2 Mini reads [pictures](docs/oldgpu/INKLING2.md#pictures): three drawn test pictures were answered right on RTX A4000 cards, none has been read on a GTX 10 or RTX 20 yet. Qwen3.8-27B and Muse Glimmer 1.5 read pictures too, each with three drawn test pictures answered right on an RTX A4000 ([27B](docs/oldgpu/QWEN38_27B.md#pictures-and-video), [Muse](docs/models/museglimmer.md#cards-without-fp4-tensor-cores)); their video is written and not tested, and no GTX 10 or RTX 20 has read a picture with them. NemoChonk's pictures are written and have not run with the model. The other models above read text only.
 
-Two more models run and are not in setup: [Gemma 4 26B A4B](docs/oldgpu/GEMMA4.md) answers as llama.cpp does on two RTX A4000 with one file (UD-IQ2_XXS) and is slower than llama.cpp except on short prompts; [Qwen3.6-35B-A3B](docs/oldgpu/QWEN36_35B.md) was run with one file (UD-IQ2_M) on an RTX 3060 12 GB and a GTX 1080 and answers as llama.cpp does. **Not yet**: the other models. GTX 16 cards have run Qwen4 and small Qwen3.5 models only.
+Two more models run. [Gemma 4 26B A4B](docs/oldgpu/GEMMA4.md) answers as llama.cpp does on two RTX A4000 with one file (UD-IQ2_XXS) and is slower than llama.cpp except on short prompts (speed also measured on an RTX 3060, an RTX 2070 and an RTX 3070; no GTX card has run it). It is not in setup. [Qwen3.6-35B-A3B](docs/oldgpu/QWEN36_35B.md) was run with UD-IQ2_M on an RTX 3060 12 GB, an RTX 2070, an RTX 3070 and a GTX 1080 and answers as llama.cpp does (compared on the RTX 3060). Setup has it in another size, [UD-IQ3_XXS](docs/oldgpu/QWEN36_35B.md#ud-iq3_xxs), behind every other model, because its accuracy is not measured in chats past 6,000 tokens. **Not yet**: the other models. GTX 16 cards have run Qwen4 and small Qwen3.5 models only.
 
 Which quantization types to use for each: [tensor types on old GPUs](docs/oldgpu/TENSOR_TYPES.md). A Tesla V100 (Volta, sm_70)
 runs Qwen4-35B-A3B, Qwen3.8-27B and Muse Glimmer 1.5 from a source build of the GTX 10 kind with `70-real` in its list; the release
@@ -193,7 +193,7 @@ The rest of `docs/` comes from Basalt. Its ready packs and its requirements are 
 
 ## Tegel and Basalt
 
-Tegel is built on [Basalt](https://github.com/jesdga95/basalt) by jesdga and its contributors: the server, the web page, the pack format
+Tegel is based on [Basalt](https://github.com/jesdga95/basalt) 0.10.0 by jesdga and its contributors: the server, the web page, the pack format
 and most of the engine are theirs. For an RTX 50 card, use Basalt. The program is `tegel` here; `basalt` starts it too.
 
 ## Credits
@@ -214,7 +214,8 @@ and most of the engine are theirs. For an RTX 50 card, use Basalt. The program i
   kernels are adapted. Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 - **Models:** [Qwen](https://huggingface.co/Qwen), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash), [Google](https://huggingface.co/google) (Gemma 4), [Mistral AI](https://huggingface.co/mistralai) (Mistral 5 Nano) and [Meta](https://huggingface.co/meta-models) (Muse Glimmer 1.5), under the licences on their cards;
   [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
-  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
+  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter
+  and [tlwu](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2)'s for NemoChonk.
 
 Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) to Basalt.
 

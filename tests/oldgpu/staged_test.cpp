@@ -212,7 +212,24 @@ void laying() {
     expect(run(ask, 1000000, out, a, b) && out.cards == Laid::Cards::split && a.helper == -1 && a.last == 2 && b.first == 2 && b.device == 1 && out.chunk == b.chunk,
            "lay: a main card too small for the helper's chunk divides the layers");
     expect(!out.told.empty() && out.told.front().find("gpu-mode auto: split") == 0, "lay: and says why");
+    // a main card with room for every expert leaves a helper nothing to compute: automatic divides the layers, a forced helper stays
+    bool every = true;
+    int asked = 0;
+    ask.helper_idle = [&](std::string& why, std::string&) {
+        ++asked;
+        if (every) why = "card 0 has room for every expert and a helper card none to compute";
+        return true;
+    };
+    expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::split && a.helper == -1 && b.device == 1 && asked == 1 && out.told.size() == 1 &&
+               out.told.front() == "gpu-mode auto: split, card 0 has room for every expert and a helper card none to compute",
+           "lay: a helper with nothing to compute gives way to the split, and the line says so without a context to shorten");
+    every = false;
+    expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::peer && a.helper == 1 && asked == 2, "lay: with experts left for the helper the pair stays main card and helper");
+    every = true;
+    expect(run(ask, 1000000, out, a, b) && out.cards == Laid::Cards::split && asked == 2, "lay: a helper that does not fit is not asked what it would compute");
     ask.mode = LayAsk::Mode::peer;
+    expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::peer && a.helper == 1 && asked == 2, "lay: a forced helper is not asked either");
+    ask.helper_idle = nullptr;
     expect(run(ask, 900000, out, a, b) && out.refusal.find("--gpu-mode peer:") == 0, "lay: a forced helper that does not fit is refused");
     ask.mode = LayAsk::Mode::split;
     expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::split, "lay: a forced split");
@@ -300,7 +317,8 @@ void trial() {
     const auto turns = [](const std::vector<int>& w, size_t from) { return w.size() >= from + 8 && w[from] == 0 && w[from + 1] == 1 && w[from + 2] == 1 && w[from + 3] == 0 && w[from + 4] == 0 && w[from + 5] == 1; };
     Trying a;
     const std::vector<int32_t> prompt = tokens(40);
-    expect(a.open(4, 8192) && a.feed(prompt.data(), 40, true) && a.settle() && a.ways[0].empty() && a.ways[1].empty(), "the trial: a prompt asks for no way");
+    expect(a.open(4, 8192) && a.window_rows() == 4 && a.lookup_rows() == 4 && !a.lookup_held(), "copies are as wide as drafted windows");
+    expect(a.feed(prompt.data(), 40, true) && a.settle() && a.ways[0].empty() && a.ways[1].empty(), "the trial: a prompt asks for no way");
     bool ok = true;
     for (int i = 0; i < 6 && ok; ++i) ok = a.write(1, false);
     expect(ok && a.ways[0] == std::vector<int>(6, 0), "the trial: a step whose logits nobody asked for is not counted, and the turn stays");

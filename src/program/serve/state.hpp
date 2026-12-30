@@ -139,6 +139,7 @@ public:
     int shutdown();
     int init_protocol();
     void note_free_vram();
+    void note_ram_left();
     int announce();
     // ---- start and end
     virtual int init_before_input() = 0;
@@ -588,7 +589,7 @@ public:
         int n_dr = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         std::vector<int32_t> sbuf;   // a copy proposal can be wider than the neural drafts
-        basalt::spec::WideCopy wide_copy;   // how wide the request's copies go while it samples or a grammar holds it
+        basalt::spec::WideCopy wide_copy;   // how wide the request's copies go, by how its own held
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE

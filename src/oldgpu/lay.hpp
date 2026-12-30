@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,11 @@ struct LayAsk {
     /// A helper was measured to read follow-up turns faster than the split, which the lines then say. Not known where a card
     /// holds every expert of its layers.
     bool turns_faster = false;
+    /// For `automatic`, asked once the helper fits, the first stage having its chunk and its helper: `why` is set when the helper
+    /// would compute nothing, the main card having room for every expert. The pair then runs at one card's speed, and
+    /// `automatic` divides the layers instead. False with `err` when the question failed. Empty: not asked. A model sets it
+    /// when it has measured the split to be the faster there (docs/oldgpu/TECHNIQUES.md); a forced helper is not asked.
+    std::function<bool(std::string& why, std::string& err)> helper_idle;
 };
 
 struct Laid {
@@ -71,8 +77,13 @@ bool lay_chunks(const LayAsk& ask, Setup& first, Setup& later, FitChunk&& fit_ch
         if (!why.empty() && ask.mode == LayAsk::Mode::peer)
             return out.refusal = "--gpu-mode peer: " + why + "; use --gpu-mode split or a smaller --max-context", true;
         helper = why.empty();
+        bool idle = false;
+        if (helper && ask.mode == LayAsk::Mode::automatic && ask.helper_idle) {
+            if (!ask.helper_idle(why, err)) return false;
+            idle = !why.empty(), helper = !idle;
+        }
         if (ask.mode == LayAsk::Mode::automatic) {
-            const int64_t shorter = helper ? 0 : shorter_context(ask.context_step, ask.context, [&](int64_t c) { return holds({first}, c, enough); });
+            const int64_t shorter = helper || idle ? 0 : shorter_context(ask.context_step, ask.context, [&](int64_t c) { return holds({first}, c, enough); });
             out.told.push_back("gpu-mode auto: " + (helper ? std::string("peer") : "split, " + why) +
                                (shorter > 0 ? "; --max-context " + std::to_string(shorter) + " or less leaves room for the second card as a helper" + std::string(ask.turns_faster ? ", which reads follow-up turns faster" : "") : ""));
         }

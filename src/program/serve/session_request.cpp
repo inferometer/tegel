@@ -60,15 +60,14 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const int neural = (int) std::min<int64_t>(max_window(), room), widest = rt_.session().policy_window();
     const int64_t available = std::min<int64_t>(room, max_new - produced_n);
     const bool constrained = ppl != nullptr || (gguard && gguard->on());
-    // as wide as this request's own copies have earned, where they have to (a replay keeps its verifier's width)
-    const bool priced = rt_.policy->priced(), earned = basalt::spec::WideCopy::earned(req_sp.greedy, constrained, priced);
+    // as wide as this request's own copies have earned (a replay keeps its verifier's width)
     int copy_cap = 0, series_cap = 0;
-    if (earned && ppl == nullptr && widest > neural && available > neural) {
+    if (ppl == nullptr && widest > neural && available > neural) {
         int32_t next = 0;   // propose() names the match behind the tail, and answers the same when asked for more
         if (rt_.sfx->propose(1, &next) > 0) copy_cap = wide_copy_.cap(max_window(), widest, rt_.sfx->last_match());
-        series_cap = wide_copy_.series_cap(max_window(), widest, priced);
+        series_cap = wide_copy_.series_cap(max_window(), widest, rt_.policy->priced());
     }
-    const auto rows = [&](int cap) { return basalt::spec::SuffixDrafter::lookup_rows(neural, widest, available, earned, cap); };
+    const auto rows = [&](int cap) { return basalt::spec::SuffixDrafter::lookup_rows(neural, widest, available, cap); };
     const int most = rows(copy_cap), series_rows = rows(series_cap);
     if (most < 2) return;
     if (series_rows > neural) {
@@ -237,8 +236,7 @@ void SessionRequest::window_timing(int T, int a, bool from_sfx, Clock::time_poin
 
 void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0) {
     if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
-    if (basalt::spec::WideCopy::earned(req_sp.greedy, gguard && gguard->on(), rt_.policy->priced()))
-        wide_copy_.observe(max_window(), rt_.session().policy_window(), from_sfx, sfx_match, T, a);
+    wide_copy_.observe(max_window(), rt_.session().policy_window(), from_sfx, sfx_match, T, a);
     const basalt::model::ModelSession& s = rt_.session();
     const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
     if (s.lookup_held()) {

@@ -7,6 +7,8 @@
 #include "models/qwen4exp/backend_ext_math.cuh"
 #include "oldgpu/load_kernels.hpp"
 
+#include <type_traits>
+
 namespace basalt::models::qwen4exp::backend_ext::cuda {
 namespace {
 
@@ -20,11 +22,20 @@ constexpr int kInjects = 4;      ///< the injection's outputs (hc_chunk_covers)
 template <int kOut, int kRows>
 constexpr size_t kShared = 2 * sizeof(TileOf<kOut, kRows>);
 
+/// Pairs of BF16 weights as they lie, and as FP16.
+template <int N>
+__device__ __forceinline__ void load_pairs(uint32_t (&to)[N], const uint32_t* from) {
+    static_assert(N == 4, "a thread's weights are one 16-byte load");
+    const uint4 v = *reinterpret_cast<const uint4*>(from);
+    to[0] = v.x, to[1] = v.y, to[2] = v.z, to[3] = v.w;
+}
+__device__ __forceinline__ uint32_t bf16_halves(uint32_t pair) { return halves(__uint_as_float(pair << 16), __uint_as_float(pair & 0xffff0000u)); }
+
 /// Block (64 outputs, kRows rows, kHcSegment inputs).  A thread copies 16 values of a row and 8 or 4 codes of a weight row a
 /// step.  The matrix has few outputs, so its inputs are divided among blocks to fill the card; a block leaves its sums in
 /// a.work, [segment][row][width], and hc_down_sum_kernel adds the segments in their order.  The last block of `down` takes
-/// the injection's outputs too, in eight columns more: a tile of their own costs what 64 outputs do.
-template <int kRows>
+/// the injection's outputs too, in eight columns more: a tile of their own costs what 64 outputs do.  `Bf16`: weights in BF16.
+template <int kRows, bool Bf16>
 __global__ void __launch_bounds__(2 * kRows) hc_down_kernel(HcChunkArgs a, int width) {
     constexpr int kParts = 2 * kRows / kTileOut, kEach = kStep / kParts / 2;   // threads a weight row, pairs of codes a thread
     constexpr int kGroups = kTileOut / 8 + 1;
@@ -34,30 +45,41 @@ __global__ void __launch_bounds__(2 * kRows) hc_down_kernel(HcChunkArgs a, int w
     const int o0 = blockIdx.x * kTileOut, r0 = blockIdx.y * kRows, D = a.hc * a.n_embd;
     const bool wide = a.inject != nullptr && blockIdx.x + 1 == gridDim.x;
     const int xrow = t >> 1, wrow = t / kParts, part = t % kParts;
-    const size_t rb = static_cast<size_t>(D / 32) * kQ8Bytes;
+    const size_t rb = Bf16 ? static_cast<size_t>(D) * 2 : static_cast<size_t>(D / 32) * kQ8Bytes;
     const uint4* xp = reinterpret_cast<const uint4*>(a.xn + static_cast<size_t>(min(r0 + xrow, a.rows - 1)) * D) + 2 * (t & 1);
     const uint16_t* wp = reinterpret_cast<const uint16_t*>(a.down + (o0 + wrow) * rb);
     const bool more = wide && wrow < kInjects;   // these threads bring a row of the injection too
     const uint16_t* ip = reinterpret_cast<const uint16_t*>(a.inject + (more ? wrow : 0) * rb);
     const int first = blockIdx.z * (kHcSegment / kStep), steps = kHcSegment / kStep;
-    struct Codes { uint16_t code[kEach], scale; } wc, ic;
+    struct Codes { uint16_t code[kEach], scale; };
+    struct Pairs { uint32_t pair[kEach]; };
+    std::conditional_t<Bf16, Pairs, Codes> wc, ic;
     uint4 xa, xb;
-    const auto codes = [&](Codes& c, const uint16_t* row, int k) {
-        const uint16_t* block = row + k * (kQ8Bytes / 2);
-        c.scale = block[0];
+    const auto codes = [&](auto& c, const uint16_t* row, int k) {
+        if constexpr (Bf16) {
+            load_pairs(c.pair, reinterpret_cast<const uint32_t*>(row + k * kStep) + kEach * part);
+        } else {
+            const uint16_t* block = row + k * (kQ8Bytes / 2);
+            c.scale = block[0];
 #pragma unroll
-        for (int i = 0; i < kEach; ++i) c.code[i] = block[1 + kEach * part + i];
+            for (int i = 0; i < kEach; ++i) c.code[i] = block[1 + kEach * part + i];
+        }
     };
     const auto load = [&](int k) {
         xa = xp[4 * k], xb = xp[4 * k + 1];
         codes(wc, wp, k);
         if (more) codes(ic, ip, k);
     };
-    const auto put = [&](uint16_t* row, const Codes& c) {
+    const auto put = [&](uint16_t* row, const auto& c) {
         uint32_t* ws = reinterpret_cast<uint32_t*>(row) + kEach * part;
-        const float f = __half2float(__ushort_as_half(c.scale));
+        if constexpr (Bf16) {
 #pragma unroll
-        for (int i = 0; i < kEach; ++i) ws[i] = halves(static_cast<float>(static_cast<int8_t>(c.code[i] & 255)) * f, static_cast<float>(static_cast<int8_t>(c.code[i] >> 8)) * f);
+            for (int i = 0; i < kEach; ++i) ws[i] = bf16_halves(c.pair[i]);
+        } else {
+            const float f = __half2float(__ushort_as_half(c.scale));
+#pragma unroll
+            for (int i = 0; i < kEach; ++i) ws[i] = halves(static_cast<float>(static_cast<int8_t>(c.code[i] & 255)) * f, static_cast<float>(static_cast<int8_t>(c.code[i] >> 8)) * f);
+        }
     };
     if (more)   // the last group's other outputs
 #pragma unroll
@@ -108,14 +130,14 @@ __global__ void hc_down_sum_kernel(HcChunkArgs a, int width, int segments) {
     if (o < a.lr) {
         const float v = math::silu(sum / static_cast<float>(a.hc));
         a.lo[static_cast<size_t>(r) * a.lr + o] = v;
-        lo_half(a, width, segments)[static_cast<size_t>(r) * a.lr + o] = __half_as_ushort(__float2half_rn(fminf(fmaxf(v, -kMost), kMost)));
+        lo_half(a, width, segments)[static_cast<size_t>(r) * a.lr + o] = __half_as_ushort(__float2half_rn(basalt::kernels::half_held(v)));
     } else {
         a.inject_out[static_cast<size_t>(r) * a.hc + o - a.lr] = sum;
     }
 }
 
 /// Block (16 residual columns, kRows rows): its 64 outputs are the 16 columns of each of the 4 streams, which it mixes.
-template <int kRows>
+template <int kRows, bool Bf16>
 __global__ void __launch_bounds__(2 * kRows) hc_up_kernel(HcChunkArgs a, const uint16_t* __restrict__ lo) {
     using T = TileOf<kTileOut, kRows>;
     constexpr int kParts = 2 * kRows / kTileOut, kEach = kStep / kParts;   // threads a weight row, codes a thread
@@ -124,15 +146,20 @@ __global__ void __launch_bounds__(2 * kRows) hc_up_kernel(HcChunkArgs a, const u
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * 16, r0 = blockIdx.y * kRows, N = a.n_embd;
     const int xrow = t >> 1, wrow = t / kParts, part = t % kParts;
-    const size_t rb = static_cast<size_t>(a.lr / 256) * kQ6Bytes;
+    const size_t rb = Bf16 ? static_cast<size_t>(a.lr) * 2 : static_cast<size_t>(a.lr / 256) * kQ6Bytes;
     const uint4* xp = reinterpret_cast<const uint4*>(lo + static_cast<size_t>(min(r0 + xrow, a.rows - 1)) * a.lr) + 2 * (t & 1);
     const uint8_t* wp = a.up + (static_cast<size_t>(wrow >> 4) * N + d0 + (wrow & 15)) * rb;
     const int steps = a.lr / kStep;
     uint4 xa, xb;
     uint8_t low[kEach], high[kEach];
     float scale;   // of the 16 values this thread's lie in
+    uint32_t pair[kEach / 2];   // of BF16 weights, in place of the codes
     const auto load = [&](int k) {
         xa = xp[4 * k], xb = xp[4 * k + 1];
+        if constexpr (Bf16) {
+            load_pairs(pair, reinterpret_cast<const uint32_t*>(wp) + k * (kStep / 2) + kEach / 2 * part);
+            return;
+        }
         const uint8_t* block = wp + (k >> 3) * kQ6Bytes;
         const int half = (k >> 2) & 1, quarter = k & 3;
         const uint8_t* ql = block + half * 64 + (quarter & 1) * 32 + kEach * part;
@@ -145,8 +172,13 @@ __global__ void __launch_bounds__(2 * kRows) hc_up_kernel(HcChunkArgs a, const u
     const auto store = [&](T& d, int k) {
         uint4* xs = reinterpret_cast<uint4*>(d.x[xrow]) + 2 * (t & 1);
         xs[0] = xa, xs[1] = xb;
-        const int quarter = k & 3, nib = (quarter >> 1) * 4, up2 = 2 * quarter;
         uint32_t* ws = reinterpret_cast<uint32_t*>(d.w[wrow]) + kEach / 2 * part;
+        if constexpr (Bf16) {
+#pragma unroll
+            for (int i = 0; i < kEach / 2; ++i) ws[i] = bf16_halves(pair[i]);
+            return;
+        }
+        const int quarter = k & 3, nib = (quarter >> 1) * 4, up2 = 2 * quarter;
         const auto value = [&](int i) { return static_cast<float>(static_cast<int>(((low[i] >> nib) & 15) | (((high[i] >> up2) & 3) << 4)) - 32) * scale; };
 #pragma unroll
         for (int i = 0; i < kEach / 2; ++i) ws[i] = halves(value(2 * i), value(2 * i + 1));
@@ -186,29 +218,30 @@ __global__ void __launch_bounds__(2 * kRows) hc_up_kernel(HcChunkArgs a, const u
     }
 }
 
-template <int kRows>
+template <int kRows, bool Bf16>
 void launch_products(cudaStream_t stream, const HcChunkArgs& a) {
     const unsigned row_tiles = static_cast<unsigned>((a.rows + kRows - 1) / kRows);
     const int outs = a.lr + (a.inject != nullptr ? a.hc : 0), width = (outs + kTileOut - 1) / kTileOut * kTileOut, segments = a.hc * a.n_embd / kHcSegment;
-    hc_down_kernel<kRows><<<dim3(static_cast<unsigned>(a.lr / kTileOut), row_tiles, static_cast<unsigned>(segments)), 2 * kRows, kShared<kTileOut + 8, kRows>, stream>>>(a, width);
+    hc_down_kernel<kRows, Bf16><<<dim3(static_cast<unsigned>(a.lr / kTileOut), row_tiles, static_cast<unsigned>(segments)), 2 * kRows, kShared<kTileOut + 8, kRows>, stream>>>(a, width);
     hc_down_sum_kernel<<<static_cast<unsigned>((static_cast<int64_t>(a.rows) * outs + kThreads - 1) / kThreads), kThreads, 0, stream>>>(a, width, segments);
-    hc_up_kernel<kRows><<<dim3(static_cast<unsigned>(a.n_embd / 16), row_tiles), 2 * kRows, kShared<kTileOut, kRows>, stream>>>(a, lo_half(a, width, segments));
+    hc_up_kernel<kRows, Bf16><<<dim3(static_cast<unsigned>(a.n_embd / 16), row_tiles), 2 * kRows, kShared<kTileOut, kRows>, stream>>>(a, lo_half(a, width, segments));
 }
 
 }  // namespace
 
 void hc_chunk_products(cudaStream_t stream, const HcChunkArgs& a) {
-    if (a.tall && a.rows > kTileRows) launch_products<kTallRows>(stream, a);
-    else launch_products<kTileRows>(stream, a);
+    if (a.bf16) launch_products<kTileRows, true>(stream, a);   // BF16 weights in the usual tiles only: tall ones were not tried
+    else if (a.tall && a.rows > kTileRows) launch_products<kTallRows, false>(stream, a);
+    else launch_products<kTileRows, false>(stream, a);
 }
 
 cudaError_t load_hc_chunk(bool tall) {
-    oldgpu::load_kernels(hc_down_kernel<kTileRows>, hc_down_sum_kernel, hc_up_kernel<kTileRows>);
+    oldgpu::load_kernels(hc_down_kernel<kTileRows, false>, hc_down_kernel<kTileRows, true>, hc_down_sum_kernel, hc_up_kernel<kTileRows, false>, hc_up_kernel<kTileRows, true>);
     if (!tall) return cudaSuccess;
     // tall tiles take more shared memory than a kernel gets unasked: 51 and 52 KB, of the 64 KB these cards have
-    cudaError_t e = cudaFuncSetAttribute(hc_down_kernel<kTallRows>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kShared<kTileOut + 8, kTallRows>));
-    if (e == cudaSuccess) e = cudaFuncSetAttribute(hc_up_kernel<kTallRows>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kShared<kTileOut, kTallRows>));
-    if (e == cudaSuccess) oldgpu::load_kernels(hc_down_kernel<kTallRows>, hc_up_kernel<kTallRows>);
+    cudaError_t e = cudaFuncSetAttribute(hc_down_kernel<kTallRows, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kShared<kTileOut + 8, kTallRows>));
+    if (e == cudaSuccess) e = cudaFuncSetAttribute(hc_up_kernel<kTallRows, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kShared<kTileOut, kTallRows>));
+    if (e == cudaSuccess) oldgpu::load_kernels(hc_down_kernel<kTallRows, false>, hc_up_kernel<kTallRows, false>);
     return e;
 }
 

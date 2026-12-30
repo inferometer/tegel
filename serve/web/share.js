@@ -10,13 +10,13 @@ function makeNoise(seed){const r=mulberry(seed),P=[];for(let i=0;i<256*256;i++)P
  const v=(x,y)=>{const xi=Math.floor(x),yi=Math.floor(y),fx=sm(x-xi),fy=sm(y-yi);
   return (g(xi,yi)*(1-fx)+g(xi+1,yi)*fx)*(1-fy)+(g(xi,yi+1)*(1-fx)+g(xi+1,yi+1)*fx)*fy};
  return(x,y)=>{let a=0,amp=.5,f=1;for(let o=0;o<5;o++){a+=amp*v(x*f,y*f);f*=2;amp*=.5}return a/.97}}
-const ramp=t=>{ // 0..1 : deep ember -> ember -> hot yellow
- const st=[[0,[184,64,26]],[.5,[242,102,43]],[1,[255,181,71]]];
+const ramp=t=>{ // 0..1 : deep salmon -> salmon -> amber
+ const st=[[0,[176,72,77]],[.5,[239,118,122]],[1,[238,184,104]]];
  for(let i=1;i<st.length;i++)if(t<=st[i][0]){const a=st[i-1],b=st[i],u=(t-a[0])/(b[0]-a[0]);return a[1].map((c,k)=>Math.round(c+(b[1][k]-c)*u))}
  return st[2][1]};
 const ST=[null,[[3,2]],[[2,1]],[[3,1]],[[0,1]],[[3,0],[2,1]],[[0,2]],[[3,0]],[[3,0]],[[0,2]],[[0,1],[3,2]],[[0,1]],[[3,1]],[[2,1]],[[3,2]],null];
 /* The contour terrain, one copy for the Share card and the locked screen: a fresh noise field with an elongated ridge, contour lines
-   (grey, then ember on the high ones) faded by opt.fade(x,y,hot) in 0..1, a base fill and a balanced grain. c is the canvas, W x H the
+   (grey, then salmon on the high ones) faded by opt.fade(x,y,hot) in 0..1, a base fill and a balanced grain. c is the canvas, W x H the
    layout size (the backing store is W*dpr), opt.ridge = [cx0,cxSpan,cy0,cySpan] in 0..1 of the canvas. */
 function drawTerrain(c,W,H,dpr,opt){
  c.width=W*dpr;c.height=H*dpr;const x=c.getContext("2d");x.scale(dpr,dpr);
@@ -122,10 +122,10 @@ function fit(x, text, weight, px, family, w) { for (; px > 12; px--) { x.font = 
 function drawSalty(c, d) {
  const W = 1200, H = 630, x = c.getContext("2d"), p = POSES[d.pose];
  x.fillStyle = "#12161A"; x.fillRect(0, 0, W, H);
- // one seamless ground: an ember glow behind Salty that fades out toward the text, faint rays from the same place
+ // one seamless ground: a salmon glow behind Salty that fades out toward the text, faint rays from the same place
  const cx = 970, cy = 285;
  let g = x.createRadialGradient(cx, cy, 0, cx, cy, 640);
- [[0, "rgba(242,102,43,.95)"], [.22, "rgba(184,64,26,.75)"], [.5, "rgba(58,26,16,.55)"], [1, "rgba(18,22,26,0)"]].forEach(([o, col]) => g.addColorStop(o, col));
+ [[0, "rgba(239,118,122,.95)"], [.22, "rgba(176,72,77,.75)"], [.5, "rgba(58,26,28,.55)"], [1, "rgba(18,22,26,0)"]].forEach(([o, col]) => g.addColorStop(o, col));
  x.fillStyle = g; x.fillRect(0, 0, W, H);
  g = x.createRadialGradient(cx, cy, 0, cx, cy, 700); g.addColorStop(0, "rgba(255,241,214,.10)"); g.addColorStop(1, "rgba(255,241,214,0)"); x.fillStyle = g;
  for (let a = 0; a < 360; a += 15) { const r0 = a * Math.PI / 180, r1 = r0 + Math.PI / 36;
@@ -135,8 +135,8 @@ function drawSalty(c, d) {
  const rnd = mulberry(0x5a17 + d.pose.length * 977), star = (sx, sy, r, col) => { x.fillStyle = col; x.beginPath(); x.moveTo(sx, sy - r);
   x.quadraticCurveTo(sx, sy, sx + r, sy); x.quadraticCurveTo(sx, sy, sx, sy + r); x.quadraticCurveTo(sx, sy, sx - r, sy); x.quadraticCurveTo(sx, sy, sx, sy - r); x.fill(); };
  for (let i = 0; i < 26; i++) { const sx = 20 + rnd() * 1160, sy = 20 + rnd() * 590, near = Math.max(0, 1 - Math.hypot(sx - cx, sy - cy) / 700);
-  if (rnd() < .4 && sx > 700) star(sx, sy, 4 + rnd() * 6, `rgba(255,197,102,${.22 + .45 * near})`);
-  else { x.fillStyle = `rgba(255,181,71,${.2 + .4 * near})`; x.beginPath(); x.arc(sx, sy, 1 + rnd() * 1.8, 0, Math.PI * 2); x.fill(); } }
+  if (rnd() < .4 && sx > 700) star(sx, sy, 4 + rnd() * 6, `rgba(242,202,142,${.22 + .45 * near})`);
+  else { x.fillStyle = `rgba(238,184,104,${.2 + .4 * near})`; x.beginPath(); x.arc(sx, sy, 1 + rnd() * 1.8, 0, Math.PI * 2); x.fill(); } }
  x.restore();
  // Salty: a pose's place is given in a 406 x 494 window, here scaled by S about that window's middle
  const S = 1.15, ox = cx - 203 * S, oy = 286 - 247 * S;
@@ -152,21 +152,21 @@ function drawSalty(c, d) {
  fit(x, d.model, 700, 46, "Geist", R - L); x.fillStyle = "#E9ECEE"; x.fillText(d.model, L, 138);
  const [ver, commit] = String(d.build || "").split(" \u00b7 ");
  x.font = '400 19px Geist'; x.fillStyle = "#A7B0B8"; x.fillText(d.date, L, 172);
- // the divider, a spell's trail: a spark, then a glowing line that tapers out, with a few embers along it
+ // the divider, a spell's trail: a spark, then a glowing line that tapers out, with a few sparks along it
  const DY = 204;
- x.save(); x.shadowColor = "#F2662B"; x.shadowBlur = 10;
- g = x.createLinearGradient(L + 14, 0, R, 0); g.addColorStop(0, "#FFC566"); g.addColorStop(.35, "#F2662B"); g.addColorStop(1, "rgba(242,102,43,0)"); x.fillStyle = g;
+ x.save(); x.shadowColor = "#EF767A"; x.shadowBlur = 10;
+ g = x.createLinearGradient(L + 14, 0, R, 0); g.addColorStop(0, "#F2CA8E"); g.addColorStop(.35, "#EF767A"); g.addColorStop(1, "rgba(239,118,122,0)"); x.fillStyle = g;
  x.beginPath(); x.moveTo(L + 14, DY - 1.5); x.lineTo(R, DY); x.lineTo(L + 14, DY + 1.5); x.closePath(); x.fill();
- x.fillStyle = "#FFE3A3"; x.beginPath(); x.moveTo(L + 6, DY - 9); x.quadraticCurveTo(L + 6, DY, L + 15, DY); x.quadraticCurveTo(L + 6, DY, L + 6, DY + 9);
+ x.fillStyle = "#F8E3C3"; x.beginPath(); x.moveTo(L + 6, DY - 9); x.quadraticCurveTo(L + 6, DY, L + 15, DY); x.quadraticCurveTo(L + 6, DY, L + 6, DY + 9);
  x.quadraticCurveTo(L + 6, DY, L - 3, DY); x.quadraticCurveTo(L + 6, DY, L + 6, DY - 9); x.fill();
- for (const [ex, ey, er, ea] of [[L + 120, DY - 6, 1.6, .9], [L + 230, DY + 5, 1.2, .7], [L + 360, DY - 5, 1.1, .5], [L + 470, DY + 4, .9, .35]]) { x.fillStyle = `rgba(255,197,102,${ea})`; x.beginPath(); x.arc(ex, ey, er, 0, Math.PI * 2); x.fill(); }
+ for (const [ex, ey, er, ea] of [[L + 120, DY - 6, 1.6, .9], [L + 230, DY + 5, 1.2, .7], [L + 360, DY - 5, 1.1, .5], [L + 470, DY + 4, .9, .35]]) { x.fillStyle = `rgba(242,202,142,${ea})`; x.beginPath(); x.arc(ex, ey, er, 0, Math.PI * 2); x.fill(); }
  x.restore();
  const n = (v, dp) => v == null ? "-" : v.toLocaleString("en-US", { minimumFractionDigits: dp, maximumFractionDigits: dp });
  if (d.bench) {
  [["conv", "Conversation"], ["struct", "Structured JSON"], ["prose", "Prose"], ["prefill", "Prefill (16K)"]].forEach(([id, label], i) => {
   const cy = 256 + i * 66, r = d.bench.rows[id];
   x.fillStyle = "#1E252B"; x.beginPath(); x.roundRect(L, cy - 22, 44, 44, 11); x.fill();
-  x.save(); x.translate(L + 10, cy - 12); x.strokeStyle = "#FFB547"; x.lineWidth = 2; x.lineCap = "round"; x.lineJoin = "round"; x.stroke(new Path2D(ICONS[id])); x.restore();
+  x.save(); x.translate(L + 10, cy - 12); x.strokeStyle = "#EEB868"; x.lineWidth = 2; x.lineCap = "round"; x.lineJoin = "round"; x.stroke(new Path2D(ICONS[id])); x.restore();
   x.font = '600 22px Geist'; x.fillStyle = "#E9ECEE"; x.fillText(label, L + 60, cy + 8);
   x.font = '500 15px "Geist Mono"'; x.fillStyle = "#7E8993"; x.textAlign = "right"; x.fillText("tok/s", R, cy + 10); const uw = x.measureText("tok/s").width;
   x.font = '700 34px "Geist Mono"'; x.fillStyle = "#FFF1D6"; x.fillText(n(r && r.tps, id === "prefill" ? 0 : 1), R - uw - 8, cy + 10); x.textAlign = "left";

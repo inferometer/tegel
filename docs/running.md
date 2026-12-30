@@ -207,7 +207,7 @@ the page always shows:
 - Experts: where the last request's expert lookups were served (VRAM, a peer card, CPU and RAM, the SSD), as a legend that adds up to 100% (the SSD is the share of the request's routed lookups
   whose expert had to be read from the file, counted once per read; a later lookup of that RAM copy counts as CPU and RAM), and a map
   of 640 experts sampled evenly from every layer (`experts_map`): its colour is where the expert lives now, its brightness how often
-  decode looked it up lately, an ember edge a lookup off the GPUs in the last second. A dense model shows its weights by bytes.
+  decode looked it up lately; a glow and sparks mark what is busier than most right now. A dense model shows its weights by bytes.
   Experts on the SSD turn the heading amber.
 - With no model loaded, a slow field of basalt columns on its own (8 frames a second, paused while the tab is hidden, one still
   frame under reduced motion).
@@ -290,7 +290,8 @@ on, the one kept is logged when a newer one replaces it. Its next turn may read 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder: a loaded one
 after five minutes without a request, any when it has to leave RAM, when the model goes to sleep and at exit. A crash costs one read of the
 turns since the last save. [SSD wear](oldgpu/SSD_WEAR.md) says how much that writes. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
-they were made with (a server with another `--kv` neither reads nor removes them, except to keep the budget), and checked by hash; a bad file is deleted. They hold the text of your chats, readable by your own user only
+they were made with (a server with another `--kv`, or for Qwen4 on an older card another form of `--prompt-attention` or `--row-inputs`, neither reads nor removes
+them, except to keep the budget), and checked by hash; a bad file is deleted. They hold the text of your chats, readable by your own user only
 (0600); [where they lie and how to delete them](oldgpu/SSD_WEAR.md#where-they-lie-and-who-can-read-them). The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A chat restored this way can go on with other words than one that was never restarted: what is taken up ends at the last prompt, so the
@@ -413,9 +414,12 @@ runs to its end first (between two batch windows when slots decode): the call wa
 read again by the turn that would have resumed it. What the cache does not hold stays: a slot's own conversation, kept in VRAM for its
 next turn, and the checkpoints of the live conversation. Files of other settings in the same `--conversation-cache-dir` stay too.
 Servers of one model may share the folder: each resumes what the others stored there, as long as their K/V has the same format and, for
-Qwen4 on an older card, they run the same block drafter (`--mtp`) or all run without one: its context is a part of a stored chat.
+Qwen4 and NemoChonk on an older card, they run the same block drafter (`--mtp`) or all run without one: its context is a part of a stored chat.
+So chats stored before you add, change or leave out such a drafter are read again.
 On cards before Blackwell, chats stored before commit 65d0a12e7 (28 December 2026) are read again once: their files do not say how the K/V is
 laid out, so no server takes them. They count for the budget until newer ones push them out, or until you delete the folder.
+The same holds once for Qwen4-35B-A3B's chats from before Tegel 0.16.0 when every card of the run is an RTX 20 or RTX 30: they were read with
+`--prompt-attention accurate`, the default of that time, and it is `fast` now. A server with `accurate` still takes them.
 `409` says the model is not loaded or asleep, or has no cache; `503` that the engine cannot be asked and `504` that it did not answer in
 time. A clear already sent still runs. A retry waits for the earlier reply before sending another clear. If that
 wait uses the timeout, the server returns `504` without sending the retry.
@@ -425,6 +429,10 @@ wait uses the timeout, the server returns `504` without sending the retry.
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:
 
 - `--vram-reserve-mib` below 256 is raised to 256 on Windows and WSL2 (128 on Linux), and the start log says so: less free VRAM makes the driver page GPU memory.
+- Every start says what it left: `RAM: 42.1 GiB were available, the load took 37.0, 5.1 GiB stay for everything else
+  (--ram-reserve-mib 2048)`, and warns when less than 4 GiB, or a tenth of the machine's RAM, stays, with the reserve that
+  keeps that much. The guided setup writes `ram-reserve-mib` as the free RAM that the model does not need, a tenth of the
+  machine's RAM at most and 2048 at least, and says so where less than 4 GB stay for other programs.
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. On Linux the full reserve applies
   to host RAM and shared ancestor cgroups. Only the process's own visible cgroup caps its reserve at 2048 MiB.
   The engine allocates its host buffers

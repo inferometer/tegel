@@ -2,6 +2,7 @@
 // The depth mix, the controller and the convolution's arithmetic are adapted from PolyStrata
 // src/poly/kernels_inkling.cu (MIT; see THIRD_PARTY_LICENSES).
 #include "models/inkling2/oldgpu/cells.cuh"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "models/inkling2/oldgpu/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -19,11 +20,6 @@ constexpr int WARP = 32;
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
     for (int o = WARP / 2; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o, WARP);
-    return x;
-}
-__device__ __forceinline__ float warp_max(float x) {
-#pragma unroll
-    for (int o = WARP / 2; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o, WARP));
     return x;
 }
 __device__ __forceinline__ float4 ld4(const float* p, size_t i) { return *reinterpret_cast<const float4*>(p + i); }
@@ -177,7 +173,8 @@ struct KvArgs {
 constexpr int CLIP_HEADS = kHeadDim / WARP;   // of a block
 // A block a key/value head of a row (y), first the keys', then the values', a thread a value; behind them the clips'.
 __global__ void __launch_bounds__(kHeadDim) kv_kernel(KvArgs a) {
-    __shared__ float part[kHeadDim / WARP], most[kHeadDim / WARP];
+    __shared__ float part[kHeadDim / WARP];
+    __shared__ uint32_t most[kHeadDim / WARP];
     const int g = blockIdx.x % a.kv_heads, which = blockIdx.x / a.kv_heads, row = blockIdx.y, d = threadIdx.x, lane = d % WARP;
     if (which > 1) {
         int head = (blockIdx.x - 2 * a.kv_heads) * CLIP_HEADS + d / WARP, k = 0;
@@ -205,13 +202,15 @@ __global__ void __launch_bounds__(kHeadDim) kv_kernel(KvArgs a) {
         reinterpret_cast<half*>(a.cache[which])[cell * n + c] = __float2half(val);
         return;
     }
-    const float mine = warp_max(fabsf(val));
+    uint32_t mine = basalt::kernels::magnitude_bits(val);   // infinity and NaN are the largest: such a group's scale is no number
+#pragma unroll
+    for (int o = WARP / 2; o; o >>= 1) mine = max(mine, __shfl_xor_sync(0xffffffffu, mine, o));
     if (lane == 0) most[d / WARP] = mine;
     __syncthreads();
-    float top = 0.0f;
+    uint32_t top = 0;
 #pragma unroll
-    for (int w = 0; w < kKvGroup / WARP; ++w) top = fmaxf(top, most[d / kKvGroup * (kKvGroup / WARP) + w]);
-    const half scale = __float2half(top / 127.0f);
+    for (int w = 0; w < kKvGroup / WARP; ++w) top = max(top, most[d / kKvGroup * (kKvGroup / WARP) + w]);
+    const half scale = __float2half(__uint_as_float(top) / 127.0f);
     const float s = __half2float(scale);
     uint8_t* to = const_cast<uint8_t*>(Int8Cells::head(a.cache[which], cell, a.kv_heads, g));
     reinterpret_cast<int8_t*>(to)[d] = (int8_t) (s > 0.0f ? max(-127, min(127, __float2int_rn(val / s))) : 0);

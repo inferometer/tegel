@@ -1,5 +1,5 @@
-// src/models/qwen4exp/oldgpu_block_pack.cpp - see oldgpu_block_pack.hpp.
-#include "models/qwen4exp/oldgpu_block_pack.hpp"
+// src/oldgpu/block_pack.cpp - see block_pack.hpp.
+#include "oldgpu/block_pack.hpp"
 #include "oldgpu/gqa.hpp"
 
 #include "basalt/backend/types.hpp"
@@ -8,7 +8,7 @@
 #include <climits>
 #include <utility>
 
-namespace basalt::models::qwen4exp {
+namespace basalt::oldgpu {
 namespace {
 
 using backend::QuantFormat;
@@ -58,12 +58,13 @@ bool whole(const core::Json* v, int& out) {
 
 }  // namespace
 
-bool BlockPack::open(const core::Json& meta, const uint8_t* section, uint64_t bytes, int64_t n_layers, int64_t n_embd, int64_t n_vocab, std::string& err) {
+bool BlockPack::open(const core::Json& meta, const uint8_t* section, uint64_t bytes, int64_t n_layers, int64_t n_embd, int64_t n_vocab, std::string& err, bool readouts) {
     const core::Json* d = meta.get("dflash2");
     const core::Json* tensors = d != nullptr ? d->get("tensors") : nullptr;
     const core::Json* targets = d != nullptr ? d->get("target_layers") : nullptr;
     const core::Json *theta = d != nullptr ? d->get("rope_theta") : nullptr, *eps = d != nullptr ? d->get("eps") : nullptr, *causal = d != nullptr ? d->get("causal") : nullptr;
-    basalt::oldgpu::Dflash2Shape& s = shape_;
+    const core::Json* mode = d != nullptr ? d->get("tap_mode") : nullptr;
+    Dflash2Shape& s = shape_;
     if (tensors == nullptr || !tensors->is_object() || targets == nullptr || !targets->is_array() || targets->count != targets->items.size() || theta == nullptr ||
         !theta->is_number() || eps == nullptr || !eps->is_number() || causal == nullptr || !whole(d->get("layers"), s.layers) || !whole(d->get("block"), s.block) ||
         !whole(d->get("mask_token_id"), s.mask_id) || !whole(d->get("window"), s.window) || !whole(d->get("heads"), s.n_head) || !whole(d->get("kv_heads"), s.n_kv) ||
@@ -76,14 +77,16 @@ bool BlockPack::open(const core::Json& meta, const uint8_t* section, uint64_t by
         s.window < 1 || s.taps < 1 || s.taps > 32 || s.mask_id >= n_vocab)
         return err = "a drafter of a shape this runtime does not run", false;
     const int group = s.n_head / s.n_kv;
-    if (s.hd != basalt::oldgpu::gqa::kDim || (group != 4 && group != 8 && group != 16))   // the attention kernels are written for these
+    if (s.hd != gqa::kDim || (group != 4 && group != 8 && group != 16))   // the attention kernels are written for these
         return err = "a drafter with heads of " + std::to_string(s.hd) + " values, " + std::to_string(group) + " to a key head: this runtime has 128 values and 4, 8 or 16", false;
+    if (readouts != (mode != nullptr && mode->is_string() && mode->s == "readout")) return err = "a drafter made for another kind of model: its target layers' rows are taken elsewhere", false;
     layers_.clear();
     for (const core::Json& t : targets->items) {
         int layer = 0;
-        if (!whole(&t, layer) || layer + 1 >= n_layers) return err = "a target layer outside the model", false;
-        if (!layers_.empty() && layer < layers_.back()) return err = "the drafter's target layers are not in rising order", false;
-        layers_.push_back(layer + 1);   // the layer after a target reads the rows it left
+        if (!whole(&t, layer) || layer > n_layers || (!readouts && layer + 1 >= n_layers)) return err = "a target layer outside the model", false;
+        if (!readouts) ++layer;   // the layer after a target reads the rows it left
+        if (!layers_.empty() && layer <= layers_.back()) return err = "the drafter's target layers are not in rising order", false;
+        layers_.push_back(layer);
     }
     records_.clear();
     for (const auto& [name, t] : tensors->members) {
@@ -116,8 +119,8 @@ uint64_t BlockPack::host_bytes(const std::string& path) {
     return std::min(bytes, file.file_bytes());
 }
 
-basalt::oldgpu::Tensors BlockPack::tensors() const {
-    return [this](const std::string& name, basalt::oldgpu::PackTensor& out) {
+Tensors BlockPack::tensors() const {
+    return [this](const std::string& name, PackTensor& out) {
         constexpr int kF32 = static_cast<int>(QuantFormat::F32);
         if (const auto r = records_.find(name); r != records_.end()) return out = {r->second.type, r->second.at, r->second.bytes}, true;
         if (!name.ends_with(".scale")) return false;   // a matrix's scale lies in its record
@@ -127,4 +130,4 @@ basalt::oldgpu::Tensors BlockPack::tensors() const {
     };
 }
 
-}  // namespace basalt::models::qwen4exp
+}  // namespace basalt::oldgpu

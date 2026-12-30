@@ -41,9 +41,45 @@ a GTX 10 card.
   encoder's kernels agree with plain loops on a small made-up tower (RTX 3070). On the release's weights the card's rows and the
   CPU's differ by at most 0.3 % of the largest value for a picture of 24 cells and 1.7 % for one of 108 cells (RTX 3070, noise as
   the picture, commit 63f92af94; the test allows 2 %). `--vision` warns at the start that pictures are untested with this model.
-- **No drafter:** the pack holds none. The server verifies up to 4 tokens a pass where a
+- **Lookup windows:** the server verifies several tokens a pass where a
   reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain
-  decoding. `--spec N` sets the window (2 to 8), `--spec 0` or `--suffix-draft 0` turns it off.
+  decoding. A request's copies start at up to `--spec N` rows (2 to 8, default 4), or at 8 behind a match of 8 or more tokens, and
+  widen up to 16 while they hold; a periodic series may start at 16. `--spec 0` or `--suffix-draft 0` turns the windows off. Beside
+  their logits these rows take no VRAM of their own. The logits
+  of 96 tokens behind 4,000 are the same in windows of 1, 4, 16 and 32 rows (RTX 3070 and RTX 2070 SUPER with the blocks divided, a trial
+  build of 801f4d4af that takes 32).
+- **Drafter:** the pack holds none, and without `--mtp` nothing is drafted by a model. `--mtp FILE` takes one from a file of its own, which you
+  make from the public DFlash 2 drafter
+  ([tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2), Mistral 5 Ecosystem
+  Open-Weight License, as the model) as the [model file](../model-file/mistral5.md#a-drafter-for-the-gguf-pack) page says. It
+  proposes up to 3 tokens a pass, which the model checks in one window of up to 4; a copy the lookup finds may take the window
+  instead, as wide as above. The tokens stay those of plain decoding: a row of a window has the bits of a single row,
+  and the recurrent state goes back to the last token that held. A kept chat keeps the drafter's context; a checkpoint taken
+  inside a long prompt on the split has none, and drafts then begin with the tokens that follow it. With `--max-running` it drafts
+  for a chat that writes alone.
+  - **What it takes:** 494 MiB of VRAM kept free on the second card (calculated). With a helper these are the places of about 155
+    experts there, those used least; the main card gives up nothing, and its prompt chunks stay as long. On a split the layers
+    divide anew, so both cards hold fewer experts: 57 and 109 fewer at a context of 36,864, where the chunks stayed as long. On a
+    single card of 8 GB it is a fifth of the experts or more, prompts may be read in shorter chunks, and the start warns; the
+    longest context there falls from about 165,000 to about 110,000 (calculated), and no speed was measured. In RAM a checkpoint
+    takes 41.4 MiB in place of 30.2, so the server keeps fewer of them (21 in place of 33 at 262,144 with 64 GB). The start takes
+    about 3 s more, in which it times each width of a window and a draft; `--reproducible` skips that. Drafting pauses where it
+    does not pay.
+  - **Speed,** RTX 3070 (PCIe 4.0 x8, 220 W, it also drives the display) with RTX 2070 SUPER (PCIe 3.0 x8, 240 W) as a helper, 64 GB
+    of RAM, UD-Q4_K_XL, `--kv fp8`, context 262,144, a server with one request at a time, greedy; 16,427 to 17,675 tokens read cold,
+    then 256 written. Lookup drafting alone against the drafter with it, the mean of two starts each in the order A B B A, the same
+    texts in all of them (67a712ca5, which still allowed copies of 8 rows):
+
+    | Text | Written, tok/s | Read, tok/s |
+    |---|---|---|
+    | chat | 48.5 to 50.6 (+4.5 %) | 1,792 to 1,778 |
+    | code | 53.4 to 59.5 (+11.6 %) | 1,868 to 1,852 |
+    | story | 51.9 to 53.6 (+3.4 %) | 1,832 to 1,836 |
+
+    The chat text drafts badly: about half of the 84 to 87 steps of its first half took no draft, and each still paid the
+    drafter's 2.4 ms. The split, and a helper with FP16 K/V, were run too: the texts are
+    the same there, but no table is given, since other work on the PC may have run beside them. As an indication, code and the story
+    gained as here or more, and chat came out between 2 % slower and 4 % faster.
 - **Several chats at once:** one request runs at a time unless `--max-running N` (2 to 4, with `--serve`) asks for more; a
   larger N runs 4, with a warning. Each
   chat then has its own recurrent state on the cards (30 MiB), and as much is kept free for its checkpoint; the start line says

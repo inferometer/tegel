@@ -52,7 +52,7 @@ def page_routes(router, shared):
             build = router.build()
             version = build["version"] if build else None
             if version:
-                props["build_info"] = "basalt " + str(version)
+                props["build_info"] = "tegel " + str(version)
             # "video" only where a video can be read: image input on, a model that reads video, FFmpeg found
             props["basalt"] = {"version": str(version) if version else None,
                                "capabilities": list(CAPABILITIES) + (["video"] if svc.video_on() else [])}

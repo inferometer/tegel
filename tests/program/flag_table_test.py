@@ -73,10 +73,14 @@ CASES = [
     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone
     ("-", ["--max-new"], 2, "--max-new needs a value"),
     # a choice a model's adapter stores in the common options: the value must arrive, not only be accepted
-    ("gemma4", [], None, "prompt_attention_fast=false"),
+    ("gemma4", [], None, "prompt_attention_fast=false"),                              # auto is accurate there
+    ("gemma4", ["--prompt-attention", "auto"], None, "prompt_attention_fast=false"),
     ("gemma4", ["--prompt-attention", "accurate"], None, "prompt_attention_fast=false"),
     ("gemma4", ["--prompt-attention", "fast"], None, "prompt_attention_fast=true"),
-    ("gemma4", ["--prompt-attention", "quick"], 2, "--prompt-attention: accurate or fast, got 'quick'"),
+    ("gemma4", ["--prompt-attention", "quick"], 2, "--prompt-attention: auto, accurate or fast, got 'quick'"),
+    ("qwen4exp", [], None, 'qwen4exp.prompt_attention="auto"'),                       # the runtime knows model and cards: oldgpu_plan_test
+    ("qwen4exp", ["--prompt-attention", "accurate"], None, 'qwen4exp.prompt_attention="accurate"'),
+    ("qwen4exp", ["--prompt-attention", "fast"], None, 'qwen4exp.prompt_attention="fast"'),
     ("gemma4", ["--written-attention", "cores"], 2, "unknown argument: --written-attention"),
     ("gemma4", [], None, "side_queues=\"auto\""),
     ("gemma4", ["--side-queues", "on"], None, "side_queues=\"on\""),
@@ -94,6 +98,9 @@ CASES = [
     ("museglimmer", ["--written-attention", "fp32"], None, "written_attention_cores=false"),
     ("museglimmer", ["--written-attention", "cores"], None, "written_attention_cores=true"),
     ("museglimmer", ["--written-attention", "half"], 2, "--written-attention: fp32 or cores, got 'half'"),
+    ("qwen4exp", [], None, "qwen4exp.products_fast=false"),
+    ("qwen4exp", ["--prompt-products", "fast"], None, "qwen4exp.products_fast=true"),
+    ("gemma4", ["--prompt-products", "fast"], 2, "unknown argument: --prompt-products"),
     ("museglimmer", ["--prompt-attention", "fast"], 2, "unknown argument: --prompt-attention"),
     ("museglimmer", [], None, 'row_inputs="auto"'),
     ("museglimmer", ["--row-inputs", "int8"], None, 'row_inputs="int8"'),

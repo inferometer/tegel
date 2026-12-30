@@ -33,6 +33,8 @@
 #                 oldest card that computes it differently, with `cards` to say so; tensor: a tensor's type that the file must have;
 #                 price: the test's result in plain words; file: the size it was measured with; figures: KLD and best token against
 #                 the exact form and on what texts, shown on request
+#   unproven      true while a test is owed that decides whether setup goes on offering the model (`note` of its sizes says which): setup
+#                 shows it behind every other model that runs
 # A size:
 #   pack-bytes    of the finished .basalt; pack: its name, where it is not that of the first file
 #   note          what else to know before it is chosen, shown behind how it fits
@@ -80,23 +82,6 @@ card-mib = [211, 851]
 files = [
     { path = "mmproj-BF16.gguf", to = "Qwen4-35B-A3B-mmproj-BF16.gguf", bytes = 902822144, sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e" },
 ]
-
-# docs/precision/qwen4-35b-a3b.md, "One rounding"
-[[models.rounding]]
-flag = "prompt-attention"
-value = "fast"
-title = "Prompt attention"
-choices = ["two roundings", "one rounding"]
-faster = "Rounding once in prompt attention"
-speeds = "reading"
-arch-min = 7.5
-cards = "a GTX card computes it without rounding, and so does an RTX card beside one"
-price = "It changes the output a little. In our tests nothing was lost in chats and in texts up to 32,000 tokens. At 60,000 tokens it may be slightly worse."
-file = "UD-IQ4_XS"
-figures = """One rounding minus two, both against FP32 arithmetic; KLD (at most, 95 %) and best token in points (at least): \
-136 conversations -0.0004 (+0.0004) and +0.08 (-0.10); 9 texts at 16,000 tokens -0.0015 (+0.0005) and +0.01 (-0.16); \
-at 32,000 tokens -0.0008 (+0.0006) and +0.16 (-0.21); 8 texts at 60,000 tokens +0.0016 (+0.0030) and -0.04 (-0.38). \
-Tegel's limits are +0.002 and -0.3, so 60,000 tokens is outside them."""
 
 # docs/oldgpu/TECHNIQUES.md, 34
 [[models.rounding]]
@@ -306,6 +291,24 @@ measured = [
     { on = "an RTX 3070 with an RTX 2070 SUPER", cards = 2, code = [35, 38], chat = [18, 23], stories = [10, 21] },
 ]
 
+# docs/oldgpu/TECHNIQUES.md, 46: the default for files led by IQ1 to IQ3; offered for the other files, which have no accuracy run
+[[models.rounding]]
+flag = "row-inputs"
+value = "int16"
+title = "Inputs of written tokens in 16 bits"
+choices = ["not rounded", "in 16 bits"]
+faster = "Rounding the inputs of written tokens' large products to 16 bits"
+speeds = "turn"
+arch-min = 8.0
+cards = "it is timed on RTX 30 cards only"
+own-arch-min = 8.0
+own = "on RTX 30 cards that hold the whole model these inputs are rounded to 16 bits by default with this kind of file. The way back to exact rows is row-inputs = \"fp32\" in the settings"
+price = "It changes the output slightly. Our tests lost nothing with it in chats and after 16,000 and 32,000 tokens."
+file = "UD-IQ3_XXS"
+figures = """16 bits minus FP32 inputs; KLD (at most, 95 %) and best token in points: 72 conversations against the BF16 model -0.0000002 (+0.0000004) \
+and 0.00 (the replies are another model's words); 6 texts at 16,000 tokens 0.000000 (+0.000000) and 0.00, at 32,000 tokens \
++0.0004 (+0.0009) and 0.00. Tegel's limits are +0.002 and -0.3."""
+
 # docs/oldgpu/TECHNIQUES.md, 40: it failed the depth test and is here because such trade-offs are to be offered with their price
 [[models.rounding]]
 flag = "row-inputs"
@@ -316,6 +319,10 @@ faster = "Rounding the inputs of written tokens' large products to 8 bits"
 speeds = "turn"
 arch-min = 7.5
 cards = "a GTX card writes its rows exactly, and so does an RTX card beside one"
+# --row-inputs auto is int16 where every card is an RTX 30, the whole model lies on the cards and the file is led by IQ1 to IQ3
+# (docs/oldgpu/TECHNIQUES.md, 46)
+own-arch-min = 8.0
+own = "on RTX 30 cards that hold the whole model these inputs are rounded to 16 bits by default with this kind of file, which lost nothing in our tests; 8 bits are not offered on top of that. The way back to exact rows is row-inputs = \"fp32\" in the settings"
 price = "It changes the output. In chats our tests lost nothing. In long texts the most likely word differed from exact arithmetic in about 3 more positions of 1,000 after 16,000 tokens and 2 more after 32,000, which is outside Tegel's limit of 3 once the uncertainty is counted."
 file = "UD-IQ3_XXS"
 figures = """8 bits minus FP32 inputs; KLD (at most, 95 %) and best token in points (at least): 72 conversations against the BF16 model \
@@ -363,6 +370,24 @@ measured = [
     { on = "an RTX 3070 with an RTX 2070 SUPER", cards = 2, code = [35, 35], chat = [39, 39], stories = [18, 29] },
 ]
 
+# docs/oldgpu/TECHNIQUES.md, 46: the default for files led by IQ1 to IQ3; offered for the other files, which have no accuracy run
+[[models.rounding]]
+flag = "row-inputs"
+value = "int16"
+title = "Inputs of written tokens in 16 bits"
+choices = ["not rounded", "in 16 bits"]
+faster = "Rounding the inputs of written tokens' large products to 16 bits"
+speeds = "turn"
+arch-min = 8.0
+cards = "it is timed on RTX 30 cards only"
+own-arch-min = 8.0
+own = "on RTX 30 cards that hold the whole model these inputs are rounded to 16 bits by default with this kind of file. The way back to exact rows is row-inputs = \"fp32\" in the settings"
+price = "It changes the output slightly. Our tests lost nothing with it in chats and after 16,000 and 32,000 tokens."
+file = "GSQ-RCO-IQ3_S"
+figures = """16 bits minus FP32 inputs; KLD (at most, 95 %) and best token in points (at least): 72 conversations against the BF16 model \
++0.000003 (+0.000010) and 0.00; 6 texts at 16,000 tokens -0.00003 (+0.00004) and +0.02 (-0.01), at 32,000 tokens 0.000000 (+0.000001) \
+and +0.03. Tegel's limits are +0.002 and -0.3."""
+
 # docs/oldgpu/TECHNIQUES.md, 40: it missed the depth test and is here because such trade-offs are to be offered with their price
 [[models.rounding]]
 flag = "row-inputs"
@@ -373,6 +398,10 @@ faster = "Rounding the inputs of written tokens' large products to 8 bits"
 speeds = "turn"
 arch-min = 7.5
 cards = "a GTX card writes its rows exactly, and so does an RTX card beside one"
+# --row-inputs auto is int16 where every card is an RTX 30, the whole model lies on the cards and the file is led by IQ1 to IQ3
+# (docs/oldgpu/TECHNIQUES.md, 46)
+own-arch-min = 8.0
+own = "on RTX 30 cards that hold the whole model these inputs are rounded to 16 bits by default with this kind of file, which lost nothing in our tests; 8 bits are not offered on top of that. The way back to exact rows is row-inputs = \"fp32\" in the settings"
 price = "It changes the output. In chats our tests lost nothing. In texts of 16,000 tokens the model chose another first word in 4 more positions of 1,000, which is outside Tegel's limit of 3; at 32,000 tokens in 2 more."
 file = "GSQ-RCO-IQ3_S"
 figures = """8 bits minus FP32 inputs, both against exact arithmetic throughout; KLD (at most, 95 %) and best token in points (at least): \
@@ -389,4 +418,33 @@ speed = [{ on = "a GTX 1080", cards = 1, arch = ["6.0", "6.1"], vram-gib = 8, wr
 files = [
     { path = "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf", bytes = 13442362880, sha256 = "646f88d3fc5837a5d1c2a5e698c26669c800ca3a693ad069301708849ea984a5" },
     { path = "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf", bytes = 1883988992, sha256 = "0293c28e24edb27727b0609e0bcf26a19dc1b9b3d19bdf5f34274e08a0be1745", role = "drafter" },
+]
+
+# docs/oldgpu/QWEN36_35B.md, "UD-IQ3_XXS". takes: 20,480 bytes of K/V a token; card-mib and lent-mib calculated from where an RTX 2070
+# with 8 GB and an RTX A4000 put the experts, not measured on a full card. No drafter here: its layer is a file of another repository
+# that the converter takes with --mtp-source, which setup does not pass yet. No pictures: not run in this runtime.
+[[models]]
+id = "qwen36"
+name = "Qwen3.6-35B-A3B"
+doc = "docs/oldgpu/QWEN36_35B.md"
+about = "By Alibaba, 35B"
+arch = "qwen35moe"
+gguf = ["qwen35moe", 2048, 40]
+repo = "unsloth/Qwen3.6-35B-A3B-GGUF"
+revision = "a483e9e6cbd595906af30beda3187c2663a1118c"
+licence = "apache-2.0"
+takes = { context-kib = 20, card-mib = 900, lent-mib = 270 }
+convert = ["--compat-bf16"]
+two-cards = "split"
+context = 262144
+unproven = true
+
+[[models.sizes]]
+quant = "UD-IQ3_XXS"
+note = "Its accuracy was measured in chats of up to 6,000 tokens, not in longer ones yet"
+pack-bytes = 13222256082
+expert-types = [["IQ2_S", "IQ2_S", "IQ3_XXS"], ["IQ2_S", "IQ2_S", "IQ4_XS"]]
+memory = { card = 1666509312, table = 417177600, experts = 11108614144, mlp = 0, ngram = 0 }
+files = [
+    { path = "Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf", bytes = 13211155424, sha256 = "9c964e657212fea1f24905dd7b0a89b82fd807d19fab0b41da14251b07b88fbe" },
 ]

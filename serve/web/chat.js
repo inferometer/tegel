@@ -63,6 +63,8 @@ function chatFrames(onData) {
    state object (the snapshot below, every configured model's status and rate) plus what the server was started with from
    /api/salty/config (the --config file and the command line); search_docs and read_doc ask /api/docs/search and
    /api/docs/read. With Salty off a request carries no system message and no tools. ---- */
+// ctxText, peerCards, realRead, readRate and bestRead are topbar.js's, which the page loads first
+const CHAT_MIN_OUT = 256;    // output tokens of a reply whose rate is compared with the best: the server's rule for the best (BEST_MIN_OUT)
 const chatOk = v => typeof v === "number" && Number.isFinite(v);
 const chatPos = v => chatOk(v) && v > 0;
 const chatTxt = v => typeof v === "string" && v.trim() !== "" && v !== "undefined" && v !== "null" ? v.trim() : "";
@@ -97,6 +99,7 @@ function chatSnapshotInput(M, benchRaw, time, chat) {
   if (!v.gpus.length) v.gpus = names.filter(Boolean).map(name => ({ name }));
   v.cards = typeof eng.cards === "string" && eng.cards ? eng.cards.split(";").length : null;
   v.pool = !!M.replicas?.length;
+  v.peers = peerCards(M);
   v.ctx = chatPos(eng.max_context) ? eng.max_context : null;
   const sl = live.slots || {};
   v.slotsTotal = chatPos(sl.total) ? sl.total : null;
@@ -107,14 +110,16 @@ function chatSnapshotInput(M, benchRaw, time, chat) {
   v.several = !!runs;
   v.combined = runs && chatPos(live.tok_s) ? live.tok_s : null;
   const shownRate = runs ? own && own.tok_s : live.tok_s;
-  const real = x => x && x.prompt_ms > 0 && (x.prompt_tokens || 0) - (x.reused || 0) >= 512;
-  const rate = x => ((x.prompt_tokens || 0) - (x.reused || 0)) / (x.prompt_ms / 1000);
-  v.decode = chatPos(shownRate) ? shownRate : r && chatPos(r.decode_tok_s) ? r.decode_tok_s : null;
+  // the running reply and the finished ones, newest first. A short one, such as a tool call, says nothing beside the best
+  const wrote = [{ rate: shownRate, tokens: (own || live).generated }, ...reqs.map(x => ({ rate: x.decode_tok_s, tokens: x.output_tokens }))].filter(x => chatPos(x.rate));
+  const short = x => chatOk(x.tokens) && x.tokens < CHAT_MIN_OUT;
+  v.decode = (wrote.find(x => !short(x)) || {}).rate ?? null;
+  v.decodeShort = wrote.length && short(wrote[0]) ? wrote[0] : null;
   v.decodeBest = best.decode && chatPos(best.decode.tok_s) ? best.decode.tok_s : null;
-  const rp = reqs.find(real);
-  v.prefill = chatPos(live.prefill_tok_s_mean) && (own || live).state === "reading" ? live.prefill_tok_s_mean : rp ? rate(rp) : null;
-  const top = reqs.filter(real).sort((a, b) => rate(b) - rate(a))[0];
-  v.prefillBest = best.prefill && chatPos(best.prefill.tok_s) ? best.prefill.tok_s : top ? rate(top) : null;
+  const rp = reqs.find(realRead);
+  v.prefill = chatPos(live.prefill_tok_s_mean) && (own || live).state === "reading" ? live.prefill_tok_s_mean : rp ? readRate(rp) : null;
+  const top = bestRead(best, reqs);
+  v.prefillBest = top && chatPos(top.tok_s) ? top.tok_s : null;
   if (r && chatPos(r.prompt_tokens)) v.lastPrompt = { tokens: r.prompt_tokens, cachedPct: chatOk(r.reused) ? Math.round(r.reused / r.prompt_tokens * 100) : null };
   // every configured model: its status, cards, context, slots and its own rate
   const recent = runs && Array.isArray(M.loaded_requests) ? M.loaded_requests : [];
@@ -157,7 +162,7 @@ function chatSnapshot(v) {
     return chatPos(g && g.totalMib) && chatOk(g.usedMib) ? `${nm} (${gib(g.usedMib)} of ${gib(g.totalMib)} GiB VRAM used${split ? `, of which ${split} GiB` : ""})` : chatTxt(g && g.name) ? nm : "";
   }).filter(Boolean);
   if (gp.length) L.push(`GPUs (${gp.length}): ${gp.join("; ")}`);
-  const peer = v.tiers && chatPos(v.tiers.peer);
+  const peer = v.peers && v.tiers && chatPos(v.tiers.peer);
   if (gp.length > 1 && !v.pool) L.push(peer ? "More than one card: a peer card served expert lookups in the last request" : chatPos(v.cards) ? `More than one card visible, ${v.cards} in use by the engine` : "");
   if (chatTxt(v.chat)) L.push(`The chat talks to: ${v.chat}`);
   // one line per configured model; with one loaded, the loaded one is described below and the others listed here
@@ -182,12 +187,13 @@ function chatSnapshot(v) {
     if (p.length) L.push(`${lab}: ${p.join(", ")}`);
   };
   rates("Decode", v.decode, v.decodeBest, 1);
+  if (v.decodeShort) L.push(`Newest reply: ${n(v.decodeShort.rate, 1)} tok/s over ${v.decodeShort.tokens} tokens, too short to compare (the best counts replies of ${CHAT_MIN_OUT} tokens or more)`);
   rates("Prefill", v.prefill, v.prefillBest, 0);
   const lp = v.lastPrompt;
   if (lp && chatPos(lp.tokens)) L.push(`Last prompt: ${lp.tokens} tokens${chatOk(lp.cachedPct) ? `, ${lp.cachedPct}% cached` : ""}`);
   const t = v.tiers;
   if (t) {
-    const p = [chatOk(t.vram) && `VRAM ${n(t.vram)}%`, chatOk(t.peer) && `${v.pool ? "over PCIe" : "peer card"} ${n(t.peer)}%`, chatOk(t.cpu) && `CPU/RAM ${n(t.cpu)}%`, chatPos(t.ssd) && `SSD ${n(t.ssd)}%`].filter(Boolean);
+    const p = [chatOk(t.vram) && `VRAM ${n(t.vram)}%`, chatOk(t.peer) && `${v.peers ? "peer card" : "over PCIe"} ${n(t.peer)}%`, chatOk(t.cpu) && `CPU/RAM ${n(t.cpu)}%`, chatPos(t.ssd) && `SSD ${n(t.ssd)}%`].filter(Boolean);
     if (p.length) L.push(`Expert lookups of the last request: ${p.join(", ")}`);
   }
   if (v.several && Array.isArray(v.recent) && v.recent.length) L.push("Recent requests of the loaded models, newest first:", ...v.recent.map(x => `- ${x}`));
@@ -572,7 +578,6 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     }
   }
   const saltyTokens = chatTokens(SALTY_PROMPT) + chatTokens(JSON.stringify(SALTY_TOOLS));
-  const kfmt = n => n >= 1e6 ? `${+(n / 1e6).toFixed(n % 1e6 ? 1 : 0)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}K` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(n);
   // Salty the ninja, at the drawer's foot while Salty is on and the chat is empty: a tip, the next one on a click; the first
   // message sends him away (he fades out)
   const TIPS = ["chat.buddyHello", "chat.buddyTipSlow", "chat.buddyTipKv", "chat.buddyTipReads"];
@@ -589,7 +594,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const max = chatSnapshotInput(BTBar.snapshot(), null, "").ctx;
     let used = S.msgs.reduce((a, m) => a + chatTokens(m.content) + (m.tool_calls || []).reduce((n, c) => n + chatTokens(c.function.arguments), 0), 0) + chatTokens(S.draft || "");
     if (on()) used += saltyTokens;
-    el.textContent = max ? `~${kfmt(used)} / ${kfmt(max)}` : used ? `~${kfmt(used)}` : "";
+    el.textContent = max ? `~${ctxText(used)} / ${ctxText(max)}` : used ? `~${ctxText(used)}` : "";
   }
   const clock = () => { const d = new Date(), p = x => String(x).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
   const snapshot = () => chatSnapshot(chatSnapshotInput(BTBar.snapshot(), get("basalt.bench"), clock(), sending || target()));
@@ -604,7 +609,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     cx.title = cl; cx.setAttribute("aria-label", cl); cx.setAttribute("aria-pressed", String(on())); cx.disabled = !!docsErr;
     const line = root.querySelector(".cx");
     line.hidden = !on();
-    line.textContent = on() ? t("chat.ctxLine", { n: `~${saltyTokens >= 1000 ? `${(saltyTokens / 1000).toFixed(1)}k` : saltyTokens}` }) : "";
+    line.textContent = on() ? t("chat.ctxLine", { n: `~${ctxText(saltyTokens)}` }) : "";
     header();
     usage();
   }
