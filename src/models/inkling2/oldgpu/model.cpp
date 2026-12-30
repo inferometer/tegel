@@ -26,7 +26,9 @@ namespace basalt::models::inkling2::oldgpu {
 namespace {
 
 constexpr int64_t kContext = 32768;   // without --max-context
-constexpr int kReserveMib = 512;      // a card leaves free without --vram-reserve-mib
+// A card leaves free without --vram-reserve-mib, for other programs: this one asks the driver for nothing more once it is loaded. On an
+// RTX 3070 the memory in use moved by 2 MiB at most after seven starts, through reads of 33,000 tokens and 1,300 written ones each.
+constexpr int kReserveMib = 300;
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 // What begins a conversation's running state. A state stored with another layout has another size or another number here;
 // the layout before this one had no number (and all convolution inputs before all rings), so its size differs.

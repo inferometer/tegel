@@ -89,7 +89,9 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   Where experts take each other's places, a prompt row's use counts 0.3 of a written token's, so a reply's own experts get on the
   card while it is written: on an RTX 2070 turns with 64 written tokens are 1.4 % shorter, a conversation of short questions 2.6 %,
   and no read is slower ([expert swaps](TECHNIQUES.md#7-expert-swaps-and-a-start-profile)).
-- 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime; `--vram-reserve-mib` changes it.
+- 300 MiB of each card stay free for the desktop and other programs, as for Qwen4, not the 1 GiB of the upstream runtime;
+  `--vram-reserve-mib` changes it. The program itself takes nothing of them: on an RTX 3070 the memory in use moved by 2 MiB at most
+  after the load, in seven starts with reads of up to 33,000 tokens and 1,300 written ones each.
   A checkpoint of a chat needs none of the card: its 244 MiB leave from where they lie ([how](TECHNIQUES.md#49-checkpoints-that-leave-from-where-the-state-lies)).
 
 `--max-context` is 32,768 unless given.
