@@ -258,7 +258,8 @@ bool Stage::buffers(std::string& err) {
     const size_t big1 = std::max<size_t>({2 * static_cast<size_t>(most_ff_), has_engram_ ? (hyper::kStreams + 1) * E : 0, E});
     const int own = s_.lends ? kPiece : s_.chunk;
     uint8_t* work = nullptr;
-    if (!(mem_.take(own_rows_, chunk_rows(nullptr, own).bytes, what, err) && mem_.take(qa_, A * g_.q_lora, what, err) && mem_.take(qan_, A * g_.q_lora, what, err) &&
+    if (!(mem_.take(own_rows_, chunk_rows(nullptr, own).bytes, what, err) && mem_.take(few_mixes_, hyper::kFewFloats, what, err) &&
+          mem_.take(qa_, A * g_.q_lora, what, err) && mem_.take(qan_, A * g_.q_lora, what, err) &&
           mem_.take(qb_, A * H * g_.qk_dim, what, err) && mem_.take(gate_, A * H * g_.v_dim, what, err) && mem_.take(kva_, A * W, what, err) &&
           mem_.take(qcur_, A * H * W, what, err) && mem_.take(osum_, A * H * g_.kv_lora, what, err) &&
           mem_.take(work, mla::attend_work_bytes(static_cast<int>(H), static_cast<int>(most_cells), static_cast<int>(A)), what, err) &&
@@ -629,7 +630,7 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
         if (prompt && l.moe >= 0 && !experts_.read_ahead(l.moe, rows, err)) return false;
         if (l.engram >= 0 && !engram(l, rows, cores, err)) return false;
         // the attention sublayer
-        hyper::mixes(hs, c_.x, l.hc_attn_fn, l.hc_attn_scale, l.hc_attn_base, rows, c_.coef, stream_);
+        hyper::mixes(hs, c_.x, l.hc_attn_fn, l.hc_attn_scale, l.hc_attn_base, rows, c_.coef, stream_, few_mixes_);
         hyper::collapse(c_.x, c_.coef, hyper::kCoef, rows, E, c_.y, stream_);
         add_norm(c_.y, nullptr, l.attn_norm, rows, E, g_.rms_eps, c_.xn, stream_);
         for (int r = 0; r < rows; r += kAttend)
@@ -637,7 +638,7 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
         add_norm(c_.y, nullptr, l.post_attn_norm, rows, E, g_.rms_eps, c_.f, stream_);
         hyper::expand(c_.f, c_.x, c_.coef, rows, E, c_.x, stream_);
         // the FFN, or the shared expert beside the routed ones
-        hyper::mixes(hs, c_.x, l.hc_ffn_fn, l.hc_ffn_scale, l.hc_ffn_base, rows, c_.coef, stream_);
+        hyper::mixes(hs, c_.x, l.hc_ffn_fn, l.hc_ffn_scale, l.hc_ffn_base, rows, c_.coef, stream_, few_mixes_);
         hyper::collapse(c_.x, c_.coef, hyper::kCoef, rows, E, c_.y, stream_);
         add_norm(c_.y, nullptr, l.ffn_norm, rows, E, g_.rms_eps, c_.xn, stream_);
         if (l.moe >= 0) {
@@ -673,7 +674,7 @@ bool Stage::head(int row, std::string& err) {
     hyper::Shape hs;
     hs.n = E, hs.rms_eps = g_.rms_eps, hs.eps = g_.hc_eps, hs.sinkhorn = 0, hs.magnitude = g_.hc_magnitude, hs.mixes = hyper::kStreams;
     const float* x = c_.x + static_cast<size_t>(row) * hyper::kStreams * E;
-    hyper::mixes(hs, x, out_hc_fn_, out_hc_scale_, out_hc_base_, 1, hcoef_, stream_);
+    hyper::mixes(hs, x, out_hc_fn_, out_hc_scale_, out_hc_base_, 1, hcoef_, stream_, few_mixes_);
     hyper::collapse(x, hcoef_, hyper::coef_stride(hs), 1, E, hy_, stream_);
     add_norm(hy_, nullptr, output_norm_, 1, E, g_.rms_eps, hn_, stream_);
     if (!dense_.run(stream_, head_, hn_, logits_, 1, false, err)) return false;

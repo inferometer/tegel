@@ -209,6 +209,7 @@ private:
     RoutedExperts experts_;
 
     // the conversation
+    float* few_mixes_ = nullptr;         ///< scratch of hyper::mixes for a few rows
     uint8_t* rings_ = nullptr;           ///< [n_window_][ring_cells()] latent rows
     float *raw_values_ = nullptr, *raw_gates_ = nullptr;   ///< [n_sparse_][kRawRing][idx_dim]
     int decoded_ = 0;

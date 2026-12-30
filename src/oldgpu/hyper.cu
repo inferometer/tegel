@@ -1,6 +1,7 @@
 // src/oldgpu/hyper.cu - see hyper.hpp. Plain FP32 for every family: no cp.async, no tensor cores. One block a row; a
 // projection's element i goes to thread i % 256 with one FMA, a block's sum is hyper_host.cpp's block_sum. The
 // identity form's mixes read a row's streams once for all projections; the Sinkhorn form's, with 24 of them, once for each.
+// A few rows of the identity form give each of the 8 warps a block of its own.
 #include "oldgpu/hyper.hpp"
 #include "oldgpu/hyper_math.hpp"
 
@@ -8,6 +9,7 @@
 
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace basalt::oldgpu::hyper {
 namespace {
@@ -42,16 +44,11 @@ __global__ void __launch_bounds__(kLanes) sinkhorn_mixes_kernel(const float* __r
     if (t == 0) coefficients(part, mixes, flat, rms_eps, eps, sinkhorn, magnitude, scale, base, coef + r * static_cast<size_t>(stride));
 }
 
-// M projections and the norm side by side, kAhead values of the streams a thread at a time.
+// One thread's part of M projections of a row's streams and of their norm, side by side: element i, i + kLanes, .. to v[m],
+// kAhead values at a time.
 template <int M>
-__global__ void __launch_bounds__(kLanes) mixes_kernel(const float* __restrict__ x, const float* __restrict__ fn, const float* __restrict__ scale,
-                                                        const float* __restrict__ base, int flat, float rms_eps, float eps, float magnitude, int stride,
-                                                        float* __restrict__ coef) {
-    __shared__ float red[kWarps][M + 1];
+__device__ __forceinline__ void project(const float* __restrict__ xr, const float* __restrict__ fn, int flat, int i, float (&v)[M + 1]) {
     constexpr int kAhead = 8;
-    const size_t r = blockIdx.x;
-    const float* xr = x + r * static_cast<size_t>(flat);
-    float v[M + 1];
 #pragma unroll
     for (int m = 0; m <= M; ++m) v[m] = 0.0f;
     const auto add = [&](float xi, const float (&w)[M]) {
@@ -59,7 +56,6 @@ __global__ void __launch_bounds__(kLanes) mixes_kernel(const float* __restrict__
         for (int m = 0; m < M; ++m) v[m] = fmaf(xi, w[m], v[m]);
         v[M] = fmaf(xi, xi, v[M]);
     };
-    int i = threadIdx.x;
     for (; i + (kAhead - 1) * kLanes < flat; i += kAhead * kLanes) {
         float xv[kAhead], w[kAhead][M];
 #pragma unroll
@@ -81,18 +77,50 @@ __global__ void __launch_bounds__(kLanes) mixes_kernel(const float* __restrict__
     for (int m = 0; m <= M; ++m) {
 #pragma unroll
         for (int o = 16; o; o >>= 1) v[m] += __shfl_down_sync(0xffffffffu, v[m], o);
-        if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5][m] = v[m];
     }
-    __syncthreads();
-    if (threadIdx.x != 0) return;
+}
+/// The warps' sums [kWarps][M + 1] in order, and the row's coefficients.
+template <int M>
+__device__ __forceinline__ void finish(const float* red, int flat, float rms_eps, float eps, float magnitude, const float* scale, const float* base, float* coef) {
     float part[M + 1];
 #pragma unroll
     for (int m = 0; m <= M; ++m) {
         part[m] = 0.0f;
 #pragma unroll
-        for (int i = 0; i < kWarps; ++i) part[m] += red[i][m];
+        for (int i = 0; i < kWarps; ++i) part[m] += red[i * (M + 1) + m];
     }
-    coefficients(part, M, flat, rms_eps, eps, 0, magnitude, scale, base, coef + r * static_cast<size_t>(stride));
+    coefficients(part, M, flat, rms_eps, eps, 0, magnitude, scale, base, coef);
+}
+
+template <int M>
+__global__ void __launch_bounds__(kLanes) mixes_kernel(const float* __restrict__ x, const float* __restrict__ fn, const float* __restrict__ scale,
+                                                        const float* __restrict__ base, int flat, float rms_eps, float eps, float magnitude, int stride,
+                                                        float* __restrict__ coef) {
+    __shared__ float red[kWarps * (M + 1)];
+    const size_t r = blockIdx.x;
+    float v[M + 1];
+    project<M>(x + r * static_cast<size_t>(flat), fn, flat, threadIdx.x, v);
+    if ((threadIdx.x & 31) == 0)
+#pragma unroll
+        for (int m = 0; m <= M; ++m) red[(threadIdx.x >> 5) * (M + 1) + m] = v[m];
+    __syncthreads();
+    if (threadIdx.x == 0) finish<M>(red, flat, rms_eps, eps, magnitude, scale, base, coef + r * static_cast<size_t>(stride));
+}
+// A few rows: a block a warp of the kernel above (x) and row (y), so that a row's reads come from eight multiprocessors; then a thread a row.
+template <int M>
+__global__ void __launch_bounds__(32) few_mixes_kernel(const float* __restrict__ x, const float* __restrict__ fn, int flat, float* __restrict__ work) {
+    float v[M + 1];
+    project<M>(x + static_cast<size_t>(blockIdx.y) * flat, fn, flat, blockIdx.x * 32 + threadIdx.x, v);
+    if (threadIdx.x != 0) return;
+    float* red = work + (static_cast<size_t>(blockIdx.y) * kWarps + blockIdx.x) * (M + 1);
+#pragma unroll
+    for (int m = 0; m <= M; ++m) red[m] = v[m];
+}
+template <int M>
+__global__ void __launch_bounds__(32) few_coefficients_kernel(const float* __restrict__ work, const float* __restrict__ scale, const float* __restrict__ base, int flat,
+                                                              float rms_eps, float eps, float magnitude, int stride, float* __restrict__ coef, int rows) {
+    const int r = threadIdx.x;
+    if (r < rows) finish<M>(work + static_cast<size_t>(r) * kWarps * (M + 1), flat, rms_eps, eps, magnitude, scale, base, coef + static_cast<size_t>(r) * stride);
 }
 
 __global__ void collapse_kernel(const float* __restrict__ x, const float* __restrict__ coef, int stride, int n, float* __restrict__ out) {
@@ -138,6 +166,7 @@ __global__ void spread_kernel(const float* __restrict__ row, int n, float* __res
 }
 
 constexpr int kThreads = 128;
+static_assert(kFewRows <= 32 && kFewFloats == kFewRows * kWarps * 9);
 constexpr int kMostRows = 65535;   // a launch's blocks in y
 
 template <class Launch>
@@ -147,7 +176,7 @@ void by_rows(int rows, Launch&& launch) {
 
 }  // namespace
 
-void mixes(const Shape& s, const float* x, const float* fn, const float* scale, const float* base, int rows, float* coef, void* stream) {
+void mixes(const Shape& s, const float* x, const float* fn, const float* scale, const float* base, int rows, float* coef, void* stream, float* few) {
     if (rows <= 0) return;
     const bool plain = s.sinkhorn == 0;
     if (s.n < 4 || s.n % 4 != 0 || s.sinkhorn < 0 || (plain ? s.mixes != 8 && s.mixes != 4 : s.mixes != kCoef))
@@ -155,8 +184,19 @@ void mixes(const Shape& s, const float* x, const float* fn, const float* scale, 
     const auto st = static_cast<cudaStream_t>(stream);
     const int flat = kStreams * s.n, stride = coef_stride(s);
     if (!plain) sinkhorn_mixes_kernel<<<rows, kLanes, 0, st>>>(x, fn, scale, base, flat, s.mixes, s.rms_eps, s.eps, s.sinkhorn, s.magnitude, stride, coef);
-    else if (s.mixes == 8) mixes_kernel<8><<<rows, kLanes, 0, st>>>(x, fn, scale, base, flat, s.rms_eps, s.eps, s.magnitude, stride, coef);
-    else mixes_kernel<4><<<rows, kLanes, 0, st>>>(x, fn, scale, base, flat, s.rms_eps, s.eps, s.magnitude, stride, coef);
+    else {
+        const auto launch = [&](auto form) {
+            constexpr int M = decltype(form)::value;
+            if (few != nullptr && rows <= kFewRows) {
+                few_mixes_kernel<M><<<dim3(kWarps, rows), 32, 0, st>>>(x, fn, flat, few);
+                few_coefficients_kernel<M><<<1, 32, 0, st>>>(few, scale, base, flat, s.rms_eps, s.eps, s.magnitude, stride, coef, rows);
+            } else {
+                mixes_kernel<M><<<rows, kLanes, 0, st>>>(x, fn, scale, base, flat, s.rms_eps, s.eps, s.magnitude, stride, coef);
+            }
+        };
+        if (s.mixes == 8) launch(std::integral_constant<int, 8>{});
+        else launch(std::integral_constant<int, 4>{});
+    }
     check("hyper::mixes");
 }
 
