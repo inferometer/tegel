@@ -83,4 +83,13 @@ const GiB = 1024 ** 3, hw = experts => { run("drawHw(input, {}, {}, {})", { gpus
 assert.ok(hw(17 * GiB).includes('title="Experts 17.0 GiB"') && !hw(17 * GiB).includes("Experts (RAM)"));
 assert.ok(hw(null).includes("<dt>Experts (RAM)</dt><dd>-</dd>") && !/Experts [\d.-]+ GiB/.test(hw(null)) && hw(null).includes('title="Other 30.0 GiB"'));
 
+/* ---- the model menu ends with the way to another model, About names this build and Basalt's ---- */
+const menu = run("BTBar.modelMenu(input)", { models: [{ id: "m", status: { value: "loaded" } }], live: {} });
+assert.ok(menu.includes("<code>bin/tegel setup --web</code>") && menu.indexOf("bin/tegel setup") > menu.indexOf('data-id="m"'), menu);
+assert.equal(run("BTBar.modelMenu(input)", { models: [], live: {} }), "");
+get("#about-dlg").showModal = () => {};
+const about = build => { run("M = { build: input }; openAbout()", build); return [get("#about-build").textContent, get("#about-basalt").textContent]; };
+assert.deepEqual(about({ version: "0.16.0", commit: "4503d9a78a" }), ["v0.16.0 (4503d9a78a)", "Based on Basalt 0.10.0"]);
+assert.deepEqual(about(null), ["", "Based on Basalt 0.10.0"]);
+
 console.log("Web figures: passed");

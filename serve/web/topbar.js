@@ -207,7 +207,7 @@ const BTBar = (function () {
   }
 
   /* what the Bench panel and card show: the loaded model, its GPUs, the host and the engine build */
-  // the build, as the tag copies it: v0.10.0 (2b6848c5cb); for the card: v0.10.0 · 2b6848c5cb (the commit when the binary names one)
+  // the build, as the tag copies it: v0.16.0 (2b6848c5cb); for the card: v0.16.0 · 2b6848c5cb (the commit when the binary names one)
   const buildText = b => `v${b.version}${b.commit ? ` (${b.commit})` : ""}`;
   const buildOf = b => b && b.version ? [`v${b.version}`, b.commit || ""].filter(Boolean).join(" \u00b7 ") : "";
   // the Share card's figures: the state's best decode and best prefill since the server started
@@ -255,7 +255,8 @@ const BTBar = (function () {
         + `<button type="button" class="tx${cp ? " ok" : ""}" data-k="rcopy:${esc(m.id)}" data-act="rcopy" data-id="${esc(m.id)}" title="${copyLabel}" aria-label="${copyLabel}">`
         + `<span class="nm"><span>${esc(m.id)}</span><i class="ci">${cp ? ICO.check : ICO.copy}</i></span>${line}</button>${power}${ib(m.id, r.sleep, ICO.sleep)}</div>`;
     }).join("");
-    return pp(" mdl", rows, t("topbar.models"), "dialog");
+    const setup = `<div class="mi nt"><span class="tx">${esc(t("topbar.setupModel"))}<code>bin/tegel setup --web</code></span></div>`;
+    return pp(" mdl", rows + setup, t("topbar.models"), "dialog");
   }
   function morePop(v) {
     const langs = Object.keys(BTI18N.names).map(c => `<button type="button" class="mi lng" role="menuitemradio" aria-checked="${c === BTI18N.lang}" data-k="l:${c}" data-lang="${c}">`
@@ -384,5 +385,5 @@ const BTBar = (function () {
     const m = (M.models || []).find(x => x.status.value === "loaded" && !x.asleep);
     return m ? m.id : (M.engine || {}).model || "";
   }
-  return { init, update, setPage, rig, follow, control, model, snapshot: () => M, copy: copyText, refresh: () => render(), settle, rowView, state: () => ({ pending, failed: failed && { ...failed, text: `${ACT()[failed.path][1]}: ${failed.message}` } }) };
+  return { init, update, setPage, rig, buildText, modelMenu: modelPop, follow, control, model, snapshot: () => M, copy: copyText, refresh: () => render(), settle, rowView, state: () => ({ pending, failed: failed && { ...failed, text: `${ACT()[failed.path][1]}: ${failed.message}` } }) };
 })();

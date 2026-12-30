@@ -762,19 +762,23 @@ const drawLogStatus = () => text($("#log-status"), { connecting: BTI18N.t('ui.co
   live: BTI18N.t('ui.live'), offline: BTI18N.t('ui.disconnectedRetrying') }[logConn]);
 
 /* ---- pricing dialog ---- */
-/* ---- about: the footer's info sign opens a quiet dialog: Tegel's repository, and the project it is based on ---- */
+/* ---- about: the footer's info sign opens a quiet dialog: this build, Tegel's repository, and the project it is based on ---- */
+const BASALT = "0.10.0";   // the Basalt release this Tegel is based on; the README names it too
 function openAbout() {
   let d = $("#about-dlg");
   if (!d) {
     d = document.createElement("dialog"); d.id = "about-dlg"; d.className = "price";
-    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 data-i18n="about.title"></h3></div>
+    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 data-i18n="about.title"></h3><p id="about-build"></p></div>
       <a class="about-link" href="https://github.com/inferometer/tegel" target="_blank" rel="noopener noreferrer"><b>github.com/inferometer/tegel</b><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
-      <p class="about-base"><a href="https://github.com/jesdga95/basalt" target="_blank" rel="noopener noreferrer" data-i18n="about.basedOn"></a></p>
+      <p class="about-base"><a href="https://github.com/jesdga95/basalt" target="_blank" rel="noopener noreferrer" id="about-basalt"></a></p>
       <div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost" data-i18n="about.close"></button></div></form>`;
     BTI18N.apply(d);
     document.body.append(d);
     d.onclick = e => { if (e.target === d) d.close(); };
   }
+  const b = (M && M.build) || {};
+  $("#about-build").textContent = b.version ? BTBar.buildText(b) : "";
+  $("#about-basalt").textContent = BTI18N.t('about.basedOn', { version: BASALT });
   d.showModal();
 }
 $("#about").onclick = openAbout;

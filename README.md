@@ -193,7 +193,7 @@ The rest of `docs/` comes from Basalt. Its ready packs and its requirements are 
 
 ## Tegel and Basalt
 
-Tegel is built on [Basalt](https://github.com/jesdga95/basalt) by jesdga and its contributors: the server, the web page, the pack format
+Tegel is based on [Basalt](https://github.com/jesdga95/basalt) 0.10.0 by jesdga and its contributors: the server, the web page, the pack format
 and most of the engine are theirs. For an RTX 50 card, use Basalt. The program is `tegel` here; `basalt` starts it too.
 
 ## Credits
