@@ -27,6 +27,12 @@ void cpu_expert_swiglu_avx2(const float* g, const float* u, float* out, int n);
 /// out[i] = swiglu_softcapped(g[i], u[i], gate_cap, up_cap) of expert_math.hpp.
 void cpu_expert_swiglu_softcapped_avx2(const float* g, const float* u, float* out, float gate_cap, float up_cap, int n);
 
+/// out[i] = swiglu_clamped(g[i], u[i], gate_max, up_limit) of expert_math.hpp, both limits above 0.
+void cpu_expert_swiglu_clamped_avx2(const float* g, const float* u, float* out, float gate_max, float up_limit, int n);
+
+/// out[i] = gelu_tanh(g[i]) * u[i], the GELU of expert_math.hpp.
+void cpu_expert_gelu_tanh_avx2(const float* g, const float* u, float* out, int n);
+
 /// x[i] = relu2_capped(x[i], cap) of expert_math.hpp.
 void cpu_expert_relu2_capped_avx2(float* x, float cap, int n);
 
