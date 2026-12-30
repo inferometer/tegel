@@ -30,7 +30,7 @@ struct CommunityRow {
     double ram_gib = 0, ram_gbps = 0;   ///< ram_gbps (host read speed) is omitted when 0
     double prefill_16k_tps = 0, prefill_64k_tps = 0, decode_tps = 0;   ///< decode_tps: tokens over decode time, summed over the three fixtures
     CommunityTest tests[3];    ///< conv, struct, prose (kCommunityTestNames)
-    std::string rounding;      ///< the options in force that round more than the exact form, defaults too ("row-inputs"); omitted when empty
+    std::string rounding;      ///< the options in force that round more than the exact form, defaults too ("prompt-attention,row-inputs"); omitted when empty
     std::string engine_args;   ///< the arguments the preset passed the engine, without the model path; omitted when empty
 };
 

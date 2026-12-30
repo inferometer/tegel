@@ -617,6 +617,8 @@ private:
     backend::mx::Part *h_parts_ = nullptr, *d_parts_ = nullptr;   // of MXFP8 experts: gate/up, then down from max_parts_ on
     size_t max_parts_ = 0;
     bool half_cores_ = false;   // every card of the run has FP16 tensor cores, which such experts' long chunks take
+    /// --prompt-attention in force: a long prompt's attention rounds once. Known when every card of the run has started.
+    bool attention_once() const { return shape::attention_once(o_.prompt_attention, gm_.ssm_v_heads, half_cores_); }
     bool prompt_covers(int64_t layer) const {
         const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(layer)];
         return prompt_products_ && backend_ext::cuda::prompt_experts_cover(experts_plan(ex), half_cores_);
@@ -1851,7 +1853,7 @@ bool OldGpuQwen4Runtime::validate_request() {
         err_ = "SSM geometry is inconsistent";
         return false;
     }
-    if (o_.attention_once && !shape::attention_once_offered(gm_.ssm_v_heads)) {
+    if (o_.prompt_attention == "fast" && !shape::attention_once_offered(gm_.ssm_v_heads)) {
         err_ = "--prompt-attention fast is for Qwen4-35B-A3B: this model's best token did not hold with it at 32,000 tokens";
         return false;
     }
@@ -2175,7 +2177,7 @@ bool OldGpuQwen4Runtime::setup_layers() {
             L.qsa_attn_plan.gated_output = true;
             L.qsa_attn_plan.eps = eps_;
             L.qsa_attn_plan.fp32 = fp32_attention_;
-            L.qsa_attn_plan.one_rounding = o_.attention_once;
+            L.qsa_attn_plan.one_rounding = attention_once();
         } else {
             L.gdn_slot = n_gdn_++;
             GdnPlan& g = L.gdn;
@@ -2594,7 +2596,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         }
         pa.kv_mode = o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16;
         pa.fp32 = fp32_attention_;
-        pa.one_rounding = o_.attention_once;
+        pa.one_rounding = attention_once();
         pa.dense8 = shape::dense_rows_8bit(gm_.ssm_v_heads);
         pa.gdn_chunks = shape::gdn_in_chunks(gm_.ssm_v_heads);
         pa.hc_cores = shape::hc_on_cores(gm_.ssm_v_heads);
@@ -5316,7 +5318,7 @@ double OldGpuQwen4Runtime::product_speed() {
     pa.rows = pa.items = kPieceRows;
     pa.cols = w.cols;
     pa.dense8 = shape::dense_rows_8bit(gm_.ssm_v_heads);
-    pa.one_rounding = o_.attention_once;
+    pa.one_rounding = attention_once();
     pa.gdn_chunks = shape::gdn_in_chunks(gm_.ssm_v_heads);
     pa.hc_cores = shape::hc_on_cores(gm_.ssm_v_heads);
     pa.bf16_cores = shape::bf16_on_cores(gm_.ssm_v_heads);
@@ -6161,7 +6163,7 @@ std::string OldGpuQwen4Runtime::state_form() const {
     const OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
     std::string form = last.block_ != nullptr ? "drafter " + std::to_string(core::conversation_store_hash_file(o_.mtp, 1)) : std::string();
     if (pictures_head() != 0) form += form.empty() ? "pictures" : " pictures";   // its head names the conversation's pictures
-    if (o_.attention_once) form += form.empty() ? "attention-once" : " attention-once";   // its prompt rows are other bits
+    if (attention_once()) form += form.empty() ? "attention-once" : " attention-once";   // its prompt rows are other bits
     if (rows_int16_) form += form.empty() ? "rows-int16" : " rows-int16";
     return form;
 }
@@ -6529,9 +6531,12 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     } else {
         cut_.here = one_card();
     }
-    if (o_.attention_once && !half_cores_)
+    if (o_.prompt_attention == "fast" && !half_cores_)
         basalt::log::info("basalt generate", "--prompt-attention fast changes nothing in this run: a GTX card computes the prompt's attention in FP32, and so does an RTX card beside one");
-    if (o_.attention_once && half_cores_) rounding_ = "prompt-attention";
+    if (attention_once()) {
+        rounding_ = "prompt-attention";
+        basalt::log::info("basalt generate", "--prompt-attention %s: a long prompt's attention rounds queries and softmax weights to FP16 once; accurate keeps two halves of each", o_.prompt_attention.c_str());
+    }
     // one arithmetic for the run: every card and the CPU have the same bits
     rows_int16_ = shape::rows_in_int16(o_.row_inputs, gm_.ssm_v_heads, next != nullptr ? std::min(device_.caps().cc_major, next->device_.caps().cc_major) : device_.caps().cc_major);
     if (next != nullptr) next->rows_int16_ = rows_int16_;

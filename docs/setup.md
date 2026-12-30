@@ -175,18 +175,20 @@ the settings above changes the model or its precision. With other cards an answe
 ### Settings that round more
 
 Some options of the engine are faster on one card and not on another, and change what the model writes a little. Tune measures them last,
-in the same way, on the settings that won. One that only speeds reading is judged by the reading time, with the same rule and all four
-runs, and the turn may not get longer by more than its runs differ. Tune never switches one on by itself:
+in the same way, on the settings that won. Tune never switches one on by itself:
 
 | Setting | Choices | Tried where |
 |---|---|---|
-| Prompt attention (`prompt-attention`) | two roundings to FP16, or one (`fast`) | Qwen4-35B-A3B, every card of the run an RTX |
 | Output matrix (`head-shortlist`) | every word scored, or an estimate first and the exact score of the likeliest only | Qwen4-35B-A3B with an output matrix in Q6_K |
 
+- The options that a model's defaults already contain are not tried: Qwen4-35B-A3B rounds a long prompt's attention once on RTX cards
+  (`prompt-attention`, [figures](oldgpu/PROMPT_ATTENTION.md)) and a written token's inputs to 16 bits on RTX 30 cards (`row-inputs`). A value
+  that your settings name stays as it is. Tune asked about the first one before 0.16.0. A "no" from then is not in the settings: to keep
+  two roundings, set `"prompt-attention": "accurate"`.
 - Where one is clearly faster, tune shows the turn with reading and writing apart, says in a sentence what the model's accuracy test found,
   and asks. Enter alone keeps the exact form; `?` shows the figures below.
 - Without a terminal, as in a script, it only reports. `--allow-rounding` is the yes in advance. The answer stands in `basalt_config.tune.json`.
-- The server says which of them are in force (`rounding` in `/v1/status`). If it does not name the one that is tried, that one is dropped.
+- The server says which are in force, defaults too (`rounding` in `/v1/status`). If it does not name the one that is tried, that one is dropped.
 - A model has such a setting only with an accuracy test that passed on chats (`rounding` in `data/setup-models.toml`). With a file of
   another size or maker the speed is still measured on your file, and tune says that the accuracy was measured with another.
 
@@ -199,7 +201,8 @@ What the tests measured, Qwen4-35B-A3B `UD-IQ4_XS`: the option minus the exact f
 | 9 texts at 32,000 tokens | -0.0008 | +0.0006 | +0.16 | -0.21 |
 | 8 texts at 60,000 tokens | +0.0016 | **+0.0030** | -0.04 | **-0.38** |
 
-So at 60,000 tokens a small loss is not ruled out ([how it was measured](precision/qwen4-35b-a3b.md)).
+So at 60,000 tokens a small loss is not ruled out ([how it was measured](precision/qwen4-35b-a3b.md)). If you work with contexts far beyond
+32,000 tokens, you can set `"prompt-attention": "accurate"`.
 
 | Inputs in 16 bits, on | KLD | at most | best token, points | at least |
 |---|---:|---:|---:|---:|
