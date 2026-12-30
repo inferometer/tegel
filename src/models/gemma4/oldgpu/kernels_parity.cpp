@@ -225,7 +225,22 @@ void attention(const Layer& l, std::mt19937& rng) {
         h.kv = {sh.one ? nullptr : hk.data(), hv.data(), l.cap}, h.q_out = hout.data();
         prepare_host(h, n);
         prepared = prepared && same(out.host(), hout);
-        if (last) q_last = out.host(), hq_last = hout;
+        if (last) {
+            q_last = out.host(), hq_last = hout;
+            // the cells alone (a prompt's last layer): over cells that hold other rows' values
+            const Halves k_all = dk.host(), v_all = dv.host();
+            const Dev<uint16_t> k2(Halves(k_all.size(), 0x3c00)), v2(Halves(v_all.size(), 0x3c00));
+            Prepare c = p;
+            c.q = nullptr, c.q_norm = nullptr, c.q_out = nullptr, c.cells_only = true, c.kv = {sh.one ? nullptr : k2.p, v2.p, l.cap};
+            prepare(c, n, nullptr);
+            const Halves k_got = k2.host(), v_got = v2.host();
+            bool cells_same = true;
+            for (int64_t pos = at; pos < at + n; ++pos) {
+                const size_t from = static_cast<size_t>(pos % l.cap) * kd, bytes = static_cast<size_t>(kd) * 2;
+                cells_same = cells_same && std::memcmp(&v_got[from], &v_all[from], bytes) == 0 && (sh.one || std::memcmp(&k_got[from], &k_all[from], bytes) == 0);
+            }
+            expect(cells_same, "prepare: the cells alone have the same bits" + tag);
+        }
         at += n;
     }
     expect(prepared && same(dv.host(), hv) && (sh.one || same(dk.host(), hk)), "prepare = host, queries and cells" + tag);

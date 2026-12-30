@@ -131,7 +131,7 @@ void prepare_host(const Prepare& p, int rows) {
     const int hd = sh.hd, h = hd / 2;
     const int items = p.q_only ? sh.n_head : sh.n_head + sh.n_kv + (sh.one ? 0 : sh.n_kv);
     for (int r = 0; r < rows; ++r)
-        for (int item = 0; item < items; ++item) {
+        for (int item = p.cells_only ? sh.n_head : 0; item < items; ++item) {
             const int64_t pos = p.pos0 + r;
             const float* x;
             const float* w = nullptr;

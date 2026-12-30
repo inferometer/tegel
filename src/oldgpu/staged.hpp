@@ -27,8 +27,10 @@ namespace basalt::oldgpu {
 class HeadPart;
 
 /// What a forward's rows are. `long_prompt`: rows of a prompt piece of more than Conversation::kExactRows tokens, however
-/// few a call has: they take the rounded products, all of them. The others have the bits of single rows.
-enum class Feed : uint8_t { decoded, prompt, long_prompt };
+/// few a call has: they take the rounded products, all of them. The others have the bits of single rows. `long_unread`: a
+/// long prompt's rows of which nobody asks logits, so the model's last layer needs to leave their keys and values alone; only
+/// a stage that says kKnowsUnread gets it.
+enum class Feed : uint8_t { decoded, prompt, long_prompt, long_unread };
 
 /// Where a stage's routed experts are, for the server's lines. A stage without experts gives an empty one.
 struct ExpertTally {
@@ -144,6 +146,7 @@ public:
     void reading(int64_t tokens, bool rounded) override { rounded_ = rounded, read_to_ = pos_ + tokens; }
     void restored(int64_t position) override { pos_ = position, decoded_ = last_rows_ = 0, read_to_ = 0, side_.drop(); }
     bool hold(int64_t positions) override { return hold_kv(positions, false); }
+    void no_logits() override { no_logits_ = true; }
     double off_card_expert_share() const override { return oldgpu::off_card_expert_share(stages_); }
     void stop_when(std::function<bool()> stop) override {
         for (Stage* s : stages_) s->stop_when(stop);
@@ -172,7 +175,10 @@ public:
         if (!hold_kv(room.positions, room.give_back)) return false;
         last_rows_ = decoded_ = 0;
         if (!prompt) begin_step(n, grows);
-        const Feed how = !prompt ? Feed::decoded : rounded_ || n > Stage::kFewRows ? Feed::long_prompt : Feed::prompt;
+        Feed how = !prompt ? Feed::decoded : rounded_ || n > Stage::kFewRows ? Feed::long_prompt : Feed::prompt;
+        if constexpr (requires { requires Stage::kKnowsUnread; })
+            if (std::exchange(no_logits_, false) && how == Feed::long_prompt) how = Feed::long_unread;
+        unread_ = how == Feed::long_unread;
         if (!advance(tokens, n, how)) {
             // the second card may still be at an earlier chunk, and a checkpoint that comes back next must not meet its writes
             std::string dropped;
@@ -198,14 +204,14 @@ public:
     }
 
     bool logits(int row, std::vector<float>& out) override {
-        if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
+        if (row < 0 || row >= last_rows_ || unread_) return err_ = "logits of a row that was not fed, or was read without them", false;
         out.resize(static_cast<size_t>(vocab()));
         if (!stages_.back()->logits(row, head_rest_, out.data(), err_)) return false;
         end_step();
         return true;
     }
     bool shortlist(int row, int n, float temperature, model::ShortList& out) override {
-        if (row < 0 || row >= last_rows_) return err_ = "logits of a row that was not fed", false;
+        if (row < 0 || row >= last_rows_ || unread_) return err_ = "logits of a row that was not fed, or was read without them", false;
         if (!stages_.back()->shortlist(row, head_rest_, n, temperature, out, err_)) return false;
         end_step();
         return true;
@@ -293,6 +299,8 @@ protected:
     int64_t read_to_ = 0;                ///< where the prompt read under way ends: its room is asked for once
     int64_t written_ = 0;                ///< tokens decoded since the last prompt
     bool rounded_ = false;               ///< the read under way has the long prompt's arithmetic, for all its rows
+    bool no_logits_ = false;             ///< of the next prompt feed()
+    bool unread_ = false;                ///< the last feed's rows have no logits (Feed::long_unread)
     bool refused_ = false;               ///< the last hold_kv() lacked only room
     std::string err_;
 

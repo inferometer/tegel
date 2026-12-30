@@ -18,6 +18,7 @@ inline constexpr int kWidth = 4;
 class FakeStage {
 public:
     using Rows = Feed;
+    static constexpr bool kKnowsUnread = true;
     static constexpr int kFewRows = 64;
     struct Setup {
         int device = 0, helper = -1, first = 0, last = 0, chunk = 0;
@@ -43,7 +44,7 @@ public:
             float* x = x_.data() + static_cast<size_t>(r) * kWidth;
             for (int l = s_.first; l < s_.last; ++l)
                 for (int i = 0; i < kWidth; ++i) x[i] = x[i] * 3.0f + static_cast<float>(l) + static_cast<float>((pos0 + r) % 7) + static_cast<float>(state_ % 5);
-            if (how == Feed::long_prompt) x[0] += 1000.0f;
+            if (how == Feed::long_prompt || how == Feed::long_unread) x[0] += 1000.0f;
             state_ += static_cast<int64_t>(x[1]) % 11;
             before_.push_back(state_);
             ++hows[static_cast<int>(how)];
@@ -68,7 +69,7 @@ public:
     bool copy_cells(void*, const void*, size_t, bool) const { return true; }
 
     int64_t state_ = 0;
-    int hows[3] = {0, 0, 0}, holds = 0;
+    int hows[4] = {0, 0, 0, 0}, holds = 0;
 
 private:
     Setup s_;

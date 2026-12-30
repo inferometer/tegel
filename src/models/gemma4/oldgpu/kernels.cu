@@ -155,7 +155,7 @@ unsigned blocks_of(int64_t count, int threads) { return static_cast<unsigned>((c
 __global__ void __launch_bounds__(kHeadLanes) prepare_kernel(Prepare p, int items) {
     __shared__ float warp[kHeadLanes / 32];
     const LayerShape& sh = p.sh;
-    const int item = blockIdx.x, r = blockIdx.y, t = threadIdx.x;
+    const int item = blockIdx.x + (p.cells_only ? sh.n_head : 0), r = blockIdx.y, t = threadIdx.x;
     if (item >= items) return;
     const int hd = sh.hd, h = hd / 2;
     const int64_t pos = p.pos0 + r;
@@ -251,7 +251,7 @@ void prepare(const Prepare& p, int rows, void* stream) {
     const char* why = nullptr;
     if (!shape_known(p.sh, why)) throw std::invalid_argument(std::string("gemma4 prepare: this runtime has ") + why);
     const int items = p.q_only ? p.sh.n_head : p.sh.n_head + p.sh.n_kv + (p.sh.one ? 0 : p.sh.n_kv);
-    prepare_kernel<<<dim3(static_cast<unsigned>(items), static_cast<unsigned>(rows)), kHeadLanes, 0, static_cast<cudaStream_t>(stream)>>>(p, items);
+    prepare_kernel<<<dim3(static_cast<unsigned>(items - (p.cells_only ? p.sh.n_head : 0)), static_cast<unsigned>(rows)), kHeadLanes, 0, static_cast<cudaStream_t>(stream)>>>(p, items);
     launched("prepare");
 }
 

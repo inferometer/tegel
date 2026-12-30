@@ -86,6 +86,7 @@ struct Prepare {
     Cells kv;
     float* q_out = nullptr;        ///< [rows][n_head][hd]
     bool q_only = false;           ///< the queries alone: a drafter reading the model's caches
+    bool cells_only = false;       ///< the cells alone: rows whose attention nobody reads; q, q_norm and q_out unused
 };
 void prepare(const Prepare& p, int rows, void* stream);
 /// The same on the host with the card's bits: cells and q_out in host memory.

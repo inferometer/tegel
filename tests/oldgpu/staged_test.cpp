@@ -142,6 +142,16 @@ void conversation(bool two) {
     expect(a.position() == 300 && a.first().hows[2] == 300 && a.first().hows[1] == 0 && c.last().hows[2] == 300, cards + "every row of a long read is rounded, however few a feed has");
     expect(a.first().holds == 1 && c.first().holds == 1, cards + "the read's room is asked for once");
 
+    // a chunk whose logits nobody asks for: the stages hear it, for that feed alone
+    Model u;
+    std::vector<float> none, rest;
+    expect(u.open(two, 512, 8, 4096), cards + "open");
+    u.reading(300, true), u.no_logits();
+    expect(u.feed(t.data(), 200, true) && u.settle() && u.last().hows[3] == 200 && !u.logits(199, none), cards + "a chunk without logits, and none are given");
+    expect(u.feed(t.data() + 200, 100, true) && u.settle() && u.last().hows[2] == 100 && u.logits(99, rest) && rest == whole && u.last().state_ == sw[1], cards + "the next chunk has them again");
+    u.no_logits();
+    expect(u.feed(t.data(), 1, false) && u.last().hows[0] == 1 && u.logits(0, none), cards + "a decoded row always has its logits");
+
     // a short read is exact, a decoded window too
     Model d;
     std::vector<float> few;
