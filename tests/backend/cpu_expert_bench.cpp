@@ -6,10 +6,12 @@
 //
 // Usage: cpu_expert_bench --model PACK.basalt --embd N --ff N --top-k N [--tokens N] [--threads N] [--gap-us N]
 //        cpu_expert_bench --formats all|NAME[,NAME...] [--embd N] [--ff N] [--top-k N] [--threads N] [--ms N] [--rows N] [--row-inputs fp32|int16]
+//        both: [--activation plain|clamped|gelu]
 //   --gap-us: idle time before each call, standing in for the card's share of a layer
 //   --formats: a line for every format, over random experts from 1 GiB of random blocks, for --ms (1000) each
 //   --rows: activation rows a call (1: a written token; more: a prompt's), each with its own --top-k experts
 //   --row-inputs int16: the rows in 16 bits (cpu_int16_rows.hpp), for the types that have them
+//   --activation: silu(gate) * up, the same with both factors limited to 10 (Hy4.1), or GELU's tanh form (Gemma 4)
 #include "backend/common/cpu_expert_quant.hpp"
 #include "backend/common/cpu_expert_run.hpp"
 #include "basalt/backend/stages/cpu.hpp"
@@ -69,6 +71,13 @@ std::vector<Layer> read_layers(const platform::MappedFile& f) {
     return out;
 }
 
+enum class Activation { Plain, Clamped, Gelu };
+
+void set_activation(CpuExpertPlan& p, Activation act) {
+    if (act == Activation::Clamped) p.gate_max = p.up_limit = 10.0f;
+    p.gelu_tanh = act == Activation::Gelu;
+}
+
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -103,7 +112,7 @@ constexpr QuantFormat kFormats[] = {
     QuantFormat::NVFP4,  QuantFormat::MXFP4,   QuantFormat::MXFP8};
 
 /// One token's experts at a time, each format alone for `ms` milliseconds.
-int run_formats(const std::string& names, int embd, int ff, int top_k, int threads, double ms, int rows, bool int16) {
+int run_formats(const std::string& names, int embd, int ff, int top_k, int threads, double ms, int rows, bool int16, Activation act) {
     std::vector<uint64_t> raw((size_t{1} << 30) / 8);
     const auto raw_bytes = static_cast<int64_t>(raw.size() * 8);
     std::mt19937_64 rng(1);
@@ -137,6 +146,7 @@ int run_formats(const std::string& names, int embd, int ff, int top_k, int threa
         p.down_weights = bytes + gu;
         p.gate_up_expert_stride = p.down_expert_stride = blob;
         p.int16_inputs = int16;
+        set_activation(p, act);
         for (int64_t b = 0; b < p.n_expert * blob / block; ++b)
             expert_blocks::set_scales(f, bytes + b * block, static_cast<size_t>(b % 2 * 4));
         std::vector<int32_t> ids(picks);
@@ -177,6 +187,7 @@ int main(int argc, char** argv) {
     int embd = 0, ff = 0, top_k = 0, tokens = 24, threads = 0, gap_us = 0, ms_each = 1000;
     int rows = 1;
     bool int16 = false;
+    Activation act = Activation::Plain;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string a = argv[i];
         if (a == "--model") model = argv[i + 1];
@@ -190,9 +201,17 @@ int main(int argc, char** argv) {
         else if (a == "--ms") ms_each = std::atoi(argv[i + 1]);
         else if (a == "--rows") rows = std::max(1, std::atoi(argv[i + 1]));
         else if (a == "--row-inputs") int16 = std::string(argv[i + 1]) == "int16";
+        else if (a == "--activation") {
+            const std::string name = argv[i + 1];
+            if (name != "plain" && name != "clamped" && name != "gelu") {
+                std::printf("cpu_expert_bench: --activation is plain, clamped or gelu\n");
+                return 2;
+            }
+            act = name == "clamped" ? Activation::Clamped : name == "gelu" ? Activation::Gelu : Activation::Plain;
+        }
     }
     if (!formats.empty())
-        return run_formats(formats, embd > 0 ? embd : 2560, ff > 0 ? ff : 768, top_k > 0 ? top_k : 8, threads, ms_each, rows, int16);
+        return run_formats(formats, embd > 0 ? embd : 2560, ff > 0 ? ff : 768, top_k > 0 ? top_k : 8, threads, ms_each, rows, int16, act);
     std::string err;
     const auto file = platform::MappedFile::open_ro(model, &err);
     const std::vector<Layer> layers = file ? read_layers(*file) : std::vector<Layer>{};
@@ -240,6 +259,7 @@ int main(int argc, char** argv) {
         p.gate_up_weights = l.base;
         p.down_weights = l.base + 2 * ff * common::cpu_detail::format_row_bytes(l.gu, embd);
         p.gate_up_expert_stride = p.down_expert_stride = l.blob_bytes;
+        set_activation(p, act);
         CpuExpertArgs a;
         a.plan = &p;
         a.x = x.data();
