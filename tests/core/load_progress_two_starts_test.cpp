@@ -4,6 +4,7 @@
 // stderr, read back from a file here.
 #include "basalt/core/load_progress.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -12,6 +13,54 @@
 #include <vector>
 
 using basalt::core::LoadProgress;
+
+/// The lines that `run` prints to stderr.
+template <class Run>
+static std::vector<std::string> lines_of(const char* name, Run&& run) {
+    const std::string path = (std::filesystem::current_path() / name).string(), after = path + ".after";
+    if (std::freopen(path.c_str(), "w", stderr) == nullptr) return {};
+    run();
+    std::fflush(stderr);
+    if (std::freopen(after.c_str(), "w", stderr) == nullptr) return {};
+    std::vector<std::string> lines;
+    {
+        std::ifstream in(path);
+        for (std::string l; std::getline(in, l);) lines.push_back(l);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(after, ec);
+    return lines;
+}
+
+/// A start that places bytes while it plans: counted without a total, ended with one, and nothing is counted after it.
+int run_load_progress_counted_test() {
+    const std::vector<std::string> lines = lines_of("load_progress_counted_test.txt", [] {
+        LoadProgress::planning();
+        LoadProgress::placed(30);
+        LoadProgress::announce_total(0);   // the pass after plan() has nothing left to place
+        LoadProgress::placed(12);
+        LoadProgress::complete();
+        LoadProgress::placed(5);
+        LoadProgress::planning();          // a start with a total: the count gives way to it
+        LoadProgress::announce_total(8);
+        LoadProgress::placed(8);
+        LoadProgress::complete();
+    });
+    std::vector<std::string> weights;
+    int fails = 0;
+    for (const std::string& l : lines) {
+        if (l.find("warning") != std::string::npos) ++fails;
+        if (l.rfind("basalt load: weights ", 0) == 0) weights.push_back(l.substr(21));
+    }
+    if (weights.empty() || weights.front() != "30 0") ++fails;
+    const auto ended = std::find(weights.begin(), weights.end(), "42 42");
+    if (ended == weights.end() || ended + 1 == weights.end() || *(ended + 1) != "0 8" || weights.back() != "8 8") ++fails;
+    std::fprintf(stdout, "load_progress_counted_test: %s\n", fails ? "FAIL" : "ok");
+    for (const std::string& w : weights)
+        if (fails) std::fprintf(stdout, "  weights %s\n", w.c_str());
+    return fails ? 1 : 0;
+}
 
 int run_load_progress_two_starts_test() {
     const std::string path = (std::filesystem::current_path() / "load_progress_two_starts_test.txt").string();

@@ -98,10 +98,10 @@ def test_the_cards_are_tried_where_there_is_a_choice(tmp_path):
     two = tried(MUSE, muse, tmp_path, R3070, R2070)
     assert two["First card"] == ["RTX 2070 SUPER"] and "less of the model" in two["Cards"] and "one way" in two["Second card"]
     assert "one kind" in tried(MUSE, muse, tmp_path, R3070, {**R3070, "index": 1})["First card"]
-    assert "helps with" in tried(NEMO, nemo, tmp_path, R3070, R2070)["Second card"]
+    assert "experts only" in tried(NEMO, nemo, tmp_path, R3070, R2070)["Second card"]
     split, peer = (tried(NEMO, nemo, tmp_path, R3070, R2070, state={"two_cards": s}) for s in ("split:9/12", "peer"))
-    assert (split["Second card"], split["Layer cut"]) == (["helps with the experts"], ["11 of 12", "7 of 12"])
-    assert peer["Second card"] == ["takes a part of the layers"] and "do not share" in peer["Layer cut"]
+    assert (split["Second card"], split["Layer cut"]) == (["experts only"], ["11 of 12", "7 of 12"])
+    assert peer["Second card"] == ["a part of the layers"] and "do not share" in peer["Layer cut"]
     assert tried(NEMO, nemo, tmp_path, R3070, R2070, state={"two_cards": "split:11/12"})["Layer cut"] == ["9 of 12"]
 
 
@@ -119,8 +119,8 @@ def test_drafter_and_lookup_are_tried_alone_and_together(tmp_path):
     assert "mtp" not in tune.drafting(NEMO, own, {}, tmp_path, both).others[0][1]
     assert tried(NEMO, {"model": NEMO["pack"]}, tmp_path, R3070, state=both)["Drafting"] == ["none"]
     (tmp_path / drafter).unlink()
-    assert tried(QWEN, {"model": QWEN["pack"]}, tmp_path, G1080, state=both)["Drafting"] == ["none"]
-    assert tried(MUSE, {"model": MUSE["pack"]}, tmp_path, R3070, state=alone)["Drafting"] == ["none"]
+    assert tried(QWEN, {"model": QWEN["pack"]}, tmp_path, G1080, state=both)["Drafting"] == ["no drafting"]
+    assert tried(MUSE, {"model": MUSE["pack"]}, tmp_path, R3070, state=alone)["Drafting"] == ["no drafting"]
     assert tried(MUSE, {"model": MUSE["pack"], "spec": 0}, tmp_path, R3070, state=alone)["Drafting"] == ["the drafter alone"]
 
 
@@ -141,8 +141,8 @@ def test_the_table_is_tried_in_ram_where_it_has_room(tmp_path, monkeypatch):
     assert tried(NEMO, entry, tmp_path, R3070)["N-gram table"] == "the model has none"
     if hasattr(tune.os, "posix_fadvise"):
         assert "RAM lacks" in tried(QWEN, entry, tmp_path, R3070, free=25)["N-gram table"]
-        assert tried(QWEN, entry, tmp_path, R3070, free=40)["N-gram table"][0].startswith("in RAM, where it keeps 11 GB")
-        assert tried(QWEN, {**entry, "ple-io": "ram"}, tmp_path, R3070, free=5)["N-gram table"] == ["on the drive"]
+        assert tried(QWEN, entry, tmp_path, R3070, free=40)["N-gram table"][0]== "the table in RAM (11 GB for as long as the model is loaded)"
+        assert tried(QWEN, {**entry, "ple-io": "ram"}, tmp_path, R3070, free=5)["N-gram table"] == ["the table on the drive"]
     monkeypatch.delattr(tune.os, "posix_fadvise", raising=False)
     assert "Linux" in tried(QWEN, entry, tmp_path, R3070, free=40)["N-gram table"]
 
@@ -151,9 +151,17 @@ def test_long_chats_are_tried_in_ram_where_vram_holds_them(tmp_path):
     def of(cards, context=131072, model=QWEN, **more):
         entry = {"model": model["pack"], "gpu": ",".join(str(c["index"]) for c in cards), "max-context": context}
         return tried(model, entry, tmp_path, *cards, **more)["Long chats"]
-    assert of([R3070, R2070]) == ["in RAM"]
+    assert of([R3070, R2070]) == ["the chat in RAM"]
     assert "already" in of([R3070], 262144) and "too short" in of([R3070, R2070], 65536) and "no room" in of([R3070, R2070], free=14)
     assert "in VRAM" in of([R3070, R2070], model=NEMO)
+
+
+def test_the_result_is_a_sentence_with_every_label(tmp_path):
+    nemo = {"model": NEMO["pack"], "gpu": "0,1", "gpu-mode": "auto"}
+    choices = tune.second_card(NEMO, nemo, {"usable_gpus": [0, 1], "gpus": [R3070, R2070]}, tmp_path, {"two_cards": "peer"})
+    run = [{"read": 6.0, "write": 9.0, "turns": [{}]}], [{"read": 8.0, "write": 9.0, "turns": [{}]}]
+    text = tune.result_text({"title": "Second card", "arms": ((choices.now, nemo), choices.others[0]), "runs": run, **tune.decide(run)})
+    assert text.startswith("Second card: stays experts only. A turn took 15.00 s, and 17.00 s with a part of the layers. ")
 
 
 @posix

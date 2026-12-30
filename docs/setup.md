@@ -152,7 +152,7 @@ will try, with the rest in one line (with `--full` also why), and tries it in th
 | Cards (`gpu`, `gpu-mode`) | one or both | the PC has two, and one alone holds as much of the model in memory |
 | First card (`gpu`) | either | two different cards are used |
 | Drafting (`mtp`, `spec`, `suffix-draft`) | the drafter, repeats from the chat, both or none | the model has one of them, and the drafter's file is there |
-| Second card (`gpu-mode`) | takes a part of the layers, or helps with the experts | the model can do both: NemoChonk and Inkling |
+| Second card (`gpu-mode`) | a part of the layers, or experts only | the model can do both: NemoChonk and Inkling |
 | Layer cut (`gpu-share`) | where the engine puts it, or 2 layers to either side; if one is faster, 2 more that way | two cards share the layers |
 | CPU threads (`pool-workers`) | all cores, the performance cores, the cores of one die of 6 or more | the CPU computes a part of the model, and its cores are not alike |
 | N-gram table (`ple-io`) | on the drive or in RAM | Qwen4-35B-A3B and Flash-Next on Linux, with RAM to spare for the whole table |

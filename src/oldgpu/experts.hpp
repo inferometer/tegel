@@ -36,6 +36,7 @@ public:
         uint64_t most_ram = UINT64_MAX;                      ///< bytes hold() takes at most
         bool rounds = true;                                  ///< false: some card of the run lacks the rounded products
         bool all_layers = false;                             ///< no other stage has yet to load experts
+        bool divided = false;                                ///< another card has a part of the layers
         const char* log = "basalt";
         int max_rows = 0;
         int own_rows = 0;                                    ///< chunks of more rows borrow places (ready); 0: none does

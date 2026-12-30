@@ -543,7 +543,7 @@ def start_errors(log: str | None, offset: int) -> list[str]:
     return [e for x in lines if (e := engine_error(unstamp(x.strip()))) is not None]
 
 
-def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=20.0, out=None, gpus=None,
+def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=5.0, out=None, gpus=None,
                   on_progress=None, kv_rooms=None, kv_floors=None) -> None:
     """Show load progress and warnings from the engine log, with a heartbeat while idle. `on_progress(dict)` gets
     LoadBars.progress() after each batch of log lines. `kv_rooms`: the (target, bytes, tokens) the engine's INFO facts

@@ -2,6 +2,10 @@
 // Progress lines for the startup load, one per line on stderr:
 //
 //   basalt load: planning                      the start is deciding where everything goes (nothing placed yet)
+//                                              A start whose plan() places bytes itself, before it can know how many
+//                                              (a runtime that sizes each card by what the one before it left), has
+//                                              no total and no shares: its lines are `weights <done> 0` until
+//                                              complete() ends them with done == total.
 //   basalt load: total <bytes>                 the bytes the whole start places, once, before any is placed
 //   basalt load: weights <done> <total>        every byte placed so far, wherever it went (a card, a second card, RAM)
 //   basalt load: stages <target>, ...          where the pass will place, in order, separated by ", ": each card
@@ -50,12 +54,13 @@ public:
     static void announce_total(uint64_t bytes) {
         std::lock_guard<std::mutex> lk(weights_mu());
         W& w = weights();
+        if (w.counting && bytes == 0) return;   // plan() has placed everything
         w.total = bytes;
         w.placed = 0;
         w.done = 0;
         w.last_done = ~0ull;
         w.last = Clock::now();
-        w.miscounted = false;
+        w.miscounted = w.counting = false;
         w.into.clear();
         w.shares.clear();
         w.announced = true;
@@ -81,8 +86,8 @@ public:
         W& w = weights();
         if (!w.announced) return;
         w.placed += bytes;
-        if (w.placed > w.total) miscount_locked("more than");
-        w.done = w.placed < w.total ? w.placed : w.total;
+        if (w.placed > w.total && !w.counting) miscount_locked("more than");
+        w.done = w.counting || w.placed < w.total ? w.placed : w.total;
         if (share >= 0 && share < (int) w.shares.size()) {
             Share& s = w.shares[(size_t) share];
             s.done = s.done + bytes < s.total ? s.done + bytes : s.total;
@@ -114,12 +119,21 @@ public:
         w.into = target;
         basalt::log::info("basalt load", "into %s", target.c_str());
     }
-    /// The start begins planning: the first line, before the total.
-    static void planning() { basalt::log::info("basalt load", "planning"); }
+    /// The start begins planning: the first line, before the total.  What is placed before a total is counted without one.
+    static void planning() {
+        std::lock_guard<std::mutex> lk(weights_mu());
+        weights() = W{};
+        weights().announced = weights().counting = true;
+        basalt::log::info("basalt load", "planning");
+    }
     /// The load is over: the final line, done == total.
     static void complete() {
         std::lock_guard<std::mutex> lk(weights_mu());
         W& w = weights();
+        if (w.counting) {   // the count is the total, and what is read later is no start's
+            w.total = w.placed;
+            w.counting = w.announced = false;
+        }
         if (w.placed < w.total) miscount_locked("less than");
         w.done = w.total;
         for (Share& s : w.shares)   // a miscounted start ends its parts as announced, as it ends the total
@@ -150,6 +164,7 @@ private:
     struct W {
         uint64_t total = 0, done = 0, placed = 0, last_done = ~0ull;
         bool announced = false, miscounted = false;
+        bool counting = false;   // no total yet
         std::string into;
         std::vector<Share> shares;
         Clock::time_point last{};

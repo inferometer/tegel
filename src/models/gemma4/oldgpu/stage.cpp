@@ -253,6 +253,7 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     e.blobs = s_.file != nullptr ? s_.file + s_.pack->experts_range.offset : nullptr;
     e.file = s_.pack->experts_range;
     e.all_layers = s_.last == g_.n_layers;   // the stage behind a cut opens after the one before it
+    e.divided = s_.first > 0 || !e.all_layers;
     e.log = "basalt gemma4";
     e.max_rows = s_.chunk;
     e.ring = s_.ring;

@@ -67,7 +67,7 @@ class TuneError(Exception):
 # says of the present entry (state_of); None before the first start.
 
 class Choices(NamedTuple):
-    now: str                                # what the present entry has
+    now: str                                # what the present entry has, as words that fit behind "stays" and "with" (result_text)
     others: list[tuple[str, dict]]          # what else to try: (label, entry of the settings file)
     text: str = ""                          # for the list before the start, where the labels are known only after it
 
@@ -135,7 +135,7 @@ def second_card(model: dict, entry: dict, report: dict, _folder: Path, state) ->
         return why
     if model.get("two-cards") != "auto":
         return "the model knows one way to use two cards"
-    ways = {"split": "takes a part of the layers", "peer": "helps with the experts"}
+    ways = {"split": "a part of the layers", "peer": "experts only"}
     now = ((state or {}).get("two_cards") or "").partition(":")[0]
     if state is not None and now not in ways:
         return "the engine uses one card"
@@ -173,7 +173,7 @@ def drafting(model: dict, entry: dict, _report: dict, folder: Path, state) -> Ch
     if not drafter and not looks:
         return "the model has no drafter"
     names = {(True, True): "the drafter and repeats from the chat", (True, False): "the drafter alone",
-             (False, True): "repeats from the chat alone", (False, False): "none"}
+             (False, True): "repeats from the chat alone", (False, False): "no drafting"}
     ways = [(True, looks), *([(False, "spec" not in off), (True, False)] if looks else [(False, False)])] if drafter else [(False, True), (False, False)]
     ways = list(dict.fromkeys(ways))
     if state is None:
@@ -212,12 +212,12 @@ def ngram_table(model: dict, entry: dict, report: dict, _folder: Path, _state) -
         return "the model has none"
     if not hasattr(os, "posix_fadvise"):
         return "tune can measure it only on Linux"
-    places = [("on the drive", but(entry, "ple-io")), (f"in RAM, where it keeps {memory(size)} for as long as the model is loaded", but(entry, ple_io="ram"))]
+    places = [("the table on the drive", but(entry, "ple-io")), (f"the table in RAM ({memory(size)} for as long as the model is loaded)", but(entry, ple_io="ram"))]
     if entry.get("ple-io") == "ram":
         return Choices(places[1][0], places[:1])
     if (short := f["ram"] + size - f["ram_free"]) > 0:
         return f"RAM lacks {memory(short, up=True)} to hold it"
-    return Choices("on the drive", places[1:])
+    return Choices(places[0][0], places[1:])
 
 
 def long_chats(model: dict, entry: dict, report: dict, _folder: Path, _state) -> Choices | str:
@@ -229,12 +229,12 @@ def long_chats(model: dict, entry: dict, report: dict, _folder: Path, _state) ->
     if context < sum(DEEP) + 2 * table.RESIDENT:
         return "the longest chat is too short for it"
     if entry.get("kv-resident"):
-        return Choices("in RAM", [("in VRAM", but(entry, "kv-resident"))])
+        return Choices("the chat in RAM", [("the chat in VRAM", but(entry, "kv-resident"))])
     if f["history"]:
         return "they are in RAM already, since VRAM is too small"
     if f["ram"] + context * model["takes"]["history-kib"] * 1024 > f["ram_free"]:
         return "RAM has no room for them"
-    return Choices("in VRAM", [("in RAM", but(entry, kv_resident=table.RESIDENT))])
+    return Choices("the chat in VRAM", [("the chat in RAM", but(entry, kv_resident=table.RESIDENT))])
 
 
 # in the order in which they are tried: what is expected to gain most first, and what changes the ground for others before those

@@ -1,6 +1,7 @@
 // src/core/expert_card.cpp - see expert_card.hpp.
 #include "basalt/core/expert_card.hpp"
 
+#include "basalt/core/load_progress.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
@@ -93,6 +94,7 @@ bool ExpertCard::fill(const std::vector<Resident>& from, int64_t n_layers, int64
     cache_.set_elastic_tail(tail);
     if (!cache_.open_sized(places, n_layers, n_expert, err, copy_)) return false;   // zeroed before what follows on that stream
     in_ram_form_.assign(from.size(), 0);
+    LoadProgress::into(LoadProgress::cuda(s_.device));
     constexpr size_t kReadAhead = 64;   // experts of the file on their way to memory, so the drive has a full queue
     for (size_t at = 0, asked = 0; at < from.size();) {
         for (; asked < std::min(from.size(), at + kReadAhead); ++asked) platform::advise_willneed(from[asked].from, from[asked].size.bytes);
@@ -106,8 +108,10 @@ bool ExpertCard::fill(const std::vector<Resident>& from, int64_t n_layers, int64
         if (pieces.empty()) return err = "an expert larger than its room in the upload buffer", false;
         if (!ready(h, err)) return false;
         crew_.copy(pieces);
-        for (const CopyCrew::Piece& p : pieces)
+        for (const CopyCrew::Piece& p : pieces) {
             if (!cache_.fill_slot(static_cast<int32_t>(at++), static_cast<const uint8_t*>(p.to), copy_, err, static_cast<int64_t>(p.bytes))) return false;
+            LoadProgress::placed(p.bytes);
+        }
         if (!good(cudaEventRecord(h.copied, copy_), "an expert copy", err)) return false;
     }
     return good(cudaStreamSynchronize(copy_), "loading the experts", err) && uploads_.open(s_.device, s_.blob_bytes, kUploads, n, err, s_.scratch_bytes);
