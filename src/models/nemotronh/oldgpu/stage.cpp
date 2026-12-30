@@ -249,7 +249,6 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.log = "basalt nemotronh";
     e.max_rows = s_.chunk;
     e.ring = s_.ring;
-    e.later_bytes = static_cast<uint64_t>(n_mamba_) * static_cast<uint64_t>(shape_.scan_floats() + shape_.conv_floats()) * 4;   // the server's own copy of the state, which a checkpoint leaves by
     e.rounds = s_.least_cc >= prefill::mmq::kLeastCc;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
@@ -294,7 +293,6 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     n.kv = t.kv_bytes_;
     const RoutedExperts::Setup e = t.experts_setup();
     n.buffers = t.counted_.bytes() - n.weights - n.kv + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0);
-    n.later = e.later_bytes;
     n.experts = static_cast<int64_t>(e.ranked.size());
     for (const auto& [layer, expert] : e.ranked) n.expert_bytes += t.model_->shape().layers[static_cast<size_t>(layer)].bytes;
     return true;
@@ -325,6 +323,7 @@ bool Stage::reset(std::string& err) {
     decoded_ = logit_rows_ = 0;
     std::vector<core::DeviceRegion> r;
     running_state(r);
+    leaving_.before_write(r);
     for (const core::DeviceRegion& x : r)
         if (!good(cudaMemsetAsync(x.dev, 0, x.bytes, stream_), "clearing the state", err)) return false;
     return true;
@@ -362,6 +361,8 @@ bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_)
 bool Stage::mamba(const Layer& l, const float* x, float* out, int rows, bool cores, std::string& err) {
     float* scan = scan_ + static_cast<size_t>(l.state) * static_cast<size_t>(shape_.scan_floats());
     float* history = history_ + static_cast<size_t>(l.state) * static_cast<size_t>(shape_.conv_floats());
+    leaving_.before_write(scan, static_cast<size_t>(shape_.scan_floats()) * 4);
+    leaving_.before_write(history, static_cast<size_t>(shape_.conv_floats()) * 4);
     // a window's rows of the projection stay where keep() finds them
     float* proj = decoded_ > 1 ? window_proj_ + static_cast<size_t>(l.state) * static_cast<size_t>(s_.window) * static_cast<size_t>(shape_.proj()) : proj_;
     if (!dense_.run(stream_, l.in, x, proj, rows, cores, err)) return false;
@@ -461,6 +462,7 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
 bool Stage::copy_state(bool back, std::string& err) {
     std::vector<core::DeviceRegion> now;
     state_regions(scan_, history_, n_mamba_, shape_, now);
+    if (back) leaving_.before_write(now);   // the copy itself is in no checkpoint
     return good(basalt::oldgpu::copy_state(now, before_, back, stream_), "a window's state", err);
 }
 

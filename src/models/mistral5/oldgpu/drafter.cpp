@@ -77,12 +77,12 @@ basalt::oldgpu::Dflash2::Setup Drafter::setup(int chunk, int64_t context) const 
     return s;
 }
 
-bool Drafter::need(int chunk, int64_t context, int chats, uint64_t& bytes, uint64_t& context_bytes, std::string& err) {
+bool Drafter::need(int chunk, int64_t context, uint64_t& bytes, uint64_t& context_bytes, std::string& err) {
     if (!basalt::oldgpu::Dflash2::need(setup(chunk, context), bytes, err, &context_bytes)) return false;
     mem_.counting = true;
     const bool counted = head(err);
     mem_.counting = false;
-    bytes += mem_.counted() + mem_.room.bytes() + static_cast<uint64_t>(chats - 1) * context_bytes;
+    bytes += mem_.counted() + mem_.room.bytes();
     return counted;
 }
 
@@ -114,6 +114,7 @@ bool Drafter::open(const Stage& last, int device, const uint8_t* file, int chunk
     } else {
         stream_ = last.stream();
     }
+    leaving_ = apart_ ? &own_leaving_ : last.leaving();
     last_ = &last, file_ = file, half_cores_ = half_cores, device_ = mem_.device = device;
     const core::OnDevice on(device);
     size_t before = 0, after = 0, all = 0;
@@ -123,7 +124,7 @@ bool Drafter::open(const Stage& last, int device, const uint8_t* file, int chunk
     head_bytes_ = before > after ? before - after : 0;
     basalt::oldgpu::Dflash2::Setup s = setup(chunk, context);
     most_ = s.chunk;
-    s.half_cores = half_cores, s.device = device_, s.stream = stream_;
+    s.half_cores = half_cores, s.device = device_, s.stream = stream_, s.leaving = leaving_;
     for (const int layer : block_.layers()) s.crossing += apart_ || layer < last.first_layer();
     s.score = [this](const float* x, int rows, float* logits, int64_t& n, const int32_t*& ids, std::string& e) {
         n = head_.n_out, ids = ids_.data();
@@ -221,7 +222,7 @@ CardState Drafter::state(int64_t pos, bool aside, std::vector<uint8_t>& head) co
     static_assert(sizeof from == kStateHead);
     head.resize(kStateHead);
     std::memcpy(head.data(), &from, kStateHead);
-    CardState s{{}, stream_, device_};
+    CardState s{{}, stream_, device_, leaving_};
     drafter_.rings(s.regions);
     return s;
 }

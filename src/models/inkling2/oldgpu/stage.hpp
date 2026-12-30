@@ -14,6 +14,7 @@
 #include "oldgpu/zha.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/leaving_state.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
 
@@ -140,6 +141,7 @@ public:
     /// The convolutions' inputs and the windows' rings, layer by layer and pass by pass: a saved chat's bytes do not depend on
     /// where the cards divide the layers.
     void running_state(std::vector<core::DeviceRegion>& r) const;
+    core::LeavingState* leaving() const { return &leaving_; }
     /// The caches outside it, a cell a position, and the bytes of a cell: the full layers' keys and values.
     struct Cells {
         int slot = 0;                      ///< the visit's
@@ -179,6 +181,7 @@ private:
         int ring = 0;
         int index = -1;                                        ///< the visit's layer in the index, k and v then are a piece's rows on their way there
         float *k_conv = nullptr, *v_conv = nullptr, *out_conv = nullptr, *ffn_conv = nullptr;
+        core::DeviceRegion state;                              ///< all that a forward writes of it in the running state
     };
 
     template <class T>
@@ -269,6 +272,7 @@ private:
     core::PooledKv& kv_now() { return chat_ == 0 ? kv_ : chats_[static_cast<size_t>(chat_)]->kv; }
     const core::PooledKv& kv_now() const { return chat_ == 0 ? kv_ : chats_[static_cast<size_t>(chat_)]->kv; }
     size_t state_bytes_ = 0;
+    mutable core::LeavingState leaving_;   ///< its way to the host
     uint64_t rings_bytes_ = 0;
     int64_t kv_positions_ = 0;           ///< that the full layers' caches back at the full context
 

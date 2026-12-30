@@ -178,7 +178,6 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.all_layers = last();
     e.log = "basalt qwen35";
     e.max_rows = s_.chunk;
-    e.later_bytes = later_;
     e.rounds = s_.least_cc >= prefill::mmq::kLeastCc;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
@@ -203,7 +202,7 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     n.main = t.arena_need() + t.beside_ + t.kv_pages_;
     if (!t.moe()) return true;
     const RoutedExperts::Setup e = t.experts_setup();
-    n.main += RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1), n.later = e.later_bytes;
+    n.main += RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1);
     n.experts = static_cast<int64_t>(e.ranked.size());
     for (const auto& [layer, expert] : e.ranked) n.expert_bytes += t.model_->shape().layers[static_cast<size_t>(layer)].bytes;
     return true;
@@ -224,7 +223,7 @@ bool Stage::holds_all(const Setup& s, uint64_t free, bool& all, uint64_t& bytes,
     int64_t held = 0;
     all = false, bytes = 0;
     if (!need(s, n, err)) return false;
-    const uint64_t takes = n.main + n.later + s.keep_free;
+    const uint64_t takes = n.main + s.keep_free;
     if (takes > free) return true;
     if (!residents(s, free - takes, held, bytes, err)) return false;
     all = held == n.experts;

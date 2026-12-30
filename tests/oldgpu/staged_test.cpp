@@ -169,6 +169,7 @@ void conversation(bool two) {
     core::RunningState rs;
     a.running_state(rs);
     expect(rs.regions.size() == 1 && rs.peer_regions.size() == (two ? 1u : 0u) && rs.peer_device == (two ? 1 : -1), cards + "the running state by card");
+    expect(rs.leaving != nullptr && (rs.peer_leaving != nullptr) == two && rs.leaving != rs.peer_leaving, cards + "each card's part leaves by its own stage");
 
     // no room: refused, and nothing has moved
     Model f;

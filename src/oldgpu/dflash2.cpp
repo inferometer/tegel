@@ -91,11 +91,10 @@ bool Dflash2::need(const Setup& s, uint64_t& bytes, std::string& err, uint64_t* 
     t.mem_.counting = true;
     t.s_ = s, t.d_ = s.shape, t.width_ = s.shape.width, t.vocab_ = s.shape.vocab;
     if (!t.load(err) || !t.buffers(err)) return false;
-    std::vector<core::DeviceRegion> state;   // the server takes as much again after the load: a checkpoint leaves the card through it
+    std::vector<core::DeviceRegion> state;
     t.rings(state);
-    const uint64_t held = core::RunningState::sum(state);
-    bytes = t.mem_.counted() + t.mem_.room.bytes() + backend::WeightMemory::kBlock + held;
-    if (context != nullptr) *context = held;
+    bytes = t.mem_.counted() + t.mem_.room.bytes() + backend::WeightMemory::kBlock;
+    if (context != nullptr) *context = core::RunningState::sum(state);
     return true;
 }
 
@@ -228,6 +227,7 @@ bool Dflash2::commit(int rows, int64_t pos0, bool cores, std::string& err) try {
         return true;
     }
     const core::OnDevice on(mem_.device);
+    before_write();
     add_norm(sum_, nullptr, hidden_norm_, rows, width_, d_.eps, sum_, stream_);
     const int64_t kv = static_cast<int64_t>(d_.n_kv) * d_.hd, all = static_cast<int64_t>(layers_.size()) * 2 * kv;
     for (int r = 0; r < rows; r += kContextRows) {
@@ -245,6 +245,13 @@ bool Dflash2::commit(int rows, int64_t pos0, bool cores, std::string& err) try {
 } catch (const std::exception& e) {
     err = e.what();
     return false;
+}
+
+void Dflash2::before_write() {
+    if (s_.leaving == nullptr) return;
+    std::vector<core::DeviceRegion> r;
+    rings(r);
+    s_.leaving->before_write(r);
 }
 
 void Dflash2::rings(std::vector<core::DeviceRegion>& r) const {
@@ -295,6 +302,7 @@ bool Dflash2::draft(int32_t anchor, int64_t pos, int n, int32_t* ids, float* cha
     if (!s_.embed(&anchor, 1, emb_h_, err) || !from_host(x_, emb_h_, 1, err) ||
         !good(cudaMemcpyAsync(x_ + E, masks_, static_cast<size_t>(rows - 1) * E * 4, cudaMemcpyDeviceToDevice, stream_), "a block", err))
         return false;
+    before_write();
     for (const Layer& l : layers_)
         if (!layer(l, pos, rows, err)) return false;
     // row t scores the token after row t - 1's

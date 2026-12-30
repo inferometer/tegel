@@ -12,6 +12,7 @@
 #include "oldgpu/memory.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/leaving_state.hpp"
 
 #include <cuda_runtime.h>
 
@@ -49,13 +50,14 @@ public:
                                           ///< (Dense::Room::few_types); 0: FP32 rows. The drafts may differ by it, the text cannot
         int device = 0;
         cudaStream_t stream = nullptr;    ///< of the card's work on the model
+        core::LeavingState* leaving = nullptr;   ///< of the state that the context is a part of; null: a save snapshots it
         int crossing = 0;                 ///< the first taps come from another card
         const Matrix* head = nullptr;     ///< the target's head on this card, or
         Score score;
         int64_t head_rows = 0;            ///< the most columns `score` gives (0: the vocabulary)
         Embed embed;
     };
-    /// The card's bytes for open() and for a saved state's copy of the context, which has `context` bytes.
+    /// The card's bytes for open(); `context`: the context's, which are a part of a saved state.
     static bool need(const Setup& s, uint64_t& bytes, std::string& err, uint64_t* context = nullptr);
     bool open(const Setup& s, std::string& err);
 
@@ -104,6 +106,8 @@ private:
     /// Whether a block's product with m takes the prompt arithmetic: the drafts change no output, and a block's rows cost a
     /// third of what they do in FP32. Not without tensor cores, and not for BF16, whose rows are faster in FP32.
     bool cores(const Matrix& m) const;
+    /// The context's cells are about to be written.
+    void before_write();
     /// The block's first `rows` rows, at positions pos on, through one layer.
     bool layer(const Layer& l, int64_t pos, int rows, std::string& err);
 

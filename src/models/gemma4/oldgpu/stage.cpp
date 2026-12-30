@@ -256,7 +256,6 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     e.log = "basalt gemma4";
     e.max_rows = s_.chunk;
     e.ring = s_.ring;
-    e.later_bytes = ring_bytes_;             // the server's own copy of the rings, which a checkpoint leaves by
     e.rounds = s_.least_cc >= prefill::mmq::kLeastCc;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
@@ -289,7 +288,6 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     n.kv_token = t.kv_positions_ > 0 ? t.whole_kv_bytes_ / static_cast<uint64_t>(t.kv_positions_) : 0;
     n.buffers = t.mem_.counted() - n.weights - rings - whole + t.mem_.room.bytes() + t.chunk_rows(nullptr, t.lends_ ? kPiece : s.chunk).bytes +
                 2 * backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0);
-    n.later = e.later_bytes;
     n.experts = static_cast<int64_t>(e.ranked.size());
     for (const auto& [layer, expert] : e.ranked) n.expert_bytes += t.expert_model_->shape().layers[static_cast<size_t>(layer)].bytes;
     return true;
@@ -299,7 +297,6 @@ bool Stage::residents(const Setup& s, uint64_t left, uint64_t helper_free, Resid
     Stage t;
     RoutedExperts::Setup e;
     r = {};
-    // buffers() counts the rings, which experts_setup() hands the tier as what the server takes later
     if (!t.count(s, err) || !t.buffers(err) || !t.experts_setup(e, err)) return false;
     if (t.n_moe_ == 0) return true;
     const auto room = [](uint64_t bytes) { return static_cast<int64_t>(bytes > core::ExpertCache::kReadPast ? bytes - core::ExpertCache::kReadPast : 0); };
@@ -350,17 +347,21 @@ bool Stage::reset(std::string& err) {
     decoded_ = logit_rows_ = 0;
     std::vector<core::DeviceRegion> r;
     running_state(r);
+    leaving_.before_write(r);
     for (const core::DeviceRegion& x : r)
         if (!good(cudaMemsetAsync(x.dev, 0, x.bytes, stream_), "clearing the state", err)) return false;
     return true;
 }
 
+std::array<core::DeviceRegion, 2> Stage::ring(const Layer& l) {
+    const size_t bytes = l.sh.window == 0 ? 0 : static_cast<size_t>(l.kv.cap) * static_cast<size_t>(l.sh.n_kv) * static_cast<size_t>(l.sh.hd) * 2;
+    return {{{l.kv.k, bytes}, {l.kv.v, bytes}}};
+}
+
 void Stage::running_state(std::vector<core::DeviceRegion>& r) const {
-    for (const Layer& l : layers_) {
-        if (l.sh.window == 0) continue;
-        const size_t bytes = static_cast<size_t>(l.kv.cap) * static_cast<size_t>(l.sh.n_kv) * static_cast<size_t>(l.sh.hd) * 2;
-        r.push_back({l.kv.k, bytes}), r.push_back({l.kv.v, bytes});
-    }
+    for (const Layer& l : layers_)
+        for (const core::DeviceRegion& x : ring(l))
+            if (x.bytes > 0) r.push_back(x);
 }
 
 std::vector<Stage::FullCells> Stage::full_cells() const {
@@ -406,6 +407,7 @@ bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_)
 
 bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::string& err) {
     const LayerShape& sh = l.sh;
+    for (const core::DeviceRegion& x : ring(l)) leaving_.before_write(x.dev, x.bytes);
     const size_t E = static_cast<size_t>(g_.n_embd), qd = static_cast<size_t>(sh.n_head) * sh.hd, kd = static_cast<size_t>(sh.n_kv) * sh.hd;
     // Where every card of the run has FP16 tensor cores (a run's cards round alike) the attention runs on them: a long
     // prompt's rows share one pass over their keys, rounded once; every other row takes two FP16 terms, within FP32's

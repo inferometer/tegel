@@ -7,6 +7,7 @@
 
 #include <cstring>
 #include <limits>
+#include <utility>
 
 namespace basalt::core {
 namespace {
@@ -49,6 +50,17 @@ bool validate_segments(const std::vector<Segment>& segments, std::string& error)
     return true;
 }
 
+/// The regions with those that lie back to back on the card as one: a copy each then.
+std::vector<DeviceRegion> joined(const std::vector<DeviceRegion>& regions) {
+    std::vector<DeviceRegion> out;
+    for (const DeviceRegion& r : regions) {
+        if (r.bytes == 0) continue;
+        if (!out.empty() && static_cast<uint8_t*>(out.back().dev) + out.back().bytes == r.dev) out.back().bytes += r.bytes;
+        else out.push_back(r);
+    }
+    return out;
+}
+
 }  // namespace
 
 const HostPin kCheckpointPin = {lock_block, unlock_block};
@@ -67,8 +79,7 @@ bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t 
     bool queued = false;
     for (const SaveSegment& s : segments) {
         size_t at = 0;
-        for (const DeviceRegion& r : s.regions) {
-            if (r.bytes == 0) continue;
+        for (const DeviceRegion& r : joined(s.regions)) {
             if (const cudaError_t e = cudaMemcpyAsync(s.host + at, r.dev, r.bytes, cudaMemcpyDeviceToHost, stream); e != cudaSuccess) {
                 if (queued) (void) cudaStreamSynchronize(stream);
                 return fail(error, "copy out", e);
@@ -87,8 +98,7 @@ bool checkpoint_copy_in(const std::vector<RestoreSegment>& segments, cudaStream_
     bool queued = false;
     for (const RestoreSegment& s : segments) {
         size_t at = 0;
-        for (const DeviceRegion& r : s.regions) {
-            if (r.bytes == 0) continue;
+        for (const DeviceRegion& r : joined(s.regions)) {
             if (const cudaError_t e = cudaMemcpyAsync(r.dev, s.host + at, r.bytes, cudaMemcpyHostToDevice, stream); e != cudaSuccess) {
                 if (queued) (void) cudaStreamSynchronize(stream);
                 return fail(error, "copy in", e);
@@ -190,9 +200,17 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
     return true;
 }
 
-bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStream_t stream, const void* key, std::string& error) {
+bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStream_t stream, const void* key, std::string& error, LeavingState* leaving) {
     if (dst_ && !finish(error)) return false;
     if (!validate_segments(segments, error)) return false;
+    if (leaving != nullptr) {
+        std::string why;
+        if (segments.size() != 1 || segments[0].bytes() == 0 || !host_range_pinned(segments[0].host) || !leaving->start(segments[0], stream, why))
+            return checkpoint_copy_out(segments, stream, error);
+        leaving_ = leaving;
+        dst_ = key;
+        return true;
+    }
     size_t total = 0, loose = 0;
     bool overflow = false;
     for (const SaveSegment& s : segments) {
@@ -295,6 +313,10 @@ bool CheckpointDeferral::restore(const std::vector<RestoreSegment>& segments, cu
 
 bool CheckpointDeferral::finish(std::string& error) {
     if (!dst_) return true;
+    if (LeavingState* const from = std::exchange(leaving_, nullptr); from != nullptr) {
+        dst_ = nullptr;
+        return from->finish(error);
+    }
     const OnDevice on(device_);
     const cudaError_t c = cudaEventSynchronize(landed_);
     if (c == cudaSuccess)

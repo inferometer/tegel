@@ -288,7 +288,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     uint64_t context_bytes = 0;   // of the drafter, in a checkpoint
     if (!req.drafter_file.empty() && req.draft && windows_.drafted > 1) {
         drafter_ = std::make_unique<Drafter>();
-        if (!drafter_->find(req.drafter_file, pack_, err_) || !drafter_->need(chunk, context_, s.chats, s.drafter, context_bytes, err_)) return fail(err_);
+        if (!drafter_->find(req.drafter_file, pack_, err_) || !drafter_->need(chunk, context_, s.drafter, context_bytes, err_)) return fail(err_);
         context_bytes += Drafter::kStateHead;   // a block set aside for less takes no checkpoint
     } else if (!req.drafter_file.empty()) {
         basalt::log::warn("basalt mistral5", "%s", "--mtp: no drafter is loaded, since --spec leaves no room for a draft or --spec-oracle gives them");
@@ -609,16 +609,16 @@ bool Model::shortlist(int row, int n, float temperature, model::ShortList& out) 
 }
 
 void Model::running_state(core::RunningState& s) const {
-    CardState first{{}, first_->stream(), first_->device()}, second, context;
+    CardState first{{}, first_->stream(), first_->device(), first_->leaving()}, second, context;
     first_->running_state(first.regions);
-    if (second_) second.stream = second_->stage.stream(), second.device = second_->stage.device(), second_->stage.running_state(second.regions);
+    if (second_) second.stream = second_->stage.stream(), second.device = second_->stage.device(), second.leaving = second_->stage.leaving(), second_->stage.running_state(second.regions);
     if (drafter_) context = drafter_->state(pos_, false, s.head);
     lay_state(s, std::move(first), std::move(second), std::move(context));
 }
 
 void Model::aside_state(int copy, core::RunningState& s) const {
     second_->settle_through(aside_job_[copy]);   // the second card's copy is made; a chunk that failed there fails the next settle()
-    CardState first{{}, first_->stream(), first_->device()}, second{{}, second_->stage.stream(), second_->stage.device()}, context;
+    CardState first{{}, first_->stream(), first_->device(), first_->leaving()}, second{{}, second_->stage.stream(), second_->stage.device(), second_->stage.leaving()}, context;
     first_->aside_state(copy, first.regions);
     second_->stage.aside_state(copy, second.regions);
     if (drafter_) context = drafter_->state(pos_, true, s.head);

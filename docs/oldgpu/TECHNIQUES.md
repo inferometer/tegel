@@ -67,6 +67,7 @@ The last two are dense: they have no experts.
 | [44 Experts of a few tokens in several queues](#44-experts-of-a-few-tokens-in-several-queues) | yes | yes (f) | **COULD** | **COULD** | **COULD** | - | - |
 | [46 Written tokens with inputs in 16 bits](#46-written-tokens-with-inputs-in-16-bits) (option) | yes | yes (t) | **COULD** | **COULD** | **COULD** | - | - |
 | [47 A prompt's last layer stops at the keys and values](#47-a-prompts-last-layer-stops-at-the-keys-and-values) | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** | yes | yes |
+| [49 Checkpoints that leave from where the state lies](#49-checkpoints-that-leave-from-where-the-state-lies) | yes | yes | yes | yes | yes | yes | **COULD** |
 | [48 An invalid number ends the run](#48-an-invalid-number-ends-the-run) | yes | yes | yes | yes | yes | yes | yes |
 | [44 One attention kernel on tensor cores for wide heads, written rows in two terms](#44-one-attention-kernel-on-tensor-cores-for-wide-heads-written-rows-in-two-terms) (RTX) | (n) | (n) | (n) | (n) | (n) | (n) | (r) |
 
@@ -1579,6 +1580,20 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   which sends it back. Not on Qwen4: its server always has a batch slot. Tegel's own.
 - **Gap:** a chat read back from disk has its cells to itself, and so has one that read the same words on its own.
 
+### 49 Checkpoints that leave from where the state lies
+- **What:** the server saves a chat's running state (recurrences, rings, convolution tails) after a turn and inside a long prompt, and the model goes on
+  meanwhile. For that it used to snapshot the state into a buffer on the card, as large as the state, which lay idle between saves. Now the pieces
+  leave from where they lie, up to 4 MiB at a time in the order in which the model writes them, and the model's stream waits, before it writes over
+  a piece, for that one and those before it. The buffer's room goes to experts, or to the context of a dense model.
+- **When:** the model has a state beside its K/V. A buffer was as large as this (calculated from the packs, at any context): Inkling 244 MiB, Gemma 4 300,
+  Flash-Next 113, Qwen4 63, Nemotron 48, NemoChonk 30 a card and 11 for its drafter.
+- **Where:** `include/basalt/core/leaving_state.hpp`; a stage names it in `leaving()` and calls `before_write()` with the memory it is about to write.
+  It goes by addresses, so a chat switch, a window that changes places with the state before it, and a copy set aside need no rule of their own.
+  A checkpoint whose host blocks could not be page-locked is made at once, as before.
+- **Take care:** a write that is not announced spoils a checkpoint without a sign. `leaving_chat_test --model PACK` holds the copies up, runs what can
+  follow a checkpoint, and asks for every piece that changed whether it was announced.
+- **Muse** keeps the buffer: it is dense and lies on the card whole.
+
 ## Drafting
 
 ### 22 Lookup drafting
@@ -1757,7 +1772,7 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   first card's rows cross with the streams; with a helper card it lies there and all of them cross in host memory, so that the main card keeps its
   prompt chunks and, at a context of 262,144 with 8-bit K/V, room for the helper mode at all (calculated: 494 MiB, and 398 to 429 are free there).
   494 MiB kept free with chunks of 8,192 tokens (calculated): its matrices in 4 bits, 36,864 rows of the output matrix (the list's and the
-  chat's own) and 11 MiB for a checkpoint's copy of its context. The windows' prices are timed at the start, every row with another token, since the
+  chat's own); a checkpoint no longer takes 11 MiB more for a copy of its context (49). The windows' prices are timed at the start, every row with another token, since the
   same tokens again would find their experts on the card. Code: `src/models/mistral5/oldgpu/drafter.*`, `src/model/window_prices.*`.
   The figures are on [the model's page](../models/mistral5.md): with a helper code 12 % faster than the lookup alone, a story 3 %,
   chat 5 %. The first build (3e69ecce1) had it on the main card, whose prompt chunks fell from 8,192 to 4,096 rows for want
