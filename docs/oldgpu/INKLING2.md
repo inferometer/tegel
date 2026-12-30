@@ -89,7 +89,8 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   When the loan ends, all the places a loan can take are given out anew, to the experts the reply misses first: a reply's first hundred
   tokens then find 2 to 5 points more of their experts on the card (RTX 2070, turns of 762 to 2,400 new tokens), and a conversation of
   six turns with 256 tokens written each is 1 to 4 % shorter ([lent places](TECHNIQUES.md#5-lend-expert-places-to-long-chunks)).
-- 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime; `--vram-reserve-mib` changes it.
+- 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime, and 700 on
+  Windows and WSL2; `--vram-reserve-mib` changes it.
   Another 244 MiB of the first card are left for a copy of the conversation's state, which only the server takes.
 
 `--max-context` is 32,768 unless given.

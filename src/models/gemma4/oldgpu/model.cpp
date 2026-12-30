@@ -7,6 +7,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/vram_reserve.hpp"
+#include "basalt/platform/system.hpp"
 #include "models/gemma4/meta.hpp"
 #include "oldgpu/cells.hpp"
 #include "oldgpu/expert_ranking.hpp"
@@ -22,7 +24,8 @@ namespace basalt::models::gemma4::oldgpu {
 namespace {
 
 constexpr int64_t kContext = 32768;   // without --max-context
-constexpr int kReserveMib = 512;      // a card leaves free without --vram-reserve-mib (Inkling's figure for these cards, not measured for Gemma 4)
+/// A card leaves free without --vram-reserve-mib, more on Windows and WSL2 (models::old_gpu_reserve_bytes). Inkling's figure for these cards, not measured for Gemma 4.
+constexpr int kReserveMib = 512;
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 // --side-queues auto (oldgpu/side_ways.hpp): steps timed each way, kept short because the start waits for them, the warm ones
 // before, the rows of a window, the token every step writes, and the share of the time the side queue has to save
@@ -140,7 +143,7 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
     first.context = context;
     first.window = std::clamp(req.spec, 1, kWindow);
     first.cpu_share = req.prefill_cpu_share;
-    first.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
+    first.keep_free = models::old_gpu_reserve_bytes(req.vram_reserve_given, req.vram_reserve_mib, kReserveMib, platform::gpu_memory_pages());
     first.least_cc = capability(devices.front());
     for (const int d : devices) first.least_cc = std::min(first.least_cc, capability(d));
     first.half_cores = core::devices_tensor_cores({devices.front(), devices.back()});

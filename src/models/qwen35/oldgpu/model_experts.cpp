@@ -101,8 +101,7 @@ bool Model::lay_experts(const model::LoadRequest& req, std::vector<Stage::Setup>
     first.cpu_share = req.prefill_cpu_share;
     first.int8_kv = int8_kv_;
     // the routed variant's entry of the one table of reserves, raised where the driver pages device memory (Windows, WSL2)
-    const int reserve_mib = req.vram_reserve_given ? req.vram_reserve_mib : models::old_gpu_reserve_mib(models::kQwen35MoeReserve.mib, platform::gpu_memory_pages());
-    const uint64_t reserve = static_cast<uint64_t>(std::max(0, reserve_mib)) << 20;
+    const uint64_t reserve = models::old_gpu_reserve_bytes(req.vram_reserve_given, req.vram_reserve_mib, models::kQwen35MoeReserve.mib, platform::gpu_memory_pages());
     first.keep_free = reserve + core::pin_mapping_bytes(pack_.experts_range.bytes);   // the last: the tables of the experts held in page-locked RAM
     // the start order: the profile's, of the model's layers alone or with the drafter's behind them. A profile without the
     // drafter's layer puts its experts last; they take places by their use as the others do.

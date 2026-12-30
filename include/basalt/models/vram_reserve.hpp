@@ -7,6 +7,8 @@
 // `vram-reserve-mib` row of docs/configuration/index.md; tests/models/vram_reserve_test.cpp keeps the two equal.
 #pragma once
 
+#include <cstdint>
+
 namespace basalt::models {
 
 struct VramReserveDefault {
@@ -38,6 +40,11 @@ inline constexpr int kQwen4expSmallCardReserveMib = 300;
 /// The reserve on an old GPU, whose runtimes allocate everything before their expert tier: a model's own `least`, or what a
 /// driver that pages device memory needs to keep a full card from paging.
 constexpr int old_gpu_reserve_mib(int least, bool pages) { return pages && least < kQwen4expReserve.mib ? kQwen4expReserve.mib : least; }
+/// In bytes: --vram-reserve-mib where it is `given`, 0 included, else that.
+constexpr uint64_t old_gpu_reserve_bytes(bool given, int mib, int least, bool pages) {
+    const int n = given ? mib : old_gpu_reserve_mib(least, pages);
+    return static_cast<uint64_t>(n > 0 ? n : 0) << 20;
+}
 
 inline constexpr VramReserveDefault kHy4flashReserve = {
     "hy4flash", 1536, 512,
