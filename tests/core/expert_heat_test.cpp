@@ -1,6 +1,7 @@
 // tests/core/expert_heat_test.cpp - the use-ranked expert residency against a direct search over every place.
 #include "basalt/core/expert_heat.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <random>
 #include <set>
@@ -22,6 +23,29 @@ int main() {
         for (int l = 0; l < L; ++l) ranked.emplace_back(l, e);
     ExpertHeat none;
     check(none.slot_of(0, 0) == ExpertHeat::kNone, "an unopened tier holds nothing");
+
+    {   // layers 2 and 3 first in the ranking: they get four of five places while others are left, and each keeps its order
+        std::vector<std::pair<int32_t, int32_t>> hot;
+        for (const int l : {2, 3, 0, 1})
+            for (int e = 0; e < E; ++e) hot.emplace_back(l, e);
+        const auto held = [](int32_t l) { return l >= 2; };
+        const auto capped = basalt::core::at_most(hot, 0.8, held);
+        std::vector<std::pair<int32_t, int32_t>> of[2], was[2];
+        size_t most = 0;
+        for (size_t i = 0; i < capped.size(); ++i) {
+            of[held(capped[i].first)].push_back(capped[i]), was[held(hot[i].first)].push_back(hot[i]);
+            if (of[0].size() < 2 * E && of[1].size() * 5 > (i + 1) * 4) ++most;
+        }
+        check(capped.size() == hot.size() && of[0] == was[0] && of[1] == was[1] && most == 0, "no more than the share in any beginning, both in their order");
+        check(basalt::core::at_most(ranked, 0.8, held) == ranked, "an order within the share stays as it is");
+        check(basalt::core::at_most(hot, 0.8, [](int32_t) { return true; }) == hot, "layers without others take every place");
+    }
+    {   // a chunk of many rows with a short half-life
+        ExpertHeat s;
+        s.open(L, E, S, ranked, {}, 24.0);
+        for (int i = 0; i < 40; ++i) s.use(3, 15, s.use_weight(16383)), s.advance(16384);
+        check(std::isfinite(s.heat(3, 15)) && s.heat(3, 15) > 0.9 && s.take(3, 15) != ExpertHeat::kNone, "long chunks leave the heat finite");
+    }
 
     ExpertHeat h;
     h.open(L, E, S, ranked);

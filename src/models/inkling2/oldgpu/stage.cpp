@@ -29,9 +29,11 @@ namespace {
 
 constexpr int kF32 = 0;
 constexpr float kDepthEps = 1e-6f;   // of the norms inside the depth mix and the controllers
-// A prompt's row counts 0.3 of a written token where experts take each other's places, so a reply's own experts get on
-// the card while it is written. The half-life stays at 300 tokens: 150 writes a little faster and costs the read after a
-// long reply 1.5 to 4.5 % on an RTX 2070, 50 costs every read of 800 tokens 3.6 %.
+// How experts take each other's places, by replays of three conversations' routing (TECHNIQUES.md 7): a use counts half after 24
+// tokens, a prompt's row 0.3 of a written token, and the looped layers start with four places of five at the most. The profile
+// alone gives them nine of ten on an 8 GB card; replies then miss 8 to 19 % more experts, and reads stream 1 to 6 % fewer.
+constexpr double kUseHalfLife = 24.0;
+constexpr double kLoopedPlaces = 0.8;
 constexpr double kPromptUse = 0.3;
 
 bool good(cudaError_t e, const char* what, std::string& err) {
@@ -358,6 +360,7 @@ bool Stage::end_pictures(std::string& err) {
 bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     basalt::oldgpu::ExpertShape shape;
     shape.n_in = g_.n_embd, shape.n_ff = g_.n_ff_exp, shape.n_expert = g_.n_expert, shape.n_used = g_.n_used, shape.gated = true;
+    e.half_life = kUseHalfLife;
     e.prompt_use = kPromptUse;
     for (int i = s_.first; i < s_.last; ++i) {
         e.passes.push_back(g_.looped(i) ? g_.loop_passes : 1);
@@ -380,6 +383,7 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     e.link[0] = s_.link[0], e.link[1] = s_.link[1];
     for (const auto& [layer, expert] : s_.ranked)
         if (layer >= s_.first && layer < s_.last) e.ranked.emplace_back(layer - s_.first, expert);
+    e.ranked = core::at_most(e.ranked, kLoopedPlaces, [&](int32_t l) { return e.passes[static_cast<size_t>(l)] > 1; });
     return true;
 }
 

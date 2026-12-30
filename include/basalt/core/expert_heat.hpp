@@ -12,6 +12,23 @@
 
 namespace basalt::core {
 
+/// The same (layer, expert) in the same order, but of the first n, for any n, no more than `share` are of the layers `held` names
+/// while there are others: a few places then do not nearly all start with the layers of the most uses.
+template <class Held>
+std::vector<std::pair<int32_t, int32_t>> at_most(const std::vector<std::pair<int32_t, int32_t>>& ranked, double share, const Held& held) {
+    std::vector<size_t> of[2];
+    for (size_t i = 0; i < ranked.size(); ++i) of[held(ranked[i].first) ? 1 : 0].push_back(i);
+    std::vector<std::pair<int32_t, int32_t>> order;
+    size_t at[2] = {0, 0};
+    while (order.size() < ranked.size()) {
+        const bool others = at[0] < of[0].size(), any = at[1] < of[1].size();
+        const bool fits = static_cast<double>(at[1] + 1) <= share * static_cast<double>(order.size() + 1);
+        const size_t k = !others || (any && fits && of[1][at[1]] < of[0][at[0]]) ? 1 : 0;
+        order.push_back(ranked[of[k][at[k]++]]);
+    }
+    return order;
+}
+
 /// Residency of `slots` places.  Every use of an expert adds to its heat, and heat halves every `half_life` tokens; an
 /// expert takes the coldest place that is large enough for it (or of its own size) once it is hotter than the one there by
 /// `kMargin`.
@@ -74,7 +91,7 @@ public:
 
     void advance(int64_t tokens) {
         weight_ = use_weight(tokens);
-        if (weight_ < 1e200) return;
+        if (weight_ < 1e60) return;   // a long chunk's rows raise it by 2^(rows / half_life) at once
         for (double& h : heat_) h /= weight_;
         weight_ = 1.0;
         for (Places& p : coldest_) p = {};
