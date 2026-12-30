@@ -115,6 +115,8 @@ void attend(const Attend& a, int rows, float* scratch, void* stream);
 void attend_host(const Attend& a, int rows);
 /// A plain reference in double precision over cells in host memory: one softmax a head over all its keys.
 void attend_reference(const Attend& a, int rows);
+/// The key of position `kp` as that reference has it: [hd], cells in host memory.
+void reference_key(const Attend& a, int64_t kp, int kvh, double* key);
 
 /// Whether the shape has kernels here; else `why` says what is missing.
 bool shape_known(const LayerShape& sh, const char*& why);

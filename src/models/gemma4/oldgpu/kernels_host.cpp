@@ -245,10 +245,26 @@ void attend_host(const Attend& a, int rows) {
     }
 }
 
+void reference_key(const Attend& a, int64_t kp, int kvh, double* key) {
+    const LayerShape& sh = a.sh;
+    const int hd = sh.hd, h = hd / 2;
+    const uint16_t* cell = static_cast<const uint16_t*>(sh.one ? a.kv.v : a.kv.k) + (static_cast<size_t>(kp % a.kv.cap) * sh.n_kv + kvh) * hd;
+    for (int i = 0; i < hd; ++i) key[i] = half_value(cell[i]);
+    if (!sh.one) return;
+    for (int i = 0; i < hd; ++i) key[i] *= a.k_norm[i];
+    for (int i = 0; i < sh.rot; ++i) {
+        const float* lo = a.rope.lo + (static_cast<size_t>(kp & 255) * h + i) * 2;
+        const float* hi = a.rope.hi + (static_cast<size_t>(kp >> 8) * h + i) * 2;
+        const double c = static_cast<double>(hi[0]) * lo[0] - static_cast<double>(hi[1]) * lo[1];
+        const double s = static_cast<double>(hi[1]) * lo[0] + static_cast<double>(hi[0]) * lo[1];
+        const double x = key[i], y = key[i + h];
+        key[i] = x * c - y * s, key[i + h] = y * c + x * s;
+    }
+}
+
 void attend_reference(const Attend& a, int rows) {
     const LayerShape& sh = a.sh;
-    const int hd = sh.hd, h = hd / 2, group = sh.n_head / sh.n_kv;
-    const uint16_t* K = static_cast<const uint16_t*>(sh.one ? a.kv.v : a.kv.k);
+    const int hd = sh.hd, group = sh.n_head / sh.n_kv;
     const uint16_t* V = static_cast<const uint16_t*>(a.kv.v);
     std::vector<double> key(static_cast<size_t>(hd)), score, sum(static_cast<size_t>(hd));
     for (int r = 0; r < rows; ++r) {
@@ -260,19 +276,7 @@ void attend_reference(const Attend& a, int rows) {
             score.clear();
             double top = -INFINITY;
             for (int64_t kp = parts.first; kp <= parts.last; ++kp) {
-                const uint16_t* cell = K + (static_cast<size_t>(kp % a.kv.cap) * sh.n_kv + kvh) * hd;
-                for (int i = 0; i < hd; ++i) key[static_cast<size_t>(i)] = half_value(cell[i]);
-                if (sh.one) {
-                    for (int i = 0; i < hd; ++i) key[static_cast<size_t>(i)] *= a.k_norm[i];
-                    for (int i = 0; i < sh.rot; ++i) {
-                        const float* lo = a.rope.lo + (static_cast<size_t>(kp & 255) * h + i) * 2;
-                        const float* hi = a.rope.hi + (static_cast<size_t>(kp >> 8) * h + i) * 2;
-                        const double c = static_cast<double>(hi[0]) * lo[0] - static_cast<double>(hi[1]) * lo[1];
-                        const double s = static_cast<double>(hi[1]) * lo[0] + static_cast<double>(hi[0]) * lo[1];
-                        const double x = key[static_cast<size_t>(i)], y = key[static_cast<size_t>(i + h)];
-                        key[static_cast<size_t>(i)] = x * c - y * s, key[static_cast<size_t>(i + h)] = y * c + x * s;
-                    }
-                }
+                reference_key(a, kp, kvh, key.data());
                 double d = 0.0;
                 for (int i = 0; i < hd; ++i) d += static_cast<double>(q[i]) * key[static_cast<size_t>(i)];
                 score.push_back(d);

@@ -191,67 +191,36 @@ struct Layer {
     int rows;
 };
 
-/// Fills the layer's cells for positions [0, pos0 + rows) through prepare() in pieces, on the card and on the host, compares
-/// both, then the attention of the last `rows` rows against the reference and against itself.
-void attention(const Layer& l, std::mt19937& rng) {
+/// Queries whose highest score by far lies at an edge of the keys a row sees: the heads take in turn its last key, the first one
+/// behind it, its first key and the one before (where there is none, the first key of its last tile). Random queries give a
+/// single key of thousands next to no weight; here a key lost, or one too many, decides the head's result.
+Floats edge_queries(const Layer& l, const Attend& host) {
     const LayerShape& sh = l.sh;
-    const int hd = sh.hd, qd = sh.n_head * hd, kd = sh.n_kv * hd;
-    const std::string tag = std::string(" (") + l.name + ", position " + std::to_string(l.pos0) + ")";
-    const int64_t positions = l.pos0 + l.rows;
-    Floats lo(basalt::oldgpu::gqa::rope_lo_floats(hd)), hi(basalt::oldgpu::gqa::rope_hi_floats(hd, positions));
-    basalt::oldgpu::gqa::rope_tables(hd, sh.rot, l.base, positions, lo.data(), hi.data());
-    const Floats q_norm = normal(rng, static_cast<size_t>(hd), 0.2f, 1.0f), k_norm = normal(rng, static_cast<size_t>(hd), 0.2f, 1.0f);
-    const Dev<float> dlo(lo), dhi(hi), dqn(q_norm), dkn(k_norm);
-    const size_t cells = static_cast<size_t>(l.cap) * kd;
-    Dev<uint16_t> dk(sh.one ? 1 : cells), dv(cells);
-    Halves hk(sh.one ? 1 : cells), hv(cells);
-    // the rows before the tested ones in pieces of at most 64 (a ring holds its window and 64 more)
-    const int piece = 64;
-    Floats q_last, hq_last;
-    bool prepared = true;
-    for (int64_t at = 0; at < positions;) {
-        const bool last = at >= l.pos0;
-        const int n = static_cast<int>(last ? l.rows : std::min<int64_t>(piece, l.pos0 - at));
-        const Floats q = normal(rng, static_cast<size_t>(n) * qd, 2.0f), k = normal(rng, static_cast<size_t>(n) * kd, 2.0f), v = normal(rng, static_cast<size_t>(n) * kd, 2.0f);
-        const Dev<float> dq(q), dkk(k), dvv(v);
-        Dev<float> out(q.size());
-        Prepare p;
-        p.q = dq.p, p.k = dkk.p, p.v = dvv.p, p.q_norm = dqn.p, p.k_norm = dkn.p, p.pos0 = at, p.rope = {dlo.p, dhi.p}, p.sh = sh;
-        p.kv = {sh.one ? nullptr : dk.p, dv.p, l.cap}, p.q_out = out.p;
-        prepare(p, n, nullptr);
-        Floats hout(q.size());
-        Prepare h = p;
-        h.q = q.data(), h.k = k.data(), h.v = v.data(), h.q_norm = q_norm.data(), h.k_norm = k_norm.data(), h.rope = {lo.data(), hi.data()};
-        h.kv = {sh.one ? nullptr : hk.data(), hv.data(), l.cap}, h.q_out = hout.data();
-        prepare_host(h, n);
-        prepared = prepared && same(out.host(), hout);
-        if (last) {
-            q_last = out.host(), hq_last = hout;
-            // the cells alone (a prompt's last layer): over cells that hold other rows' values
-            const Halves k_all = dk.host(), v_all = dv.host();
-            const Dev<uint16_t> k2(Halves(k_all.size(), 0x3c00)), v2(Halves(v_all.size(), 0x3c00));
-            Prepare c = p;
-            c.q = nullptr, c.q_norm = nullptr, c.q_out = nullptr, c.cells_only = true, c.kv = {sh.one ? nullptr : k2.p, v2.p, l.cap};
-            prepare(c, n, nullptr);
-            const Halves k_got = k2.host(), v_got = v2.host();
-            bool cells_same = true;
-            for (int64_t pos = at; pos < at + n; ++pos) {
-                const size_t from = static_cast<size_t>(pos % l.cap) * kd, bytes = static_cast<size_t>(kd) * 2;
-                cells_same = cells_same && std::memcmp(&v_got[from], &v_all[from], bytes) == 0 && (sh.one || std::memcmp(&k_got[from], &k_all[from], bytes) == 0);
-            }
-            expect(cells_same, "prepare: the cells alone have the same bits" + tag);
+    Floats q(static_cast<size_t>(l.rows) * sh.n_head * sh.hd);
+    std::vector<double> key(static_cast<size_t>(sh.hd));
+    for (int r = 0; r < l.rows; ++r) {
+        const int64_t last = l.pos0 + r, first = sh.window > 0 ? std::max<int64_t>(last - sh.window + 1, 0) : 0;
+        const int64_t edges[4] = {last, last + 1, first, first > 0 ? first - 1 : last / 256 * 256};
+        for (int head = 0; head < sh.n_head; ++head) {
+            reference_key(host, edges[head % 4], head / (sh.n_head / sh.n_kv), key.data());
+            double square = 0.0;
+            for (const double x : key) square += x * x;
+            float* to = q.data() + (static_cast<size_t>(r) * sh.n_head + head) * sh.hd;
+            for (int i = 0; i < sh.hd; ++i) to[i] = static_cast<float>(60.0 / square * key[static_cast<size_t>(i)]);   // a score of 60; the random keys' stay far below
         }
-        at += n;
     }
-    expect(prepared && same(dv.host(), hv) && (sh.one || same(dk.host(), hk)), "prepare = host, queries and cells" + tag);
-    as_first_card("prepared queries" + tag, q_last);
+    return q;
+}
 
+/// The attention of the rows `q_last` over the layer's filled cells against the reference and against itself. `a` has the
+/// card's cells and tables, `ref` the host's.
+void compare(const Layer& l, Attend a, Attend ref, const Dev<float>& scratch, const Floats& q_last, const std::string& tag) {
+    const LayerShape& sh = l.sh;
+    const int qd = sh.n_head * sh.hd;
     const Dev<float> dq(q_last);
     Dev<float> out(q_last.size());
-    Attend a;
-    a.q = dq.p, a.pos0 = l.pos0, a.k_norm = dkn.p, a.rope = {dlo.p, dhi.p}, a.sh = sh, a.kv = {sh.one ? nullptr : dk.p, dv.p, l.cap}, a.out = out.p;
+    a.q = dq.p, a.out = out.p;
     // in the calls a stage makes of a chunk's rows, which the scratch divides
-    Dev<float> scratch(std::max(attend_scratch_floats(sh), kScratch));
     int calls = 0;
     for (int r = 0; r < l.rows; ++calls) {
         Attend b = a;
@@ -264,16 +233,14 @@ void attention(const Layer& l, std::mt19937& rng) {
     bool bits = true;
     for (const int r : {0, l.rows / 3, l.rows - 1}) {
         Floats one(static_cast<size_t>(qd));
-        Attend b = a;
-        b.q = hq_last.data() + static_cast<size_t>(r) * qd, b.pos0 = l.pos0 + r, b.out = one.data();
-        b.k_norm = k_norm.data(), b.rope = {lo.data(), hi.data()}, b.kv = {sh.one ? nullptr : hk.data(), hv.data(), l.cap};
+        Attend b = ref;
+        b.q = q_last.data() + static_cast<size_t>(r) * qd, b.pos0 = l.pos0 + r, b.out = one.data();
         attend_host(b, 1);
         bits = bits && std::memcmp(one.data(), got.data() + static_cast<size_t>(r) * qd, one.size() * sizeof(float)) == 0;
     }
     expect(bits, "attend = host" + tag);
     Floats want(got.size());
-    Attend ref = a;
-    ref.q = hq_last.data(), ref.k_norm = k_norm.data(), ref.rope = {lo.data(), hi.data()}, ref.kv = {sh.one ? nullptr : hk.data(), hv.data(), l.cap}, ref.out = want.data();
+    ref.q = q_last.data(), ref.out = want.data();
     attend_reference(ref, l.rows);
     const double err = off(got, want);
     expect(err < 2e-4, "attend against the reference, " + std::to_string(calls) + " calls" + tag + ": off by " + std::to_string(err) + " of the largest");
@@ -293,7 +260,7 @@ void attention(const Layer& l, std::mt19937& rng) {
     {
         namespace gqa = basalt::oldgpu::gqa;
         gqa::Cores c;
-        c.q = dq.p, c.pos0 = l.pos0, c.k_weight = dkn.p, c.rope = {dlo.p, dhi.p}, c.kv = a.kv;
+        c.q = dq.p, c.pos0 = l.pos0, c.k_weight = a.k_norm, c.rope = a.rope, c.kv = a.kv;
         c.sh.n_head = sh.n_head, c.sh.n_kv = sh.n_kv, c.sh.hd = sh.hd, c.sh.rot = sh.rot, c.sh.window = sh.window;
         const char* why = nullptr;
         if (gqa::cores_can(c, why)) {
@@ -354,6 +321,70 @@ void attention(const Layer& l, std::mt19937& rng) {
             as_first_card("attend_few_on_cores" + tag, in_window);
         }
     }
+}
+
+/// Fills the layer's cells for positions [0, pos0 + rows] through prepare() in pieces, on the card and on the host, and compares
+/// both; the last position is behind every tested row. Then the attention of the `rows` rows from pos0 on.
+void attention(const Layer& l, std::mt19937& rng) {
+    const LayerShape& sh = l.sh;
+    const int hd = sh.hd, qd = sh.n_head * hd, kd = sh.n_kv * hd;
+    const std::string tag = std::string(" (") + l.name + ", position " + std::to_string(l.pos0) + ")";
+    const int64_t positions = l.pos0 + l.rows + 1;
+    Floats lo(basalt::oldgpu::gqa::rope_lo_floats(hd)), hi(basalt::oldgpu::gqa::rope_hi_floats(hd, positions));
+    basalt::oldgpu::gqa::rope_tables(hd, sh.rot, l.base, positions, lo.data(), hi.data());
+    const Floats q_norm = normal(rng, static_cast<size_t>(hd), 0.2f, 1.0f), k_norm = normal(rng, static_cast<size_t>(hd), 0.2f, 1.0f);
+    const Dev<float> dlo(lo), dhi(hi), dqn(q_norm), dkn(k_norm);
+    const size_t cells = static_cast<size_t>(l.cap) * kd;
+    Dev<uint16_t> dk(sh.one ? 1 : cells), dv(cells);
+    Halves hk(sh.one ? 1 : cells), hv(cells);
+    // the rows before the tested ones in pieces of at most 64 (a ring holds its window and 64 more)
+    const int piece = 64;
+    Floats q_last;
+    bool prepared = true;
+    for (int64_t at = 0; at < positions;) {
+        const bool tested = at == l.pos0;
+        const int n = static_cast<int>(tested ? l.rows : at < l.pos0 ? std::min<int64_t>(piece, l.pos0 - at) : 1);
+        const Floats q = normal(rng, static_cast<size_t>(n) * qd, 2.0f), k = normal(rng, static_cast<size_t>(n) * kd, 2.0f), v = normal(rng, static_cast<size_t>(n) * kd, 2.0f);
+        const Dev<float> dq(q), dkk(k), dvv(v);
+        Dev<float> out(q.size());
+        Prepare p;
+        p.q = dq.p, p.k = dkk.p, p.v = dvv.p, p.q_norm = dqn.p, p.k_norm = dkn.p, p.pos0 = at, p.rope = {dlo.p, dhi.p}, p.sh = sh;
+        p.kv = {sh.one ? nullptr : dk.p, dv.p, l.cap}, p.q_out = out.p;
+        prepare(p, n, nullptr);
+        Floats hout(q.size());
+        Prepare h = p;
+        h.q = q.data(), h.k = k.data(), h.v = v.data(), h.q_norm = q_norm.data(), h.k_norm = k_norm.data(), h.rope = {lo.data(), hi.data()};
+        h.kv = {sh.one ? nullptr : hk.data(), hv.data(), l.cap}, h.q_out = hout.data();
+        prepare_host(h, n);
+        prepared = prepared && same(out.host(), hout);
+        if (tested) {
+            q_last = out.host();
+            // the cells alone (a prompt's last layer): over cells that hold other rows' values
+            const Halves k_all = dk.host(), v_all = dv.host();
+            const Dev<uint16_t> k2(Halves(k_all.size(), 0x3c00)), v2(Halves(v_all.size(), 0x3c00));
+            Prepare c = p;
+            c.q = nullptr, c.q_norm = nullptr, c.q_out = nullptr, c.cells_only = true, c.kv = {sh.one ? nullptr : k2.p, v2.p, l.cap};
+            prepare(c, n, nullptr);
+            const Halves k_got = k2.host(), v_got = v2.host();
+            bool cells_same = true;
+            for (int64_t pos = at; pos < at + n; ++pos) {
+                const size_t from = static_cast<size_t>(pos % l.cap) * kd, bytes = static_cast<size_t>(kd) * 2;
+                cells_same = cells_same && std::memcmp(&v_got[from], &v_all[from], bytes) == 0 && (sh.one || std::memcmp(&k_got[from], &k_all[from], bytes) == 0);
+            }
+            expect(cells_same, "prepare: the cells alone have the same bits" + tag);
+        }
+        at += n;
+    }
+    expect(prepared && same(dv.host(), hv) && (sh.one || same(dk.host(), hk)), "prepare = host, queries and cells" + tag);
+    as_first_card("prepared queries" + tag, q_last);
+
+    Attend a;
+    a.pos0 = l.pos0, a.k_norm = dkn.p, a.rope = {dlo.p, dhi.p}, a.sh = sh, a.kv = {sh.one ? nullptr : dk.p, dv.p, l.cap};
+    Attend ref = a;
+    ref.k_norm = k_norm.data(), ref.rope = {lo.data(), hi.data()}, ref.kv = {sh.one ? nullptr : hk.data(), hv.data(), l.cap};
+    const Dev<float> scratch(std::max(attend_scratch_floats(sh), kScratch));
+    compare(l, a, ref, scratch, q_last, tag);
+    compare(l, a, ref, scratch, edge_queries(l, ref), tag + ", weight on the edge keys");
 
     // a drafter's row: one query row turned at the anchor's position, the keys up to the position before it
     if (l.pos0 > 0) {
