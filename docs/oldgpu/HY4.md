@@ -117,6 +117,22 @@ The kernels' own times, former against new, times their launches a token come to
   over the cells one after the other, so 16 cells are read ahead of them. A sparse layer: 1.37 to 0.12 ms, a window layer: 0.35 to 0.04.
 - **Hyper-connection coefficients** (`src/oldgpu/hyper.cu`): one pass over the streams for all projections.
 
+## A prompt's small kernels
+
+A trace of 8,192 tokens showed the second card, an RTX 2070 SUPER, at work for 17.9 of the 22 seconds, 7.7 of them in the latent
+attention. Its warps read 16 bytes of a line at a time. The same goes for the indexer, whose time also grows with the text. Three
+kernels were rewritten with the same products in the same order; the parity tests compare the bits with the kernels before.
+
+| 128 rows, microseconds | RTX 3070 | RTX 2070 SUPER |
+|---|---|---|
+| Attention of a window layer (`mla_cores.cu`) | 2,199 to 612 | 4,763 to 789 |
+| Attention of a sparse layer | 4,456 to 1,152 | 9,755 to 1,382 |
+| Indexer's scores at 8K tokens (`pooled_index.cu`) | 1,020 to 129 | 2,309 to 201 |
+| Indexer's scores at 128K tokens | 15,349 to 2,074 | 34,396 to 3,169 |
+| One written row's scores at 128K tokens | 518 to 49 | 1,197 to 58 |
+
+The products per head of a prompt (`laned_product.cu`) read a matrix once for 64 rows and an input once for eight outputs.
+
 ## What is not there yet
 
 - **The model's drafters** (DFly2 of Hy4-flash, DFly2.1 of Hy4.1-flash). `--spec N` still verifies windows of up to 8 rows with
@@ -127,8 +143,7 @@ The kernels' own times, former against new, times their launches a token come to
 - **Tensor-core forms of the products per head and of the indexer.** They run in FP32 in prompts of any length. The matrices
   of `oldgpu::Dense`, the experts and, on cards with FP16 tensor cores (RTX 20 and later), the latent attention itself take
   the cores in a long prompt: the attention's query as two FP16 halves, its weights rounded to FP16 once
-  (`mla::attend_cores`; its parity test passed on both cards of the pair above, and it is not tuned). GTX 10 cards and
-  sparse layers with `--kv fp8` keep the FP32 attention.
+  (`mla::attend_cores`). GTX 10 cards and sparse layers with `--kv fp8` keep the FP32 attention.
 - **One 8 GB card at 128K.** It would need block 0's FFN and the Engram projections on the CPU.
 
 ## Tests
