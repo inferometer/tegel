@@ -88,7 +88,7 @@ int main() {
         const std::vector<uint8_t> was = s.now;
         Gate gate(s.copies());
         check(s.leaving.start({s.host, s.regions}, s.model, s.err), "start");
-        check(Peek::parts(s.leaving) == 2 + 3 + 1 + 2, "pieces back to back leave together, a step at a time");
+        check(Peek::parts(s.leaving) == 1 + 1 + 3 + 1 + 2, "each piece leaves on its own, at most a step at a time");
         int elsewhere = 0;
         cuda_check(cudaStreamSynchronize(s.model));
         s.leaving.before_write(&elsewhere, sizeof elsewhere);
@@ -99,9 +99,9 @@ int main() {
         s.write(0, 101, true);
         check(Peek::next(s.leaving) == 1, "a write waits for its own piece and those before it alone");
         s.write(2, 102, true);
-        check(Peek::next(s.leaving) == 5, "and the next for its own");
+        check(Peek::next(s.leaving) == 6, "and the next for its own, with the small one that shares the last one's event");
         s.write(0, 103, true);
-        check(Peek::next(s.leaving) == 5, "a piece that was waited for is not waited for again");
+        check(Peek::next(s.leaving) == 6, "a piece that was waited for is not waited for again");
         check(cudaStreamQuery(s.model) == cudaErrorNotReady, "the writes wait");
         for (size_t i = 0; i < s.regions.size(); ++i) s.write(i, static_cast<uint8_t>(110 + i), true);
         check(Peek::next(s.leaving) == Peek::parts(s.leaving), "all of it waited for");
@@ -155,6 +155,29 @@ int main() {
         check(d.save({{loose.data(), s.regions}}, s.model, loose.data(), s.err, &s.leaving) && d.pending() == nullptr && s.holds(later, loose.data()),
               "into ordinary memory a save is made at once");
         cuda_check(cudaFreeHost(second));
+    }
+    {   // pieces that are allocations of their own, some of which lie back to back
+        std::vector<DeviceRegion> regions;
+        size_t bytes = 0, touching = 0;
+        for (int i = 0; i < 64; ++i) {
+            void* p = nullptr;
+            const size_t n = i % 2 ? 2 * kMiB : 64 * 1024;
+            cuda_check(cudaMalloc(&p, n));
+            cuda_check(cudaMemsetAsync(p, i, n, s.model));
+            touching += !regions.empty() && static_cast<uint8_t*>(regions.back().dev) + regions.back().bytes == p;
+            regions.push_back({p, n}), bytes += n;
+        }
+        uint8_t* host = nullptr;
+        cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&host), bytes, cudaHostAllocPortable));
+        LeavingState leaving;
+        bool ok = leaving.start({host, regions}, s.model, s.err) && leaving.finish(s.err);
+        const uint8_t* at = host;
+        for (size_t i = 0; i < regions.size(); at += regions[i++].bytes)
+            for (size_t b = 0; ok && b < regions[i].bytes; ++b) ok = at[b] == i;
+        std::printf("%zu of 64 allocations lie behind the one before\n", touching);
+        check(ok, "pieces that are allocations of their own");
+        for (const DeviceRegion& x : regions) cudaFree(x.dev);
+        cudaFreeHost(host);
     }
     std::puts("leaving_state_test: ok");
     return 0;

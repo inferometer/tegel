@@ -50,17 +50,6 @@ bool validate_segments(const std::vector<Segment>& segments, std::string& error)
     return true;
 }
 
-/// The regions with those that lie back to back on the card as one: a copy each then.
-std::vector<DeviceRegion> joined(const std::vector<DeviceRegion>& regions) {
-    std::vector<DeviceRegion> out;
-    for (const DeviceRegion& r : regions) {
-        if (r.bytes == 0) continue;
-        if (!out.empty() && static_cast<uint8_t*>(out.back().dev) + out.back().bytes == r.dev) out.back().bytes += r.bytes;
-        else out.push_back(r);
-    }
-    return out;
-}
-
 }  // namespace
 
 const HostPin kCheckpointPin = {lock_block, unlock_block};
@@ -79,7 +68,8 @@ bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t 
     bool queued = false;
     for (const SaveSegment& s : segments) {
         size_t at = 0;
-        for (const DeviceRegion& r : joined(s.regions)) {
+        for (const DeviceRegion& r : s.regions) {
+            if (r.bytes == 0) continue;
             if (const cudaError_t e = cudaMemcpyAsync(s.host + at, r.dev, r.bytes, cudaMemcpyDeviceToHost, stream); e != cudaSuccess) {
                 if (queued) (void) cudaStreamSynchronize(stream);
                 return fail(error, "copy out", e);
@@ -98,7 +88,8 @@ bool checkpoint_copy_in(const std::vector<RestoreSegment>& segments, cudaStream_
     bool queued = false;
     for (const RestoreSegment& s : segments) {
         size_t at = 0;
-        for (const DeviceRegion& r : joined(s.regions)) {
+        for (const DeviceRegion& r : s.regions) {
+            if (r.bytes == 0) continue;
             if (const cudaError_t e = cudaMemcpyAsync(r.dev, s.host + at, r.bytes, cudaMemcpyHostToDevice, stream); e != cudaSuccess) {
                 if (queued) (void) cudaStreamSynchronize(stream);
                 return fail(error, "copy in", e);

@@ -41,9 +41,11 @@ public:
 
 private:
     friend struct LeavingStateTest;     // tests/core/leaving_state_test.cpp
+    /// A copy of its own: memory of two regions may be two allocations though it lies back to back.
     struct Part {
         const uint8_t* dev;
         size_t bytes;
+        size_t event;                   ///< of landed_: small parts share the one behind the last of them
     };
     int device_ = -1;
     cudaStream_t stream_ = nullptr, model_ = nullptr;

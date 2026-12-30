@@ -31,7 +31,7 @@ struct LeavingStateTest {
         cudaEvent_t mine = nullptr;
         cudaEventCreateWithFlags(&mine, cudaEventDisableTiming);
         kept = std::exchange(s.landed_, {mine, never});
-        s.parts_ = {{static_cast<const uint8_t*>(part.dev), part.bytes}, {nullptr, 0}};
+        s.parts_ = {{static_cast<const uint8_t*>(part.dev), part.bytes, 0}, {nullptr, 0, 1}};
         s.model_ = model, s.next_ = 0;
         if (s.device_ < 0) cudaGetDevice(&s.device_);
     }
@@ -173,11 +173,22 @@ struct Chat {
     void back() {
         must(s.running_state(at, false, where), "the state's place");
         std::string err;
-        must(where.bytes() == state.size() && core::running_copy_in(where, state.data(), err), "the state back: " + err);
+        must(where.bytes() == state.size(), "the state's size");
+        const bool in = core::running_copy_in(where, state.data(), err);
+        must(in, "the state back: " + err);
         must(s.running_restored(at, state.data()), "the state back");
         must(s.set_history(text.data(), at), "the tokens before it");
+        must(s.running_state(at, true, where), "the state again");   // its head tells of the restored one now
     }
 };
+
+/// Whether the checkpoint `got` is the state `want`, and where it is not.
+void same(const uint8_t* got, const std::vector<uint8_t>& want, const std::string& what) {
+    size_t first = want.size(), n = 0;
+    for (size_t i = want.size(); i-- > 0;)
+        if (got[i] != want[i]) first = i, ++n;
+    check(n == 0, what + ": the checkpoint is the state at its position (" + std::to_string(n) + " of " + std::to_string(want.size()) + " bytes differ, the first at " + std::to_string(first) + ")");
+}
 
 /// A few MiB of the state, on its card and in the checkpoint.
 struct Part {
@@ -206,7 +217,7 @@ void follows(Chat& c, const std::string& what, const std::function<void()>& run)
         run();
         h.land();
     }
-    check(std::memcmp(host.p, c.state.data(), c.state.size()) == 0, what + ": the checkpoint is the state at its position");
+    same(host.p, c.state, what);
 
     std::vector<Card> on = cards(c.where);
     std::vector<Part> parts = parts_of(on);
@@ -245,9 +256,11 @@ void follows(Chat& c, const std::string& what, const std::function<void()>& run)
         run();
         const bool told = Peek::told(*card.leaving);
         shut.store(false);
+        // a run may put off a write that another made, and then has nothing to say
+        const bool silent = !told && changed(p);
         const core::OnDevice d(card.device);
         cudaStreamSynchronize(aside), cudaEventDestroy(never), cudaStreamDestroy(aside);
-        check(told, what + ": card " + std::to_string(card.device) + ", the state's bytes from " + std::to_string(p.at) + " on were written over without a word");
+        check(!silent, what + ": card " + std::to_string(card.device) + ", the state's bytes from " + std::to_string(p.at) + " on were written over without a word");
     }
     std::printf("%-44s %zu of %zu parts written, %zu asked, %.1f s%s\n", what.c_str(), wrote.size(), parts.size(), asked, std::chrono::duration<double>(Clock::now() - t0).count(), left().c_str());
     std::fflush(stdout);
@@ -276,7 +289,7 @@ void inside(Chat& c, int n) {
     });
     if (under_way) under_way->land();
     for (size_t i = 0; i < made.size(); ++i)
-        check(std::memcmp(held[i]->p, made[i].data(), made[i].size()) == 0, "checkpoint " + std::to_string(i + 1) + " inside a read is the state there");
+        same(held[i]->p, made[i], "checkpoint " + std::to_string(i + 1) + " inside a read");
     std::printf("%-44s %zu checkpoints%s\n", ("a read of " + std::to_string(n) + " tokens").c_str(), made.size(), left().c_str());
 }
 
@@ -351,7 +364,7 @@ int run_session(CommonOptions&, core::ModelFile&, const model::ModelAdapter&, mo
         Held h(c.where, host.p);
         c.read(0, 1500, false);
     }
-    check(std::memcmp(host.p, c.state.data(), c.state.size()) == 0, "a new chat: the checkpoint is the state at its position");
+    same(host.p, c.state, "a new chat");
     return 0;
 }
 

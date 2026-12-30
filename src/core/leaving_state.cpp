@@ -37,17 +37,18 @@ bool LeavingState::start(const SaveSegment& segment, cudaStream_t model, std::st
     if (!finish(error) || stream(error) == nullptr) return false;
     parts_.clear();
     next_ = 0;
+    size_t step = 0;   // bytes under the last event
     for (const DeviceRegion& r : segment.regions)
         for (size_t at = 0; at < r.bytes;) {
-            const uint8_t* const dev = static_cast<const uint8_t*>(r.dev) + at;
-            const bool on = !parts_.empty() && parts_.back().dev + parts_.back().bytes == dev && parts_.back().bytes < kStep;   // the host's bytes always go on
-            if (!on) parts_.push_back({dev, 0});
-            const size_t n = std::min(r.bytes - at, kStep - parts_.back().bytes);
-            parts_.back().bytes += n;
+            const size_t n = std::min(r.bytes - at, kStep);
+            const bool on = !parts_.empty() && step + n <= kStep;
+            parts_.push_back({static_cast<const uint8_t*>(r.dev) + at, n, parts_.empty() ? 0 : parts_.back().event + (on ? 0 : 1)});
+            step = on ? step + n : n;
             at += n;
         }
+    const size_t events = parts_.empty() ? 0 : parts_.back().event + 1;
     cudaError_t e = cudaSuccess;
-    while (e == cudaSuccess && landed_.size() < parts_.size()) {
+    while (e == cudaSuccess && landed_.size() < events) {
         cudaEvent_t made = nullptr;
         if ((e = cudaEventCreateWithFlags(&made, cudaEventDisableTiming)) == cudaSuccess) landed_.push_back(made);
     }
@@ -56,7 +57,7 @@ bool LeavingState::start(const SaveSegment& segment, cudaStream_t model, std::st
     uint8_t* to = segment.host;
     for (size_t i = 0; e == cudaSuccess && i < parts_.size(); ++i) {
         e = cudaMemcpyAsync(to, parts_[i].dev, parts_[i].bytes, cudaMemcpyDeviceToHost, stream_);
-        if (e == cudaSuccess) e = cudaEventRecord(landed_[i], stream_);
+        if (e == cudaSuccess && (i + 1 == parts_.size() || parts_[i + 1].event != parts_[i].event)) e = cudaEventRecord(landed_[parts_[i].event], stream_);
         to += parts_[i].bytes;
     }
     model_ = model;
@@ -69,13 +70,13 @@ bool LeavingState::start(const SaveSegment& segment, cudaStream_t model, std::st
 bool LeavingState::finish(std::string& error) {
     if (parts_.empty()) return true;
     const OnDevice on(device_);
-    const cudaError_t e = cudaEventSynchronize(landed_[parts_.size() - 1]);
+    const cudaError_t e = cudaEventSynchronize(landed_[parts_.back().event]);
     return e == cudaSuccess || fail(error, e);
 }
 
 void LeavingState::before_write(const void* dev, size_t bytes) {
     if (next_ >= parts_.size() || bytes == 0) return;
-    if (cudaEventQuery(landed_[parts_.size() - 1]) == cudaSuccess) {
+    if (cudaEventQuery(landed_[parts_.back().event]) == cudaSuccess) {
         next_ = parts_.size();
         return;
     }
@@ -84,8 +85,9 @@ void LeavingState::before_write(const void* dev, size_t bytes) {
         if (parts_[i].dev >= from + bytes || from >= parts_[i].dev + parts_[i].bytes) continue;
         const OnDevice on(device_);
         // the parts leave one after another, so this one's event stands for those before it
-        if (cudaStreamWaitEvent(model_, landed_[i], 0) != cudaSuccess) (void) cudaEventSynchronize(landed_[i]);
-        next_ = i + 1;
+        const cudaEvent_t landed = landed_[parts_[i].event];
+        if (cudaStreamWaitEvent(model_, landed, 0) != cudaSuccess) (void) cudaEventSynchronize(landed);
+        for (next_ = i + 1; next_ < parts_.size() && parts_[next_].event == parts_[i].event;) ++next_;
         return;
     }
 }
