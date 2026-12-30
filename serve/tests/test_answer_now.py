@@ -376,7 +376,7 @@ class AnswerNowServer(unittest.TestCase):
                                       "modalities", "models_autoload", "is_sleeping", "chat_template_caps", "basalt"})
         self.svc.build = {"version": "0.4.0", "commit": "4503d9a78a"}    # the binary's --version, read once at start
         _, _, props = self.request("/props")
-        self.assertEqual((props["build_info"], props["basalt"]["version"]), ("basalt 0.4.0", "0.4.0"))
+        self.assertEqual((props["build_info"], props["basalt"]["version"]), ("tegel 0.4.0", "0.4.0"))
         # "video" while the encoder reads video, and not when it found no FFmpeg
         base = ["answer_now", "logprobs", "documents"]
         for state, caps in (("on FFmpeg 8 (test)", base + ["video"]), ("off no FFmpeg libraries found", base)):
