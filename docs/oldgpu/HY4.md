@@ -8,13 +8,15 @@ pack answered five chat questions sensibly on an RTX 3070 with an RTX 2070 SUPER
 model's kernels passed their parity tests on both cards. Its logits have not been compared with llama.cpp's yet, Hy4-flash itself
 has not run, and no GTX 10 card has run either model: that program is compiled and linked only.
 
-Speed on that pair in the following night (commit 7efb1b2d2, 220 and 240 W, 128K context, FP16 K/V, no drafts; each prompt read
-cold, then 128 tokens written greedily):
+Speed on that pair (220 and 240 W, 128K context, FP16 K/V, no drafts, greedy; each prompt read cold, then 128 tokens written; two
+runs each on 30 December, the same texts from both programs):
 
-| Prompt | Read | Written |
-|---|---|---|
-| 2,048 tokens | 203 tok/s | 7.3 tok/s |
-| 8,192 tokens | 247 tok/s | 7.4 tok/s |
+| Prompt | Read, 7efb1b2d2 | Read, 49a487b08 | Written, 7efb1b2d2 | Written, 49a487b08 |
+|---|---|---|---|---|
+| 2,048 tokens | 203 tok/s | 302 tok/s | 137.6 ms a token, 7.3 tok/s | 53.8 ms, 18.6 tok/s |
+| 8,192 tokens | 247 tok/s | 365 tok/s | 135.8 ms a token, 7.4 tok/s | 52.3 ms, 19.1 tok/s |
+
+What lies between the two is "A written token's small kernels" below.
 
 ## What the model is
 
@@ -104,14 +106,15 @@ missed ones up more often.
 ## A written token's small kernels
 
 One row gives a card little to do at a time, and a kernel that puts it into one block keeps one of 20 to 46 multiprocessors busy.
-Three parts are therefore spread over the card, with the same terms in the same order and so the same bits as the kernels before
-(written after the runs above: neither their parity tests nor their speed have run on a card yet):
+Three parts are therefore spread over the card, with the same terms in the same order and so the same bits as the kernels before.
+The kernels' own times, former against new, times their launches a token come to 80 of the 83 ms that a token became shorter:
 
 - **Router, indexer's head weights, key and value matrix per head** (`src/oldgpu/laned_product.*`): BF16 weights lie as a warp reads
   them, 32 outputs side by side with four weights each. The checkpoint's routers and indexer weights are FP32 values that BF16
-  holds exactly; the start checks every value and reads such a matrix as BF16, any other as FP32.
+  holds exactly; the start checks every value and reads such a matrix as BF16, any other as FP32. A router's product took 1.0 ms
+  and takes 0.015; it ran 41 times a token and was half of the gain.
 - **Latent attention of up to 16 rows** (`src/oldgpu/mla_few.cu`): scores, weights and sums are launches of their own. The sums go
-  over the cells one after the other, so 16 cells are read ahead of them.
+  over the cells one after the other, so 16 cells are read ahead of them. A sparse layer: 1.37 to 0.12 ms, a window layer: 0.35 to 0.04.
 - **Hyper-connection coefficients** (`src/oldgpu/hyper.cu`): one pass over the streams for all projections.
 
 ## What is not there yet
