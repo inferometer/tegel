@@ -293,35 +293,43 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   So Nemotron has no profile.
 - **A prompt's use counts less (Inkling):** an expert off the card takes a place only with 1.5 times the use of the coldest one there,
   and after a read every resident has the prompt's rows behind it, so a reply's own experts hardly got on the card. `Setup::prompt_use`
-  is what a prompt row's use counts beside a written token's; Inkling sets 0.3 and keeps the half-life of 300 tokens. Same bits: the
-  places decide where an expert is computed, never what.
-  Timed, Inkling 2 Mini IQ4_NL on an RTX 2070 (8 GB, 175 W, PCIe 3.0 x16), context 36,864, a chat of about 7,300 tokens read cold and
-  continued, c4d8f65c9 as first and last arm of each job and the form twice between: four turns of 2,400, 800, 2,298 and 762 new
-  tokens with 64 written each 15,886 and 15,824 ms in place of 16,038 and 16,130 (1.4 %), their four reads 7,395 and 7,374 in place
-  of 7,381 and 7,389; six turns with questions of about 20 to 600 tokens and 128 written each 27,445 and 27,649 in place of 28,251
-  and 28,304 (2.6 %); the cold turn 2.0 % shorter with 128 written and 1.0 % with 64, where the cold read is three quarters of the
-  turn. A first job with a trial build had shown 6.6 % for the short questions and 5.5 % for the cold turn: its two reference arms
-  were 7 % apart (30,367 and 28,234 ms), and the job above, whose reference arms agree to 0.2 %, replaces it. Six turns with 256
-  written each: 57,380 and 57,429 ms under the reference's 61,597 and 59,079, whose two arms are 4 % apart, so 2.8 % against the
-  nearer one and no firm figure; the reads 10,500 and 10,516 beside that arm's 10,510. (A trial build with the same weight had lain
-  between its reference arms, 59,618 and 60,003 between 62,369 and 58,468.)
-  The half-life was chosen by a replay of Inkling's recorded routing (which experts each of the 48 visits of a row chose, read or
-  written) through `core::ExpertHeat`, for the places of several cards; those of 6, 12 and 16 GB are calculated from the 8 GB card's 750
-  and the expert's 4.35 MiB. Shares of expert uses found on the card: a reply's first 32 tokens / up to 128 / later ones, then the
-  reads of over 512 rows. "Before" is c4d8f65c9.
+  is what a prompt row's use counts beside a written token's; Inkling sets 0.3. Same bits, as with everything here: the places decide where
+  an expert is computed, never what. On an RTX 2070 (8 GB, 175 W) four turns of 762 to 2,400 new tokens with 64 written each took 1.4 %
+  less time, six short questions with 128 written each 2.6 %, their reads level (7af93ccf6 against c4d8f65c9).
+- **A short memory (Inkling, PolyStrata's idea: MIT, 1d358f5cc, there 32 tokens):** a use counts half after 24 tokens in place of 300, and up
+  to 24 experts are on their way to a card at once in place of 4. A reply's own experts are on the card after some tens of tokens. This had
+  been tried before and made the next read longer (see [Tried](#tried-no-gain)). The cause was not the memory. Inkling passes 12 of its 24 layers three times a
+  token, a read streams an expert that is off the card once a pass, and the reply had moved places from those layers to the others. Now
+  `Setup::passes` tells the tier how often a token passes a layer, and an expert takes no place of a layer with another number.
+  How many places the looped layers have is thus fixed at the start: at most four of five (`core::at_most`), where the profile's order alone gives
+  them nine of ten on 8 GB.
+  Chosen by a replay of recorded routing (calculated; three conversations, one of them recorded after the rule was found; 1,144
+  places). Experts missed of a token's 384, and experts streamed for 1,000 rows of the short reads:
 
-  | Places | Before | 0.3, half-life 50 | 0.3, 150 | 0.3, 300 | 0.3, 600 |
-  |---|---|---|---|---|---|
-  | 280 (6 GB) | 29 / 34 / 37, reads 24.5 | 44 / 45 / 47, 16.6 | 40 / 42 / 45, 19.9 | 36 / 40 / 42, 22.6 | 34 / 38 / 40, 24.9 |
-  | 750 (8 GB) | 59 / 62 / 63, 54.2 | 69 / 71 / 74, 43.6 | 65 / 68 / 71, 50.0 | 62 / 66 / 69, 54.2 | 61 / 65 / 66, 57.1 |
-  | 1,690 (12 GB) | 87 / 89 / 90, 85.2 | 92 / 93 / 94, 76.2 | 90 / 92 / 93, 81.5 | 89 / 91 / 93, 84.2 | 89 / 91 / 92, 86.2 |
-  | 2,355 (RTX 3070 with RTX 2070 SUPER) | 97.0 / 97.9 / 98.3, 94.9 | 97.9 / 98.5 / 98.4, 90.4 | 97.6 / 98.3 / 98.6, 93.1 | 97.5 / 98.1 / 98.4, 94.5 | 97.6 / 98.0 / 98.5, 95.5 |
-  | 2,630 (16 GB) | 98.6 / 99.4 / 99.8, 97.5 | 99.0 / 99.5 / 99.4, 95.3 | 99.0 / 99.5 / 99.6, 96.8 | 99.0 / 99.4 / 99.8, 97.4 | 99.1 / 99.4 / 99.7, 97.9 |
+  | Rule | New text | Six turns | Short questions |
+  |---|---|---|---|
+  | 300 tokens, 4 at a time | 63 / 3,472 | 79 / 2,403 | 75 / 3,479 |
+  | 32 tokens, 24 at a time, places free between layers | 41 / 3,826 | 56 / 2,635 | 59 / 3,285 |
+  | **24 tokens, looped layers at most 4 of 5** | 47 / 3,555 | 57 / 2,405 | 59 / 3,233 |
+  | 24 tokens, the profile's share | 55 / 3,426 | 62 / 2,290 | 64 / 3,252 |
+  | 12 tokens, 4 of 5 | 46 / 3,669 | 55 / 2,432 | 58 / 3,368 |
+  | 8 tokens, 4 of 5 | 101 / 4,279 | 55 / 2,436 | 58 / 3,437 |
+  | 64 tokens, 4 of 5 | 52 / 3,366 | 63 / 2,377 | 65 / 3,190 |
+  | the best there can be, the future known | 15 / 2,979 | not run | not run |
 
-  A shorter half-life moves hits from the reads to the replies at every size, and reading comes first: 300 keeps the reads within two
-  points everywhere. The replay's shares lie about 7 points under the engine's (it starts from the recording's own counts, not the
-  start profile); what it has in common with timed runs it orders alike. Qwen4, with 2,600 places for its experts on 8 GB, uses 25 to
-  50 tokens and the same weight (its own tier).
+  From 12 to 32 tokens the three texts miss about three experts more or fewer; at 8 one of them breaks down, so 24 keeps clear of
+  that edge. Timed on an RTX 3070 (220 W, PCIe 4.0 x8, IQ4_NL, context 36,864, no drafts, 192 written a turn, da1864799 against
+  2dbd3e2aa, order old new new old, the same texts): after 6,386 tokens 37.2 to 40.8 tok/s, after 25,321 32.8 to 37.4, and in three turns
+  behind them 35.3 to 37.7, 32.8 to 36.3 and 34.3 to 36.1. Cold reads level, the first token of turns of 937 and 844 new tokens 37 and
+  61 ms later.
+  With the smaller reserve and the checkpoints of [49](#49-checkpoints-that-leave-from-where-the-state-lies) as well (fc5006e86 against 0.16.0,
+  the same card and power, one quiet run a side, 257 or 258 tokens written, the same texts): after 5,070 tokens 35.7 to 43.1 tok/s, after
+  20,239 32.7 to 40.6, after 32,915 30.7 to 38.7; 71 to 75 % of a token's experts were found on the card before, 84 to 86 % now.
+  Other models by the same replay: Nemotron would miss 7 of its experts a token in place of 17 with a short memory (not timed, not
+  set); NemoChonk gains nothing over its 80 tokens; Qwen4 and Flash-Next have used 25 since their first releases (their own tier).
+- **A straight copy from page-locked RAM (every model, also PolyStrata's way):** an expert that takes a place beside written tokens is read by the
+  bus where it lies. It used to pass through a page-locked buffer first, so each one read RAM twice and wrote it once, beside the CPU's
+  own experts. One that lies in the file, or in RAM that is not locked, still goes through a buffer: `core::ExpertUploads`.
 
 ### 8 Divide a hosted MLP between CPU and link
 - **What:** a dense model that does not fit keeps MLPs in RAM. The CPU computes a part of the rows, the card the rest.
@@ -1602,7 +1610,7 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   leave from where they lie, up to 4 MiB at a time in the order in which the model writes them, and the model's stream waits, before it writes over
   a piece, for that one and those before it. The buffer's room goes to experts, or to the context of a dense model.
 - **When:** the model has a state beside its K/V. A buffer was as large as this (calculated from the packs, at any context): Inkling 244 MiB, Gemma 4 300,
-  Flash-Next 113, Qwen4 63, Nemotron 48, NemoChonk 30 a card and 11 for its drafter.
+  Flash-Next 113, Qwen4 63, Nemotron 48, NemoChonk 30 a card and 11 for its drafter, Hy4.1-flash 23.
 - **Where:** `include/basalt/core/leaving_state.hpp`; a stage names it in `leaving()` and calls `before_write()` with the memory it is about to write.
   It goes by addresses, so a chat switch, a window that changes places with the state before it, and a copy set aside need no rule of their own.
   A checkpoint whose host blocks could not be page-locked is made at once, as before.
@@ -2067,7 +2075,7 @@ it. The CPU's experts in 3 use AVX2 at most.
 | A shorter chunk borrows fewer of the upload ring's parts (5): none beside the side's own at 1,024 rows, one at 2,560, in place of five | Inkling 2 Mini, RTX 2070, the turns of (5), old new new old: whole turns 4,593 / 3,540 / 4,470 / 3,540 ms before, 4,612 / 3,532 / 4,545 / 3,548 with it; the replies found 1.4 to 2.5 points fewer experts on the card | the reads of the short turns were about 50 ms faster with fewer experts off the card, and the replies lost as much: fewer emptied places are fewer places for a reply's own experts |
 | When a chunk's loan ends, every place a loan can take given out anew, to the experts the reply misses first (972d2cf6e; replaced by the prompt's use at 0.3, see 7) | Inkling 2 Mini, RTX 2070, 5457efcff against it: a reply's first 32 tokens found 64 to 69 % of their experts on the card in place of 61 to 66, turns with 64 written 0.7 to 2.4 % shorter | a gain, but only for turns whose read is long enough to borrow, and the weight gives more: against it 1.3 % on the same turns and 6.6 % where the questions are short |
 | All uses so far scaled under one new use at the first written token after every read | same card, against 972d2cf6e: 74 to 84 % of a reply's experts on the card in place of 67 to 71; turns with 128 written 4.8 % shorter, with 64 level; the read of a short addition 90 to 110 ms later; after a question of 20 tokens the turn 6 to 8 % longer | the places change hands again after every read, and the next read wants the prompt's experts back |
-| A half-life of 150, 50 or 25 tokens with the prompt's use at 0.3 | same card, against c4d8f65c9: turns with 64 written 2.5 / 5.1 / 5.2 % shorter; a read of 800 new tokens 0.6 / 3.6 / 5.7 % longer, and at 150 the reads after replies of 256 tokens 1.5 to 4.5 % longer; short questions with 25: level | the reads pay for the replies; see the table in 7 |
+| A half-life of 150, 50 or 25 tokens with the prompt's use at 0.3 | same card, against c4d8f65c9: turns with 64 written 2.5 / 5.1 / 5.2 % shorter; a read of 800 new tokens 0.6 / 3.6 / 5.7 % longer, and at 150 the reads after replies of 256 tokens 1.5 to 4.5 % longer; short questions with 25: level | the replies moved places from the looped layers to the others; with the places divided by passes it is a gain, see 7 |
 | NemoChonk: a half-life of 300 tokens in place of 80 | RTX 3070 with RTX 2070 SUPER, layers divided, 262,144 context, fp16 K/V, UD-Q4_K_XL, loads old, new, new, old, same texts: on the text that chose it, 960 tokens written after 24,000 to 29,816, about 3 % less time; on others (a chat that changes its subject, prose, C++, 8,000 to 13,000 tokens) 28,680 and 28,878 ms before, 28,443 and 28,612 with it (0.9 %), a new chat's first two replies 6 to 7 % slower. RTX 2070 SUPER alone, 61,440: 1.6 % slower, as far apart as two equal runs | fewer places change hands (27 to 18 a step in that chat), but more of the missed experts never had one (27 to 38 %) |
 | NemoChonk: another rule for who gets a place (recorded on that pair and calculated, not built) | an expert that a written step missed was on a card within the last 300 tokens in 33 to 38 % of the cases, before the last read in 35 to 56 %. Misses a step in the chat, prose and C++: 120 / 69 / 84 today, 129 / 66 / 91 if the last used stay, 65 / 32 / 45 with perfect foresight | more experts are in use than there are places: about half of the missed ones had been used within the last 32 tokens |
 | Flash-Next: a half-life other than 25 tokens (replay of four recorded texts, 2,715 and 2,742 places, 400 written tokens each, not timed) | misses a token in the first 128, chat / code / foreign / after a long prompt: 57 / 78 / 78 / 151 with 25, 61 / 77 / 79 / 148 with 40, 114 / 85 / 121 / 169 with 300 | likely: a prompt's uses must fade before the reply's own experts get places |
