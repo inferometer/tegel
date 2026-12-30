@@ -204,6 +204,11 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 - **What:** while a layer's attention or recurrence runs, the link already brings the experts it will most likely use.
 - **Where:** `RoutedExperts::read_ahead()`; for dense MLPs in RAM `HostMlps::on_card()`, which brings the next MLP too.
 - **Measured:** room for all the uploads of a long chunk gave Flash-Next 5.7 % at 8,192 tokens, RTX 3070 with RTX 2070 SUPER (cfbd72eb7). Same bits.
+- **The upload ring must not fill up before the experts' turn.** A ring of 8 parts (128 experts) was full after a sixth of Hy4.1-flash's layer, the link then stood
+  still, and the experts' products waited for the rest. `RoutedExperts::Setup::long_ring` gives a card that computes its layers alone more parts, in lent places.
+  Copy `ring_parts()` in `src/models/hy4flash/oldgpu/model.cpp`: what the measured link brings while a layer computes beside its experts. Hy4.1-flash on the same pair,
+  8 parts (083e5048a, one run) against 24 (two runs, with c9318c2ea): 2,048 tokens read at 440 and 520 tok/s, 8,192 at 635 and 766, 32,768 at 757 and 919; a token written
+  after them 51.9 and 51.2 ms, 49.9 and 48.9, 52.4 and 51.2. Same texts. Where a layer lacks fewer experts than the ring holds (Inkling, Nemotron) it changes nothing.
 
 ### 5 Lend expert places to long chunks
 - **What:** the buffers of a chunk over 512 rows lie in places that hold experts while the model writes.
@@ -377,6 +382,9 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 - **Measured,** two unequal cards: NemoChonk with `--gpu-share 18,10` in place of its own cut, RTX 3070 with RTX 2070 SUPER: 14 % faster at 2,047 tokens, 17 % at 15,999,
   writing 3 % slower (4fa51568e). A cut costs no code to try: `--gpu-share`. Inkling, same pair, 8,191 tokens: the chosen cut (15) reads in
   4,066 and 4,058 ms, the best by hand (15) in 4,059, the cut by free VRAM (12) in 4,686 (c66ca724f; the last 81aa438ce).
+- **Hy4.1-flash** (42 layers, RTX 3070 with RTX 2070 SUPER): what a layer costs is added up from its weights' types and its kind of attention, each timed at the start
+  (`quickest_cut()` in `src/models/hy4flash/oldgpu/model.cpp`); four starts all cut at 24. The same program (083e5048a, one run each) cut by hand at 25 in place of 21, the
+  cut by free memory: 2,048 tokens read at 468 against 440 tok/s, 8,192 at 724 against 635, 32,768 at 833 against 757; a token written after them took 1 to 4 % longer.
 - **NemoChonk's split stays cut by memory.** The rule was built and found the cut that reads fastest (27 of 44 blocks on the RTX 3070, in 5
   of 5 starts), but there every turn writes slower: each card ranks the experts of its own layers, and a card with more layers holds a
   smaller part of them (742 places for 9,216 experts against 977 for 7,168), so more tokens miss. Against the cut by memory (22 blocks),
@@ -421,7 +429,15 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 
 ### 14 Prompt attention on tensor cores
 FP16 attention for long feeds on RTX cards. With a GTX card in the run every card uses FP32, for equal bits. Changes the output, as 13 does.
-Code: `src/oldgpu/attend_cores.*` (27B), `src/oldgpu/gqa_cores.*` (Gemma 4, see 44); the other models have kernels of their own.
+Code: `src/oldgpu/attend_cores.*` (27B), `src/oldgpu/gqa_cores.*` (Gemma 4, see 44), `src/oldgpu/mla_cores.cu` (Hy4-flash); the other models have kernels of their own.
+
+Hy4-flash and Hy4.1-flash, which have no column in the table, attend over one latent row a position (`src/oldgpu/mla.*`), choose
+the rows of a sparse layer by an index of pooled keys (`src/oldgpu/pooled_index.*`) and take a product a head over 3-D tensors
+(`src/oldgpu/laned_product.*` for BF16 matrices, `src/oldgpu/heads_product.*` for the others). The formulas are Basalt's (`include/basalt/models/hy4flash/kernels.hpp`: `mla_prepare`, `mla_attend`,
+`q8_0_heads_gemv`; `src/models/hy4flash/kernels/indexer.cu`: `idx_pool`, `idx_scores`, `idx_select`), which follow llama.cpp's
+`hy_v4_flash` graph; the kernels are written new, in FP32 with one order for every sum. A long prompt's rows go through
+`mla::attend_cores`: scores and weighted sums as FP16 products with FP32 sums, the query in two FP16 halves, a weight rounded
+once. Checked by `oldgpu_mla_parity` against a double-precision reference; no figure with the model yet ([HY4.md](HY4.md)).
 
 Qwen4's index of block keys is appended for a whole chunk at once: one block of threads pools each block of cells that
 ends in the chunk, with the sums in the order of the appends one by one, so the bits are the same. An 8,192-token read

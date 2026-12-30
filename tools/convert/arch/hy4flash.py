@@ -42,7 +42,26 @@ class Hy4Flash(Arch):
     needs_hf_dir = True
     sampling_kv = {}
     engram_type = F8_E4M3_RAW     # the source table's type; the BF16 GGUF's is BF16 (hy4flash_bf16.py rounds it)
-    needs_nextn = True            # the Q4_K_M GGUF keeps llama.cpp's next-n block (the BF16 GGUF has none)
+    # The table as other GGUFs have it, stored as it is: BF16 (the checkpoint's own values) and IQ4_NL (the 64.5G build's).
+    # Tegel's runtime for older cards reads all three (src/models/hy4flash/oldgpu); Basalt's engine reads E4M3 and says so
+    # when it opens another. type id -> (name, a row's bytes for `width` values)
+    engram_types = {F8_E4M3_RAW: ("F8_E4M3_RAW", lambda w: w), 30: ("BF16", lambda w: 2 * w), 20: ("IQ4_NL", lambda w: w // 32 * 18)}
+    engram_stored = None          # the type the section holds when the converter re-codes the table; None: as the source has it
+    # llama.cpp's next-n block: the Q4_K_M GGUF keeps one, the BF16 GGUF and the GSQ-RCO and 64.5G builds have none. No engine
+    # here runs it, so a file without one converts.
+    needs_nextn = False
+    table_beside = True
+
+    def meta_beside(self, beside):
+        """The Engram table left in its GGUF: meta.engram has no section then, and names the file and where row 0 lies in it."""
+        if ENGRAM_TENSOR not in beside:
+            return {}
+        b = beside[ENGRAM_TENSOR]
+        return {"engram_beside": {"file": b["file"], "file_offset": b["file_offset"], "file_bytes": b["file_bytes"], "bytes": b["bytes"]}}
+
+    def expert_layers(self, model):
+        """Block 0 is dense: the layers that have routed experts, by id."""
+        return sorted(int(n.split(".")[1]) for n in model.where if n.startswith("blk.") and n.endswith(".ffn_gate_exps.weight"))
 
     def mtp_layers(self, kv):
         n = int(kv[P + "block_count"])
@@ -74,9 +93,11 @@ class Hy4Flash(Arch):
                 "hf_config": conf, "rope": {"mrope_section": section, "interleaved": interleaved}}
 
     def default_name(self, first_gguf, kv, sections_from=False):
-        stem = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", Path(first_gguf).name)
-        base = "Hy4-flash"
-        tail = stem[len(base):].strip("-_ ") if stem.startswith(base) else ""
+        stem = re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", Path(first_gguf).name)
+        own = re.match(r"hy4(\.1)?[-_ ]flash", stem, re.IGNORECASE)
+        newer = own.group(1) if own else re.search(r"hy4\.1[-_ ]flash", str(kv.get("general.name", "")), re.IGNORECASE)
+        base = "Hy4.1-flash" if newer else "Hy4-flash"
+        tail = stem[own.end():].strip("-_ ") if own else ""
         return f"{base} {tail}" if tail else base
 
     def check(self, kv, own):
@@ -85,8 +106,9 @@ class Hy4Flash(Arch):
         if t is None:
             raise ConvertError(f"the model has no {ENGRAM_TENSOR} (the Engram table)")
         width = int(kv.get(P + "embedding_length_per_layer_input", 0))
-        if t.type_id != self.engram_type or len(t.shape) != 2 or int(t.shape[0]) != width:
-            raise ConvertError(f"{ENGRAM_TENSOR} is {t.type_name} {list(t.shape)}; expected rows of {width} values of type {self.engram_type}")
+        if t.type_id not in (self.engram_types if self.engram_stored is None else {self.engram_type}) or len(t.shape) != 2 or int(t.shape[0]) != width or (t.type_id == 20 and width % 32):
+            raise ConvertError(f"{ENGRAM_TENSOR} is {t.type_name} {list(t.shape)}; expected rows of {width} values as "
+                               + ", ".join(n for n, _ in self.engram_types.values()))
         sizes = kv.get(P + "ple.head_vocab_sizes")
         offs = kv.get(P + "ple.head_offsets")
         if not sizes or not offs or len(sizes) != len(offs):
@@ -104,11 +126,14 @@ class Hy4Flash(Arch):
     def meta_extra(self, kv, tensors, own):
         t = own[ENGRAM_TENSOR]
         width = int(t.shape[0])
+        stored = t.type_id if self.engram_stored is None else self.engram_stored
+        type_name, row_bytes = self.engram_types[stored]
+        row_bytes = row_bytes(width)
         return {
             "arch": self.name,
             "geometry": {k[len(P):]: v for k, v in kv.items() if k.startswith(P) and k[len(P):] not in NOT_GEOMETRY},
-            "engram": {"section": ENGRAM_SECTION, "tensor": ENGRAM_TENSOR, "type": "F8_E4M3_RAW", "type_id": F8_E4M3_RAW,
-                       "rows": int(t.shape[1]), "row_values": width, "row_bytes": width, "bytes": int(t.shape[1]) * width,
+            "engram": {"section": ENGRAM_SECTION, "tensor": ENGRAM_TENSOR, "type": type_name, "type_id": stored,
+                       "rows": int(t.shape[1]), "row_values": width, "row_bytes": row_bytes, "bytes": int(t.shape[1]) * row_bytes,
                        **{k: kv[P + k] for k in ENGRAM_KEYS if P + k in kv},
                        "token_map": "gguf_kv:" + P + "engram.token_map"},
             "vision": None,

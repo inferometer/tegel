@@ -143,14 +143,22 @@ class SourceModel:
 
     headers_only = False        # the files hold no data (convert.py --headers-only): values say nothing
 
-    def __init__(self, paths, described=frozenset(), size_of=None):
+    def __init__(self, paths, described=frozenset(), size_of=None, tables=()):
         """`described`: tensors whose shard may stop after its header; their names land in `short`.
+            `tables`: GGUFs that hold a tensor the model's own files lack (--ple, as llama.cpp takes them); such a file may be a
+            shard of another build of the model, so the split keys are checked over `paths` alone.
             `size_of(name, tensor)`: the bytes the tensor occupies (default: the GGUF block geometry), which for an
             Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says."""
         self.paths = [pathlib.Path(p) for p in paths]
         self.files = [GGUFFile(p) for p in self.paths]
         self.sizes = [p.stat().st_size for p in self.paths]
         check_split(self.files)
+        for p in tables:
+            g = GGUFFile(pathlib.Path(p))
+            if "general.architecture" in g.metadata and g.metadata["general.architecture"] != self.files[0].metadata.get("general.architecture"):
+                raise ConvertError(f"{g.path.name} is a {g.metadata['general.architecture']} file, the model is "
+                                   f"{self.files[0].metadata.get('general.architecture')}")
+            self.paths.append(pathlib.Path(p)), self.files.append(g), self.sizes.append(pathlib.Path(p).stat().st_size)
         arch_name = self.files[0].metadata.get("general.architecture")
         arch = for_architecture(arch_name)
         allowed_prefixes = STANDARD_META_PREFIXES | {arch.name} | \
@@ -191,6 +199,8 @@ class SourceModel:
                     rank = 3 if t.name.endswith("_exps.weight") else 2 if t.name.endswith(".ffn_gate_inp.weight") else 1
                     while len(t.shape) > rank and t.shape[-1] == 1:
                         t.shape.pop()
+                if not is_expert(t.name):
+                    refuse_q1_0(p, t.name, t.type_name)
                 n = self.size_of(t.name, t)
                 if n is not None and g.data_start + t.offset + n > size and t.name in described:
                     self.short.add(t.name)
@@ -239,6 +249,12 @@ class SourceModel:
 
 def is_expert(name: str) -> bool:
     return bool(EXPERT_RE.match(name))
+
+
+def refuse_q1_0(path: pathlib.Path, name: str, type_name: str) -> None:
+    """Q1_0 is a type the converter reads and the engine does not: only Experts stores it, as Q2_0 rows of the same values."""
+    if type_name == "Q1_0":
+        raise ConvertError(f"{path.name}: {name} is Q1_0, which only routed experts may be, and not in every model")
 
 
 # ------------------------------------------------------------------ dense
@@ -408,6 +424,23 @@ class Dense:
 
 
 # ------------------------------------------------------------------ experts
+Q1_0, Q2_0 = 41, 42
+
+
+def q1_0_to_q2_0(raw: np.ndarray) -> np.ndarray:
+    """llama.cpp's Q1_0 rows as Q2_0 rows with the same values: a Q1_0 block is an FP16 step d and 128 sign bits (bit j of
+    byte j / 8, set: +d, clear: -d); a Q2_0 block is d and 64 codes of 2 bits, a value (code - 1) * d. So each block becomes
+    two with its d and the codes 2 and 0: exact, and twice the bytes. The engine has products for Q2_0 and none for Q1_0."""
+    blocks = np.ascontiguousarray(raw, dtype=np.uint8).reshape(-1, 18)
+    bits = np.unpackbits(blocks[:, 2:], axis=1, bitorder="little").reshape(-1, 2, 16, 4)      # block, half, byte, value
+    codes = (bits.astype(np.uint8) << 1)                                                       # 2 or 0
+    packed = codes[..., 0] | (codes[..., 1] << 2) | (codes[..., 2] << 4) | (codes[..., 3] << 6)
+    out = np.empty((blocks.shape[0], 2, 18), dtype=np.uint8)
+    out[:, :, :2] = blocks[:, None, :2]
+    out[:, :, 2:] = packed
+    return out.reshape(-1)
+
+
 class Experts:
     """The `experts` section and its `experts.layout`; each role is resolved by name in the shard that holds it."""
 
@@ -432,6 +465,7 @@ class Experts:
         if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != self.n_expert for l in self.layers):
             raise ConvertError("the routers disagree on the expert count; a per-layer pruned model cannot be converted")
         self.layout = []
+        self.recoded = set()     # tensors whose Q1_0 rows the section holds as Q2_0
         offset = 0
         for l in self.layers:
             names = ["blk.%d.ffn_%s_exps.weight" % (l, r) for r in self.roles]
@@ -440,11 +474,14 @@ class Experts:
             ts = [T[n] for n in names]
             if any(t.expected_bytes() is None or len(t.shape) != 3 or int(t.shape[2]) != self.n_expert for t in ts):
                 raise ConvertError("layer %d: an expert tensor is not [*, *, %d] of whole blocks" % (l, self.n_expert))
-            per = [t.expected_bytes() // self.n_expert for t in ts]
+            # Q1_0 rows are stored as Q2_0 rows of the same values (q1_0_to_q2_0): twice the bytes
+            per = [t.expected_bytes() // self.n_expert * (2 if t.type_id == Q1_0 else 1) for t in ts]
+            ids = [Q2_0 if t.type_id == Q1_0 else t.type_id for t in ts]
+            self.recoded.update(n for n, t in zip(names, ts) if t.type_id == Q1_0)
             blob = sum(per)
             # v5 columns: gu_type (gate, or up for an ungated expert), d_type; v7 adds the up type when gate != up
-            ut = ts[1].type_id if len(ts) == 3 else ts[0].type_id
-            self.layout.append((l, ts[0].type_id, ts[-1].type_id, offset, blob, names, ut))
+            ut = ids[1] if len(ts) == 3 else ids[0]
+            self.layout.append((l, ids[0], ids[-1], offset, blob, names, ut))
             offset += blob * self.n_expert
         self.total = offset
 
@@ -466,7 +503,7 @@ class Experts:
         """The blobs layer by layer, `group` experts at a time: each expert is its roles' slices in order ([gate | up | down],
         or [up | down] for an ungated expert)."""
         for l, gt, dt, off, blob, names, _ in self.layout:
-            arrays = [self.model.bytes(n).reshape(self.n_expert, -1) for n in names]
+            arrays = [(q1_0_to_q2_0(self.model.bytes(n)) if n in self.recoded else self.model.bytes(n)).reshape(self.n_expert, -1) for n in names]
             for s in range(0, self.n_expert, group):
                 yield np.concatenate([a[s:s + group] for a in arrays], axis=1).tobytes()
 

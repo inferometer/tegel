@@ -18,6 +18,7 @@
 #include <cstring>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -757,13 +758,143 @@ void test_avx2_rows_have_the_oracle_bits() {
 #endif
 }
 
-// Last, so the cases before it keep their random weights.
+// Near the end of main, so the cases before it keep their random weights.
 void test_mxfp4_rows() {
 #if defined(__GNUC__) && (defined(__x86_64__))
     if (!basalt::platform::cpu_has_avx2()) return;
     const std::vector<uint8_t> w = make_weights(QuantFormat::MXFP4, 33, kAvxCols);
     check_avx2_rows(QuantFormat::MXFP4, w, 33, avx_rows());
 #endif
+}
+
+// The gated activations' vector forms have the scalar functions' bits: every pair of special values, every length up to
+// 40 (so every rest of eight), nothing written behind the end, and a million random pairs, half of them any bit pattern.
+void test_gated_activations() {
+#if defined(__GNUC__) && (defined(__x86_64__))
+    if (!basalt::platform::cpu_has_avx2()) return;
+    struct Form {
+        const char* name;
+        bool nan;   // takes NaN as the scalar does
+        std::function<void(const float*, const float*, float*, int)> vec;
+        std::function<float(float, float)> scalar;
+    };
+    std::vector<Form> forms = {
+        {"SwiGLU", true, common::cpu_expert_swiglu_avx2, [](float g, float u) { return expert_math::silu(g) * u; }},
+        {"soft-capped SwiGLU", false, [](const float* g, const float* u, float* o, int n) { common::cpu_expert_swiglu_softcapped_avx2(g, u, o, 4.0f, 25.0f, n); },
+         [](float g, float u) { return expert_math::swiglu_softcapped(g, u, 4.0f, 25.0f); }},
+        {"GELU gate", true, common::cpu_expert_gelu_tanh_avx2, [](float g, float u) { return expert_math::gelu_tanh(g) * u; }}};
+    const std::pair<float, float> limits[] = {{10.0f, 10.0f}, {1.5f, 0.25f}, {100.0f, 3e38f}};
+    for (const auto& [gm, ul] : limits)
+        forms.push_back({"clamped SwiGLU", true, [gm = gm, ul = ul](const float* g, const float* u, float* o, int n) { common::cpu_expert_swiglu_clamped_avx2(g, u, o, gm, ul, n); },
+                         [gm = gm, ul = ul](float g, float u) { return expert_math::swiglu_clamped(g, u, gm, ul); }});
+    const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> some = {0.0f, inf, nan, 1e-45f, 1.1754942e-38f, 1.17549435e-38f, 1e-30f, 1e-5f, 0.3f, 1.0f, 1e19f, 3.4028235e38f};
+    for (const float v : {0.25f, 1.5f, 3.0f, 4.0f, 10.0f, 25.0f, 87.0f, 88.0f, 100.0f})
+        for (const float w : {v, std::nextafter(v, 0.0f), std::nextafter(v, inf)}) some.push_back(w);
+    for (size_t i = 0, n = some.size(); i < n; ++i) some.push_back(-some[i]);
+    std::vector<float> g, u;
+    for (const float a : some)
+        for (const float b : some) g.push_back(a), u.push_back(b);
+    for (int i = 0; i < 1000000; ++i) {
+        const uint32_t bits[2] = {rng32(), rng32()};
+        float v[2];
+        std::memcpy(v, bits, sizeof v);
+        if (i % 2 != 0)
+            for (int k = 0; k < 2; ++k) v[k] = (static_cast<float>(bits[k] >> 8) / 8388608.0f - 1.0f) * 15.0f;
+        g.push_back(v[0]), u.push_back(v[1]);
+    }
+    for (const Form& f : forms) {
+        // which of two NaN a product keeps is the compiler's choice: there any NaN is right
+        const auto same = [&](size_t i, float got) {
+            const float want = f.scalar(g[i], u[i]);
+            return std::memcmp(&want, &got, 4) == 0 || (std::isnan(g[i]) && std::isnan(u[i]) && std::isnan(got)) ||
+                   (!f.nan && (std::isnan(g[i]) || std::isnan(u[i])));
+        };
+        std::vector<float> h(g.size());
+        f.vec(g.data(), u.data(), h.data(), static_cast<int>(g.size()));
+        size_t wrong = 0;
+        for (size_t i = 0; i < g.size(); ++i)
+            if (!same(i, h[i]) && wrong++ < 3) std::printf("  %s: g %a u %a gave %a, not %a\n", f.name, g[i], u[i], h[i], f.scalar(g[i], u[i]));
+        check(wrong == 0, (std::string(f.name) + " vector has the scalar's bits").c_str());
+        bool lengths = true, kept = true;
+        for (int n = 0; n <= 40; ++n)
+            for (size_t at = 0; at + 40 <= some.size() * some.size(); at += 37) {
+                std::vector<float> out(48, 7.0f);
+                f.vec(g.data() + at, u.data() + at, out.data(), n);
+                for (int i = 0; i < n; ++i) lengths = lengths && same(at + static_cast<size_t>(i), out[static_cast<size_t>(i)]);
+                for (size_t i = static_cast<size_t>(n); i < out.size(); ++i) kept = kept && out[i] == 7.0f;
+            }
+        check(lengths, (std::string(f.name) + " has the scalar's bits at every length").c_str());
+        check(kept, (std::string(f.name) + " writes nothing behind the end").c_str());
+    }
+#endif
+}
+
+// Whole gated experts with each activation, in the types the models mix, for 1 to 9 rows and any number of threads.
+void test_engine_activations() {
+    using F = QuantFormat;
+    const int n_embd = 256, n_ff = 256, n_expert = 5, top_k = 2, rows = 9;
+    const std::pair<F, F> fmts[] = {{F::Q2_0, F::Q2_0},     {F::IQ2_XXS, F::Q2_0},   {F::Q2_0, F::IQ2_XXS},   {F::IQ2_XS, F::IQ2_XS},
+                                    {F::IQ2_S, F::IQ2_S},   {F::IQ3_XXS, F::IQ4_NL}, {F::IQ3_S, F::IQ3_S},    {F::IQ4_NL, F::IQ4_XS},
+                                    {F::IQ4_XS, F::IQ4_NL}, {F::Q4_0, F::Q8_0},      {F::Q8_0, F::Q4_0},      {F::Q4_K, F::Q4_K}};
+    std::vector<float> x(static_cast<size_t>(rows * n_embd));
+    for (float& f : x) f = (static_cast<float>(rng32() % 20001) - 10000.0f) / 3000.0f;
+    std::vector<int32_t> ids(static_cast<size_t>(rows * top_k));
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = i == 5 ? -1 : static_cast<int32_t>((i * 3 + i / 4) % n_expert);
+    const size_t ff = static_cast<size_t>(n_ff), wide = static_cast<size_t>(n_embd);
+    for (const auto& [gu_fmt, down_fmt] : fmts) {
+        const std::string name = std::string(quant_format_name(gu_fmt)) + "/" + quant_format_name(down_fmt);
+        const std::vector<uint8_t> gu = make_weights(gu_fmt, n_expert * 2 * n_ff, n_embd), down = make_weights(down_fmt, n_expert * n_embd, n_ff);
+        const int64_t gb = common::cpu_detail::format_row_bytes(gu_fmt, n_embd), db = common::cpu_detail::format_row_bytes(down_fmt, n_ff);
+        CpuExpertPlan plain;
+        plain.n_embd = n_embd, plain.n_ff = n_ff, plain.n_expert = n_expert;
+        plain.gate_up_fmt = gu_fmt, plain.down_fmt = down_fmt;
+        plain.gate_up_weights = gu.data(), plain.down_weights = down.data();
+        std::vector<float> gate(ids.size() * ff), up(ids.size() * ff);
+        std::vector<float> sizes[2];
+        for (size_t s = 0; s < ids.size(); ++s)
+            for (int f = 0; f < n_ff && ids[s] >= 0; ++f) {
+                const float* xr = x.data() + s / static_cast<size_t>(top_k) * wide;
+                const uint8_t* at = gu.data() + (ids[s] * 2 * n_ff + f) * gb;
+                const size_t i = s * ff + static_cast<size_t>(f);
+                gate[i] = common::cpu_detail::dot_row(gu_fmt, at, n_embd, xr);
+                up[i] = common::cpu_detail::dot_row(gu_fmt, at + n_ff * gb, n_embd, xr);
+                sizes[0].push_back(std::fabs(gate[i])), sizes[1].push_back(std::fabs(up[i]));
+            }
+        for (auto& v : sizes) std::sort(v.begin(), v.end());   // the limits: what half the values stay under
+        CpuExpertPlan capped = plain, clamped = plain, gelu = plain;
+        capped.gate_softcap = 4.0f, capped.up_softcap = 25.0f;
+        clamped.gate_max = sizes[0][sizes[0].size() / 2], clamped.up_limit = sizes[1][sizes[1].size() / 2];
+        gelu.gelu_tanh = true;
+        for (const CpuExpertPlan* p : {&plain, &capped, &clamped, &gelu}) {
+            const char* const form = p == &plain ? " plain" : p == &capped ? " soft-capped" : p == &clamped ? " clamped" : " GELU";
+            std::vector<float> want(ids.size() * wide, 7.0f), h(ff);
+            for (size_t s = 0; s < ids.size(); ++s) {
+                if (ids[s] < 0) continue;
+                for (size_t f = 0; f < ff; ++f) {
+                    const float g = gate[s * ff + f], u = up[s * ff + f];
+                    h[f] = p == &plain     ? expert_math::silu(g) * u
+                           : p == &capped  ? expert_math::swiglu_softcapped(g, u, 4.0f, 25.0f)
+                           : p == &clamped ? expert_math::swiglu_clamped(g, u, p->gate_max, p->up_limit)
+                                           : expert_math::gelu_tanh(g) * u;
+                }
+                for (int d = 0; d < n_embd; ++d)
+                    want[s * wide + static_cast<size_t>(d)] = common::cpu_detail::dot_row(down_fmt, down.data() + (ids[s] * n_embd + d) * db, n_ff, h.data());
+            }
+            bool ran = true, same = true;
+            for (int m = 1; m <= rows; ++m)
+                for (const int threads : {1, 2, 3, 5, 6, 0}) {
+                    const size_t n = static_cast<size_t>(m * top_k) * wide;
+                    std::vector<float> got(n, 7.0f);
+                    CpuExpertArgs a;
+                    a.plan = p, a.x = x.data(), a.slot_out = got.data(), a.rows = m, a.ids = ids.data(), a.top_k = top_k, a.n_threads = threads;
+                    ran = ran && common::run_cpu_expert(a, "test").ok();
+                    same = same && std::memcmp(got.data(), want.data(), n * sizeof(float)) == 0;
+                }
+            check(ran, (name + form + " runs").c_str());
+            check(same, (name + form + " has the oracle's bits for any rows and threads").c_str());
+        }
+    }
 }
 
 // An engine call gives the oracle's bits for every slot, at a real layer's geometry, with one thread and with all.
@@ -1008,6 +1139,8 @@ int main() {
     test_q4_0_64_block_and_multi_row();
     test_qfn_lowbit_expert_formats();
     test_mxfp4_rows();
+    test_gated_activations();
+    test_engine_activations();
     if (failures == 0) {
         std::printf("PASS backend_cpu_expert_test\n");
         return 0;
