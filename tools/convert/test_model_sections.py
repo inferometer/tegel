@@ -53,6 +53,18 @@ class SourceModelReadTest(unittest.TestCase):
                          [[1], [8], [2, 1, 3], [2, 1, 1, 4], [8, 1], [4, 2, 1]])
         self.assertEqual(S.Experts(m).n_expert, 1)
 
+    def test_q1_0_is_for_experts_only(self):
+        """The experts' rows are stored as Q2_0; any other matrix of the type would only fail when the engine starts."""
+        def model(name, shape):
+            w = GGUFWriter()
+            w.add("general.architecture", "qwen4exp")
+            w.add_raw(name, shape, "Q1_0", b"\0" * (18 * int(np.prod(shape)) // 128))
+            return S.SourceModel([w.write(Path(self.tmp.name) / "q1.gguf")])
+        self.assertIn("blk.0.ffn_up_exps.weight", model("blk.0.ffn_up_exps.weight", [128, 2, 4]).where)
+        for name in ("blk.0.attn_output.weight", "output.weight", "token_embd.weight"):
+            with self.assertRaisesRegex(S.ConvertError, name + " is Q1_0"):
+                model(name, [128, 4])
+
     def test_reads_match_the_shard_bytes(self):
         m = S.SourceModel([self.s1, self.s2])
         self.assertEqual(m.bytes("blk.0.attn_norm.weight").view(np.float32).tobytes(), self.a.tobytes())

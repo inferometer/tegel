@@ -199,6 +199,8 @@ class SourceModel:
                     rank = 3 if t.name.endswith("_exps.weight") else 2 if t.name.endswith(".ffn_gate_inp.weight") else 1
                     while len(t.shape) > rank and t.shape[-1] == 1:
                         t.shape.pop()
+                if not is_expert(t.name):
+                    refuse_q1_0(p, t.name, t.type_name)
                 n = self.size_of(t.name, t)
                 if n is not None and g.data_start + t.offset + n > size and t.name in described:
                     self.short.add(t.name)
@@ -247,6 +249,12 @@ class SourceModel:
 
 def is_expert(name: str) -> bool:
     return bool(EXPERT_RE.match(name))
+
+
+def refuse_q1_0(path: pathlib.Path, name: str, type_name: str) -> None:
+    """Q1_0 is a type the converter reads and the engine does not: only Experts stores it, as Q2_0 rows of the same values."""
+    if type_name == "Q1_0":
+        raise ConvertError(f"{path.name}: {name} is Q1_0, which only routed experts may be, and not in every model")
 
 
 # ------------------------------------------------------------------ dense

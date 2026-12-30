@@ -177,6 +177,12 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     except S.ConvertError as e:
         die(str(e))
     shards = [GGUFFile(p) for p in paths]
+    try:
+        for sh in shards:
+            for t in sh.tensors:
+                S.refuse_q1_0(pathlib.Path(sh.path), t.name, t.type_name)     # its experts are copied as stored
+    except S.ConvertError as e:
+        die(str(e))
     src_kv = shards[0].metadata
     if src_kv.get("general.architecture") != ARCH:
         die(f"{paths[0].name}: expected architecture gemma4, got {src_kv.get('general.architecture')!r}")
