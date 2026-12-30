@@ -176,6 +176,26 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   one: no speed gained. That reply 71.6 against 70.9 tok/s, the three after it 91.2, 91.9, 92.2 against 90.9, 91.3, 92.2; one start a side, a second pair
   was disturbed by other work. The layers' misses vary, and one with many had the CPU timed again without this rule too. The rule is there for the
   layer that never has many.
+- **What the link has to do first,** `RoutedExperts`: the uploads that give a missed expert a place go on while the next layers compute. A layer that
+  misses experts now counts them (`uploads_us()`), so its misses go to the CPU while the link is taken, and it takes in first what has landed since
+  the layer before (1ded3ff2a). And no layer sends an expert over a link only so that it gets a place: before, on a link that brings one in less than
+  400 us, the layer waited for that copy. Every missed expert is admitted by the uploads between the steps, whatever the link (570dc772f).
+- **Measured** (b9090e319 against 570dc772f, loads before, after, after, before, written time only, all replies the same tokens in the four loads;
+  texts that chose nothing for Nemotron and Inkling, replies of 128 to 1,024 tokens behind 8,000 to 13,000 read):
+
+  | Model | Cards, context | Written tokens a load | Written time |
+  |---|---|---|---|
+  | NemoChonk UD-Q4_K_XL | RTX 3070 with RTX 2070 SUPER, 262,144 | 5,888 in three runs | -1.6 % (-1.6, -0.5, -2.7) |
+  | NemoChonk UD-Q4_K_XL | RTX 2070 SUPER, 61,440 | 896 | -0.7 % |
+  | Nemotron Cascade 3 | RTX 3070 with RTX 2070 SUPER, 131,072 | 1,280 | -4.6 % |
+  | Nemotron Cascade 3 | RTX 2070 SUPER, 65,536 | 1,280 | -2.3 % |
+  | Nemotron Cascade 3 | GTX 1080, PCIe 3.0 x8, 32,768 | 576 | -2.2 % |
+  | Inkling 2 Mini IQ4_NL | RTX 3070 with RTX 2070 SUPER, 131,072 | 1,280 | -1.2 % |
+  | Inkling 2 Mini IQ4_NL | RTX 2070 SUPER, 65,536 | 1,280 | -1.4 % |
+  | Inkling 2 Mini IQ4_NL | GTX 1080, PCIe 3.0 x8, 32,768 | 576 | -1.8 % |
+
+  Every reply of Nemotron and Inkling gains, and the share of experts found on a card rises by 0.1 to 1.7 points. The first commit alone gave NemoChonk
+  0.4 and 1.1 % in the two runs that had it. Reading takes the same time.
 - **Tried:** one slow sample counts as twice the usual at most, in place of four times (6dc77c437, two starts a side). The missed experts then leave a
   busy CPU later: the reply with the busy spell was written 3.3 % slower, those after it as before.
 
