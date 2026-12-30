@@ -114,6 +114,10 @@ def test_drafter_and_lookup_are_tried_alone_and_together(tmp_path):
     assert tried(QWEN, on, tmp_path, G1080, state=alone)["Drafting"] == ["the drafter and repeats from the chat", "repeats from the chat alone"]
     choice = tune.drafting(QWEN, on, {}, tmp_path, both)
     assert [entry for _, entry in choice.others] == [{"model": QWEN["pack"], "suffix-draft": 3}, {**on, "suffix-draft": 0}]
+    own = {"model": NEMO["pack"], "gpu": "0,1", "mtp": drafter}                                  # a file that the setup does not offer
+    assert tried(NEMO, own, tmp_path, R3070, R2070, state=both)["Drafting"] == ["repeats from the chat alone", "the drafter alone"]
+    assert "mtp" not in tune.drafting(NEMO, own, {}, tmp_path, both).others[0][1]
+    assert tried(NEMO, {"model": NEMO["pack"]}, tmp_path, R3070, state=both)["Drafting"] == ["none"]
     (tmp_path / drafter).unlink()
     assert tried(QWEN, {"model": QWEN["pack"]}, tmp_path, G1080, state=both)["Drafting"] == ["none"]
     assert tried(MUSE, {"model": MUSE["pack"]}, tmp_path, R3070, state=alone)["Drafting"] == ["none"]
