@@ -414,7 +414,8 @@ runs to its end first (between two batch windows when slots decode): the call wa
 read again by the turn that would have resumed it. What the cache does not hold stays: a slot's own conversation, kept in VRAM for its
 next turn, and the checkpoints of the live conversation. Files of other settings in the same `--conversation-cache-dir` stay too.
 Servers of one model may share the folder: each resumes what the others stored there, as long as their K/V has the same format and, for
-Qwen4 on an older card, they run the same block drafter (`--mtp`) or all run without one: its context is a part of a stored chat.
+Qwen4 and NemoChonk on an older card, they run the same block drafter (`--mtp`) or all run without one: its context is a part of a stored chat.
+So chats stored before you add, change or leave out such a drafter are read again.
 On cards before Blackwell, chats stored before commit 65d0a12e7 (28 December 2026) are read again once: their files do not say how the K/V is
 laid out, so no server takes them. They count for the budget until newer ones push them out, or until you delete the folder.
 The same holds once for Qwen4-35B-A3B's chats from before Tegel 0.16.0 when every card of the run is an RTX 20 or RTX 30: they were read with
