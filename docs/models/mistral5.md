@@ -53,30 +53,28 @@ a GTX 10 card.
   and the recurrent state goes back to the last token that held. A kept chat keeps the drafter's context; a checkpoint taken
   inside a long prompt on the split has none, and drafts then begin with the tokens that follow it. With `--max-running` it drafts
   for a chat that writes alone.
-  - **What it takes:** 494 MiB of VRAM kept free on the second card (calculated), with a helper as on the split: the places of
-    about 155 experts there, those used least. The main card gives up nothing, so its prompt chunks stay as long. On a single card
-    of 8 GB that is a fifth of the experts or more, prompts may be read in shorter chunks, and the start warns; no speed was
-    measured there. The start takes about 3 s more, in which it times each width of a window and a draft; `--reproducible` skips
-    that. Drafting pauses where it does not pay.
-  - **Speed,** RTX 3070 (PCIe 4.0 x8, it also drives the display) with RTX 2070 SUPER (PCIe 3.0 x8), 64 GB of RAM, UD-Q4_K_XL, a
-    server with one request at a time, greedy; 16,427 to 17,675 tokens read cold, then 256 written. Lookup drafting alone against
-    the drafter with it, the mean of two starts each in the order A B B A, the same texts in all of them (67a712ca5, which still
-    allowed copies of 8 rows):
+  - **What it takes:** 494 MiB of VRAM kept free on the second card (calculated). With a helper these are the places of about 155
+    experts there, those used least; the main card gives up nothing, and its prompt chunks stay as long. On a split the layers
+    divide anew, so both cards hold fewer experts: 57 and 109 fewer at a context of 36,864, where the chunks stayed as long. On a
+    single card of 8 GB it is a fifth of the experts or more, prompts may be read in shorter chunks, and the start warns; the
+    longest context there falls from about 165,000 to about 110,000 (calculated), and no speed was measured. In RAM a checkpoint
+    takes 41.4 MiB in place of 30.2, so the server keeps fewer of them (21 in place of 33 at 262,144 with 64 GB). The start takes
+    about 3 s more, in which it times each width of a window and a draft; `--reproducible` skips that. Drafting pauses where it
+    does not pay.
+  - **Speed,** RTX 3070 (PCIe 4.0 x8, 220 W, it also drives the display) with RTX 2070 SUPER (PCIe 3.0 x8, 240 W) as a helper, 64 GB
+    of RAM, UD-Q4_K_XL, `--kv fp8`, context 262,144, a server with one request at a time, greedy; 16,427 to 17,675 tokens read cold,
+    then 256 written. Lookup drafting alone against the drafter with it, the mean of two starts each in the order A B B A, the same
+    texts in all of them (67a712ca5, which still allowed copies of 8 rows):
 
-    | Start | Text | Written, tok/s | Read, tok/s |
-    |---|---|---|---|
-    | helper, `--kv fp8`, context 262,144 | chat | 48.5 to 50.6 (+4.5 %) | 1,792 to 1,778 |
-    |  | code | 53.4 to 59.5 (+11.6 %) | 1,868 to 1,852 |
-    |  | story | 51.9 to 53.6 (+3.4 %) | 1,832 to 1,836 |
-    | helper, FP16 K/V, context 36,864 | chat | 51.5 to 51.1 (-0.7 %) | 2,025 to 2,033 |
-    |  | code | 57.7 to 64.2 (+11.3 %) | 2,181 to 2,144 |
-    |  | story | 55.6 to 58.1 (+4.5 %) | 2,110 to 2,078 |
-    | split, FP16 K/V, context 36,864, one start each | chat | 48.9 to 50.3 (+2.9 %) | 1,598 to 1,600 |
-    |  | code | 53.9 to 62.1 (+15.2 %) | 1,747 to 1,731 |
-    |  | story | 53.0 to 57.2 (+7.9 %) | 1,673 to 1,653 |
+    | Text | Written, tok/s | Read, tok/s |
+    |---|---|---|
+    | chat | 48.5 to 50.6 (+4.5 %) | 1,792 to 1,778 |
+    | code | 53.4 to 59.5 (+11.6 %) | 1,868 to 1,852 |
+    | story | 51.9 to 53.6 (+3.4 %) | 1,832 to 1,836 |
 
-    The chat text drafts badly: 60 of the 95 steps of its first half took no draft, and each still paid the drafter's 2.4 ms. In
-    one of the two starts with FP16 K/V as a helper it was 2 % slower than without.
+    The chat text drafts badly: about half of the 84 to 87 steps of its first half took no draft, and each still paid the
+    drafter's 2.4 ms. The split was run too, and the tokens are the same there, but no speed of it is given: other work on the PC may have
+    run beside those runs.
 - **Several chats at once:** one request runs at a time unless `--max-running N` (2 to 4, with `--serve`) asks for more; a
   larger N runs 4, with a warning. Each
   chat then has its own recurrent state on the cards (30 MiB), and as much is kept free for its checkpoint; the start line says

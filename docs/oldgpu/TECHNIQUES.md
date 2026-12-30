@@ -1541,12 +1541,12 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   494 MiB kept free with chunks of 8,192 tokens (calculated): its matrices in 4 bits, 36,864 rows of the output matrix (the list's and the
   chat's own) and 11 MiB for a checkpoint's copy of its context. The windows' prices are timed at the start, every row with another token, since the
   same tokens again would find their experts on the card. Code: `src/models/mistral5/oldgpu/drafter.*`, `src/model/window_prices.*`.
-  The figures are on [the model's page](../models/mistral5.md): code 11 to 15 % faster than the lookup alone, a story 3 to 8 %,
-  chat -1 to +5 %. The first build (3e69ecce1) had it on the main card, whose prompt chunks fell from 8,192 to 4,096 rows for want
-  of 63 MiB: 17,673 tokens then took 10.1 s in place of 8.7, more than the drafts won back.
-  - **What a step costs** (`--draft-log`, helper, FP16 K/V, 67a712ca5): 19.1 ms for one row, 27.4 for two, 35.5 for three, 42.5
-    for four, and 2.4 for the drafter after every step. A lost draft costs no more than a kept one (two rows 27.6 and 27.3 ms),
-    and taking the recurrence back 0.1 to 0.3 ms. A draft pays from a chance of about 0.4. So it is asked for 3 drafts: over the
+  The figures are on [the model's page](../models/mistral5.md): with a helper code 12 % faster than the lookup alone, a story 3 %,
+  chat 5 %. The first build (3e69ecce1) had it on the main card, whose prompt chunks fell from 8,192 to 4,096 rows for want
+  of 63 MiB: 17,673 tokens then took 10.1 s in place of 8.7 (with some other work on the PC), more than the drafts won back.
+  - **What a step costs** (`--draft-log`, helper, 8-bit K/V, context 262,144, 67a712ca5): 21.2 ms for one row, 30.1 for two, 39.5 for
+    three, 49.0 for four, and 2.4 for the drafter after every step. A lost draft costs hardly more than a kept one (two rows 30.7
+    and 29.9 ms, three 39.2 and 39.7). A draft pays from a chance of about 0.4. So it is asked for 3 drafts: over the
     recorded tokens of 15 replies a fourth to seventh gave less than its rows cost, except in reasoning (calculated).
   - **Tried over the same recorded tokens, not taken** (calculated, differences under 2 points are the replay's own spread).
     Skipping the drafter's pass after steps that took no draft: one step long it changes nothing, longer pauses lose up to 3
