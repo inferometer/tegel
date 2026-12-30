@@ -12,6 +12,7 @@
 #include "models/nemotronh/meta.hpp"
 #include "oldgpu/expert_ranking.hpp"
 #include "oldgpu/fit.hpp"
+#include "oldgpu/reserve.hpp"
 #include "oldgpu/window.hpp"
 
 #include <algorithm>
@@ -58,7 +59,7 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
     s.chunk = static_cast<int>(std::min<int64_t>(req.prompt_chunk > 0 ? req.prompt_chunk : kChunk, context));
     s.window = std::clamp(req.spec, 1, kWindow);
     s.cpu_share = req.prefill_cpu_share;
-    const uint64_t reserve = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kNemotronhReserve.mib)) << 20;
+    const uint64_t reserve = basalt::oldgpu::reserve_bytes(req, models::kNemotronhReserve.mib);
     s.keep_free = reserve + core::pin_mapping_bytes(pack.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!basalt::oldgpu::rank_experts(req.expert_profile, g.moe_layers(), g.n_expert, s.ranked, err)) return false;
     s.least_cc = compute_capability(devices.front());

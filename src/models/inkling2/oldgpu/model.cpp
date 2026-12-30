@@ -11,6 +11,7 @@
 #include "models/inkling2/vision.hpp"
 #include "oldgpu/card_rates.hpp"
 #include "oldgpu/cells.hpp"
+#include "oldgpu/reserve.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,7 +26,7 @@ namespace basalt::models::inkling2::oldgpu {
 namespace {
 
 constexpr int64_t kContext = 32768;   // without --max-context
-constexpr int kReserveMib = 512;      // a card leaves free without --vram-reserve-mib
+constexpr int kReserveMib = 512;      // a card leaves free without --vram-reserve-mib, more on Windows and WSL2 (reserve_bytes)
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 // What begins a conversation's running state. A state stored with another layout has another size or another number here;
 // the layout before this one had no number (and all convolution inputs before all rings), so its size differs.
@@ -130,7 +131,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.chats = std::max(1, req.sessions);
     s.cpu_share = req.prefill_cpu_share;
     backend::common::set_cpu_threads(req.pool_workers);
-    s.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
+    s.keep_free = basalt::oldgpu::reserve_bytes(req, kReserveMib);
     s.keep_free += core::pin_mapping_bytes(pack_.experts_range.bytes);   // the tables of the experts held in page-locked RAM
     if (!rank_experts(req.expert_profile, g, s.ranked, err_)) return fail(err_);
     picture_full_ = req.image_full_size;

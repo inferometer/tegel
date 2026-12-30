@@ -103,8 +103,8 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
   `on` and `off` skip all of it. Long prompts are not touched.
 - **Windows of drafted tokens** are taken (up to 16 rows, verified in one forward) from the chat's own text
   (`--suffix-draft`); the model's own drafter is not written, so `--spec` is 0 unless given.
-- **Without `--max-context`** the context is 32,768 tokens; the reserve a card keeps free is 512 MiB (a figure borrowed
-  from Inkling 2 Mini on these cards, not measured for Gemma 4).
+- **Without `--max-context`** the context is 32,768 tokens; the reserve a card keeps free is 512 MiB, 700 on Windows and
+  WSL2 (figures borrowed from other models on these cards, not measured for Gemma 4).
 
 ## Not written
 
