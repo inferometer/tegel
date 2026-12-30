@@ -59,6 +59,18 @@ bool fits(const Stage::Setup& s, std::string& why, std::string& err) {
     return true;
 }
 
+/// The routers and the indexer's head weights that are stored as FP32 and hold BF16 values only. Every value is read, once a start.
+std::set<std::string> exact_matrices(const Pack& pack, const uint8_t* file) {
+    std::set<std::string> exact;
+    for (int l = 0; l < pack.geo.n_layers; ++l)
+        for (const char* name : {"ffn_gate_inp.weight", "indexer.proj.weight"}) {
+            const TensorRef* t = pack.find(l, name);
+            if (t != nullptr && t->type == 0 && basalt::oldgpu::exact_bf16(reinterpret_cast<const float*>(file + t->offset), t->bytes / 4))
+                exact.insert("blk." + std::to_string(l) + "." + name);
+        }
+    return exact;
+}
+
 }  // namespace
 
 model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) {
@@ -111,6 +123,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.last = g.n_layers;
     s.context = context_;
     s.fp8_kv = req.kv == "fp8";
+    s.exact_bf16 = exact_matrices(pack_, map_.data());
     s.window = window_ = std::clamp(req.spec, 1, kWindow);
     // A window verifies drafts whoever makes them: the program's, copied from the context (--suffix-draft), work here. The
     // model's own drafters do not: DFly2 and DFly2.1 are not ported.

@@ -1,9 +1,11 @@
-// tests/oldgpu/parity_card.hpp - what the card parity tests of the latent attention share: checks, device memory, random rows.
+// tests/oldgpu/parity_card.hpp - what the card parity tests of the latent attention share: checks, device memory, random
+// rows, and the time of a launch.
 #pragma once
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -71,6 +73,23 @@ double size_of(const A* want, size_t n) {
     double ss = 0.0;
     for (size_t i = 0; i < n; ++i) ss += static_cast<double>(want[i]) * static_cast<double>(want[i]);
     return std::sqrt(ss / static_cast<double>(std::max<size_t>(n, 1))) + 1e-6;
+}
+
+/// Microseconds of one of many launches queued together (`launch` enqueues it on the default stream): the median of 5 rounds
+/// behind a warm-up. The card must be idle beside it.
+template <class F>
+double us_of(F&& launch) {
+    constexpr int kRounds = 5, kLaunches = 200;
+    std::vector<double> us;
+    for (int round = 0; round <= kRounds; ++round) {
+        cu(cudaDeviceSynchronize(), "the card's work");
+        const auto from = std::chrono::steady_clock::now();
+        for (int i = 0; i < kLaunches; ++i) launch();
+        cu(cudaDeviceSynchronize(), "the card's work");
+        if (round > 0) us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - from).count() / kLaunches);
+    }
+    std::sort(us.begin(), us.end());
+    return us[kRounds / 2];
 }
 
 /// Runs `on_card` on every visible card; 77 without one, 1 after a failed check.

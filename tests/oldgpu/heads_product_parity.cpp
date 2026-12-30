@@ -1,5 +1,5 @@
 // tests/oldgpu/heads_product_parity.cpp - products per head over a 3-D tensor (src/oldgpu/heads_product.hpp) against the
-// host reference on every visible card: F32, BF16 and Q8_0 rows, Hy4's two shapes (192 -> 512 and 512 -> 256) and a small
+// host reference on every visible card: F32 and Q8_0 rows, Hy4's two shapes (192 -> 512 and 512 -> 256) and a small
 // one, 1 to 70 rows, strided inputs and outputs, and a row's bits independent of the rows beside it. Exit 77 without a card.
 #include "oldgpu/heads_product.hpp"
 #include "parity_card.hpp"
@@ -14,14 +14,6 @@ std::vector<uint8_t> tensor(int type, int heads, int n_out, int n_in, std::mt199
     if (type == 0) {
         const std::vector<float> v = bell(n, 0.05f, rng);
         std::memcpy(w.data(), v.data(), n * 4);
-    } else if (type == 30) {
-        const std::vector<float> v = bell(n, 0.05f, rng);
-        for (size_t i = 0; i < n; ++i) {
-            uint32_t u;
-            std::memcpy(&u, &v[i], 4);
-            const uint16_t h = static_cast<uint16_t>(u >> 16);
-            std::memcpy(w.data() + 2 * i, &h, 2);
-        }
     } else {   // Q8_0: an FP16 step between 2^-10 and 2^-6, then 32 bytes
         std::uniform_int_distribution<int> byte(-127, 127), step(0, 1023), ex(5, 9);
         for (size_t b = 0; b < n / 32; ++b) {
@@ -77,10 +69,10 @@ void run(int type, int heads, int n_out, int n_in, int rows, unsigned seed) {
 
 int main() {
     check(heads_matrix_bytes(8, 32, 512, 192) == 3342336 && heads_matrix_bytes(8, 32, 256, 512) == 4456448, "Q8_0 sizes are those of Hy4.1-flash's attn_k_b and attn_v_b");
-    check(heads_matrix_bytes(12, 32, 512, 192) == 0 && heads_matrix_bytes(8, 32, 512, 100) == 0 && heads_matrix_bytes(8, 32, 512, 1024) == 0, "other types and widths are refused");
+    check(heads_matrix_bytes(12, 32, 512, 192) == 0 && heads_matrix_bytes(30, 32, 512, 192) == 0 && heads_matrix_bytes(8, 32, 512, 100) == 0 && heads_matrix_bytes(8, 32, 512, 1024) == 0, "other types and widths are refused");
     return on_cards([] {
         unsigned seed = 1;
-        for (const int type : {0, 30, 8}) {
+        for (const int type : {0, 8}) {
             run(type, 32, 512, 192, 1, seed++);
             run(type, 64, 512, 192, 9, seed++);
             run(type, 32, 256, 512, 70, seed++);

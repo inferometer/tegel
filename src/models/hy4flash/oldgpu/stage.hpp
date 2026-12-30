@@ -19,6 +19,7 @@
 #include "oldgpu/head_part.hpp"
 #include "oldgpu/heads_product.hpp"
 #include "oldgpu/hyper.hpp"
+#include "oldgpu/laned_product.hpp"
 #include "oldgpu/memory.hpp"
 #include "oldgpu/mla.hpp"
 #include "oldgpu/pooled_index.hpp"
@@ -35,12 +36,13 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
 namespace basalt::models::hy4flash::oldgpu {
 
-using basalt::oldgpu::Dense, basalt::oldgpu::HeadPart, basalt::oldgpu::HeadsMatrix, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
+using basalt::oldgpu::Dense, basalt::oldgpu::HeadPart, basalt::oldgpu::HeadsMatrix, basalt::oldgpu::LanedMatrix, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
 
 /// The routed experts of the pack's layers [first, first + n) in the tier's terms. False with a sentence for types the
 /// tier has no products for, or experts whose bytes are not those of their three matrices.
@@ -74,6 +76,7 @@ public:
         bool lends = false;                ///< chunks over kPiece rows borrow places of experts; open() decides it
         bool half_cores = true;
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (MoE layer of the model, expert), most used first
+        std::set<std::string> exact_bf16;                  ///< the pack's FP32 matrices that hold BF16 values only (oldgpu::exact_bf16): read as BF16, same bits
         EngramRows engram;                 ///< the first stage's
     };
     struct Need {
@@ -125,6 +128,10 @@ public:
     static constexpr size_t kPooledBytes = 64;   ///< of a position: a key of 128 FP16 values per 4
 
 private:
+    struct HeadWeights {                   ///< a matrix a head: BF16 in lanes, else the pack's rows
+        LanedMatrix lanes;
+        HeadsMatrix rows;
+    };
     struct Layer {
         int index = 0;
         bool sparse = false;
@@ -137,11 +144,12 @@ private:
         const float *attn_norm = nullptr, *post_attn_norm = nullptr, *ffn_norm = nullptr, *post_ffn_norm = nullptr;
         const float *q_a_norm = nullptr, *kv_a_norm = nullptr, *sinks = nullptr;
         Matrix q_a, q_b, kv_a, gate, out;
-        HeadsMatrix k_b, v_b;
+        HeadWeights k_b, v_b;
         Matrix idx_k, idx_q;
-        const float *idx_k_norm = nullptr, *idx_proj = nullptr, *cmp_value = nullptr, *cmp_gate = nullptr, *cmp_ape = nullptr, *cmp_norm = nullptr;
+        LanedMatrix idx_proj, router;
+        const float *idx_k_norm = nullptr, *cmp_value = nullptr, *cmp_gate = nullptr, *cmp_ape = nullptr, *cmp_norm = nullptr;
         Matrix ff_gate, ff_up, ff_down;    ///< block 0's FFN, or the shared expert
-        const float *router = nullptr, *router_bias = nullptr;
+        const float* router_bias = nullptr;
         Matrix lat_down, lat_up;
         Matrix eng_kv;
         const float *eng_kv_b = nullptr, *eng_gate = nullptr, *eng_pre_gamma = nullptr, *eng_hc_scale = nullptr;
@@ -154,7 +162,9 @@ private:
     };
 
     bool load(std::string& err);
-    bool heads_matrix(const std::string& name, int heads, int n_out, int n_in, HeadsMatrix& out, std::string& err);
+    /// An F32 or BF16 tensor [heads][n_out][n_in] in lanes.
+    bool laned(const std::string& name, int heads, int n_out, int n_in, LanedMatrix& out, std::string& err);
+    bool head_weights(const std::string& name, int heads, int n_out, int n_in, HeadWeights& out, std::string& err);
     bool buffers(std::string& err);
     bool caches(std::string& err);
     ChunkRows chunk_rows(uint8_t* at, int rows) const;

@@ -2,7 +2,7 @@
 # tier of routed experts. A model brings its own kernels and an ExpertModel.
 add_library(tegel_oldgpu STATIC src/oldgpu/dense.cpp src/oldgpu/pictures.cpp src/oldgpu/lent_cells.cpp src/oldgpu/memory.cpp src/oldgpu/dflash2.cpp src/oldgpu/head_part.cpp src/oldgpu/pack_form.cpp src/oldgpu/behind.cpp src/oldgpu/host_mlp.cpp src/oldgpu/card_rates.cpp src/oldgpu/core_rates.cu src/oldgpu/growing_kv.cpp src/oldgpu/cell_copies.cpp
   src/oldgpu/picture_products.cu src/oldgpu/rows.cu src/oldgpu/blocks.cu src/oldgpu/gdn.cu src/oldgpu/gdn_chunk.cu src/oldgpu/attend.cu src/oldgpu/attend_cores.cu src/oldgpu/routing.cu src/oldgpu/routing_host.cpp src/oldgpu/hyper.cu src/oldgpu/hyper_host.cpp src/oldgpu/experts_layout.cpp
-  src/oldgpu/mla.cu src/oldgpu/mla_cores.cu src/oldgpu/mla_host.cpp src/oldgpu/heads_product.cu src/oldgpu/heads_product_host.cpp src/oldgpu/pooled_index.cu src/oldgpu/pooled_index_host.cpp
+  src/oldgpu/mla.cu src/oldgpu/mla_cores.cu src/oldgpu/mla_host.cpp src/oldgpu/heads_product.cu src/oldgpu/heads_product_host.cpp src/oldgpu/laned_product.cu src/oldgpu/laned_product_host.cpp src/oldgpu/pooled_index.cu src/oldgpu/pooled_index_host.cpp
   src/oldgpu/row_experts.cu src/oldgpu/row_experts_fp.cu src/oldgpu/row_experts_apart.cu src/oldgpu/row_experts_int16.cu src/oldgpu/row_experts.cpp src/oldgpu/expert_product.cpp src/oldgpu/expert_side.cpp src/oldgpu/experts.cpp
   src/oldgpu/mxfp4_columns.cu src/oldgpu/q4_columns.cu src/oldgpu/by_column.cu src/oldgpu/mxfp4_by_column.cu src/oldgpu/q4_by_column.cu src/oldgpu/q8_columns.cu src/oldgpu/q8_window.cu src/oldgpu/down_by_column.cpp src/oldgpu/top_logits.cu src/oldgpu/head_shortlist.cu src/oldgpu/gqa.cu src/oldgpu/gqa_tile.cu src/oldgpu/gqa_cores.cu
   src/oldgpu/zha.cpp src/oldgpu/zha_store.cu src/oldgpu/zha_choose.cu src/oldgpu/zha_token.cu src/oldgpu/zha_tiles.cu
@@ -11,12 +11,14 @@ target_include_directories(tegel_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/inclu
 target_link_libraries(tegel_oldgpu PUBLIC vision_cuda tegel_ram_experts tegel_rows basalt_backend_common mmq tiers core platform ${_gpu_runtime_target})
 set_target_properties(tegel_oldgpu PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 if(BUILD_TESTING)
-  foreach(t dense_parity hybrid_parity mxfp4_columns_parity q4_columns_parity q8_columns_parity q8_window_parity experts_test experts_int16_test growing_kv_plain_test zha_test kernels_test top_logits_test head_shortlist_test head_part_test dflash2_test cell_copies_test routing_parity hyper_parity mla_parity heads_product_parity pooled_index_parity)
+  foreach(t dense_parity hybrid_parity mxfp4_columns_parity q4_columns_parity q8_columns_parity q8_window_parity experts_test experts_int16_test growing_kv_plain_test zha_test kernels_test top_logits_test head_shortlist_test head_part_test dflash2_test cell_copies_test routing_parity hyper_parity mla_parity heads_product_parity laned_product_parity pooled_index_parity)
     add_executable(oldgpu_${t} tests/oldgpu/${t}.cpp)
     target_link_libraries(oldgpu_${t} PRIVATE tegel_oldgpu)
     basalt_gpu_test(MUST_RUN NAME oldgpu_${t} COMMAND oldgpu_${t})
     set_tests_properties(oldgpu_${t} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endforeach()
+  target_sources(oldgpu_laned_product_parity PRIVATE tests/oldgpu/laned_before.cu)
+  set_target_properties(oldgpu_laned_product_parity PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
   add_executable(oldgpu_experts_layout_test tests/oldgpu/experts_layout_test.cpp)   # host only: it links the library and touches no card
   target_link_libraries(oldgpu_experts_layout_test PRIVATE tegel_oldgpu warnings)
   basalt_cpu_test(NAME oldgpu_experts_layout_test COMMAND oldgpu_experts_layout_test)

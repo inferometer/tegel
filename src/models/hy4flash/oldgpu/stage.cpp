@@ -32,6 +32,7 @@ constexpr size_t kListed = basalt::oldgpu::top_room(basalt::oldgpu::kMostTop);
 /// Tokens in which a use of an expert loses half its weight. NemoChonk's, from replays of its sessions: borrowed, not
 /// measured for this model.
 constexpr double kUseHalfLife = 80;
+constexpr int kF32 = static_cast<int>(backend::QuantFormat::F32), kBf16 = static_cast<int>(backend::QuantFormat::BF16);
 
 basalt::oldgpu::Tensors tensors(const Pack& pack, const uint8_t* file) {
     return [&pack, file](const std::string& name, basalt::oldgpu::PackTensor& out) {
@@ -97,8 +98,28 @@ index::Shape Stage::index_shape() const {
 
 // ---- weights ----------------------------------------------------------------------------------------------------------
 
-bool Stage::heads_matrix(const std::string& name, int heads, int n_out, int n_in, HeadsMatrix& out, std::string& err) {
+bool Stage::laned(const std::string& name, int heads, int n_out, int n_in, LanedMatrix& out, std::string& err) {
     const TensorRef* t = s_.pack->find(name);
+    const int from = t != nullptr ? static_cast<int>(t->type) : -1;
+    const uint64_t values = static_cast<uint64_t>(heads) * static_cast<uint64_t>(n_out) * static_cast<uint64_t>(n_in);
+    if (t == nullptr || (from != kF32 && from != kBf16) || t->bytes != values * (from == kBf16 ? 2 : 4))
+        return err = t == nullptr ? "the pack lacks " + name : name + " (type " + std::to_string(from) + ") is not F32 or BF16 of " + std::to_string(values) + " values", false;
+    out.type = from == kBf16 || s_.exact_bf16.count(name) != 0 ? kBf16 : kF32, out.heads = heads, out.n_out = n_out, out.n_in = n_in;
+    const uint64_t bytes = basalt::oldgpu::laned_bytes(out.type, heads, n_out, n_in);
+    if (bytes == 0) return err = name + ": rows of " + std::to_string(n_in) + " values are not in whole 64s", false;
+    uint8_t* d = nullptr;
+    if (!mem_.take(d, bytes, name, err)) return false;
+    out.w = d;
+    if (mem_.counting) return true;
+    std::vector<uint8_t> lanes(bytes);
+    basalt::oldgpu::lay_lanes(from, s_.file + t->offset, out, lanes.data());
+    return good(cudaMemcpy(d, lanes.data(), bytes, cudaMemcpyHostToDevice), name.c_str(), err);
+}
+
+bool Stage::head_weights(const std::string& name, int heads, int n_out, int n_in, HeadWeights& to, std::string& err) {
+    const TensorRef* t = s_.pack->find(name);
+    if (t != nullptr && static_cast<int>(t->type) == kBf16) return laned(name, heads, n_out, n_in, to.lanes, err);
+    HeadsMatrix& out = to.rows;
     const uint64_t bytes = t != nullptr ? basalt::oldgpu::heads_matrix_bytes(t->type, heads, n_out, n_in) : 0;
     if (t == nullptr || bytes == 0 || bytes != t->bytes)
         return err = t == nullptr ? "the pack lacks " + name : name + " (type " + std::to_string(t->type) + ") is not F32, BF16 or Q8_0 of [" + std::to_string(heads) + "][" + std::to_string(n_out) + "][" + std::to_string(n_in) + "]", false;
@@ -127,13 +148,13 @@ bool Stage::load(std::string& err) {
             !f("post_ffw_norm.weight", E, l.post_ffn_norm) || !f("attn_q_a_norm.weight", g_.q_lora, l.q_a_norm) || !f("attn_kv_a_norm.weight", g_.kv_lora, l.kv_a_norm) ||
             !f("attn_sinks.weight", l.heads, l.sinks) || !m("attn_q_a", g_.q_lora, E, l.q_a) || !m("attn_q_b", q, g_.q_lora, l.q_b) || !m("attn_kv_a_mqa", kv, E, l.kv_a) ||
             !m("attn_gate", v, E, l.gate) || !m("attn_output", E, v, l.out) ||
-            !heads_matrix(b + "attn_k_b.weight", l.heads, g_.kv_lora, static_cast<int>(plain), l.k_b, err) ||
-            !heads_matrix(b + "attn_v_b.weight", l.heads, g_.v_dim, g_.kv_lora, l.v_b, err))
+            !head_weights(b + "attn_k_b.weight", l.heads, g_.kv_lora, static_cast<int>(plain), l.k_b, err) ||
+            !head_weights(b + "attn_v_b.weight", l.heads, g_.v_dim, g_.kv_lora, l.v_b, err))
             return false;
         if (l.sparse) {
             const int64_t D = g_.idx_dim;
             if (!m("indexer.attn_k", D, E, l.idx_k) || !m("indexer.attn_q_b", static_cast<int64_t>(g_.idx_heads) * D, g_.q_lora, l.idx_q) ||
-                !f("indexer.k_norm.weight", D, l.idx_k_norm) || !f("indexer.proj.weight", g_.idx_heads * E, l.idx_proj) ||
+                !f("indexer.k_norm.weight", D, l.idx_k_norm) || !laned(b + "indexer.proj.weight", 1, g_.idx_heads, g_.n_embd, l.idx_proj, err) ||
                 !f("indexer_compressor_value.weight", D * D, l.cmp_value) || !f("indexer_compressor_gate.weight", D * D, l.cmp_gate) ||
                 !f("indexer_compressor_ape.weight", g_.idx_pool * D, l.cmp_ape) || !f("indexer_compressor_norm.weight", D, l.cmp_norm))
                 return false;
@@ -146,7 +167,7 @@ bool Stage::load(std::string& err) {
             l.moe = n_moe_++;
             most_ff_ = std::max(most_ff_, g_.n_ff_exp);
             if (!m("ffn_gate_shexp", g_.n_ff_exp, E, l.ff_gate) || !m("ffn_up_shexp", g_.n_ff_exp, E, l.ff_up) || !m("ffn_down_shexp", E, g_.n_ff_exp, l.ff_down) ||
-                !f("ffn_gate_inp.weight", g_.n_expert * E, l.router) || !f("exp_probs_b.bias", g_.n_expert, l.router_bias) ||
+                !laned(b + "ffn_gate_inp.weight", 1, g_.n_expert, g_.n_embd, l.router, err) || !f("exp_probs_b.bias", g_.n_expert, l.router_bias) ||
                 !m("ffn_routed_down", g_.n_latent, E, l.lat_down) || !m("ffn_routed_up", E, g_.n_latent, l.lat_up))
                 return false;
         }
@@ -471,6 +492,10 @@ bool Stage::attention(const Layer& l, int r0, int rows, int64_t pos0, bool cores
     const mla::Shape ms = mla_shape(l);
     const int W = g_.kv_lora + g_.rope_dim, Q = g_.qk_dim, plain = Q - g_.rope_dim;
     const int64_t q = static_cast<int64_t>(l.heads) * Q, v = static_cast<int64_t>(l.heads) * g_.v_dim;
+    const auto per_head = [&](const HeadWeights& m, const float* in, int64_t in_head, int64_t in_row, float* out, int64_t out_head, int64_t out_row) {
+        if (m.lanes.w != nullptr) basalt::oldgpu::laned_product(m.lanes, 1.0f, in, in_head, in_row, out, out_head, out_row, rows, stream_);
+        else basalt::oldgpu::heads_product(m.rows, in, in_head, in_row, out, out_head, out_row, rows, stream_);
+    };
     // the products of the normed rows one behind the other: a long prompt rounds the rows once for all of them
     if (!dense_.run(stream_, l.q_a, x, qa_, rows, cores, err) || !dense_.run(stream_, l.kv_a, x, kva_, rows, cores, err, true) ||
         !dense_.run(stream_, l.gate, x, gate_, rows, cores, err, true) || (l.sparse && !dense_.run(stream_, l.idx_k, x, ik_, rows, cores, err, true)))
@@ -483,7 +508,7 @@ bool Stage::attention(const Layer& l, int r0, int rows, int64_t pos0, bool cores
     else cache = {rings_ + static_cast<size_t>(l.state) * ring_cells() * mla::row_bytes(mla::Row::fp16, g_.kv_lora, g_.rope_dim), mla::Row::fp16, ring_cells()};
     mla::store(ms, kva_, W, l.kv_a_norm, pos, rows, cache, stream_);
     // a head's query: its plain values through the key matrix into the latent, its rotated ones turned
-    basalt::oldgpu::heads_product(l.k_b, qb_, Q, q, qcur_, W, static_cast<int64_t>(l.heads) * W, rows, stream_);
+    per_head(l.k_b, qb_, Q, q, qcur_, W, static_cast<int64_t>(l.heads) * W);
     mla::rotate(ms, qb_ + plain, Q, q, pos, rows, qcur_ + g_.kv_lora, W, static_cast<int64_t>(l.heads) * W, stream_);
     mla::Cells cl;
     int most = 0;
@@ -503,7 +528,7 @@ bool Stage::attention(const Layer& l, int r0, int rows, int64_t pos0, bool cores
             mla::Shape turn;
             turn.heads = g_.idx_heads, turn.rot = g_.rope_dim, turn.base = g_.rope_base;
             mla::rotate(turn, iq_ + (D - g_.rope_dim), D, static_cast<int64_t>(g_.idx_heads) * D, pos, rows, iq_ + (D - g_.rope_dim), D, static_cast<int64_t>(g_.idx_heads) * D, stream_);
-            f32_rows(l.idx_proj, g_.idx_heads, g_.n_embd, 1.0f / std::sqrt(static_cast<float>(D) * static_cast<float>(g_.idx_heads)), x, rows, iw_, 0, stream_);
+            basalt::oldgpu::laned_product(l.idx_proj, 1.0f / std::sqrt(static_cast<float>(D) * static_cast<float>(g_.idx_heads)), x, 0, g_.n_embd, iw_, 0, g_.idx_heads, rows, stream_);
             if (!select(l, r0, rows, pos0, err)) return false;
         }
         cl = {c_.sp_first + r0, c_.sp_count + r0, cells_, cells_stride_};
@@ -517,7 +542,7 @@ bool Stage::attention(const Layer& l, int r0, int rows, int64_t pos0, bool cores
     if (cores && s_.half_cores && mla::attend_cores_ok(cache)) mla::attend_cores(ms, cache, qcur_, cl, l.sinks, rows, most, attend_work_, osum_, stream_);
     else mla::attend(ms, cache, qcur_, cl, l.sinks, rows, most, attend_work_, osum_, stream_);
     // the latent sums through each head's value matrix, gated, and out
-    basalt::oldgpu::heads_product(l.v_b, osum_, g_.kv_lora, static_cast<int64_t>(l.heads) * g_.kv_lora, qb_, g_.v_dim, v, rows, stream_);
+    per_head(l.v_b, osum_, g_.kv_lora, static_cast<int64_t>(l.heads) * g_.kv_lora, qb_, g_.v_dim, v);
     gate_sigmoid(gate_, qb_, static_cast<int64_t>(rows) * v, stream_);
     return dense_.run(stream_, l.out, qb_, c_.y + static_cast<size_t>(r0) * E, rows, cores, err);
 }
@@ -540,7 +565,7 @@ bool Stage::ffn(const Layer& l, int rows, bool cores, std::string& err) {
 /// The rows' experts, weights and latent inputs, and their copies on the way to the host. The experts' stream may read them then.
 bool Stage::route(const Layer& l, int rows, bool cores, std::string& err) {
     const size_t E = static_cast<size_t>(g_.n_embd), L = static_cast<size_t>(g_.n_latent);
-    f32_rows(l.router, g_.n_expert, g_.n_embd, 1.0f, c_.xn, rows, c_.rlog, 0, stream_);
+    basalt::oldgpu::laned_product(l.router, 1.0f, c_.xn, 0, g_.n_embd, c_.rlog, 0, g_.n_expert, rows, stream_);
     basalt::oldgpu::RouteRule rule;
     rule.gate = basalt::oldgpu::RouteRule::Gate::sigmoid, rule.n_expert = g_.n_expert, rule.k = g_.n_used, rule.scale = g_.expert_scale, rule.bias = l.router_bias;
     basalt::oldgpu::route_rows(rule, c_.rlog, rows, c_.ids, c_.weights, stream_);

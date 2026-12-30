@@ -11,20 +11,13 @@ namespace basalt::oldgpu {
 namespace {
 
 constexpr int kThreads = 256, kRows = 8, kMostIn = 512;
-constexpr int kF32 = 0, kQ8 = 8, kBf16 = 30;
+constexpr int kF32 = 0, kQ8 = 8;
 
 struct F32Row {
     static constexpr int kBytes32 = 128;   ///< of 32 values
     static __device__ __forceinline__ void block(const uint8_t* p, float (&v)[32]) {
 #pragma unroll
         for (int i = 0; i < 32; ++i) v[i] = reinterpret_cast<const float*>(p)[i];
-    }
-};
-struct Bf16Row {
-    static constexpr int kBytes32 = 64;
-    static __device__ __forceinline__ void block(const uint8_t* p, float (&v)[32]) {
-#pragma unroll
-        for (int i = 0; i < 32; ++i) v[i] = __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(p)[i]) << 16);
     }
 };
 struct Q8Row {
@@ -69,17 +62,16 @@ __global__ void __launch_bounds__(kThreads) heads_kernel(const uint8_t* __restri
 
 uint64_t heads_matrix_bytes(int type, int heads, int n_out, int n_in) {
     if (heads < 1 || n_out < 1 || n_in < 32 || n_in % 32 != 0 || n_in > kMostIn) return 0;
-    const uint64_t per32 = type == kF32 ? 128 : type == kBf16 ? 64 : type == kQ8 ? 34 : 0;
+    const uint64_t per32 = type == kF32 ? 128 : type == kQ8 ? 34 : 0;
     return static_cast<uint64_t>(heads) * static_cast<uint64_t>(n_out) * static_cast<uint64_t>(n_in / 32) * per32;
 }
 
 void heads_product(const HeadsMatrix& m, const float* x, int64_t x_head, int64_t x_row, float* y, int64_t y_head, int64_t y_row, int rows, void* stream) {
     if (rows <= 0) return;
-    if (heads_matrix_bytes(m.type, m.heads, m.n_out, m.n_in) == 0) throw std::invalid_argument("heads_product: F32, BF16 or Q8_0 rows of up to 512 values in whole 32s");
+    if (heads_matrix_bytes(m.type, m.heads, m.n_out, m.n_in) == 0) throw std::invalid_argument("heads_product: F32 or Q8_0 rows of up to 512 values in whole 32s");
     const auto st = static_cast<cudaStream_t>(stream);
     const dim3 grid(m.heads, (rows + kRows - 1) / kRows);
     if (m.type == kF32) heads_kernel<F32Row><<<grid, kThreads, 0, st>>>(m.w, m.n_out, m.n_in, x, x_head, x_row, y, y_head, y_row, rows);
-    else if (m.type == kBf16) heads_kernel<Bf16Row><<<grid, kThreads, 0, st>>>(m.w, m.n_out, m.n_in, x, x_head, x_row, y, y_head, y_row, rows);
     else heads_kernel<Q8Row><<<grid, kThreads, 0, st>>>(m.w, m.n_out, m.n_in, x, x_head, x_row, y, y_head, y_row, rows);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string("heads_product: ") + cudaGetErrorString(e));
 }

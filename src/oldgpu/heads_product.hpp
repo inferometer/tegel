@@ -1,8 +1,8 @@
 // src/oldgpu/heads_product.hpp - a product per attention head over a 3-D tensor [heads][n_out][n_in], as the latent
 // attention's k_b (a head's plain query values into the latent) and v_b (a head's latent sum into its values) are stored.
 // Basalt runs them as a grouped expert-like product (its q8_0_heads_gemv; docs/oldgpu/TECHNIQUES.md, 14, names the
-// file); this is plain FP32 for sm_60 to sm_86 over the rows as the pack stores them: F32, BF16 or Q8_0 (blocks of an
-// FP16 step and 32 bytes).
+// file); this is plain FP32 for sm_60 to sm_86 over the rows as the pack stores them: F32 or Q8_0 (blocks of an FP16 step
+// and 32 bytes). BF16 matrices take laned_product.hpp.
 //
 // y[r][h][o] = sum over c, in order, with one FMA each, of w[h][o][c] x[r][h][c]: a row's bits do not depend on the rows
 // beside it. Against Basalt's Q8_0 kernel the values differ: that one rounds x to 8 bits a block, this one does not.
@@ -15,7 +15,7 @@
 namespace basalt::oldgpu {
 
 struct HeadsMatrix {
-    int type = -1;                ///< backend::QuantFormat: F32 (0), Q8_0 (8) or BF16 (30)
+    int type = -1;                ///< backend::QuantFormat: F32 (0) or Q8_0 (8)
     const uint8_t* w = nullptr;   ///< on the card, 16-byte aligned
     int heads = 0, n_out = 0, n_in = 0;   ///< n_in a multiple of 32, at most 512
 };

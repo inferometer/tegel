@@ -1,6 +1,6 @@
 // src/models/hy4flash/oldgpu/kernels_parity.cpp - the kernels only Hy4-flash has on old cards (kernels.hpp). On the host:
 // the norm of an Engram table's row (the rows' decoding is tests/oldgpu/token_rows_test.cpp). On every
-// visible card: the Engram step, the output gate and the FP32 products against references in double precision, and a
+// visible card: the Engram step and the output gate against references in double precision, and a
 // row's bits independent of the rows beside it. Exit 77 without a card when the host part passed.
 #include "models/hy4flash/oldgpu/kernels.hpp"
 #include "parity_card.hpp"
@@ -54,35 +54,6 @@ void card_part() {
             differ += std::memcmp(o.data(), got.data() + static_cast<size_t>(r) * 4 * N, 4 * N * 4) != 0;
         }
         check(differ == 0, "the Engram step, " + name + ": a row alone has the bits it has among others");
-
-        // the FP32 products: the router's shape and the indexer's head weights
-        for (const auto& [n_out, scale] : {std::pair<int, float>{512, 1.0f}, {16, 0.0220970869f}}) {
-            const std::vector<float> wm = bell(static_cast<size_t>(n_out) * N, 0.05f, rng), xr = bell(static_cast<size_t>(rows) * N, 1.0f, rng);
-            const int64_t ld = n_out + 3;
-            Dev<float> d_w(wm), d_xr(xr), d_y(static_cast<size_t>(rows) * ld), d_one(static_cast<size_t>(n_out));
-            f32_rows(d_w.p, n_out, n, scale, d_xr.p, rows, d_y.p, ld, nullptr);
-            cu(cudaDeviceSynchronize(), "f32_rows");
-            const std::vector<float> y = d_y.get();
-            double worst_y = 0.0;
-            int beside = 0, alone = 0;
-            std::vector<double> want_y(static_cast<size_t>(n_out));
-            for (int r = 0; r < rows; ++r) {
-                for (int o = 0; o < n_out; ++o) {
-                    double acc = 0.0;
-                    for (size_t c = 0; c < N; ++c) acc += static_cast<double>(wm[static_cast<size_t>(o) * N + c]) * xr[static_cast<size_t>(r) * N + c];
-                    want_y[static_cast<size_t>(o)] = acc * scale;
-                }
-                worst_y = std::max(worst_y, worst(y.data() + static_cast<size_t>(r) * ld, want_y.data(), static_cast<size_t>(n_out), size_of(want_y.data(), static_cast<size_t>(n_out))));
-                for (int o = n_out; o < ld; ++o) beside += y[static_cast<size_t>(r) * ld + o] != 0.0f;
-            }
-            for (int r = 0; r < rows; r += std::max(1, rows / 3)) {
-                f32_rows(d_w.p, n_out, n, scale, d_xr.p + static_cast<size_t>(r) * N, 1, d_one.p, 0, nullptr);
-                const std::vector<float> o = d_one.get();
-                alone += std::memcmp(o.data(), y.data() + static_cast<size_t>(r) * ld, static_cast<size_t>(n_out) * 4) != 0;
-            }
-            check(worst_y < 2e-5, "FP32 products " + std::to_string(n_out) + " x 3072, " + name + ": worst error over a row's size " + std::to_string(worst_y * 1e6) + "e-6");
-            check(beside == 0 && alone == 0, "FP32 products " + std::to_string(n_out) + " x 3072, " + name + ": nothing written beside the outputs, a row alone has its bits");
-        }
     }
     // the gate
     const std::vector<float> g = bell(100003, 4.0f, rng), x = bell(100003, 1.0f, rng);
