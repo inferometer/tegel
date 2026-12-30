@@ -173,7 +173,7 @@ public:
     /// `lent`: bytes the stage borrows for chunks over kOwn rows; 0: no chunk borrows. `kv_positions`: of a K/V that grows, 0: none;
     /// `two`: and of a second conversation's beside it. `tight`: a start that may be refused; `opened` says how it went.
     /// `link`: bytes a second to the card, 0: timed.
-    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0, bool two = false, uint64_t pictures = 0, bool tight = false, double prompt_use = 1.0, double link = 0.0)
+    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0, bool two = false, uint64_t pictures = 0, bool tight = false, double prompt_use = 1.0, double link = 0.0, int long_ring = 0)
         : model_(model), section_(section), lent_(lent) {
         cudaSetDevice(main_card);
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
@@ -181,7 +181,7 @@ public:
         RoutedExperts::Setup s;
         s.model = &model, s.blobs = section.data(), s.file = basalt::core::FileRange(path, 0, model.section()), s.most_ram = most_ram;
         s.link[0] = link;
-        s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.full_chunks = lent == 0, s.device = main_card, s.helper = helper, s.stream = stream, s.later_bytes = later_bytes, s.picture_bytes = pictures, s.prompt_use = prompt_use;
+        s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.full_chunks = lent == 0 || long_ring > 0, s.long_ring = long_ring, s.device = main_card, s.helper = helper, s.stream = stream, s.later_bytes = later_bytes, s.picture_bytes = pictures, s.prompt_use = prompt_use;
         for (int e = 0; e < kExperts; ++e)
             for (int l = 0; l < layers; ++l) s.ranked.emplace_back(l, e);
         if (kv_positions > 0) {
@@ -381,6 +381,26 @@ void lending_by_rows(const Named& model, const std::vector<uint8_t>& section, co
     check(ok && none < third && one < whole, "a shorter ring borrows fewer places: " + std::to_string(none) + " for " + std::to_string(third) + ", " + std::to_string(one) + " for " + std::to_string(whole) + " " + b.err);
 }
 
+/// A longer upload ring for long chunks takes more places of experts, and the results stay the same.
+void longer_ring(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
+    const auto all = [](int j) { return j; };
+    int32_t lent[2] = {};
+    std::string parts, errors;
+    bool ok = true;
+    for (const int more : {0, 2}) {
+        const int want = RoutedExperts::kRing + more;
+        Bench b(0, -1, model, section, path, 200.0, UINT64_MAX, kLent, 0, 0, false, 0, false, 1.0, 0.0, want);
+        const auto& side = *b.tier.sides()[0];
+        int step = 0;
+        const auto moved = [&](int j) { return (step * 9 + j * 5) % kExperts; };
+        for (; step < 6; ++step) ok &= b.forward(kRows, true, true, moved) && b.forward(1, false, false, moved);
+        ok &= b.forward(kRows, true, true, all) && side.ring() == want;
+        lent[more > 0] = side.lent_to - side.lent_now;
+        parts += (parts.empty() ? "" : " and ") + std::to_string(side.ring()), errors += b.err;
+    }
+    check(ok && lent[1] > lent[0], "upload rings of " + parts + " parts take " + std::to_string(lent[0]) + " and " + std::to_string(lent[1]) + " places " + errors);
+}
+
 /// A picture's encoder borrows the last places, then a chunk of the same prompt borrows its own, shorter and longer ones.
 void pictures_then_chunks(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
     constexpr uint64_t kPictures = 14u << 20;   // more than the longest chunk: its places begin no later
@@ -453,18 +473,18 @@ void uncounted(const Named& model, const std::vector<uint8_t>& section, const st
     check(ok && b.first_hits > 0, "one counted row brought them onto it beside the next: " + std::to_string(b.first_hits) + " hits on the first visits of the row after " + b.err);
 }
 
-/// A prompt's use counts what the setup says: experts that written rows have used on four visits give way to those that four rows
+/// A prompt's use counts what the setup says: experts that written rows have used on six visits give way to those that four rows
 /// of a prompt use (eight visits), and keep their places where a prompt row counts 0.3 of a written one.
 void prompt_use(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
     for (const double use : {1.0, 0.3}) {
         Bench b(0, -1, model, section, path, 27.0, UINT64_MAX, 0, 0, 0, false, 0, false, use);
         const auto cold = [](int j) { return kExperts - 1 - j; };
         bool ok = true;
-        for (int twice = 0; twice < 2; ++twice)
+        for (int round = 0; round < 3; ++round)
             for (int first = 0; first + 2 * kUsed <= kExperts; first += kUsed) ok &= b.forward(1, false, false, [first](int j) { return first + j; });
-        ok &= b.forward(4, true, false, cold) && b.forward(1, false, false, cold) && b.forward(1, false, false, cold);
+        ok &= b.forward(4, true, false, cold) && b.forward(1, false, false, cold) && b.forward(1, false, false, cold) && b.landed() && b.forward(1, false, false, cold);
         check(ok && (b.first_hits > 0) == (use == 1.0), "a prompt's use counting " + std::to_string(use).substr(0, 3) + (use == 1.0 ? " brings its experts onto the card: " : " leaves the written rows' experts there: ") +
-                                                            std::to_string(b.first_hits) + " hits on the next row's first visits " + b.err);
+                                                            std::to_string(b.first_hits) + " hits on the third row's first visits " + b.err);
     }
 }
 
@@ -640,11 +660,13 @@ int main() {
     moving(-1, large, section, path.string(), UINT64_MAX, kLent, 130.0);
     moving(-1, large, section, path.string(), 150u << 20, kLent, 130.0);
     if (cards > 1) moving(1, large, section, path.string(), UINT64_MAX, kLent, 115.0);
-    lending_by_rows(large, section, path.string());
+    lending_by_rows(large, section, path.string()), longer_ring(large, section, path.string());
     pictures_then_chunks(large, section, path.string());
     late_lending(large, section, path.string());
     apart(large, section, path.string()), no_room(large, section, path.string());
     uncounted(model, section, path.string());
+    std::printf("the same in RAM's form, for cards that read the file's, and for cards that read RAM's\n");
+    uncounted(Named(3, true), section, path.string()), uncounted(Named(3, true, true), section, path.string());
     prompt_use(model, section, path.string());
     std::printf("the same in RAM's form, for cards that read the file's, and for cards that read RAM's\n");
     uncounted(Named(3, true), section, path.string()), uncounted(Named(3, true, true), section, path.string());

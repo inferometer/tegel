@@ -2,8 +2,10 @@
 // load error and shipped profiles, and the flags each model reports as lossy. Linking the models needs the CUDA runtime,
 // so this runs where that is installed; no GPU work. ctest passes the repo's data/profiles as the first argument.
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/shipped_profile.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/kv_formats.hpp"
@@ -168,6 +170,69 @@ int main(int argc, char** argv) {
         std::printf("%s\n", why.c_str());
     }
 #endif
+    if (const model::ModelAdapter* hy4 = model::find_adapter("hy4flash")) {
+        check(hy4->shipped_profiles("hy4flash-42x512") == std::vector<std::string>{"hy4flash-42x512.prof"},
+              "hy4flash 42 x 512 ships its routing order");
+        check(hy4->shipped_profiles("hy41flash-42x512") == std::vector<std::string>{"hy41flash-42x512.prof"},
+              "hy41flash 42 x 512 ships its own routing order");
+        const auto parse_meta = [&](const std::string& text) {
+            core::Json j;
+            std::string perr;
+            check(core::parse_json(text.data(), text.size(), j, perr), "parse test pack metadata");
+            return j;
+        };
+        const core::Json hy4_meta = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512},"hf_config":{}})");
+        const core::Json hy4_other_rank = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512},"hf_config":{"dfly_logit_correction_rank":64}})");
+        const core::Json hy41_meta = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512},"hf_config":{"dfly_logit_correction_rank":128}})");
+        const core::Json hy41_other_shape = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":256},"hf_config":{"dfly_logit_correction_rank":128}})");
+        check(model::resolve_profile_key(hy4_meta, *hy4) == "hy4flash-42x512",
+              "Hy4-flash metadata resolves to hy4flash-42x512");
+        check(model::resolve_profile_key(hy4_other_rank, *hy4) == "hy4flash-42x512",
+              "Hy4-flash with non-128 rank stays on hy4flash-42x512");
+        check(model::resolve_profile_key(hy41_meta, *hy4) == "hy41flash-42x512",
+              "Hy4.1-flash metadata resolves to hy41flash-42x512");
+        // as a pack made from a GGUF names it
+        const core::Json hy41_from_gguf = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy_v4_flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512},"hf_config":{"dfly_logit_correction_rank":128}})");
+        const core::Json hy4_from_gguf = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy_v4_flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512}})");
+        check(model::resolve_profile_key(hy41_from_gguf, *hy4) == "hy41flash-42x512",
+              "Hy4.1-flash from a GGUF resolves to hy41flash-42x512");
+        check(model::resolve_profile_key(hy4_from_gguf, *hy4) == "hy4flash-42x512",
+              "Hy4-flash from a GGUF resolves to hy4flash-42x512");
+        check(model::resolve_profile_key(hy41_other_shape, *hy4) == "hy4flash-42x256",
+              "non-42x512 geometry is not overridden to hy41flash-42x512");
+        if (argc >= 2) {
+            const std::string pdir = argv[1];
+            check(core::missing_shipped_profile(pdir, hy4->shipped_profiles("hy4flash-42x512")).empty(),
+                  "hy4flash: shipped profile is in data/profiles");
+            check(core::missing_shipped_profile(pdir, hy4->shipped_profiles("hy41flash-42x512")).empty(),
+                  "hy41flash: shipped profile is in data/profiles");
+            std::string prof, perr;
+            check(model::resolve_shipped_profile(hy4_meta, *hy4, pdir, prof, perr) &&
+                      prof == pdir + "/hy4flash-42x512.prof",
+                  "Hy4-flash auto-selects hy4flash-42x512.prof");
+            prof.clear();
+            perr.clear();
+            check(model::resolve_shipped_profile(hy41_meta, *hy4, pdir, prof, perr) &&
+                      prof == pdir + "/hy41flash-42x512.prof",
+                  "Hy4.1-flash auto-selects hy41flash-42x512.prof");
+            prof = "/custom/explicit.prof";
+            perr.clear();
+            check(model::resolve_shipped_profile(hy41_meta, *hy4, pdir, prof, perr) &&
+                      prof == "/custom/explicit.prof",
+                  "explicit --expert-profile is preserved for Hy4.1-flash");
+            prof.clear();
+            perr.clear();
+            check(!model::resolve_shipped_profile(hy41_meta, *hy4, pdir + "/nonexistent_dir", prof, perr) &&
+                      perr.find("hy41flash-42x512.prof") != std::string::npos,
+                  "missing Hy4.1-flash shipped profile reports hy41flash-42x512.prof");
+        }
+    }
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
@@ -299,8 +364,9 @@ int main(int argc, char** argv) {
         two.mode = program::GpuMode::Split;
         check(program::check_gpu_modes(two, "Qwen4-35B-A3B", gm).empty(), "qwen4exp on old GPUs: gpu-mode split with two cards is taken");
     }
-    for (const char* arch : {"mistral5", "nemotronh"}) {   // --prefill: the longest chunk, in whole pieces of 512 tokens
+    for (const char* arch : {"mistral5", "nemotronh", "hy4flash"}) {   // --prefill: the longest chunk, in whole pieces of 512 tokens
         const model::ModelAdapter* m = model::find_adapter(arch);
+        if (m == nullptr) continue;   // a build without this model
         const auto reads = [&](std::string word, int& chunk) {
             std::string words[] = {"tegel", "--prefill", std::move(word)};
             char* argv[] = {words[0].data(), words[1].data(), words[2].data()};
@@ -380,7 +446,11 @@ int main(int argc, char** argv) {
         {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
 #endif
         {"deepseek41", {"fp8", "fp16"}, {}},
+#if defined(BASALT_TEGEL_OLDGPU)
+        {"hy4flash", {"fp16", "fp8"}, {}},
+#else
         {"hy4flash", {"fp16", "fp8", "f32"}, {}},
+#endif
 #if defined(BASALT_TEGEL_OLDGPU)
         {"inkling2", {"fp16", "int8", "zha"}, {"zha"}},
 #else
@@ -529,8 +599,8 @@ int main(int argc, char** argv) {
         for (const auto& [arch, supported] : kv_declared) {
 #if defined(BASALT_TEGEL_OLDGPU)
             // the row lists the upstream build's formats, its text this one's
-            if (arch == "mistral5" || arch == "qwen35" || arch == "qwen35moe" || arch == "museglimmer" || arch == "inkling2" || arch == "gemma4") {
-                const char* text = arch == "mistral5" ? "takes `fp16` (its default) or `fp8` for Mistral 5 Nano"
+            if (arch == "mistral5" || arch == "qwen35" || arch == "qwen35moe" || arch == "museglimmer" || arch == "inkling2" || arch == "gemma4" || arch == "hy4flash") {
+                const char* text = arch == "mistral5" || arch == "hy4flash" ? "takes `fp16` (its default) or `fp8` for Mistral 5 Nano and Hy4-flash"
                                    : arch == "inkling2" ? "and `fp16` or `int8` for Flash-Next, Qwen4-35B-A3B and Inkling 2 Mini"
                                                         : "An old-GPU build keeps Qwen3.8-27B, Qwen3.6-35B-A3B, Muse Glimmer 1.5 and Gemma 4 in `fp16` alone";
                 check(row.find(text) != std::string::npos, (std::string("docs: the `kv` row names the format of ") + arch + " on an old-GPU build").c_str());

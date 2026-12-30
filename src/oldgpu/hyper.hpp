@@ -35,8 +35,10 @@ inline int coef_stride(const Shape& s) { return s.sinkhorn == 0 && s.mixes == 4 
 ///   Sinkhorn form: pre = sigmoid(m scale[0] + base) + eps, post = 2 sigmoid(m scale[1] + base), comb = softmax over dst for
 ///     each src, + eps, one column normalisation, then sinkhorn - 1 rounds of row and column normalisation;
 ///   identity form: pre as above, post = magnitude sigmoid(m scale[1] + base) + eps, comb the identity.
-/// fn is FP32 [mixes][4 n], scale [3] (2 for the identity form), base [mixes].
-void mixes(const Shape& s, const float* x, const float* fn, const float* scale, const float* base, int rows, float* coef, void* stream);
+/// fn is FP32 [mixes][4 n], scale [3] (2 for the identity form), base [mixes]. `few`: scratch of kFewFloats; with it up to
+/// kFewRows rows of the identity form are spread over the card, else a row is one block. The bits are the same.
+inline constexpr int kFewRows = 8, kFewFloats = kFewRows * 8 * 9;
+void mixes(const Shape& s, const float* x, const float* fn, const float* scale, const float* base, int rows, float* coef, void* stream, float* few = nullptr);
 /// out[rows][n] = sum_s pre[s] x[s], pre the first 4 floats of a row of `coef` (stride floats a row).
 void collapse(const float* x, const float* coef, int stride, int rows, int n, float* out, void* stream);
 /// x_out[dst] = post[dst] f + sum_src comb[src * 4 + dst] x[src], f [rows][n]. x_out may be x.

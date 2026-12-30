@@ -2,10 +2,13 @@
 // formulas in double precision, the Sinkhorn mix's columns summing to 1, collapse and expand against plain loops, a row's
 // bits independent of the rows beside it. Then on every visible card: each kernel against the host functions, bit for
 // bit, both forms, widths 128 to 5,120, 1 to 300 rows. Exit 77 without a card when the host part passed.
+// `time`: a few rows in one block each and spread over the card.
 #include "oldgpu/hyper.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -186,6 +189,14 @@ void card_parity(int device) {
                 float *dx = up(c.x), *dfn = up(c.fn), *dsc = up(c.scale), *db = up(c.base), *df = up(c.f), *dcoef = up(coef), *din = up(in), *dout = up(out), *dsp = up(out);
                 hyper::mixes(c.s, dx, dfn, dsc, db, rows, dcoef, st);
                 check(same(down(dcoef, coef.size(), st), coef), what + "mixes");
+                if (rows <= hyper::kFewRows) {   // spread over the card
+                    float* few = up(std::vector<float>(hyper::kFewFloats + 1, -7.0f));
+                    cu(cudaMemsetAsync(dcoef, 0, coef.size() * 4, st), "clearing");
+                    hyper::mixes(c.s, dx, dfn, dsc, db, rows, dcoef, st, few);
+                    check(same(down(dcoef, coef.size(), st), coef), what + "mixes of a few rows, spread");
+                    check(down(few, hyper::kFewFloats + 1, st).back() == -7.0f, what + "nothing written behind the scratch");
+                    cudaFree(few);
+                }
                 hyper::spread(df, rows, n, dsp, st);
                 const std::vector<float> sp = down(dsp, out.size(), st);
                 bool copies = true;
@@ -207,10 +218,30 @@ void card_parity(int device) {
     cudaStreamDestroy(st);
 }
 
+/// A written token's coefficients: a block a row, and spread over the card.
+void times() {
+    for (const int rows : {1, 4, 8}) {
+        const Case c = make(3072, rows, 0, 8, 1);
+        float *dx = up(c.x), *dfn = up(c.fn), *dsc = up(c.scale), *db = up(c.base), *dcoef = up(std::vector<float>(static_cast<size_t>(rows) * hyper::kCoef)),
+              *few = up(std::vector<float>(hyper::kFewFloats));
+        double us[2] = {1e9, 1e9};
+        for (int round = 0; round < 12; ++round) {
+            cu(cudaDeviceSynchronize(), "sync");
+            const auto from = std::chrono::steady_clock::now();
+            for (int i = 0; i < 100; ++i) hyper::mixes(c.s, dx, dfn, dsc, db, rows, dcoef, nullptr, round % 2 ? few : nullptr);
+            cu(cudaDeviceSynchronize(), "sync");
+            if (round > 1) us[round % 2] = std::min(us[round % 2], std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - from).count() / 100);
+        }
+        std::printf("time mixes of width 3072, %d rows: former %8.1f us, now %8.1f us\n", rows, us[0], us[1]);
+        for (float* p : {dx, dfn, dsc, db, dcoef, few}) cudaFree(p);
+    }
+}
+
 }  // namespace
 
-int main() {
-    host_checks();
+int main(int argc, char** argv) {
+    const bool timed = argc > 1 && std::string(argv[1]) == "time";
+    if (!timed) host_checks();
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) {
         std::printf("hyper_parity: no card; the host checks %s\n", failures == 0 ? "passed" : "FAILED");
@@ -221,7 +252,8 @@ int main() {
         cudaDeviceProp prop;
         cu(cudaGetDeviceProperties(&prop, c), "properties");
         std::printf("card %d: %s\n", c, prop.name);
-        card_parity(c);
+        if (timed) times();
+        else card_parity(c);
     }
     std::printf("hyper_parity: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;

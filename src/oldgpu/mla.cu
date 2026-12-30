@@ -1,0 +1,205 @@
+// src/oldgpu/mla.cu - see mla.hpp. Plain FP32 for every family.
+#include "oldgpu/mla.hpp"
+#include "oldgpu/latent.cuh"
+#include "oldgpu/mla_cells.cuh"
+#include "oldgpu/mla_few.hpp"
+#include "oldgpu/mla_rows.cuh"
+#include "oldgpu/mla_weights.cuh"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+namespace basalt::oldgpu::mla {
+namespace {
+
+using latent::axis_pos, latent::Turn, latent::warp_tree;
+
+constexpr int kThreads = 256, kWarps = kThreads / 32;
+constexpr int kBatch = 64;   // cells whose weights a block holds at once
+
+void check(const char* what) {
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+/// Pair i of a row at `pos`.
+__device__ __forceinline__ void turn_pair(const Turn& t, int pos, int i, float x0, float x1, float& o0, float& o1) {
+    const float theta = static_cast<float>(axis_pos(t, pos, i)) * t.inv[i];
+    float sn, cs;
+    sincosf(theta, &sn, &cs);
+    o0 = fmaf(x0, cs, -(x1 * sn));
+    o1 = fmaf(x0, sn, x1 * cs);
+}
+
+// ---- store --------------------------------------------------------------------------------------------------------------
+// A block a row. Element c of the latent adds its square to lane c % 256.
+__global__ void __launch_bounds__(kThreads) store_kernel(const float* __restrict__ kv, int64_t ld, const float* __restrict__ norm_w, const int32_t* __restrict__ pos,
+                                                         int rank, int rot, float eps, Turn turn, uint8_t* __restrict__ cache, int ring, bool fp8) {
+    __shared__ float red[kWarps], lat[kMostRank], rp[kMostRot], top[kMostRank / 128];
+    const int r = blockIdx.x, t = threadIdx.x, p = pos[r];
+    const float* x = kv + static_cast<size_t>(r) * ld;
+    float ss = 0.0f;
+    for (int c = t; c < rank; c += kThreads) ss = fmaf(x[c], x[c], ss);
+    ss = latent::block_sum(ss, red, kWarps);
+    const float rs = 1.0f / sqrtf(ss / static_cast<float>(rank) + eps);
+    for (int c = t; c < rank; c += kThreads) lat[c] = (x[c] * rs) * norm_w[c];
+    if (t < rot / 2) turn_pair(turn, p, t, x[rank + 2 * t], x[rank + 2 * t + 1], rp[2 * t], rp[2 * t + 1]);
+    __syncthreads();
+    const size_t cell = ring > 0 ? static_cast<size_t>(p % ring) : static_cast<size_t>(p);
+    if (!fp8) {
+        __half* row = reinterpret_cast<__half*>(cache + cell * row_bytes(Row::fp16, rank, rot));
+        for (int c = t; c < rank; c += kThreads) row[c] = __float2half_rn(lat[c]);
+        if (t < rot) row[rank + t] = __float2half_rn(rp[t]);
+        return;
+    }
+    uint8_t* row = cache + cell * row_bytes(Row::fp8, rank, rot);
+    for (int c = t; c < rank; c += kThreads) lat[c] = bf16_value(bf16_of(lat[c]));
+    __syncthreads();
+    if (t < rank / 128) {   // a thread a scale: the largest magnitude of its 128 values
+        float m = 0.0f;
+        for (int c = 0; c < 128; ++c) m = fmaxf(m, fabsf(lat[t * 128 + c]));
+        top[t] = fp8_scale(m);
+    }
+    __syncthreads();
+    for (int c = t; c < rank; c += kThreads) row[c] = e4m3_code(lat[c] / top[c >> 7]);
+    if (t < rank / 128) reinterpret_cast<float*>(row + rank)[t] = top[t];
+    if (t < rot) reinterpret_cast<uint16_t*>(row + rank + (rank >> 7) * 4)[t] = bf16_of(rp[t]);
+}
+
+// A thread a pair; a block per head (x) and row (y).
+__global__ void rotate_kernel(const float* in, int64_t in_head, int64_t in_row, const int32_t* __restrict__ pos, int rot, Turn turn,
+                              float* out, int64_t out_head, int64_t out_row) {
+    const int h = blockIdx.x, r = blockIdx.y, i = threadIdx.x;
+    if (i >= rot / 2) return;
+    const float* x = in + static_cast<size_t>(r) * in_row + static_cast<size_t>(h) * in_head;
+    float* y = out + static_cast<size_t>(r) * out_row + static_cast<size_t>(h) * out_head;
+    float o0, o1;
+    turn_pair(turn, pos[r], i, x[2 * i], x[2 * i + 1], o0, o1);
+    y[2 * i] = o0, y[2 * i + 1] = o1;
+}
+
+// ---- attend: many rows (a few: mla_few.cu) --------------------------------------------------------------------------------
+// A block per row (y) and HB heads (x). `work` holds a score, then a weight, for each (row, head, cell).
+template <class R, int HB>
+__global__ void __launch_bounds__(kThreads) attend_kernel(const float* __restrict__ q, const uint8_t* __restrict__ cache, Cells cells, int ring,
+                                                          const float* __restrict__ sinks, int heads, int rank, int rot, float scale, int most,
+                                                          float* __restrict__ work, float* __restrict__ out) {
+    __shared__ float qs[HB * (kMostRank + kMostRot)];
+    __shared__ float ps[HB][kBatch];
+    __shared__ int cid[kBatch];
+    __shared__ float red[kWarps], inv[HB];
+    const int g = blockIdx.x, r = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int W = rank + rot, n = cells.count[r], h0 = g * HB;
+    const float* qr = q + (static_cast<size_t>(r) * heads + h0) * W;
+    for (int i = t; i < HB * W; i += kThreads) qs[i] = qr[i];
+    __syncthreads();
+    float* wr = work + (static_cast<size_t>(r) * heads + h0) * most;   // [HB][most]
+    const size_t rb = R::bytes(rank, rot);
+    // the scores: a warp a cell
+    for (int j = warp; j < n; j += kWarps) {
+        const uint8_t* row = cache + static_cast<size_t>(cell_of(cells, ring, r, j)) * rb;
+        float acc[HB];
+#pragma unroll
+        for (int h = 0; h < HB; ++h) acc[h] = 0.0f;
+        for (int e = lane; e < W; e += 32) {
+            const float v = R::one(row, e, rank);
+#pragma unroll
+            for (int h = 0; h < HB; ++h) acc[h] = fmaf(qs[h * W + e], v, acc[h]);
+        }
+#pragma unroll
+        for (int h = 0; h < HB; ++h) {
+            const float sum = warp_tree(acc[h]);
+            if (lane == 0) wr[static_cast<size_t>(h) * most + j] = sum * scale;
+        }
+    }
+    __syncthreads();
+    // each head's weights and their sum
+    for (int h = 0; h < HB; ++h) {
+        const float share = weigh(wr + static_cast<size_t>(h) * most, n, sinks[h0 + h], red, kThreads);
+        if (t == 0) inv[h] = share;
+    }
+    __syncthreads();
+    // the weighted sums: thread t owns latent values 2t and 2t + 1, cell after cell
+    const int c0 = 2 * t;
+    const bool mine = c0 < rank;
+    float2 acc[HB];
+#pragma unroll
+    for (int h = 0; h < HB; ++h) acc[h] = make_float2(0.0f, 0.0f);
+    for (int j0 = 0; j0 < n; j0 += kBatch) {
+        const int m = min(kBatch, n - j0);
+        __syncthreads();
+        if (t < m) cid[t] = cell_of(cells, ring, r, j0 + t);
+        for (int i = t; i < HB * kBatch; i += kThreads) {
+            const int h = i / kBatch, j = i - h * kBatch;
+            if (j < m) ps[h][j] = wr[static_cast<size_t>(h) * most + j0 + j];
+        }
+        __syncthreads();
+        if (!mine) continue;
+        for (int j = 0; j < m; ++j) {
+            const float2 v = R::values(R::pair(cache + static_cast<size_t>(cid[j]) * rb, c0, rank));
+#pragma unroll
+            for (int h = 0; h < HB; ++h) {
+                const float p = ps[h][j];
+                acc[h].x = fmaf(p, v.x, acc[h].x), acc[h].y = fmaf(p, v.y, acc[h].y);
+            }
+        }
+    }
+    if (!mine) return;
+#pragma unroll
+    for (int h = 0; h < HB; ++h) {
+        float* o = out + (static_cast<size_t>(r) * heads + h0 + h) * rank + c0;
+        o[0] = acc[h].x * inv[h], o[1] = acc[h].y * inv[h];
+    }
+}
+
+Turn turn_of(const Shape& s) {
+    if (s.rot < 0 || s.rot > kMostRot || s.rot % 2 != 0) throw std::invalid_argument("mla: up to 64 rotated values, in pairs");
+    return latent::turn_of(s);
+}
+void check_shape(const Shape& s) {
+    if (s.rank < 256 || s.rank > kMostRank || s.rank % 256 != 0 || s.heads < 8 || s.heads % 8 != 0)
+        throw std::invalid_argument("mla: a latent of 256 or 512 values and heads in eights");
+}
+
+template <class R>
+void launch_attend(const Shape& s, const Cache& c, const float* q, const Cells& cells, const float* sinks, int rows, int most, float* work, float* out, cudaStream_t st) {
+    if (s.heads % 16 == 0)
+        attend_kernel<R, 16><<<dim3(s.heads / 16, rows), kThreads, 0, st>>>(q, c.rows, cells, c.ring, sinks, s.heads, s.rank, s.rot, s.scale, most, work, out);
+    else
+        attend_kernel<R, 8><<<dim3(s.heads / 8, rows), kThreads, 0, st>>>(q, c.rows, cells, c.ring, sinks, s.heads, s.rank, s.rot, s.scale, most, work, out);
+}
+
+}  // namespace
+
+void store(const Shape& s, const float* kv, int64_t ld, const float* norm_w, const int32_t* pos, int rows, const Cache& c, void* stream) {
+    if (rows <= 0) return;
+    check_shape(s);
+    store_kernel<<<rows, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(kv, ld, norm_w, pos, s.rank, s.rot, s.eps, turn_of(s), c.rows, c.ring, c.row == Row::fp8);
+    check("mla::store");
+}
+
+void rotate(const Shape& s, const float* in, int64_t in_head, int64_t in_row, const int32_t* pos, int rows, float* out, int64_t out_head, int64_t out_row, void* stream) {
+    if (rows <= 0 || s.rot == 0) return;
+    rotate_kernel<<<dim3(s.heads, rows), 32, 0, static_cast<cudaStream_t>(stream)>>>(in, in_head, in_row, pos, s.rot, turn_of(s), out, out_head, out_row);
+    check("mla::rotate");
+}
+
+size_t attend_work_bytes(int heads, int cells, int rows) {
+    const size_t H = static_cast<size_t>(heads);
+    return static_cast<size_t>(rows) * ((H + 1) * static_cast<size_t>(cell_stride(cells)) + H) * sizeof(float);
+}
+
+void attend(const Shape& s, const Cache& c, const float* q, const Cells& cells, const float* sinks, int rows, int most_cells, void* work, float* out, void* stream) {
+    if (rows <= 0) return;
+    check_shape(s);
+    if (few_ok(s, rows, most_cells)) return attend_few(s, c, q, cells, sinks, rows, most_cells, work, out, stream);
+    const auto st = static_cast<cudaStream_t>(stream);
+    if (c.row == Row::fp8) launch_attend<Fp8Row>(s, c, q, cells, sinks, rows, most_cells, static_cast<float*>(work), out, st);
+    else launch_attend<Fp16Row>(s, c, q, cells, sinks, rows, most_cells, static_cast<float*>(work), out, st);
+    check("mla::attend");
+}
+
+}  // namespace basalt::oldgpu::mla

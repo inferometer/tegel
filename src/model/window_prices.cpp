@@ -1,8 +1,15 @@
 // src/model/window_prices.cpp - see window_prices.hpp.
 #include "model/window_prices.hpp"
 
+#include "basalt/core/pinned.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
+
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <sstream>
 
 namespace basalt::model {
 
@@ -19,6 +26,35 @@ double middle(std::vector<double> t) {
 }
 
 double ms_since(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); }
+
+constexpr const char* kHead = "basalt window prices 1";
+
+std::string hex(uint64_t v) {
+    char s[17];
+    std::snprintf(s, sizeof s, "%016llx", static_cast<unsigned long long>(v));
+    return s;
+}
+
+std::string sum_of(const std::string& text) { return hex(core::fnv1a64(reinterpret_cast<const uint8_t*>(text.data()), text.size())); }
+
+// The whole lines of the file, oldest first: `key drafter rows ms ... more ... sum`: `rows` times, then the model's own, and the sum
+// over all before it.
+std::vector<std::string> kept_lines(const std::string& file) {
+    std::vector<std::string> lines;
+    std::FILE* f = platform::open_file_utf8(file, "rb");
+    if (f == nullptr) return lines;
+    std::string text(static_cast<size_t>(64) << 10, '\0');
+    text.resize(std::fread(text.data(), 1, text.size(), f));
+    std::fclose(f);
+    std::istringstream in(text);
+    std::string line;
+    if (!std::getline(in, line) || line != kHead) return lines;
+    while (std::getline(in, line)) {
+        const size_t at = line.rfind(' ');
+        if (at != std::string::npos && line.substr(at + 1) == sum_of(line.substr(0, at))) lines.push_back(line.substr(0, at));
+    }
+    return lines;
+}
 
 }  // namespace
 
@@ -90,6 +126,63 @@ bool time_windows(Conversation& c, int widest, WindowPrices& out, int times) {
         }
     out.seconds = ms_since(from) / 1e3;
     return true;
+}
+
+bool read_prices(const std::string& file, const std::string& of, int widest, WindowPrices& out) {
+    const std::string key = sum_of(of);
+    for (const std::string& line : kept_lines(file)) {
+        std::istringstream in(line);
+        std::string whose;
+        WindowPrices p;
+        size_t rows = 0;
+        in >> whose >> p.draft >> rows;
+        for (double v; in >> v;) (p.check.size() < rows ? p.check : p.more).push_back(v);
+        const bool sound = in.eof() && p.draft >= 0.0 && std::all_of(p.check.begin(), p.check.end(), [](double ms) { return ms > 0.0; });
+        if (whose != key || !sound || rows != static_cast<size_t>(widest) || p.check.size() != rows) continue;
+        out = std::move(p), out.kept = true;
+        return true;
+    }
+    return false;
+}
+
+bool write_prices(const std::string& file, const std::string& of, const WindowPrices& prices) {
+    const std::string key = sum_of(of);
+    std::vector<std::string> lines = kept_lines(file);
+    std::erase_if(lines, [&](const std::string& line) { return line.starts_with(key + ' '); });
+    std::string line = key;
+    char ms[32];
+    std::snprintf(ms, sizeof ms, " %.6g", prices.draft);
+    line += ms + (' ' + std::to_string(prices.check.size()));
+    for (const std::vector<double>* v : {&prices.check, &prices.more})
+        for (const double t : *v) std::snprintf(ms, sizeof ms, " %.6g", t), line += ms;
+    lines.push_back(line);
+    if (lines.size() > static_cast<size_t>(kKeptLines)) lines.erase(lines.begin(), lines.end() - kKeptLines);
+    std::string text = std::string(kHead) + '\n';
+    for (const std::string& l : lines) text += l + ' ' + sum_of(l) + '\n';
+    const std::string made = file + "." + std::to_string(platform::process_id());   // whole or not at all, also with two starts at once
+    std::FILE* f = platform::open_file_utf8(made, "wb");
+    if (f == nullptr) return false;
+    const bool all = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    if (std::fclose(f) == 0 && all && platform::rename_replace(made, file)) return true;
+    platform::remove_file(made);
+    return false;
+}
+
+bool window_prices(Conversation& c, int widest, const std::string& file, const std::string& of, WindowPrices& out,
+                   const std::function<bool(std::vector<double>&, bool)>& learned) {
+    if (!file.empty() && read_prices(file, of, widest, out) && (!learned || learned(out.more, true))) return true;
+    if (!time_windows(c, widest, out)) return false;
+    if (learned) learned(out.more, false);
+    out.kept = !file.empty() && !out.check.empty() && write_prices(file, of, out);
+    return true;
+}
+
+std::string prices_text(const WindowPrices& p, const std::string& file) {
+    const std::string rows = "a step with 1 to " + std::to_string(p.check.size()) + " rows and the drafter's pass";
+    if (p.kept && p.seconds == 0.0) return rows + " as an earlier start timed them (" + file + ")";
+    char took[96];
+    std::snprintf(took, sizeof took, " timed in %.2f s, two times of a width at most %.1f %% apart", p.seconds, p.apart * 100.0);
+    return rows + took + (p.kept ? "; kept for the next start in " + file : file.empty() ? "" : "; " + file + " cannot be written, so the next start times them again");
 }
 
 }  // namespace basalt::model

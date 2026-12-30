@@ -425,9 +425,11 @@ public:
         return basalt::program::serve::ParkModeRoute::Auto;
     }
     /// which route this park asks for first: written from the session, or held as a whole image for the writer.
-    /// `tier_refuses` is the RAM tier's verdict on a park of this size, `ram_admits` whether RAM admits its image.
-    basalt::program::serve::ParkRoute chosen_park_route(bool can_stream, bool tier_refuses, bool ram_admits) const {
-        return basalt::program::serve::park_route(park_mode_route(), can_stream, tier_refuses, ram_admits);
+    /// `tier_refuses` is the RAM tier's verdict on a park of this size, `ram_admits` whether RAM admits its image,
+    /// `writer_takes` whether the disk tier's writer can have the image instead.
+    basalt::program::serve::ParkRoute chosen_park_route(bool can_stream, bool tier_refuses, bool ram_admits,
+                                                       bool writer_takes) const {
+        return basalt::program::serve::park_route(park_mode_route(), can_stream, tier_refuses, ram_admits, writer_takes);
     }
     /// what the boot line says the mode is.
     const char* park_mode_text() const {

@@ -173,7 +173,8 @@ When the engine reports decode windows, `timings.decode_windows` counts them and
 When the engine reports its net read time, `timings.read_ms` is the prompt read from the engine's RESUME to the read's end, the conversation restore's time left out, summed over the request's engine runs, and `timings.read_per_second` counts the newly read tokens per second of it. A reply the server continues in another pass (it closed the thinking) keeps the figures of its first pass, which read the prompt, as `prompt_ms` does. An engine that reports no read time leaves both out.
 
 The engine's own `basalt ...` lines go to `~/.cache/basalt/<id>/engine.log`, one folder per model file (`<id>` is 16 hex digits
-taken from the file); `[server] engine log: PATH` names it at start. A log of 10 MiB or more moves to `engine.log.1` at the
+taken from the file); `[server] engine log: PATH` names it at start. Beside it `window-prices.txt` keeps the step times that a
+model with a drafter took as it loaded (`window-prices` in [the settings](configuration/index.md)); it can be deleted at any time. A log of 10 MiB or more moves to `engine.log.1` at the
 next start. Each line starts with the local time the server received it, `MM-DD HH:MM:SS`. When RAM admission closes, the engine says so once
 at warn level with the free RAM, the amount it needed and which tier closed, and again when it opens, with the count of refusals; the
 stats page and `/metrics` (`basalt_conversation_parking_refused_total`) carry the count since startup, and
@@ -307,11 +308,15 @@ RAM and disk space are available. The limit reserves no memory.
 Zero disables queueing. A supported session can still write directly under memory pressure as described below.
 To disable disk caching, set `--conversation-cache-disk-mib 0`. Check the log for the limit that prevented a save.
 
-Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit, or whose image is more than the RAM tier's whole
-budget could ever hold, to the disk tier from the session a few MiB at a time, and reads one that does not fit whole in free RAM with
+A program that is killed while a conversation is on its way to the disk loses that conversation's last turns: the next start takes no
+unfinished file for a whole one, and resumes from the copy stored before, if there is one. An unfinished file goes at a start an hour later
+or more. A normal end waits until the queue is written.
+
+A conversation that the RAM tier cannot hold goes to the writer's queue, and the next request waits only for the copy to RAM. Where the
+queue or free RAM above the guard does not take it either, Qwen3.8-Flash-Next writes it to the disk tier from the session a few MiB at a time, and reads one that does not fit whole in free RAM with
 its K/V going from the files straight into the session: neither needs RAM for the whole conversation, only for the write buffer or the
 running states (a layer split copies whole images as before). `--conversation-cache-park-mode` chooses the route: `auto` (the default)
-is those two cases, `stream` takes it for every park the disk tier will accept so the RAM tier keeps only what streaming cannot, and
+is this order, `stream` takes it for every park the disk tier will accept so the RAM tier keeps only what streaming cannot, and
 `image` keeps the whole-image route whatever RAM can hold. Such a write
 holds no image in the writer's queue, so the queue's cap above does not apply to it; the budget does. Batch slots decode between the
 pieces of such a write made for a request (its park, or an idle conversation that leaves VRAM for its room), unless a layer of it is

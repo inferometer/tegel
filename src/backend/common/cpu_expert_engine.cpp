@@ -465,9 +465,12 @@ void run_up_task(const RunCtx& ctx, const RowTask& task) {
         const bool swiglu = ctx.activation == ActivationKind::SwiGLU || ctx.activation == ActivationKind::SiLU;
         const float gc = ctx.plan->gate_softcap, uc = ctx.plan->up_softcap;
         if (ctx.plan->gelu_tanh) {
-            for (int j = 0; j < len; ++j) dst[j] = expert_math::gelu_tanh(g[j]) * u[j];
+            if (cpu_expert_avx2_available()) cpu_expert_gelu_tanh_avx2(g, u, dst, len);
+            else for (int j = 0; j < len; ++j) dst[j] = expert_math::gelu_tanh(g[j]) * u[j];
         } else if (ctx.plan->gate_max > 0.0f) {
-            for (int j = 0; j < len; ++j) dst[j] = expert_math::swiglu_clamped(g[j], u[j], ctx.plan->gate_max, ctx.plan->up_limit);
+            const float gm = ctx.plan->gate_max, ul = ctx.plan->up_limit;
+            if (cpu_expert_avx2_available()) cpu_expert_swiglu_clamped_avx2(g, u, dst, gm, ul, len);
+            else for (int j = 0; j < len; ++j) dst[j] = expert_math::swiglu_clamped(g[j], u[j], gm, ul);
         } else if (swiglu && gc > 0.0f) {
             if (cpu_expert_avx2_available()) cpu_expert_swiglu_softcapped_avx2(g, u, dst, gc, uc, len);
             else for (int j = 0; j < len; ++j) dst[j] = expert_math::swiglu_softcapped(g[j], u[j], gc, uc);

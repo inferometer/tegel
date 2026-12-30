@@ -53,6 +53,16 @@ int main() {
         const std::vector<float> even(15, 0.4f);
         check(w.ahead(even.data(), 15, 1, false) == 0, "no rows ahead that cost more than they save");
     }
+    {   // a start that reads the times kept from another one chooses as that one did
+        WorkAhead w, fresh;
+        measured(w, 4.0, 1.0, 2.0);
+        check(fresh.times(w.times()), "the times of one are taken by another");
+        bool same = true;
+        for (int r = 1; r <= WorkAhead::kRows; ++r) same = same && fresh.card_ms(WorkAhead::kFirst, r) == w.card_ms(WorkAhead::kFirst, r) && fresh.card_ms(WorkAhead::kSecond, r) == w.card_ms(WorkAhead::kSecond, r);
+        const auto a = w.choose(sure.data(), 15, 16), b = fresh.choose(sure.data(), 15, 16);
+        check(same && a.window == b.window && a.ahead == b.ahead, "which then prices and chooses like it");
+        check(!fresh.times({}) && !fresh.times({1.0, 2.0}), "a list of another length is not taken");
+    }
     std::printf(failed ? "%d failed\n" : "work_ahead_test: ok\n", failed);
     return failed != 0;
 }

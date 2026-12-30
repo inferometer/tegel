@@ -203,6 +203,11 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 - **What:** while a layer's attention or recurrence runs, the link already brings the experts it will most likely use.
 - **Where:** `RoutedExperts::read_ahead()`; for dense MLPs in RAM `HostMlps::on_card()`, which brings the next MLP too.
 - **Measured:** room for all the uploads of a long chunk gave Flash-Next 5.7 % at 8,192 tokens, RTX 3070 with RTX 2070 SUPER (cfbd72eb7). Same bits.
+- **The upload ring must not fill up before the experts' turn.** A ring of 8 parts (128 experts) was full after a sixth of Hy4.1-flash's layer, the link then stood
+  still, and the experts' products waited for the rest. `RoutedExperts::Setup::long_ring` gives a card that computes its layers alone more parts, in lent places.
+  Copy `ring_parts()` in `src/models/hy4flash/oldgpu/model.cpp`: what the measured link brings while a layer computes beside its experts. Hy4.1-flash on the same pair,
+  8 parts (083e5048a, one run) against 24 (two runs, with c9318c2ea): 2,048 tokens read at 440 and 520 tok/s, 8,192 at 635 and 766, 32,768 at 757 and 919; a token written
+  after them 51.9 and 51.2 ms, 49.9 and 48.9, 52.4 and 51.2. Same texts. Where a layer lacks fewer experts than the ring holds (Inkling, Nemotron) it changes nothing.
 
 ### 5 Lend expert places to long chunks
 - **What:** the buffers of a chunk over 512 rows lie in places that hold experts while the model writes.
@@ -376,6 +381,9 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 - **Measured,** two unequal cards: NemoChonk with `--gpu-share 18,10` in place of its own cut, RTX 3070 with RTX 2070 SUPER: 14 % faster at 2,047 tokens, 17 % at 15,999,
   writing 3 % slower (4fa51568e). A cut costs no code to try: `--gpu-share`. Inkling, same pair, 8,191 tokens: the chosen cut (15) reads in
   4,066 and 4,058 ms, the best by hand (15) in 4,059, the cut by free VRAM (12) in 4,686 (c66ca724f; the last 81aa438ce).
+- **Hy4.1-flash** (42 layers, RTX 3070 with RTX 2070 SUPER): what a layer costs is added up from its weights' types and its kind of attention, each timed at the start
+  (`quickest_cut()` in `src/models/hy4flash/oldgpu/model.cpp`); four starts all cut at 24. The same program (083e5048a, one run each) cut by hand at 25 in place of 21, the
+  cut by free memory: 2,048 tokens read at 468 against 440 tok/s, 8,192 at 724 against 635, 32,768 at 833 against 757; a token written after them took 1 to 4 % longer.
 - **NemoChonk's split stays cut by memory.** The rule was built and found the cut that reads fastest (27 of 44 blocks on the RTX 3070, in 5
   of 5 starts), but there every turn writes slower: each card ranks the experts of its own layers, and a card with more layers holds a
   smaller part of them (742 places for 9,216 experts against 977 for 7,168), so more tokens miss. Against the cut by memory (22 blocks),
@@ -420,7 +428,15 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 
 ### 14 Prompt attention on tensor cores
 FP16 attention for long feeds on RTX cards. With a GTX card in the run every card uses FP32, for equal bits. Changes the output, as 13 does.
-Code: `src/oldgpu/attend_cores.*` (27B), `src/oldgpu/gqa_cores.*` (Gemma 4, see 44); the other models have kernels of their own.
+Code: `src/oldgpu/attend_cores.*` (27B), `src/oldgpu/gqa_cores.*` (Gemma 4, see 44), `src/oldgpu/mla_cores.cu` (Hy4-flash); the other models have kernels of their own.
+
+Hy4-flash and Hy4.1-flash, which have no column in the table, attend over one latent row a position (`src/oldgpu/mla.*`), choose
+the rows of a sparse layer by an index of pooled keys (`src/oldgpu/pooled_index.*`) and take a product a head over 3-D tensors
+(`src/oldgpu/laned_product.*` for BF16 matrices, `src/oldgpu/heads_product.*` for the others). The formulas are Basalt's (`include/basalt/models/hy4flash/kernels.hpp`: `mla_prepare`, `mla_attend`,
+`q8_0_heads_gemv`; `src/models/hy4flash/kernels/indexer.cu`: `idx_pool`, `idx_scores`, `idx_select`), which follow llama.cpp's
+`hy_v4_flash` graph; the kernels are written new, in FP32 with one order for every sum. A long prompt's rows go through
+`mla::attend_cores`: scores and weighted sums as FP16 products with FP32 sums, the query in two FP16 halves, a weight rounded
+once. Checked by `oldgpu_mla_parity` against a double-precision reference; no figure with the model yet ([HY4.md](HY4.md)).
 
 Qwen4's index of block keys is appended for a whole chunk at once: one block of threads pools each block of cells that
 ends in the chunk, with the sums in the order of the appends one by one, so the bits are the same. An 8,192-token read
@@ -1545,6 +1561,11 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   checkpoint, ABBA: going back to a chat takes 53 to 387 ms less, of 528 to 924. The next long prompt may take up to 0.9 % longer, because its
   checkpoints find no page-locked block free.
 - **What comes back stays:** the RAM copy of a chat that returned is kept while there is room, and its next park copies only its new tokens.
+- **On its way to disk it does not hold up the next chat** (`src/program/serve/park_route.hpp`): a chat for which the RAM cache has no room is
+  copied to RAM all the same and written by the disk tier's thread, as long as its queue and the RAM above the reserve allow it. Before, the next
+  request waited for the drive. Flash-Next, RTX 3070 + RTX 2070 SUPER (split), context 49,152, two chats of 10,000 to 12,000 and 42,000 to 44,000
+  tokens in turns, 594 to 735 new tokens each, ABBA, the ten switches that wrote to the drive: 2.27 s until the first token before, 1.75 after.
+  Reading the new text beside the write takes 3.5 % longer, which is in the 1.75. The route by copy is Basalt's; when it is taken is Tegel's.
 - **How many:** eight chats share half of the RAM that is left after the load. One log of two days, in which several agents
   shared one slot, is the hard case: 717 of 752 requests went to another chat than the one before. The last chat alone in RAM would have served
   45 % of them, three 86 %, five 96 %. Who stays in one chat pays nothing: a chat is copied to RAM only when another one wants the card.
@@ -1840,6 +1861,24 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
     which went through the kernels for a few exact rows: read as a long prompt is (b02f152a6), the timing takes 2.5 to 2.6 s on this pair,
     8.0 to 8.5 s on the RTX 3070 alone (10.2 to 10.4 before) and 15.6 s on a GTX 1080 with 38 of the 52 MLPs in host memory (20.7 to 21.0
     before).
+  - **Kept for the next start.** `--window-prices FILE` (the server names one in the model's cache folder) holds a line of times for each
+    model file, set of cards with driver, power limit and link, CPU, program file and placement they were timed on
+    (`model::window_prices`). A start that finds its line reads it; any other one, also with a damaged line, times and writes its own. The
+    engine log says which it was. Muse IQ3_S with its drafter, 16,896 context, seconds from the start to ready:
+
+    | Cards | Before | First start | From the second on |
+    |---|---|---|---|
+    | GTX 1080, 38 of 52 MLPs in host memory | 27.9, 28.2 | 22.9 | 7.2, 7.2 |
+    | RTX 3070, 40 of 52 MLPs in host memory | not timed whole | 14.4 | 6.6, 6.6 |
+    | RTX 3070 with RTX 2070 SUPER | 11.8, 8.3 | 7.1, 9.1 | 3.0 to 3.2 |
+
+    The replies have the same tokens in every start of a setup. On two cards the times that the first card's work ahead goes by
+    (`WorkAhead`) come from the same windows and stand in the line too. Without them the first reply after a start that read the prices
+    was 5 % slower (200 tokens in 6.74 to 6.76 s against 6.35 to 6.43): it offered other widths and the drafter then rested for 16 rounds.
+    With them it takes 6.38 s after either start, and on two more texts 0.3 and 0.7 % longer than after a timed one (10ede98c0).
+    Why not one written table and the replies' own times: replayed on 1,562 logged steps, a table of other cards costs 0.5 to 8 % of the
+    writing time and the policy does not get over it, since it never tries a width that the table calls dear; no table at all, as before
+    the timing, costs 1 to 2.4 % and 3 to 5 % of the first 100 steps, after every start (calculated, not timed).
 - **The 27B's block drafter against llama.cpp, by text.** One RTX A4000 at its 140 W limit, Qwen3.8-27B UD-IQ3_XXS with the DFlash 2
   drafter, Tegel d15290d81dca with `--spec 8 --kv fp16` (the model's prices, above) against llama.cpp b13708 with its best count of
   drafts (5 a step). Twelve texts, 2,048 tokens read cold, then the same first 32 tokens of the reply given to both and 256 written; one

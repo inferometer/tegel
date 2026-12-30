@@ -126,6 +126,8 @@ struct LoadRequest {
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
     bool reproducible = false;        ///< --reproducible: no time taken at the start decides anything
+    std::string window_prices;        ///< --window-prices: the file where a model that times its windows at the load keeps the times (empty: nowhere)
+    std::string timed_on;             ///< what they depend on beside the model's own placement, in words: model file, cards, CPU threads, program
     bool draft = false;               ///< run the drafter the pack carries, if any
     std::string drafter_file;         ///< --mtp: a drafter as a pack of its own (empty: none)
     int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
@@ -729,6 +731,8 @@ public:
     Result start(const LoadRequest& req, Started& out) const;
     /// The file names under data/profiles the engine ships for the pack `key` ("<arch>-<layers>x<experts>") names; the
     /// start refuses when one is missing. Empty for a pack the engine ships no profile for.
+    /// Optional override for the profile key derived from pack metadata (defaults to `base_key`).
+    virtual std::string profile_key_override(const core::Json& /*meta*/, const std::string& base_key) const { return base_key; }
     virtual std::vector<std::string> shipped_profiles(const std::string& /*key*/) const { return {}; }
     virtual std::vector<SideTableSpec> side_tables(const ModelDesc&) const { return {}; }
     virtual TokenizerSpec tokenizer_spec() const = 0;
