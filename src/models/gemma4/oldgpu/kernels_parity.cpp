@@ -430,6 +430,9 @@ void attentions() {
         {"drafter over a window cache", draft_window, 1e4, 1536, 1100, 2},
         {"26B full layer, keys from values", full26, 1e6, 20480, 16370, 14},    // up to where a part becomes two tiles
         {"26B full layer, keys from values", full26, 1e6, 20480, 16360, 40},    // and across it
+        {"26B full layer, keys from values", full26, 1e6, 4096, 3000, 2},       // two rows: blocks of 16 queries
+        {"26B full layer, keys from values", full26, 1e6, 20480, 20002, 2},     // and in parts of two tiles
+        {"26B window layer, ring of 1536", window26, 1e4, 1536, 5000, 7},       // the window layers' blocks of 16 queries, 5 to 8 rows
         // chunks: more rows than a block of the tensor-core kernel has (32 and 4 of the 26B's), and not whole blocks
         {"26B window layer, a chunk's group", window26, 1e4, 1536, 2000, 64},
         {"26B window layer, a chunk's first rows", window26, 1e4, 1536, 0, 50},
