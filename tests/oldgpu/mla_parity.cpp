@@ -1,12 +1,17 @@
 // tests/oldgpu/mla_parity.cpp - the latent attention (src/oldgpu/mla.hpp). On the host: the E4M3 codes against a table
 // built from the format's definition, the FP8 scale. Then on every visible card: the cache rows against the reference
 // (FP16 and FP8 rows, text and picture positions, a ring), the rotation, the attention against the reference over a
-// ring and over lists with sinks, a row's bits independent of the rows beside it, and on cards with FP16 tensor cores
-// the same attention on them within the bound of its rounded weights. Exit 77 without a card when the
-// host part passed.
+// ring and over lists with sinks and, bit for bit, against the kernel it had before a few rows were spread over the card
+// (mla_attend_before.hpp), a row's bits independent of the rows beside it, and on cards with FP16 tensor cores the same
+// attention on them within the bound of its rounded weights. Exit 77 without a card when the host part passed. `time`: the
+// attention's time beside the former one's, on an idle card.
+#include "mla_attend_before.hpp"
 #include "oldgpu/mla.hpp"
+#include "oldgpu/mla_few.hpp"
 #include "oldgpu/mla_math.hpp"
 #include "parity_card.hpp"
+
+#include <tuple>
 
 using namespace basalt::oldgpu;
 using namespace parity;
@@ -151,7 +156,9 @@ void run(const Case& c, unsigned seed) {
     check(w_rot < 2e-5, name + ": rotated query values, worst relative " + std::to_string(w_rot));
 
     mla::Cells cl{d_first.p, d_count.p, d_list.p, c.cap};
-    Dev<float> work(mla::attend_work_bytes(s.heads, c.cap, R) / sizeof(float));
+    Dev<float> work(mla::attend_work_bytes(s.heads, c.cap, R) / sizeof(float) + 1);
+    const float mark = -7.0f;   // behind the scratch and the outputs: nothing may be written there
+    cu(cudaMemcpy(work.p + work.n - 1, &mark, 4, cudaMemcpyHostToDevice), "upload");
     mla::attend(ds, cache, d_q.p, cl, d_sinks.p, R, c.cap, work.p, d_out.p, nullptr);
     cu(cudaDeviceSynchronize(), "attend");
     const std::vector<float> out = d_out.get();
@@ -159,6 +166,13 @@ void run(const Case& c, unsigned seed) {
     mla::attend_reference(s, h_cache.data(), c.row, c.ring, q.data(), first.data(), count.data(), list.data(), c.cap, sinks.data(), R, want.data());
     const double w_att = worst(out.data(), want.data(), out.size(), 1e-2);
     check(w_att < 2e-4, name + ": attention against the reference, worst relative " + std::to_string(w_att));
+
+    check(work.get().back() == mark, name + ": nothing written behind the scratch");
+    mla::attend(ds, cache, d_q.p, cl, d_sinks.p, R, c.cap, work.p, d_out.p, nullptr);
+    check(std::memcmp(d_out.get().data(), out.data(), out.size() * 4) == 0, name + ": a second call gives the same bits");
+    before::attend(ds, cache, d_q.p, cl, d_sinks.p, R, c.cap, work.p, d_out.p, nullptr);
+    cu(cudaDeviceSynchronize(), "the former attend");
+    check(std::memcmp(d_out.get().data(), out.data(), out.size() * 4) == 0, name + ": the former kernel's bits");
 
     // every row alone: the same bits
     Dev<float> d_one(static_cast<size_t>(s.heads) * s.rank);
@@ -173,7 +187,7 @@ void run(const Case& c, unsigned seed) {
 
     // the tensor-core form: a bound against the reference, and a row's bits its own
     if (!mla::attend_cores_ok(cache)) return;
-    Dev<float> work_c(mla::attend_cores_work_bytes(s.heads, c.cap, R) / sizeof(float)), d_cores(static_cast<size_t>(R) * s.heads * s.rank);
+    Dev<float> work_c(mla::attend_work_bytes(s.heads, c.cap, R) / sizeof(float)), d_cores(static_cast<size_t>(R) * s.heads * s.rank);
     mla::attend_cores(ds, cache, d_q.p, cl, d_sinks.p, R, c.cap, work_c.p, d_cores.p, nullptr);
     cu(cudaDeviceSynchronize(), "attend_cores");
     const std::vector<float> got_c = d_cores.get();
@@ -195,16 +209,58 @@ void run(const Case& c, unsigned seed) {
     check(differ_c == 0, name + ": on tensor cores a row alone has the bits it has among others");
 }
 
+mla::Shape sparse_layer() {   // Hy4's sparse layers: 32 heads over all positions
+    mla::Shape s;
+    s.heads = 32, s.plain = 192, s.rot = 64, s.rank = 512, s.base = 1e7f, s.scale = 0.0625f;
+    return s;
+}
+mla::Shape window_layer() {   // its window layers: 64 heads over a ring
+    mla::Shape s = sparse_layer();
+    s.heads = 64, s.base = 1e4f;
+    return s;
+}
+
+/// A written token's attention, and a window's: every cell attended lies in the list, four beside each other as groups do.
+void times() {
+    std::mt19937 rng(3);
+    for (const mla::Row row : {mla::Row::fp16, mla::Row::fp8})
+        for (const auto& [s, ring, n] : {std::tuple{window_layer(), 640, 512}, std::tuple{sparse_layer(), 0, 512}, std::tuple{sparse_layer(), 0, 2052}}) {
+            if (ring > 0 && row == mla::Row::fp8) continue;   // the rings are FP16 always
+            const int W = s.rank + s.rot, positions = ring > 0 ? ring : 8192, most = 16;
+            Dev<float> kv(bell(static_cast<size_t>(positions) * W, 1.0f, rng)), norm(std::vector<float>(static_cast<size_t>(s.rank), 1.0f)), sinks(bell(static_cast<size_t>(s.heads), 1.0f, rng));
+            std::vector<int32_t> p(static_cast<size_t>(positions)), first(most), count(most, n), list(static_cast<size_t>(most) * n);
+            for (int i = 0; i < positions; ++i) p[static_cast<size_t>(i)] = i;
+            for (int r = 0; r < most; ++r) {
+                first[static_cast<size_t>(r)] = ring > 0 ? ring - n / 2 + r : -1;
+                for (int j = 0; j < n; ++j) list[static_cast<size_t>(r) * n + j] = j / 4 * 4 * 3 + j % 4;
+            }
+            Dev<int32_t> d_p(p), d_first(first), d_count(count), d_list(list);
+            Dev<uint8_t> rows_(static_cast<size_t>(positions) * mla::row_bytes(row, s.rank, s.rot));
+            const mla::Cache cache{rows_.p, row, ring};
+            mla::store(s, kv.p, W, norm.p, d_p.p, positions, cache, nullptr);
+            Dev<float> q(bell(static_cast<size_t>(most) * s.heads * W, 0.6f, rng)), out(static_cast<size_t>(most) * s.heads * s.rank);
+            Dev<float> work(mla::attend_work_bytes(s.heads, n, most) / sizeof(float));
+            const mla::Cells cl{d_first.p, d_count.p, d_list.p, n};
+            for (const int r : {1, 2, 4, 8, 16}) {
+                const double old = us_of([&] { before::attend(s, cache, q.p, cl, sinks.p, r, n, work.p, out.p, nullptr); });
+                const double now = us_of([&] { mla::attend(s, cache, q.p, cl, sinks.p, r, n, work.p, out.p, nullptr); });
+                std::printf("time %s %2d heads, %4d cells, %2d rows: former %8.1f us, now %8.1f us\n", row == mla::Row::fp8 ? "fp8 " : "fp16", s.heads, n, r, old, now);
+            }
+        }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "time") return on_cards(times);
     host_part();
+    check(mla::few_ok(sparse_layer(), 16, 2052) && mla::few_ok(window_layer(), 1, 512) && !mla::few_ok(sparse_layer(), 17, 512) && !mla::few_ok(sparse_layer(), 1, 8193),
+          "up to 16 rows go the few rows' way");
     std::printf("host part: %s\n", failures ? "FAILED" : "passed");
     return on_cards([] {
-        mla::Shape sparse;   // Hy4's sparse layers: 32 heads over all positions
-        sparse.heads = 32, sparse.plain = 192, sparse.rot = 64, sparse.rank = 512, sparse.base = 1e7f, sparse.scale = 0.0625f;
-        mla::Shape window = sparse;   // its window layers: 64 heads over a ring
-        window.heads = 64, window.base = 1e4f;
+        const mla::Shape sparse = sparse_layer(), window = window_layer();
+        mla::Shape eight = sparse;
+        eight.heads = 8;
         mla::Shape small = sparse;   // another geometry: 8 heads, a latent of 256
         small.heads = 8, small.rank = 256, small.rot = 32, small.plain = 64;
         mla::Shape pic = sparse;
@@ -217,6 +273,11 @@ int main() {
             run({window, row, 576, 1, 512, false}, seed++);
             run({small, row, 0, 5, 300, false}, seed++);
             run({pic, row, 0, 6, 400, true}, seed++);
+            for (const int rows : {1, 2, 8, 16, 17}) {   // both sides of the few rows' limit
+                run({sparse, row, 0, rows, 2052, false}, seed++);
+                run({window, row, 576, rows, 512, false}, seed++);
+                run({eight, row, 0, rows, 515, false}, seed++);
+            }
         }
     });
 }

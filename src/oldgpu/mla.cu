@@ -2,7 +2,9 @@
 #include "oldgpu/mla.hpp"
 #include "oldgpu/latent.cuh"
 #include "oldgpu/mla_cells.cuh"
-#include "oldgpu/mla_math.hpp"
+#include "oldgpu/mla_few.hpp"
+#include "oldgpu/mla_rows.cuh"
+#include "oldgpu/mla_weights.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -31,27 +33,6 @@ __device__ __forceinline__ void turn_pair(const Turn& t, int pos, int i, float x
     o0 = fmaf(x0, cs, -(x1 * sn));
     o1 = fmaf(x0, sn, x1 * cs);
 }
-
-// ---- how a kernel reads a cached row ------------------------------------------------------------------------------------
-struct Fp16Row {
-    static __device__ __forceinline__ size_t bytes(int rank, int rot) { return row_bytes(Row::fp16, rank, rot); }
-    static __device__ __forceinline__ float one(const uint8_t* row, int e, int) { return __half2float(reinterpret_cast<const __half*>(row)[e]); }
-    /// Latent values e and e + 1, e even.
-    static __device__ __forceinline__ float2 two(const uint8_t* row, int e, int) { return __half22float2(reinterpret_cast<const __half2*>(row)[e >> 1]); }
-};
-struct Fp8Row {
-    static __device__ __forceinline__ size_t bytes(int rank, int rot) { return row_bytes(Row::fp8, rank, rot); }
-    static __device__ __forceinline__ float scale(const uint8_t* row, int e, int rank) { return reinterpret_cast<const float*>(row + rank)[e >> 7]; }
-    static __device__ __forceinline__ float one(const uint8_t* row, int e, int rank) {
-        if (e >= rank) return bf16_value(reinterpret_cast<const uint16_t*>(row + rank + (rank >> 7) * 4)[e - rank]);
-        return e4m3_value(row[e]) * scale(row, e, rank);   // exact: a code times a power of two
-    }
-    static __device__ __forceinline__ float2 two(const uint8_t* row, int e, int rank) {
-        const uint32_t c = reinterpret_cast<const uint16_t*>(row)[e >> 1];
-        const float sc = scale(row, e, rank);
-        return make_float2(e4m3_value(c & 0xffu) * sc, e4m3_value(c >> 8) * sc);
-    }
-};
 
 // ---- store --------------------------------------------------------------------------------------------------------------
 // A block a row. Element c of the latent adds its square to lane c % 256.
@@ -100,7 +81,7 @@ __global__ void rotate_kernel(const float* in, int64_t in_head, int64_t in_row, 
     y[2 * i] = o0, y[2 * i + 1] = o1;
 }
 
-// ---- attend -------------------------------------------------------------------------------------------------------------
+// ---- attend: many rows (a few: mla_few.cu) --------------------------------------------------------------------------------
 // A block per row (y) and HB heads (x). `work` holds a score, then a weight, for each (row, head, cell).
 template <class R, int HB>
 __global__ void __launch_bounds__(kThreads) attend_kernel(const float* __restrict__ q, const uint8_t* __restrict__ cache, Cells cells, int ring,
@@ -137,18 +118,8 @@ __global__ void __launch_bounds__(kThreads) attend_kernel(const float* __restric
     __syncthreads();
     // each head's weights and their sum
     for (int h = 0; h < HB; ++h) {
-        float* s = wr + static_cast<size_t>(h) * most;
-        float top = -INFINITY;
-        for (int j = t; j < n; j += kThreads) top = fmaxf(top, s[j]);
-        top = fmaxf(latent::block_max(top, red, kWarps), sinks[h0 + h]);
-        float sum = 0.0f;
-        for (int j = t; j < n; j += kThreads) {
-            const float p = expf(s[j] - top);
-            s[j] = p;
-            sum += p;
-        }
-        sum = latent::block_sum(sum, red, kWarps) + expf(sinks[h0 + h] - top);
-        if (t == 0) inv[h] = 1.0f / sum;
+        const float share = weigh(wr + static_cast<size_t>(h) * most, n, sinks[h0 + h], red, kThreads);
+        if (t == 0) inv[h] = share;
     }
     __syncthreads();
     // the weighted sums: thread t owns latent values 2t and 2t + 1, cell after cell
@@ -168,7 +139,7 @@ __global__ void __launch_bounds__(kThreads) attend_kernel(const float* __restric
         __syncthreads();
         if (!mine) continue;
         for (int j = 0; j < m; ++j) {
-            const float2 v = R::two(cache + static_cast<size_t>(cid[j]) * rb, c0, rank);
+            const float2 v = R::values(R::pair(cache + static_cast<size_t>(cid[j]) * rb, c0, rank));
 #pragma unroll
             for (int h = 0; h < HB; ++h) {
                 const float p = ps[h][j];
@@ -216,11 +187,15 @@ void rotate(const Shape& s, const float* in, int64_t in_head, int64_t in_row, co
     check("mla::rotate");
 }
 
-size_t attend_work_bytes(int heads, int cells, int rows) { return static_cast<size_t>(rows) * heads * cells * sizeof(float); }
+size_t attend_work_bytes(int heads, int cells, int rows) {
+    const size_t H = static_cast<size_t>(heads);
+    return static_cast<size_t>(rows) * ((H + 1) * static_cast<size_t>(cell_stride(cells)) + H) * sizeof(float);
+}
 
 void attend(const Shape& s, const Cache& c, const float* q, const Cells& cells, const float* sinks, int rows, int most_cells, void* work, float* out, void* stream) {
     if (rows <= 0) return;
     check_shape(s);
+    if (few_ok(s, rows, most_cells)) return attend_few(s, c, q, cells, sinks, rows, most_cells, work, out, stream);
     const auto st = static_cast<cudaStream_t>(stream);
     if (c.row == Row::fp8) launch_attend<Fp8Row>(s, c, q, cells, sinks, rows, most_cells, static_cast<float*>(work), out, st);
     else launch_attend<Fp16Row>(s, c, q, cells, sinks, rows, most_cells, static_cast<float*>(work), out, st);

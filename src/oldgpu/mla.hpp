@@ -73,12 +73,12 @@ struct Cells {
     int stride = 0;
 };
 
-/// Device bytes of attend()'s scratch for calls of up to `rows` rows over at most `cells` cells each.
+/// Device bytes of the scratch of attend() and attend_cores() for calls of up to `rows` rows over at most `cells` cells each.
 size_t attend_work_bytes(int heads, int cells, int rows);
-/// out [rows][heads][rank] from q [rows][heads][rank + rot]. sinks [heads]. A block per row and kHeadGroup heads: the
-/// scores (element i of a row adds to lane i % 32 with one FMA, the lanes pairwise at 16, 8, 4, 2, 1), the largest of them
-/// and the sink, the weights exp(score - largest) and their sum (cell j to lane j % 256, lanes as above, the warps in
-/// order, then + exp(sink - largest)), and the weighted sum cell after cell with one FMA each, divided by that sum.
+/// out [rows][heads][rank] from q [rows][heads][rank + rot]. sinks [heads], `work` 16-byte aligned. The scores
+/// (element i of a row adds to lane i % 32 with one FMA, the lanes pairwise at 16, 8, 4, 2, 1), the largest of them and the sink, the weights exp(score - largest) and their sum (cell j to lane j % 256, lanes as above, the warps in
+/// order, then + exp(sink - largest)), and the weighted sum cell after cell with one FMA each, times the inverse of that sum.
+/// Many rows take a block per row and kHeadGroup heads, up to 16 rows three launches spread over the card (mla_few.hpp).
 void attend(const Shape& s, const Cache& c, const float* q, const Cells& cells, const float* sinks, int rows, int most_cells, void* work, float* out, void* stream);
 
 /// attend() for the rows of a long prompt on FP16 tensor cores (mla_cores.cu): the same cells, sinks and outputs, with
@@ -86,8 +86,6 @@ void attend(const Shape& s, const Cache& c, const float* q, const Cells& cells, 
 /// not bit for bit; a row still has the same bits in any call. Queries must lie within FP16's range (65,504).
 /// Whether the current card and this cache take it: FP16 tensor cores (sm_75 and later) and FP16 rows.
 bool attend_cores_ok(const Cache& c);
-/// Its scratch: attend()'s and a float for each row and head, so one buffer of this size serves both.
-size_t attend_cores_work_bytes(int heads, int cells, int rows);
 void attend_cores(const Shape& s, const Cache& c, const float* q, const Cells& cells, const float* sinks, int rows, int most_cells, void* work, float* out, void* stream);
 
 // ---- host references (host pointers, double precision inside) -----------------------------------------------------------

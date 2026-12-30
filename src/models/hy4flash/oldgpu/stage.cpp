@@ -261,7 +261,7 @@ bool Stage::buffers(std::string& err) {
     if (!(mem_.take(own_rows_, chunk_rows(nullptr, own).bytes, what, err) && mem_.take(qa_, A * g_.q_lora, what, err) && mem_.take(qan_, A * g_.q_lora, what, err) &&
           mem_.take(qb_, A * H * g_.qk_dim, what, err) && mem_.take(gate_, A * H * g_.v_dim, what, err) && mem_.take(kva_, A * W, what, err) &&
           mem_.take(qcur_, A * H * W, what, err) && mem_.take(osum_, A * H * g_.kv_lora, what, err) &&
-          mem_.take(work, mla::attend_cores_work_bytes(static_cast<int>(H), static_cast<int>(most_cells), static_cast<int>(A)), what, err) &&
+          mem_.take(work, mla::attend_work_bytes(static_cast<int>(H), static_cast<int>(most_cells), static_cast<int>(A)), what, err) &&
           mem_.take(big1_, P * big1, what, err) && mem_.take(big2_, P * static_cast<size_t>(most_ff_), what, err)))
         return false;
     attend_work_ = work;

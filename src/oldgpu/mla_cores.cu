@@ -13,9 +13,9 @@
 // are read from global memory directly. Nothing here is tuned: no staging in shared memory, no ldmatrix. The idea of
 // tensor-core attention with a running FP32 softmax is attend_cores.cu's (NemoChonk); the two halves are Basalt's way for
 // this model's indexer scores (docs/precision/hy4-flash.md, "Indexer pooled keys") and Tegel's for Qwen4's prompt attention.
-#include "oldgpu/latent.cuh"
 #include "oldgpu/mla.hpp"
 #include "oldgpu/mla_cells.cuh"
+#include "oldgpu/mla_weights.cuh"
 
 #include "basalt/core/device.hpp"
 
@@ -90,19 +90,10 @@ __global__ void __launch_bounds__(kThreads) scores_kernel(const float* __restric
 __global__ void __launch_bounds__(kThreads) weights_kernel(Cells cells, const float* __restrict__ sinks, int heads, int most, float* __restrict__ work,
                                                            float* __restrict__ inv) {
     __shared__ float red[kWarps];
-    const int h = blockIdx.x, r = blockIdx.y, t = threadIdx.x, n = cells.count[r];
-    float* s = work + (static_cast<size_t>(r) * heads + h) * most;
-    float top = -INFINITY;
-    for (int j = t; j < n; j += kThreads) top = fmaxf(top, s[j]);
-    top = fmaxf(latent::block_max(top, red, kWarps), sinks[h]);
-    float sum = 0.0f;
-    for (int j = t; j < n; j += kThreads) {
-        const float p = expf(s[j] - top);
-        s[j] = p;
-        sum += p;
-    }
-    sum = latent::block_sum(sum, red, kWarps) + expf(sinks[h] - top);
-    if (t == 0) inv[static_cast<size_t>(r) * heads + h] = 1.0f / sum;
+    const int h = blockIdx.x, r = blockIdx.y;
+    const size_t at = static_cast<size_t>(r) * heads + h;
+    const float share = weigh(work + at * most, cells.count[r], sinks[h], red, kThreads);
+    if (threadIdx.x == 0) inv[at] = share;
 }
 
 // A block per 64 latent values (x), row (y) and 16 heads (z): out [row][head][rank] = inv * sum over the cells of weight * value.
@@ -136,8 +127,6 @@ __global__ void __launch_bounds__(kThreads) sums_kernel(const uint8_t* __restric
 }  // namespace
 
 bool attend_cores_ok(const Cache& c) { return c.row == Row::fp16 && core::device_tensor_cores(); }
-
-size_t attend_cores_work_bytes(int heads, int cells, int rows) { return attend_work_bytes(heads, cells, rows) + static_cast<size_t>(rows) * heads * sizeof(float); }
 
 void attend_cores(const Shape& s, const Cache& c, const float* q, const Cells& cells, const float* sinks, int rows, int most_cells, void* work, float* out, void* stream) {
     if (rows <= 0) return;
