@@ -41,9 +41,13 @@ a GTX 10 card.
   encoder's kernels agree with plain loops on a small made-up tower (RTX 3070). On the release's weights the card's rows and the
   CPU's differ by at most 0.3 % of the largest value for a picture of 24 cells and 1.7 % for one of 108 cells (RTX 3070, noise as
   the picture, commit 63f92af94; the test allows 2 %). `--vision` warns at the start that pictures are untested with this model.
-- **No drafter:** the pack holds none. The server verifies up to 4 tokens a pass where a
+- **No drafter:** the pack holds none. The server verifies several tokens a pass where a
   reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain
-  decoding. `--spec N` sets the window (2 to 8), `--spec 0` or `--suffix-draft 0` turns it off.
+  decoding. A request's copies start at up to `--spec N` rows (2 to 8, default 4), or at 8 behind a match of 8 or more tokens, and
+  widen up to 16 while they hold; a periodic series may start at 16. `--spec 0` or `--suffix-draft 0` turns the windows off. Beside
+  their logits these rows take no VRAM of their own. The logits
+  of 96 tokens behind 4,000 are the same in windows of 1, 4, 16 and 32 rows (RTX 3070 and RTX 2070 SUPER with the blocks divided, a trial
+  build of 801f4d4af that takes 32).
 - **Several chats at once:** one request runs at a time unless `--max-running N` (2 to 4, with `--serve`) asks for more; a
   larger N runs 4, with a warning. Each
   chat then has its own recurrent state on the cards (30 MiB), and as much is kept free for its checkpoint; the start line says

@@ -3,6 +3,7 @@
 // row, bit for bit, over random logits, seeds and counters and several param sets; --bench also times N one-row calls
 // against the one batched call (one-row, batched, batched, one-row).
 #include "basalt/kernels/sampler.hpp"
+#include "../common/card_below.hpp"
 
 #include <cuda_runtime.h>
 
@@ -33,6 +34,7 @@ int main(int argc, char** argv) {
         std::printf("sampler_rows_wide_parity: no CUDA device\n");
         return 77;
     }
+    if (basalt::test::card_below(8, 0, "the device sampler")) return 77;
     int V = 262144, trials = 12, reps = 40;
     bool bench = false;
     for (int i = 1; i < argc; ++i) {

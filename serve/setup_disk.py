@@ -14,6 +14,7 @@ from serve import setup_models as table
 SIZES = (16, 32, 64, 128)                   # GiB, the choices
 SPARE = 8 << 30                             # stays free on the drive beside the budget; the program itself leaves 4 GiB
 CHAT = 100_000                              # tokens of the chat that the texts take as their example
+SHORT = 8192                                # shorter chats are not saved: ModelSession::disk_min_tokens(), the same for every model here
 STATES = 3                                  # running states that are saved with a chat
 # New tokens a day that are written: two chats of CHAT tokens, and agents at work all day, calculated from two days of one user's log.
 LIGHT, HEAVY = 2 * CHAT, 11_000_000

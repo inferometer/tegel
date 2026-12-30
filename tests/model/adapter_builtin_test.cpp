@@ -346,6 +346,24 @@ int main(int argc, char** argv) {
     check(!model::no_effect_here(model::Flag::max_running, "qwen4exp") && !model::no_effect_here(model::Flag::ple_io, "qwen4exp") &&
               !model::no_effect_here(model::Flag::kv_pool, "ernie55") && !model::no_effect_here(model::Flag::kv_pool, nullptr),
           "and none that they read, or that another model takes");
+    // an old-card build declares what its Qwen4 runtime runs, so that another mode is refused where the cards are chosen
+    if (const model::ModelAdapter* q = old_cards ? model::find_adapter("qwen4exp") : nullptr) {
+        const program::GpuModes gm = q->gpu_modes();
+        check(gm.peer == 0 && gm.split == 2 && gm.tensor == 0 && !gm.chooses, "qwen4exp on old GPUs: a split over two cards and nothing else");
+        program::GpuChoice two;
+        two.cards = {0, 1};
+        two.mode = program::GpuMode::Peer;
+        const std::string peer = program::check_gpu_modes(two, "Qwen4-35B-A3B", gm);
+        two.mode = program::GpuMode::Auto;
+        const std::string choose = program::check_gpu_modes(two, "Qwen4-35B-A3B", gm);
+        two.mode = program::GpuMode::Tensor;
+        const std::string tensor = program::check_gpu_modes(two, "Qwen4-35B-A3B", gm);
+        check(peer == "gpu-mode peer: Qwen4-35B-A3B does not run it; it runs split" && choose == "gpu-mode auto: Qwen4-35B-A3B does not run it; it runs split" &&
+                  tensor == "gpu-mode tensor: Qwen4-35B-A3B does not run it (not built); it runs split",
+              "qwen4exp on old GPUs: peer, auto and tensor are refused with the mode it runs");
+        two.mode = program::GpuMode::Split;
+        check(program::check_gpu_modes(two, "Qwen4-35B-A3B", gm).empty(), "qwen4exp on old GPUs: gpu-mode split with two cards is taken");
+    }
     for (const char* arch : {"mistral5", "nemotronh"}) {   // --prefill: the longest chunk, in whole pieces of 512 tokens
         const model::ModelAdapter* m = model::find_adapter(arch);
         const auto reads = [&](std::string word, int& chunk) {

@@ -53,7 +53,9 @@ Finding check_cublas() {
     const basalt::platform::CublasLibrary& lib = basalt::platform::cublas_library();
     // TEGEL-BEGIN: the old-GPU stages bring their own matrix kernels
 #if defined(BASALT_TEGEL_OLDGPU)
-    if (!lib.loaded) return {false, "cuBLAS is not installed; the old-GPU runtimes do not need it", true};
+    if (!lib.loaded)
+        return {false, "cuBLAS is not installed; Tegel's own runtimes do not need it, a few models on Basalt's do "
+                       "(docs/install.md names them)", true};
 #endif
     // TEGEL-END
     if (!lib.loaded) return {true, basalt::platform::cublas_missing_line(lib)};

@@ -10,6 +10,8 @@
 
 #include "basalt/backend/types.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "oldgpu/few_types.hpp"
+#include "oldgpu/row_inputs.hpp"
 
 #include <cuda_runtime.h>
 
@@ -49,22 +51,16 @@ bool lay(cudaStream_t s, Matrix& m, bool by_column, uint8_t*& spare, std::string
 /// Finds `m.top` from the rows in host memory. False when the FP16 products do not hold their range.
 bool find_top(const uint8_t* host, Matrix& m);
 
-/// A bit a type, for Dense::Room::few_types.
-constexpr uint64_t few_types(std::initializer_list<backend::QuantFormat> types) {
-    uint64_t bits = 0;
-    for (const backend::QuantFormat t : types) bits |= uint64_t{1} << static_cast<int>(t);
-    return bits;
-}
-/// The types whose few rows meet 8-bit activations in any model: those Muse's gate admitted (docs/oldgpu/TECHNIQUES.md, 40).
-/// With the others Muse's rows of long conversations missed the limits, so a model adds them only on its own gate's word.
-inline constexpr uint64_t kFewLow = few_types({backend::QuantFormat::IQ1_S, backend::QuantFormat::IQ1_M, backend::QuantFormat::IQ2_XXS, backend::QuantFormat::IQ2_XS,
-                                               backend::QuantFormat::IQ2_S, backend::QuantFormat::IQ3_XXS, backend::QuantFormat::IQ3_S});
-/// The other types q8_rows.hpp has, but for Q8_0.
-inline constexpr uint64_t kFewMore = few_types({backend::QuantFormat::IQ4_XS, backend::QuantFormat::IQ4_NL, backend::QuantFormat::Q2_K, backend::QuantFormat::Q3_K,
-                                                backend::QuantFormat::Q4_K, backend::QuantFormat::Q5_K, backend::QuantFormat::Q6_K});
+/// Whether the rounded rows of the types `types` take a matrix of this type and width.
+bool few_takes(uint64_t types, int type, int64_t n_in);
 
-/// Every type with such rows, for Dense::Room::few_fine.
-inline constexpr uint64_t kFewAll = kFewLow | kFewMore | few_types({backend::QuantFormat::Q8_0});
+/// Counts a matrix of `type` (as Matrix::type: a block type, or below 0) and `bytes` for `--row-inputs auto`.
+inline void add_matrix(RowFile& file, int type, uint64_t bytes) {
+    if (type < 0 || type >= 64) return;
+    const uint64_t bit = uint64_t{1} << type;
+    if ((kFewLow & bit) != 0) file.low += bytes;
+    else if ((kFewAll & bit) != 0) file.more += bytes;
+}
 
 /// One card's products.
 class Dense {
@@ -83,7 +79,11 @@ public:
         int few = 0;          ///< above 0: rows without `cores` go through q8_rows.hpp, so many at a time, for the types of few_types
         uint64_t few_types = kFewLow;   ///< a bit a type
         bool few_fine = false;   ///< their activations in 16 bits (q16_rows.hpp) instead of 8
+        int matrices = 0;        ///< need()'s calls: the matrices, where a model calls it once for each
+        int takes[64] = {};      ///< of them, by type, those of a width q8_rows.hpp takes
         void need(int type, int width);
+        /// The matrices whose few rows are rounded, of `matrices`.
+        int rounded() const;
         uint64_t bytes() const;   ///< on the card
     };
 

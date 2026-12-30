@@ -197,9 +197,12 @@ only, with 47 of its 52 MLPs in host memory and up to 2,000 tokens of prompt. It
   rows have (IQ1 to IQ4, the K types, Q8_0), the MLPs' matrices among them. On an RTX A4000 it wrote 46.6 ms a token where exact rows
   take 53.2 and `int8` 45.5 (20.0, 27.7 and 17.0 with the drafter), wrote the exact rows' text in every timed line, and lost nothing
   that was found on 72 chats and on six texts after 16,000 and 32,000 tokens
-  ([techniques, 46](../oldgpu/TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). It is the default (`auto`) where every card of the
-  run is an RTX 30 and the whole model lies on the cards; on RTX 20 it is not timed, so `auto` stays exact there, and
-  `--row-inputs fp32` is the way back.
+  ([techniques, 46](../oldgpu/TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). That run used GSQ-RCO IQ3_S alone, a file
+  with 67 % of its matrices' bytes in the types IQ1 to IQ3. It is the default (`auto`) for a file led by those types where every card
+  of the run is an RTX 30 and the whole model lies on the cards; a file led by higher types would keep exact rows until it has a run.
+  `--row-inputs fp32` is the way back. With an RTX 20 card in the run `auto` stays exact: split over an RTX 3070 and an RTX 2070 SUPER,
+  `int16` wrote 43.8 ms a token where exact rows take 44.9 without the drafter (2 to 3 % faster, also after 8,192 tokens) and 27.5
+  where they take 26.3 with it, so there it is a fair choice only for a run without a drafter.
   Version 1.3 wrote the types IQ1 to IQ3 with 16-bit activations in another order of sums.
   A longer prompt is read with activations rounded to 8 bits for the products and to FP16 for the attention,
   which stays FP32 when one of the cards has no tensor cores.
@@ -290,9 +293,11 @@ the date of its first render for that session and writes the pinned date on ever
 and its cached KV survive midnight. A request with no session identity uses the server's date on each render. An
 explicit `"chat_template_kwargs": {"current_date": "2026-01-02"}` wins over the pin and becomes the pin for later
 requests without one; an omitted or null date uses the pinned or current date. A supplied date must be a calendar
-date in `YYYY-MM-DD` form. Pins are held in memory only (at most 1024 sessions): a restart or an eviction costs one
-re-read, and separate server processes may pin different dates around midnight. A request that never gets an
-answer pins nothing: a refusal, or an engine that died before it answered. `/apply-template` and
+date in `YYYY-MM-DD` form. The server keeps the pins of the last 1,024 sessions in `~/.cache/basalt/session-dates.json`, each
+with a hash of the session's name and the date, nothing else: a restart reads them again, an eviction costs one re-read. The file
+is meant for one server; several at once are not coordinated and may overwrite each other's pins. A damaged file is passed over,
+and when it cannot be written, new pins stay in memory only. A request that never gets an answer pins nothing: a refusal, or an
+engine that died before it answered. `/apply-template` and
 `/v1/messages/count_tokens` show the pinned date when the session has one but never create a pin. If the
 conversation crosses midnight, include the new date in a later message when the answer depends on it.
 

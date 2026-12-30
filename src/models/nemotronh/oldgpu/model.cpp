@@ -56,7 +56,7 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
     s.last = g.n_layers;
     s.context = context;
     s.chunk = static_cast<int>(std::min<int64_t>(req.prompt_chunk > 0 ? req.prompt_chunk : kChunk, context));
-    s.window = std::clamp(req.spec, 1, kWindow);
+    s.window = windows(req.spec).copies;
     s.cpu_share = req.prefill_cpu_share;
     const uint64_t reserve = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kNemotronhReserve.mib)) << 20;
     s.keep_free = reserve + core::pin_mapping_bytes(pack.experts_range.bytes);   // the tables of the experts held in page-locked RAM
@@ -186,13 +186,13 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         basalt::log::info("basalt nemotronh", "card %d: prompt chunks of %d tokens, %s, %lld MiB needed, %lld MiB free, with the whole K/V and the reserve", t.device, t.chunk,
                           t.lends ? "borrowed from the experts" : "memory of its own", static_cast<long long>((need + (1 << 20) - 1) >> 20), static_cast<long long>(free[i] >> 20));
     }
-    chunk_ = s.chunk, window_ = s.window;
+    chunk_ = s.chunk, windows_ = windows(req.spec);
     if (laid.stages.size() > 1) {
         int moe = 0;
         for (int l = 0; l < s.last; ++l) moe += g.kind(l) == 'E';
         two_cards_ = "split:" + std::to_string(moe) + "/" + std::to_string(g.moe_layers());
         head_rest_ = std::make_unique<HeadPart>();
-        if (!head_rest_->open(Stage::output_matrix(pack_, map_.data(), window_), s.device, err_)) return fail(err_);
+        if (!head_rest_->open(Stage::output_matrix(pack_, map_.data(), windows_.copies), s.device, err_)) return fail(err_);
     }
     first_ = std::make_unique<Stage>();
     if (!first_->open(s, err_)) return fail(err_);
@@ -228,7 +228,7 @@ bool Model::reset() {
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
-    if (!prompt && n > window_) return err_ = "this runtime decodes up to " + std::to_string(window_) + " tokens at a time", false;
+    if (!prompt && n > windows_.copies) return err_ = "this runtime decodes up to " + std::to_string(windows_.copies) + " tokens at a time", false;
     const Stage::Rows how = prompt ? how_ : Stage::Rows::decoded;
     if (!first_->embed(tokens, n, err_) || !first_->forward(n, pos_, how, err_)) return false;
     if (second_) {

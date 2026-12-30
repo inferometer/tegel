@@ -13,6 +13,7 @@
 #include "models/qwen35/meta.hpp"
 #include "models/qwen35/sizing.hpp"
 #include "oldgpu/cells.hpp"
+#include "oldgpu/pack_form.hpp"
 #include "oldgpu/token_rows.hpp"
 
 #include <algorithm>
@@ -74,7 +75,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     half_cores_ = core::devices_tensor_cores({setups.front().device, setups.back().device});
     using basalt::oldgpu::RowInputs;
     cards_ = {half_cores_, core::devices_least_cc({setups.front().device, setups.back().device})};
-    const RowInputs asked = basalt::oldgpu::row_inputs_of(req.row_inputs, basalt::oldgpu::own_row_inputs(cards_));   // --row-inputs
+    const RowInputs asked = basalt::oldgpu::asked_row_inputs(req.row_inputs, cards_, row_file_);   // --row-inputs
     const bool rounded = basalt::oldgpu::row_inputs(asked, half_cores_, 0) != RowInputs::Fp32;
     few_rows_ = rounded;
     for (const Stage::Setup& s : setups) {   // q8_few_kernel's copies to shared memory: sm_80 and newer
@@ -82,7 +83,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         few_rows_ = few_rows_ && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, s.device) == cudaSuccess && major >= 8;
     }
     // a window of copies needs no drafter and may be wider than a drafted one where the few-row kernel takes 16 rows in a pass
-    lookup_ = few_rows_ && window_ > 1 && !mtp_ ? std::max(window_, static_cast<int>(std::min<int64_t>(kLookup, setups.front().chunk))) : window_;
+    lookup_ = windows(window_, few_rows_ && !mtp_, setups.front().chunk).copies;
     for (Stage::Setup& s : setups) s.window = lookup_;
     for (Stage::Setup& s : setups) s.half_cores = half_cores_, s.few_codes = rounded, s.few_fine = asked == RowInputs::Int16;   // few_codes: unless an MLP goes to host memory, below
     if (block_.present) {   // beside the last stage
@@ -147,7 +148,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     }
     int hosted = 0;
     for (const Stage::Setup& s : setups) hosted += s.hosted;
-    rows_why_ = basalt::oldgpu::choose_row_inputs(req.row_inputs, cards_, hosted).why;
+    rows_why_ = basalt::oldgpu::choose_row_inputs(req.row_inputs, cards_, hosted, row_file_).why;
     if (basalt::oldgpu::row_inputs(asked, half_cores_, hosted) == RowInputs::Fp32) {
         for (Stage::Setup& s : setups) s.few_codes = false, s.window = window_;
         few_rows_ = false, lookup_ = window_;
@@ -161,7 +162,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (req.paths.empty()) return fail("no model path");
     if (req.sessions > 1) return {model::Status::Refused, "qwen35: one slot only on this card"};
     pack_.file = std::make_unique<GgufFile>(req.paths.front());
-    for (const TensorInfo& t : pack_.file->tensors()) pack_.tensors[t.name] = &t;
+    for (const TensorInfo& t : pack_.file->tensors()) {
+        pack_.tensors[t.name] = &t;
+        if (t.shape.size() >= 2 && (t.name.rfind("blk.", 0) == 0 || t.name == "output.weight"))   // what rounded rows read: --row-inputs auto
+            basalt::oldgpu::add_matrix(row_file_, basalt::oldgpu::block_type(static_cast<int>(t.type)), tensor_payload_bytes(t));
+    }
     pack_.geo = geometry(*pack_.file, err_);
     if (!err_.empty()) return fail(err_);
     if (const std::string why = Stage::refusal(pack_.geo); !why.empty()) return {model::Status::NotImplemented, "qwen35: " + why};
@@ -221,8 +226,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                                   s.device, static_cast<long long>(t.experts().slots()), static_cast<long long>(t.experts().total()));
             continue;
         }
-        basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, %s KV %s, row inputs %s (%s)%s", s.device, s.first, s.last - 1, s.hosted,
-                          static_cast<long long>(context_), kv_name(), gib(stages_.back()->kv_bytes()).c_str(), !s.few_codes ? "fp32" : s.few_fine ? "int16" : "int8", rows_why_,
+        basalt::log::info("basalt qwen35", "card %d: layers %d to %d, %d of their MLPs in host memory, context %lld, %s KV %s, row inputs %s%s", s.device, s.first, s.last - 1, s.hosted,
+                          static_cast<long long>(context_), kv_name(), gib(stages_.back()->kv_bytes()).c_str(),
+                          basalt::oldgpu::row_inputs_text(!s.few_codes ? basalt::oldgpu::RowInputs::Fp32 : s.few_fine ? basalt::oldgpu::RowInputs::Int16 : basalt::oldgpu::RowInputs::Int8, stages_.back()->dense_room().rounded(),
+                                                          stages_.back()->dense_room().matrices, basalt::oldgpu::few_names(stages_.back()->dense_room().few_types), rows_why_).c_str(),
                           s.mtp && s.last == pack_.geo.n_layers ? ", the drafter" : "");
     }
     if (split()) {

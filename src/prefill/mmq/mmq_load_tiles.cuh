@@ -334,41 +334,40 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = __byte_perm(lut_pos, lut_neg, sel1);
             }
         }
-        return;
-    }
-
+    } else {
 #pragma unroll
-    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
-        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+        for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+            int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
 
-        if (fallback) {
-            i = min(i, i_max);
+            if (fallback) {
+                i = min(i, i_max);
+            }
+
+            const block_iq2_xs * bxi = (const block_iq2_xs *) x + kbx0 + i*stride;
+
+            const int2 q2_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
+
+        #pragma unroll
+            for (int l = 0; l < QR2_XS; ++l) {
+                const uint32_t q2l = packed_u16(q2_packed, l);
+                const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2l & 0x1FF];
+                const uint32_t signs = unpack_ksigns(q2l >> 9);
+
+                const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+                const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
+
+                const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+                const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+
+                x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
+                x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = grid_h;
+            }
+
+            const int ls = bxi->scales[kqsx];
+            const float d = bxi->d;
+            x_df[i*sram_stride                             + 2*kqsx+0] = ((ls &  0x0F)*d + d/2)/4;
+            x_df[i*sram_stride                             + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;
         }
-
-        const block_iq2_xs * bxi = (const block_iq2_xs *) x + kbx0 + i*stride;
-
-        const int2 q2_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
-
-    #pragma unroll
-        for (int l = 0; l < QR2_XS; ++l) {
-            const uint32_t q2l = packed_u16(q2_packed, l);
-            const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2l & 0x1FF];
-            const uint32_t signs = unpack_ksigns(q2l >> 9);
-
-            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-            const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
-
-            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-            const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
-
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = grid_h;
-        }
-
-        const int ls = bxi->scales[kqsx];
-        const float d = bxi->d;
-        x_df[i*sram_stride                             + 2*kqsx+0] = ((ls &  0x0F)*d + d/2)/4;
-        x_df[i*sram_stride                             + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;
     }
 }
 
@@ -437,44 +436,43 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = __byte_perm(lut_pos, lut_neg, sel1);
             }
         }
-        return;
-    }
+    } else {
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+            int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+            if (fallback) {
+                i = min(i, i_max);
+            }
+
+            const block_iq2_s * bxi = (const block_iq2_s *) x + kbx0 + i*stride;
+
+            const int       qs_packed = get_int_b2(bxi->qs, kqsx);
+
+            const int qh = bxi->qh[kqsx];
+
+            const int       signs_packed_32 = get_int_b2(bxi->qs, QK_K/32 + kqsx);
 
 #pragma unroll
-    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
-        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+            for (int l = 0; l < QR2_S; ++l) {
+                const int * grid_pos = (const int *)(iq2s_grid + (packed_byte(qs_packed, l) | ((qh << (8-2*l)) & 0x300)));
 
-        if (fallback) {
-            i = min(i, i_max);
+                const uint32_t sgn = packed_byte(signs_packed_32, l);
+                const int signs0 = __vcmpne4(((sgn & 0x03) << 7) | ((sgn & 0x0C) << 21), 0x00000000);
+                const int signs1 = __vcmpne4(((sgn & 0x30) << 3) | ((sgn & 0xC0) << 17), 0x00000000);
+
+                const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
+                const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
+
+                x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
+                x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = grid_h;
+            }
+
+            const int ls = bxi->scales[kqsx];
+            const float d = bxi->d;
+            x_df[i*sram_stride                             + 2*kqsx+0] = ((ls &  0x0F)*d + d/2)/4;
+            x_df[i*sram_stride                             + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;
         }
-
-        const block_iq2_s * bxi = (const block_iq2_s *) x + kbx0 + i*stride;
-
-        const int       qs_packed = get_int_b2(bxi->qs, kqsx);
-
-        const int qh = bxi->qh[kqsx];
-
-        const int       signs_packed_32 = get_int_b2(bxi->qs, QK_K/32 + kqsx);
-
-#pragma unroll
-        for (int l = 0; l < QR2_S; ++l) {
-            const int * grid_pos = (const int *)(iq2s_grid + (packed_byte(qs_packed, l) | ((qh << (8-2*l)) & 0x300)));
-
-            const uint32_t sgn = packed_byte(signs_packed_32, l);
-            const int signs0 = __vcmpne4(((sgn & 0x03) << 7) | ((sgn & 0x0C) << 21), 0x00000000);
-            const int signs1 = __vcmpne4(((sgn & 0x30) << 3) | ((sgn & 0xC0) << 17), 0x00000000);
-
-            const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
-            const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
-
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = grid_h;
-        }
-
-        const int ls = bxi->scales[kqsx];
-        const float d = bxi->d;
-        x_df[i*sram_stride                             + 2*kqsx+0] = ((ls &  0x0F)*d + d/2)/4;
-        x_df[i*sram_stride                             + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;
     }
 }
 
@@ -1092,34 +1090,33 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 x_qs[i*sram_stride + k] = __byte_perm(lut_l, 0, sel);
             }
         }
-        return;
-    }
+    } else {
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+            int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+            if (fallback) {
+                i = min(i, i_max);
+            }
+
+            const block_q2_K * bxi = (const block_q2_K *) x + kbx0 + i*stride;
+
+            const int x_ql_0 = get_int_b2(bxi->qs, kqsx);
 
 #pragma unroll
-    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
-        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+            for (int l = 0; l < QR2_K; ++l) {
+                const int k = (kqsx/8)*32 + l*8 + kqsx % 8;
 
-        if (fallback) {
-            i = min(i, i_max);
+                const int x_qs_k = (x_ql_0 >> (2*l)) & 0x03030303;
+
+                x_qs[i*sram_stride + k] = x_qs_k;
+            }
+
+            const int sc_m = bxi->scales[kqsx];
+            const half2 x_dm_ik = __hmul2(bxi->dm, make_half2(sc_m & 0x0F, sc_m >> 4));
+
+            x_dm[i*sram_stride + kqsx] = x_dm_ik;
         }
-
-        const block_q2_K * bxi = (const block_q2_K *) x + kbx0 + i*stride;
-
-        const int x_ql_0 = get_int_b2(bxi->qs, kqsx);
-
-#pragma unroll
-        for (int l = 0; l < QR2_K; ++l) {
-            const int k = (kqsx/8)*32 + l*8 + kqsx % 8;
-
-            const int x_qs_k = (x_ql_0 >> (2*l)) & 0x03030303;
-
-            x_qs[i*sram_stride + k] = x_qs_k;
-        }
-
-        const int sc_m = bxi->scales[kqsx];
-        const half2 x_dm_ik = __hmul2(bxi->dm, make_half2(sc_m & 0x0F, sc_m >> 4));
-
-        x_dm[i*sram_stride + kqsx] = x_dm_ik;
     }
 }
 
@@ -1190,62 +1187,61 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 x_qs[i*sram_stride + k] = __byte_perm(lut_lo_l, lut_hi_l, sel);
             }
         }
-        return;
-    }
+    } else {
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+            int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+            if (fallback) {
+                i = min(i, i_max);
+            }
+
+            const block_q3_K * bxi = (const block_q3_K *) x + kbx0 + i*stride;
+
+            const int x_ql_0 = get_int_b2(bxi->qs,    kqsx);
+            const int x_qh_0 = get_int_b2(bxi->hmask, kqsx % (QI3_K/2)) >> (4 * (kqsx / (QI3_K/2)));
 
 #pragma unroll
-    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
-        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+            for (int l = 0; l < QR3_K; ++l) {
+                const int k = (kqsx/8)*32 + l*8 + kqsx % 8;
 
-        if (fallback) {
-            i = min(i, i_max);
+                const int x_ql_k =  (x_ql_0 >> (2*l))       & 0x03030303;
+                const int x_qh_k = ((x_qh_0 >>    l)  << 2) & 0x04040404;
+
+                const int x_qs_k = __vsubss4(x_ql_k | x_qh_k, 0x04040404);
+
+                x_qs[i*sram_stride + k] = x_qs_k;
+            }
         }
 
-        const block_q3_K * bxi = (const block_q3_K *) x + kbx0 + i*stride;
+        constexpr int rows_per_warp = warp_size / 4;
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nwarps*rows_per_warp) {
+            int i = i0 + threadIdx.y*rows_per_warp + threadIdx.x/4;
 
-        const int x_ql_0 = get_int_b2(bxi->qs,    kqsx);
-        const int x_qh_0 = get_int_b2(bxi->hmask, kqsx % (QI3_K/2)) >> (4 * (kqsx / (QI3_K/2)));
+            if (fallback) {
+                i = min(i, i_max);
+            }
+
+            const block_q3_K * bxi = (const block_q3_K *) x + kbx0 + i*stride;
+
+            const int ksc = threadIdx.x % 4;
+
+            const int ksc_low = ksc % (QI3_K/8);
+            const int shift_low = 4 * (ksc / (QI3_K/8));
+            const int sc_low = (get_int_b2(bxi->scales, ksc_low) >> shift_low) & 0x0F0F0F0F;
+
+            const int ksc_high = QI3_K/8;
+            const int shift_high = 2 * ksc;
+            const int sc_high = ((get_int_b2(bxi->scales, ksc_high) >> shift_high) << 4) & 0x30303030;
+
+            const int sc = __vsubss4(sc_low | sc_high, 0x20202020);
+            const float d = bxi->d;
 
 #pragma unroll
-        for (int l = 0; l < QR3_K; ++l) {
-            const int k = (kqsx/8)*32 + l*8 + kqsx % 8;
-
-            const int x_ql_k =  (x_ql_0 >> (2*l))       & 0x03030303;
-            const int x_qh_k = ((x_qh_0 >>    l)  << 2) & 0x04040404;
-
-            const int x_qs_k = __vsubss4(x_ql_k | x_qh_k, 0x04040404);
-
-            x_qs[i*sram_stride + k] = x_qs_k;
-        }
-    }
-
-    constexpr int rows_per_warp = warp_size / 4;
-#pragma unroll
-    for (int i0 = 0; i0 < I; i0 += nwarps*rows_per_warp) {
-        int i = i0 + threadIdx.y*rows_per_warp + threadIdx.x/4;
-
-        if (fallback) {
-            i = min(i, i_max);
-        }
-
-        const block_q3_K * bxi = (const block_q3_K *) x + kbx0 + i*stride;
-
-        const int ksc = threadIdx.x % 4;
-
-        const int ksc_low = ksc % (QI3_K/8);
-        const int shift_low = 4 * (ksc / (QI3_K/8));
-        const int sc_low = (get_int_b2(bxi->scales, ksc_low) >> shift_low) & 0x0F0F0F0F;
-
-        const int ksc_high = QI3_K/8;
-        const int shift_high = 2 * ksc;
-        const int sc_high = ((get_int_b2(bxi->scales, ksc_high) >> shift_high) << 4) & 0x30303030;
-
-        const int sc = __vsubss4(sc_low | sc_high, 0x20202020);
-        const float d = bxi->d;
-
-#pragma unroll
-        for (int l = 0; l < int(sizeof(int)); ++l) {
-            x_df[i*sram_stride + sizeof(int)*ksc + l] = d*packed_s8(sc, l);
+            for (int l = 0; l < int(sizeof(int)); ++l) {
+                x_df[i*sram_stride + sizeof(int)*ksc + l] = d*packed_s8(sc, l);
+            }
         }
     }
 }

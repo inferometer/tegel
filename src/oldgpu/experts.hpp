@@ -40,14 +40,12 @@ public:
         int max_rows = 0;
         int own_rows = 0;                                    ///< chunks of more rows borrow places (ready); 0: none does
         uint64_t lent_bytes = 0;                             ///< what the owner's buffers for such a chunk take on the main card (lent)
-        /// When a chunk's loan ends, every place a loan can take is given out anew, not only those it took: to the experts the
-        /// written tokens miss first, which are streamed to the card anyway. Elsewhere a miss needs 1.5 times a resident's use,
-        /// and after a read every resident has the prompt's rows behind it, so a reply's own experts get on the card through
-        /// emptied places only. Measured on an RTX 2070: 2 to 4.5 points more of a 64-token reply's experts on the card.
-        bool reply_places = false;
         uint64_t picture_bytes = 0;                          ///< what the owner's picture encoder may borrow of the main card at most (lend_pictures; the experts of those places keep a copy in RAM); 0: it has none
         bool full_chunks = false;                            ///< the context holds more than one chunk of max_rows
         double half_life = core::ExpertHeat::kHalfLife;      ///< tokens in which a use of an expert loses half its weight
+        /// What a use by a prompt's row counts beside a written token's. A read leaves its experts with hundreds of uses, and
+        /// one the reply misses needs 1.5 times a resident's: under 1, a reply's own experts get on the card while it is written.
+        double prompt_use = 1.0;
         int device = 0;
         int helper = -1;                                     ///< the helper card
         std::vector<std::pair<int32_t, int32_t>> ranked;     ///< (layer here, expert), most used first, every pair
@@ -183,9 +181,8 @@ private:
     /// Divides what a layer misses while decoding, the CPU's remaining in `missed`: a card takes as many as its link brings
     /// while the CPU computes the others.
     std::vector<std::vector<Group>> share(int layer, std::vector<Group>& missed);
-    /// Whether an expert reaches side `i` within a layer's other work. Then an expert in RAM gets a place of its card while
-    /// decoding as a layer sends it there (stay), otherwise by begin()'s uploads, as every expert in the file does.
-    bool quick(size_t i) const { return !share_.empty() && share_[i].link_us().front() <= kLayerUs; }
+    /// How long begin()'s uploads still have a side's link: they went first.
+    double uploads_us(size_t i, int layer) const { return sides_[i]->card.uploads().under_way() * share_[i].link_us()[static_cast<size_t>(layer)]; }
     /// What else a chunk's layer brings over a side's link, in experts: the helper's rows, or its results on the main card.
     /// Those of a short chunk come through host memory, and are few.
     double beside_uploads(size_t side, int layer, int rows) const {
@@ -223,7 +220,6 @@ private:
     static constexpr uint64_t kFreeBesideCopies = uint64_t{11} << 30;
     static constexpr int64_t kTailSpare = 8 << 20;   ///< of the places: what the K/V's part and theirs lose to whole pages
     static constexpr uint8_t kByStream = 1, kByUpload = 2;   ///< arriving_
-    static constexpr double kLayerUs = 400.0;    ///< a layer's other work on a card while decoding
     static constexpr int kAheadRows = 512;
     static constexpr int kStreamPairs = 6;       ///< a prompt's expert with fewer pairs costs less on the CPU than its copy
     static constexpr int kSharedRows = 64;       ///< without longer chunks no prompt needs the rounded products

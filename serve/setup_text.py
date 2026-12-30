@@ -139,10 +139,15 @@ def preset(p: dict) -> str:
     return text + rest(p)
 
 
+LITTLE_RAM = 4096                           # MiB left to other programs under which a choice says so
+
+
 def rest(p: dict) -> str:
     """What is not plain good about a choice of settings."""
     cards = "the card" if len(p["fit"]["cards"]) == 1 else "the cards"
+    little = p.get("ram-left", LITTLE_RAM) < LITTLE_RAM
     return (f". {verdict(p['fit'])}" if p["fit"]["fit"] != "good" or p["fit"].get("near") else "") + (
+        f". About {p['ram-left'] / 1024:.0f} GB of RAM stay for other programs" if little else "") + (
         f". Close other programs before the start: they use {memory(p['busy'])} of {cards}" if p.get("busy") else "")
 
 
@@ -216,7 +221,8 @@ def chats(model: str, port: int, writes: dict, drives: list[dict]) -> dict:
                 "sizes": [{"id": str(n), "title": f"{n} GB", "text": f"about {int((n << 30) // writes['chat'])} chats of {many} tokens"} for n in d["sizes"]]}
     return {"title": "Also keep chats on disk", "folder": "Another folder",
             "page_folder": "For another folder, set conversation-cache-dir in the settings file afterwards.",
-            "text": ["Tegel keeps chats in RAM until it ends or RAM runs short. On disk they are still there after a restart.",
+            "text": ["Tegel keeps chats in RAM until it ends or RAM runs short. On disk they are still there after a restart, except chats "
+                     f"of less than about {round(disk.SHORT, -3):,} tokens: those are not saved, and Tegel reads them again.",
                      f"Writing wears an SSD. {model} writes about {gb(writes['light'])} a day with two chats of {many} tokens, and about {gb(writes['heavy'])} "
                      "with agents all day (from two days of one user's log). A smaller limit keeps fewer chats but writes as much. All of this is calculated.",
                      "If RAM often runs short, more RAM is the better answer: chats in RAM write nothing. Next best is a hard disk you already have, then a "

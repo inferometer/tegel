@@ -173,13 +173,16 @@ bool Stage::buffers(std::string& err) {
     for (const Layer& l : layers_)
         if (!s_.half_cores && l.kind == 'E' && has_columns(l.out)) other = std::max<size_t>(other, other_form_bytes(l.out));
     if (other > 0 && !(take(spare_, other, "room for a matrix's other form", err) && (counting_ || good(cudaMemset(spare_, 0, other), "room for a matrix's other form", err)))) return false;
-    if (s_.window > 1 && !(take(before_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(shape_.scan_floats() + shape_.conv_floats()) * 4, "a window's state", err) &&
-                           take(window_proj_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(s_.window) * static_cast<size_t>(shape_.proj()), "a window's state", err)))
-        return false;
-    if (!(take(proj_, P * std::max({static_cast<size_t>(shape_.proj()), q, static_cast<size_t>(g_.n_ff_shexp)}), what, err) &&
+    if (s_.window > 1 && !take(before_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(shape_.scan_floats() + shape_.conv_floats()) * 4, "a window's state", err)) return false;
+    // a window's rows of the projection, which keep() reads, lie in a piece's rows behind those a decoded feed uses: 23 mixers with
+    // 16 rows each fit there
+    const size_t window = static_cast<size_t>(s_.window), Q = s_.window > 1 ? std::max(P, window * static_cast<size_t>(n_mamba_ + 1)) : P;
+    const size_t widest = std::max({static_cast<size_t>(shape_.proj()), q, static_cast<size_t>(g_.n_ff_shexp)});
+    if (!(take(proj_, Q * widest, what, err) &&
           take(in_, P * std::max(cols, 2 * kv), what, err) && take(steps_, P * static_cast<size_t>(shape_.heads) * 2, what, err) &&
           take(mix_, P * std::max(inner, q), what, err)))
         return false;
+    window_proj_ = proj_ + window * widest;
     if (n_attn_ > 0) {
         // a call's few rows, or as many as a fixed scratch holds of a long context
         const size_t row = attend_scratch_bytes(1, s_.context, g_.n_head_kv);

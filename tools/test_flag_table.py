@@ -6,6 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from serve import setup_disk  # noqa: E402
 from serve.flag_table import facts, load  # noqa: E402
 from tools.flags import docs_out, gen  # noqa: E402
 from tools.flags.help_text import block_lines  # noqa: E402
@@ -25,6 +26,12 @@ class FlagTable(unittest.TestCase):
         self.assertEqual(set(re.findall(r'a == "--([a-z-]+)"', source)), set(launcher))
         self.assertEqual(set(re.findall(r'joined\("--([a-z-]+)"\)', source)),
                          {key for key, entry in launcher.items() if facts(entry).get("eq")})
+
+    def test_the_shortest_saved_chat_is_the_engines(self):
+        # setup says it to the user, and the table's text to whoever changes it
+        floor = re.search(r"disk_min_tokens\(\) const \{ return (\d+); \}", (ROOT / "include/basalt/model/adapter.hpp").read_text(encoding="utf-8"))
+        self.assertEqual(int(floor.group(1)), setup_disk.SHORT)
+        self.assertIn(f"({setup_disk.SHORT} for most)", load()["engine"]["conversation-cache-disk-min-tokens"]["doc"]["default"])
 
     def test_a_broken_entry_is_named(self):
         models = ["one", "two"]

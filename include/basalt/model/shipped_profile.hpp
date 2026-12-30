@@ -3,6 +3,7 @@
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/shipped_profiles.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -59,6 +60,7 @@ inline bool resolve_shipped_profile(const core::Json& meta, const ModelAdapter& 
         const std::string prof = profile_dir + "/" + key + ".prof";
         uint64_t bytes = 0;
         if (!key.empty() && platform::file_size(prof, bytes) && bytes > 0) expert_profile = prof;
+        else if (!key.empty()) log::info("basalt load", "no expert profile for %s in data/profiles", key.c_str());
     }
     return true;
 }
