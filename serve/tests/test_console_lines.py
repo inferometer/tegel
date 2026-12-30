@@ -223,6 +223,13 @@ class Hardware(unittest.TestCase):
         self.assertEqual(hw["cpu_ccd"], [20.0, 50.0])
         self.assertEqual(hw["ram_parts"], {"experts": 60 << 30, "page_cache": 20 << 30, "other": 40 << 30})
         self.assertNotIn("cpu_cores", hw)
+
+        def ram(info):
+            return hardware_view(now, static, info, cards, l3)["ram_parts"]
+        self.assertEqual(ram({"experts_ram_bytes": 17 << 30}), {"experts": 17 << 30, "page_cache": 20 << 30, "other": 83 << 30})
+        self.assertEqual(ram({"experts_ram_bytes": 200 << 30})["other"], 0)                             # never more than is in use
+        self.assertEqual(ram({"ram_experts_mib": 0})["experts"], 0)
+        self.assertEqual(ram({}), {"experts": None, "page_cache": 20 << 30, "other": 100 << 30})        # not said: no 0
         bare = hardware_view({"gpus": [{"index": 0}], "ram_used": 1, "ram_cached": None}, {}, {}, {}, [])
         self.assertEqual((bare["cpu_ccd"], bare["ram_parts"], bare["gpus"][0]["expert_slots"]), (None, None, None))
 
