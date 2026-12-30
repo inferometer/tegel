@@ -50,7 +50,7 @@ The last two are dense: they have no experts.
 | [22 Lookup drafting](#22-lookup-drafting) | yes | yes (g) | yes | yes | **COULD** | yes (h) | yes (h) |
 | [22 Copies read as a prompt](#22-lookup-drafting) (a flag, changes output) | yes | yes (q) | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** |
 | [23 Keep and replay recurrent state](#23-keep-and-replay-recurrent-state) | yes | yes | yes | yes | **COULD** | yes | - |
-| [24 The model's own drafter](#24-the-models-own-drafter) | yes | **COULD** | **COULD** | - | **COULD** | yes | yes |
+| [24 The model's own drafter](#24-the-models-own-drafter) | yes | **COULD** | yes | - | **COULD** | yes | yes |
 | [24 Draft with a part of the output matrix](#24-the-models-own-drafter) | yes | - | - | - | - | yes | **COULD** |
 | [25 Read n-gram rows ahead](#25-read-n-gram-rows-ahead) | yes | yes | - | - | - | - | - |
 | [26 Page-locked memory](#26-page-locked-memory-huge-pages) | yes | yes | yes | yes | yes | yes | yes |
@@ -1525,9 +1525,9 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   shared, `src/oldgpu/window.hpp`. Inkling needs its tails and rings.
 
 ### 24 The model's own drafter
-- **Have it:** Qwen4 (`--mtp`), 27B (MTP layer), Muse (DFlash 2). 27B on RTX 3070 with RTX 2070 SUPER, 640 tokens before: 21.9 to 35.2 tok/s
+- **Have it:** Qwen4 (`--mtp`), 27B (MTP layer), Muse (DFlash 2), NemoChonk (DFlash 2, `--mtp`). 27B on RTX 3070 with RTX 2070 SUPER, 640 tokens before: 21.9 to 35.2 tok/s
   (15ebd9db8). Qwen4 on a GTX 1080: code 18.7 % faster, prose 6.5 % slower. The policy must be able to stop.
-- **Gaps:** a pack with a drafter is refused for Flash-Next. NemoChonk's release has a draft block, its GGUF does not. Inkling's drafter runs only on
+- **Gaps:** a pack with a drafter is refused for Flash-Next. NemoChonk's release has a draft block, its GGUF does not; it takes the block drafter below. Inkling's drafter runs only on
   newer cards; on one 8 GB card a loss is calculated. Nemotron's pack has none.
 - **Part of the output matrix:** a draft needs only frequent tokens. 27B reads the first 65,536 rows, Qwen4 a list. Muse's drafter reads all 202,048.
   Qwen4's list of 24,000 tokens is joined by the last 4,096 tokens of the chat. Measured on ten written agent turns (questions made up around
@@ -1541,12 +1541,18 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   494 MiB kept free with chunks of 8,192 tokens (calculated): its matrices in 4 bits, 36,864 rows of the output matrix (the list's and the
   chat's own) and 11 MiB for a checkpoint's copy of its context. The windows' prices are timed at the start, every row with another token, since the
   same tokens again would find their experts on the card. Code: `src/models/mistral5/oldgpu/drafter.*`, `src/model/window_prices.*`.
-  The first build (3e69ecce1: drafter on the main card, the faster of two times a width, up to 7 drafts asked for, a gain of 3 % asked) on an RTX 3070 with an
-  RTX 2070 SUPER as helper, UD-Q4_K_XL, FP16 K/V, context 36,864, 256 tokens written after 16,427 to 17,675 read cold, greedy, equal texts, in the order plain, lookup,
-  drafter, drafter, lookup, plain, tok/s: chat 51.7 51.3 51.4 47.9 51.3 51.9, code 54.2 57.1 63.4 63.9 57.9 54.3, prose 51.9 55.2 56.7 57.4 55.9 54.3. A further
-  row cost about 9 ms there beside 19 for a step of one, a draft 2.3. The policy replayed on the host over recorded drafts of 15 replies at those costs gives the lookup's
-  speed +1 % (chat), +10 (code), +2 (prose) for that build, and +4, +13 and +3 with the middle of nine times, two drafts more than the last window kept, and no gain
-  asked for; a chat whose drafts were made to fail half the time -3.4 and -2.4 % (calculated, 200 orders of the texts; the new build is not timed yet).
+  The figures are on [the model's page](../models/mistral5.md): code 11 to 15 % faster than the lookup alone, a story 3 to 8 %,
+  chat -1 to +5 %. The first build (3e69ecce1) had it on the main card, whose prompt chunks fell from 8,192 to 4,096 rows for want
+  of 63 MiB: 17,673 tokens then took 10.1 s in place of 8.7, more than the drafts won back.
+  - **What a step costs** (`--draft-log`, helper, FP16 K/V, 67a712ca5): 19.1 ms for one row, 27.4 for two, 35.5 for three, 42.5
+    for four, and 2.4 for the drafter after every step. A lost draft costs no more than a kept one (two rows 27.6 and 27.3 ms),
+    and taking the recurrence back 0.1 to 0.3 ms. A draft pays from a chance of about 0.4. So it is asked for 3 drafts: over the
+    recorded tokens of 15 replies a fourth to seventh gave less than its rows cost, except in reasoning (calculated).
+  - **Tried over the same recorded tokens, not taken** (calculated, differences under 2 points are the replay's own spread).
+    Skipping the drafter's pass after steps that took no draft: one step long it changes nothing, longer pauses lose up to 3
+    points, because a low first chance says little about the next (after one under 0.42 the next is over it in 66 % of chat). The
+    selector's pair scores times 0.6, which Basalt does for Qwen4 (15ac95124): the same share of drafts held, 0.609 of the first
+    ones in chat. Qwen4 was not tried here.
 - **A block drafter for Qwen4 (DFlash 2):** `--mtp FILE` also takes a block drafter as a pack of its own (0.42 GB; 224 MiB on the card with the
   head, its selector's codebooks stay in RAM). Code: `src/oldgpu/dflash2.*` (shared with Muse), `block_pack.*` and `block_span.hpp` there, `block_*` in Qwen4's runtime.
   The text is plain decode's. RTX 2070 SUPER alone, UD-IQ4_XS, prompts of 2,078 to 2,244 tokens, 256 written, two starts a side in the order A B B A

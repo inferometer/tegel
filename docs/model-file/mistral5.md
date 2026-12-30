@@ -182,7 +182,9 @@ What an old-GPU build needs, measured with the Q8_0 pack (49.66 GiB on disk) on 
 
 ### A drafter for the GGUF pack
 
-An old-GPU build drafts for this pack with a file beside it ([what it does](../models/mistral5.md#on-rtx-20-and-rtx-30-cards)):
+An old-GPU build drafts for this pack with a file beside it ([what it does](../models/mistral5.md#on-rtx-20-and-rtx-30-cards)). You make it
+from the public drafter; Tegel ships neither. Both are under the Mistral 5 Ecosystem Open-Weight License, a modified MIT: read its terms first and
+keep its notice with a copy you pass on.
 
 ```sh
 uv tool run --from huggingface-hub hf download tlwu/NemoChonk-Nano-95B-A7B-DFlash2 --local-dir NemoChonk-DFlash2
