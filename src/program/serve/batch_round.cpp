@@ -581,8 +581,7 @@ bool Runtime::batch_round() {
     // windows longer than a session's part of a batch: each in its turn, or a row of each together
     const int part = slot_session(act[0]).batch_session_rows();
     const bool choice = part > 0 && n_act > 1 && !any_reading && slot_session(act[0]).max_window() > part;
-    const int in_class = 4 * n_act;   // each number of slots up to four is a class of its own
-    const bool in_turn = choice && (o.reproducible || spolicy.draft(in_class));
+    const bool in_turn = choice && (o.reproducible || spolicy.in_turn(n_act));
     const bool spec = !bandits || slot_session(act[0]).full_draft_windows(n_act) || spolicy.draft(n_act);
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;

@@ -396,6 +396,8 @@ private:
 class SpecPolicy : public RoundArms {
 public:
     bool draft(int slots) { return first(slots); }
+    /// The same where a pass takes one row of a slot: 2, 3 and 4 slots, which share a class above, each have their own.
+    bool in_turn(int slots) { return first(slots > 1 ? 4 * slots : slots); }
 };
 
 /// How many draft rows a batch round takes (for full_draft_windows or measured MoE models), from a calibrated cost of a
