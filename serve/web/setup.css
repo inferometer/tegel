@@ -42,6 +42,7 @@
 .box { margin: 0 0 24px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 8px; }
 .acts + .box { margin-top: 24px; }
 .acts { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
+.acts .btn { flex: 0 1 auto; padding: 6px 14px; line-height: 1.3; text-align: start; white-space: normal; }
 .acts .btn:disabled { opacity: .4; cursor: default; }
 .wiz .tick { display: flex; align-items: center; gap: 10px; margin: 18px 0 6px; color: var(--fg); cursor: pointer; }
 .tick input { accent-color: var(--accent); }
