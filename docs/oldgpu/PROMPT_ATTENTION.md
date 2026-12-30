@@ -4,19 +4,29 @@ For old-GPU builds on RTX 20 and RTX 30 cards. When the engine reads a long part
 attention's products run on the cards' FP16 tensor cores. FP16 holds 11 bits of a value, so queries and softmax weights must be
 rounded, and there are two ways to do it:
 
-- **`accurate`** (default): each value as two FP16 terms, the value and what its rounding left, and a product for each. The sums
+- **`accurate`**: each value as two FP16 terms, the value and what its rounding left, and a product for each. The sums
   are FP32. The result is within FP32's own error of the unrounded sums.
 - **`fast`**: each value rounded to FP16 once. Fewer products, so a long prompt is read sooner, and the output changes a little.
 
+**`auto`**, the default, is the model's own choice: `fast` for Qwen4-35B-A3B (since Tegel 0.16.0; before that it was `accurate`), and
+`accurate` for Gemma 4 and Qwen3.8-Flash-Next. On these cards a form that you name is always taken, or refused where
+the model lacks it.
+
 Rows the model writes, and prompt parts of up to 64 tokens, do not depend on the flag. On GTX cards, and on RTX cards that run
-beside one, the attention is FP32 and the flag changes nothing. The engine's start line says which form runs. Conversations
-stored on disk with one setting are not read with the other.
+beside one, the attention is FP32 and the flag changes nothing. The engine's log says at the start which form runs,
+and `rounding` in `/v1/status` and in a benchmark's result names `prompt-attention` where it is `fast`. A chat that Qwen4-35B-A3B stored on
+disk with one form is not read with the other: its next message reads the whole chat again, once.
+That holds for its chats from before 0.16.0 too, unless the server runs with `accurate`. Chats from GTX cards are read as before.
 
 A figure below is measured on the card named. Where a figure is missing, it has not been measured yet.
 
 ## Qwen4-35B-A3B
 
-| | `accurate` | `fast` |
+`fast` is the default where every card of the run is an RTX 20 or RTX 30. It reads sooner, and in our tests nothing was lost up to 32,000
+tokens. At 60,000 tokens it is outside our limits: a small loss there is not ruled out. If you work with contexts far beyond 32,000 tokens, you
+can choose `accurate`: `--prompt-attention accurate`, or `"prompt-attention": "accurate"` in `basalt_config.json`.
+
+| | `accurate` | `fast` (default) |
 | --- | --- | --- |
 | Off the FP32 sums (kernel test) | within 2e-5 | one FP16 rounding |
 | Reading 8,192 tokens, RTX 3060 12 GB at 100 W, UD-IQ4_XS | 2,360 tok/s | 2,415 tok/s (+2.3 %) |
@@ -24,7 +34,7 @@ A figure below is measured on the card named. Where a figure is missing, it has 
 | Reading 8,192 tokens, RTX 3070 at 220 W on PCIe 4.0 x8, UD-IQ4_XS | 3,958 and 3,908 tok/s | 4,091 and 4,102 tok/s (+4.1 %) |
 | Reading 16,384 tokens, same card | 3,779 and 3,769 tok/s | 3,949 and 3,953 tok/s (+4.7 %) |
 | Reading 4,115 new tokens after 17,490 kept, RTX 2070, in a served chat | 2.09 s | 1.99 s (5 % faster) |
-| Accuracy against the exact arithmetic | the reference | inside the limits on 136 conversations and at 16,000 and 32,000 tokens; outside at 60,000 (KLD +0.0016, at most +0.0030 for a limit of +0.0020) |
+| Accuracy against the exact arithmetic | the reference | inside the limits on 136 conversations and at 16,000 and 32,000 tokens; outside at 60,000 (KLD +0.0016, at most +0.0030 for a limit of +0.0020; best token -0.04 points, at least -0.38 for a limit of -0.30) |
 
 The RTX 3070's values are one start each in the order `accurate`, `fast`, `fast`, `accurate`, 16-bit K/V. The 128 tokens written
 after each prompt differed too, although the flag does not touch single tokens: 75.9 and 77.4 tok/s against 78.7 and 78.5 after
@@ -40,7 +50,7 @@ Details and the table of every depth: [precision](../precision/qwen4-35b-a3b.md)
 
 ## Gemma 4 26B A4B
 
-`accurate` is the default. `fast` gains more here than on Qwen4, and it missed one of the two limits on long prompts, by
+`accurate` is the default (`auto`). `fast` gains more here than on Qwen4, and it missed one of the two limits on long prompts, by
 the width of the measurement and not by a measured loss; so it is worth trying where prompts are long.
 
 | | `accurate` | `fast` |

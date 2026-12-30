@@ -400,10 +400,11 @@ in both): 8,192 tokens 2,286 to 2,329 tok/s (+1.9 %), 16,384 tokens 2,320 to 2,3
 (`qsa_select_cores_kernel`) takes the idea of Basalt-Ampere's `block_scores_bf16_kernel`, itself adapted from ninfer's
 `indexer_score_tile` (Apache-2.0), and is written new too; both are in `THIRD_PARTY_LICENSES`. GTX cards keep the exact scores.
 
-The long-chunk attention keeps queries and softmax weights as the sum of two FP16 halves, which matches the FP32
-attention to 2e-5 at four products a key. Basalt's rounds them once, and the kernel has that form too
-(`QsaAttnPlan::one_rounding`); no model takes it unasked, and `--prompt-attention fast` asks for it on Qwen4-35B-A3B.
-Qwen4 took it for one release: against the exact arithmetic it passed at
+The long-chunk attention has two forms (`--prompt-attention`). `accurate` keeps queries and softmax weights as the sum of
+two FP16 halves, which matches the FP32 attention to 2e-5 at four products a key. `fast` rounds them once, as Basalt's
+does (`QsaAttnPlan::one_rounding`). Since Tegel 0.16.0 `fast` is the default of Qwen4-35B-A3B where every card of the
+run has the tensor cores (`shape::attention_once`), 4.1 to 4.7 % faster at reading on an RTX 3070; its price is at long
+contexts: against the exact arithmetic it passed at
 16,000 and 32,000 tokens (KLD at most +0.0005 and +0.0006, 995 rows spread over each of nine texts) and failed at
 60,000 (+0.0016, at most +0.0030 against a limit of +0.002; best token at least -0.38 points against -0.3; eight texts,
 the two that are many chats in a row carry most of it). One rounding only for rows before position 32,768 was tried
@@ -419,7 +420,7 @@ tokens, -0.0023 +- 0.0012 at 32,000, -0.0019 +- 0.0027 at 60,000; two codes hidd
 that is many chats in a row, so only the paired difference says something; and the FP32 reference has the new code's
 order of the softmax stages, which may be why one rounding is nearer to it than two halves were. The kernel serves
 every model of this runtime with 256-wide heads, and the runtime says which form a model takes
-(`shape::attention_once_offered`: the flag is refused for Flash-Next): the figures here are Qwen4's. Flash-Next kept the two halves throughout: with
+(`shape::attention_once_offered`: `fast` is refused for Flash-Next): the figures here are Qwen4's. Flash-Next kept the two halves throughout: with
 one rounding its KLD held (upper bound +0.0004 over eight reads) but its best token did not at 32,000 tokens (-0.67
 points, lower bound -1.11 over 597 rows, against a limit of -0.3).
 

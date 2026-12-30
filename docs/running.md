@@ -290,7 +290,8 @@ on, the one kept is logged when a newer one replaces it. Its next turn may read 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder: a loaded one
 after five minutes without a request, any when it has to leave RAM, when the model goes to sleep and at exit. A crash costs one read of the
 turns since the last save. [SSD wear](oldgpu/SSD_WEAR.md) says how much that writes. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
-they were made with (a server with another `--kv` neither reads nor removes them, except to keep the budget), and checked by hash; a bad file is deleted. They hold the text of your chats, readable by your own user only
+they were made with (a server with another `--kv`, or for Qwen4 on an older card another form of `--prompt-attention` or `--row-inputs`, neither reads nor removes
+them, except to keep the budget), and checked by hash; a bad file is deleted. They hold the text of your chats, readable by your own user only
 (0600); [where they lie and how to delete them](oldgpu/SSD_WEAR.md#where-they-lie-and-who-can-read-them). The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A chat restored this way can go on with other words than one that was never restarted: what is taken up ends at the last prompt, so the
@@ -416,6 +417,8 @@ Servers of one model may share the folder: each resumes what the others stored t
 Qwen4 on an older card, they run the same block drafter (`--mtp`) or all run without one: its context is a part of a stored chat.
 On cards before Blackwell, chats stored before commit 65d0a12e7 (28 December 2026) are read again once: their files do not say how the K/V is
 laid out, so no server takes them. They count for the budget until newer ones push them out, or until you delete the folder.
+The same holds once for Qwen4-35B-A3B's chats from before Tegel 0.16.0 when every card of the run is an RTX 20 or RTX 30: they were read with
+`--prompt-attention accurate`, the default of that time, and it is `fast` now. A server with `accurate` still takes them.
 `409` says the model is not loaded or asleep, or has no cache; `503` that the engine cannot be asked and `504` that it did not answer in
 time. A clear already sent still runs. A retry waits for the earlier reply before sending another clear. If that
 wait uses the timeout, the server returns `504` without sending the retry.
