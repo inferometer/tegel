@@ -46,15 +46,16 @@ a GTX 10 card.
   decoding. `--spec N` sets the window (2 to 8), `--spec 0` or `--suffix-draft 0` turns it off.
 - **Drafter:** the pack holds none; `--mtp FILE` takes one from a file of its own, made from the public DFlash 2 drafter
   ([tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2), under the model's license) as the
-  [model file](../model-file/mistral5.md#a-drafter-for-the-gguf-pack) page says. It proposes up to 3 tokens a pass, which the model checks in one
-  window; a copy the lookup finds may take a window of up to 8 rows instead. The tokens stay those of plain decoding: a row of a window has
-  the bits of a single row, and the recurrent state goes back to the last token that held. The drafter lies on the second card, with a
-  helper as on the split, and takes the places of about 150 experts there (494 MiB kept free, calculated), those used least; the split's
-  layers divide by what is left. On a single card of 8 GB that is a fifth of the experts or more, prompts may be read in shorter chunks,
-  and the start warns. The start times each width of a window and a draft nine times (about 3 s), and drafting pauses where it does not pay;
-  `--reproducible` skips the timing. A kept chat keeps the drafter's context; a checkpoint taken inside a long
-  prompt on the split has none, and drafts then begin with the tokens that follow it. With `--max-running` it drafts for a chat that
-  writes alone.
+  [model file](../model-file/mistral5.md#a-drafter-for-the-gguf-pack) page says. It proposes up to 3 tokens a pass, which the
+  model checks in one window; a copy the lookup finds may take the window instead, a wider one with `--spec 8`. The tokens
+  stay those of plain decoding: a row of a window has the bits of a single row, and the recurrent state goes back to the last
+  token that held. The drafter lies on the second card, with a helper as on the split, and takes the places of about 150
+  experts there (494 MiB kept free, calculated), those used least; the split's layers divide by what is left. On a single
+  card of 8 GB that is a fifth of the experts or more, prompts may be read in shorter chunks, and the start warns. The start
+  times each width of a window and a draft nine times (about 3 s), and drafting pauses where it does not pay;
+  `--reproducible` skips the timing. A kept chat keeps the drafter's context; a checkpoint taken inside a long prompt on the
+  split has none, and drafts then begin with the tokens that follow it. With `--max-running` it drafts for a chat that writes
+  alone.
 - **Several chats at once:** one request runs at a time unless `--max-running N` (2 to 4, with `--serve`) asks for more; a
   larger N runs 4, with a warning. Each
   chat then has its own recurrent state on the cards (30 MiB), and as much is kept free for its checkpoint; the start line says

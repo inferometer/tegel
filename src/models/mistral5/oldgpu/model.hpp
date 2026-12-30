@@ -148,9 +148,9 @@ private:
     static constexpr int kChunk = 4096, kLongChunk = 8192;   ///< a prompt's rows at a time; the longer where the context holds more
     static constexpr int kDrafted = 3;           ///< the most drafts asked of the drafter: over recorded replies further ones cost chat, prose and tool calls more than they gave
     static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gives back what a long one took
+    static constexpr int kWindow = 8;    ///< rows a decoded feed has at most
 
 public:
-    static constexpr int kWindow = 8;    ///< rows a decoded feed has at most
     static constexpr int kMostChats = 4;   ///< conversations side by side (--max-running)
 
 private:

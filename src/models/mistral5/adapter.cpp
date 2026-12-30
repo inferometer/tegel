@@ -119,9 +119,9 @@ public:
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
 #else
-        // without a drafter a server's windows hold what a reply repeats of its conversation (prompt lookup)
-        if (!o.spec_given && !o.mtp.empty()) o.spec = oldgpu::Model::kWindow;
-        else if (!o.spec_given && o.serve && o.suffix_draft > 0 && !o.reproducible) o.spec = 4;
+        // a drafter's tokens (--mtp), and in a server what a reply repeats of its conversation (prompt lookup). Wider windows
+        // take room on the main card, which can cost a long context its longer prompt chunks
+        if (!o.spec_given && (!o.mtp.empty() || (o.serve && o.suffix_draft > 0 && !o.reproducible))) o.spec = 4;
 #endif
         return std::nullopt;
     }
