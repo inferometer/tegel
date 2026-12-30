@@ -53,7 +53,7 @@ def model_parts(mf: ModelFile, meta: dict) -> dict:
         part = ("engram" if name == TABLE else "draft" if name.startswith(draft) else
                 "vision" if name.startswith(("v.", "mm.")) else "trunk")
         sizes[part] += tensor["bytes"]
-    for part, section in (("experts", "experts"), ("draft", "mtp/experts"), ("vision", "vision/mmproj")):
+    for part, section in (("experts", "experts"), ("draft", "mtp/experts"), ("draft", "dflash2"), ("vision", "vision/mmproj")):
         if section in mf.sections:
             sizes[part] += mf.sections[section][1]
     parts = {part: {"bytes": n} for part, n in sizes.items() if n}
@@ -97,13 +97,20 @@ def pack_facts(mf: ModelFile, meta: dict) -> dict:
 
 
 @functools.lru_cache(maxsize=8)
-def draft_file(path: str) -> tuple[int, dict]:
-    """A separate drafter pack's size on disk and its draft part."""
+def draft_file(path: str) -> tuple[int, dict, str]:
+    """A separate drafter pack's size on disk, its draft part, and what it is: a block drafter or a model's draft layer."""
     try:
         mf = ModelFile(path)
-        return mf.total_bytes, model_parts(mf, json.loads(mf.read("meta"))).get("draft") or {}
+        method = "dflash2" if "dflash2" in mf.sections else "mtp"
+        return mf.total_bytes, model_parts(mf, json.loads(mf.read("meta"))).get("draft") or {}, method
     except (OSError, ValueError, KeyError):
-        return 0, {}
+        return 0, {}, "mtp"
+
+
+def drafter_method(args: list[str], info: dict) -> str | None:
+    """What a running engine's `--mtp` file drafts with; None without one, and where its windows have no room for a draft."""
+    path = flag_value(args, "--mtp")
+    return draft_file(path)[2] if path and info.get("spec", 0) > 1 else None
 
 
 def placed(parts: dict, info: dict) -> dict:
@@ -138,12 +145,12 @@ def devices(infos: list[dict]) -> list[dict]:
     return [{**facts, **({"used": bus in used} if used else {})} for bus, facts in cards()]
 
 
-def drafting(info: dict, parts: dict, drafter: str | None) -> dict:
+def drafting(info: dict, parts: dict, method: str | None) -> dict:
     """What the engine drafts with; nothing while no engine has said so."""
     if "spec" not in info:
         return {}
-    if info["spec"] > 1 and (drafter or "draft" in parts):
-        return {"spec_decoding": True, **({"spec_method": "mtp"} if drafter else {})}
+    if info["spec"] > 1 and (method or "draft" in parts):
+        return {"spec_decoding": True, **({"spec_method": method} if method else {})}
     return {"spec_decoding": True, "spec_method": "lookup"} if info.get("lookup") else {"spec_decoding": False}
 
 
@@ -170,7 +177,7 @@ def document(svc, replicas, build: dict, max_request_bytes: int) -> dict:
     model = {"served_ids": [svc.model], "format": "other", **svc.about}
     parts = placed(model.get("parts") or {}, info)
     if drafter := flag_value(args, "--mtp"):
-        size, part = draft_file(drafter)
+        size, part, _ = draft_file(drafter)
         if "file_bytes" in model:
             model["file_bytes"] += size
         if part:
@@ -178,7 +185,7 @@ def document(svc, replicas, build: dict, max_request_bytes: int) -> dict:
     if parts:
         model["parts"] = parts
     engine = {"name": "tegel", "backend": "cuda", "source_url": "https://github.com/inferometer/tegel",
-              **{k: build[k] for k in ("version", "commit") if build.get(k)}, **drafting(info, parts, drafter)}
+              **{k: build[k] for k in ("version", "commit") if build.get(k)}, **drafting(info, parts, drafter_method(args, info))}
     runtime = {"slots": slots, "settings": settings(args, info)}
     limits = {"max_concurrency": slots, "max_request_bytes": max_request_bytes}
     if context:

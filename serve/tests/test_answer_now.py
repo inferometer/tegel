@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from serve.benchinfo import about_model, cards, model_parts  # noqa: E402
+from serve.benchinfo import about_model, cards, draft_file, drafter_method, model_parts  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process_lines import info_facts  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -290,6 +290,8 @@ class AnswerNowServer(unittest.TestCase):
             self.engine.spawn = ("basalt", ["--model", "/a/m.basalt", "--kv", "fp4", *args], None, None, None)
             _, _, doc = self.request("/benchinfo")
             self.assertEqual((doc["engine"]["spec_decoding"], doc["engine"].get("spec_method")), want)
+            method = want[1] if args else None
+            self.assertEqual(self.request("/v1/status")[2]["drafting"]["drafter"], method)
         self.assertNotIn("kv_cache_type", doc["runtime"])             # the flag, not what the engine runs with
         self.assertNotIn("/a/", str(doc))
         self.assertEqual(doc["cache"]["cache_buster"], "nonce")
@@ -364,6 +366,15 @@ class AnswerNowServer(unittest.TestCase):
         meta = {"mtp": {"layers": 1}, "tensors": {"mtp.fc.weight": {"bytes": 5}, "dspark.a": {"bytes": 6}, "blk.1.a": {"bytes": 7},
                                                   "v.patch_embd.weight": {"bytes": 3}}}
         self.assertEqual(model_parts(pack("/a/m", {}), meta), {"draft": {"bytes": 11}, "vision": {"bytes": 3}, "trunk": {"bytes": 7}})
+        # a block drafter as a pack of its own, which is not the model's draft layer
+        block = pack("/a/b", {"dflash2": 400, "meta": "{}"})
+        self.assertEqual(model_parts(block, {}), {"draft": {"bytes": 400}})
+        draft_file.cache_clear()
+        self.addCleanup(draft_file.cache_clear)
+        with mock.patch("serve.benchinfo.ModelFile", lambda _path: block):
+            self.assertEqual(draft_file("/a/b"), (7000, {"bytes": 400}, "dflash2"))
+            self.assertEqual(drafter_method(["--mtp", "/a/b"], {"spec": 8}), "dflash2")
+            self.assertIsNone(drafter_method(["--mtp", "/a/b"], {"spec": 1}))
         # a record that is not as expected costs the description, not the start
         self.assertEqual(about_model(pack("/a/m"), {"tensors": {"a": 5}}), {"file_name": "m", "file_bytes": 7000})
 
