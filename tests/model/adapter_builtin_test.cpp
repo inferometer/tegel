@@ -364,8 +364,9 @@ int main(int argc, char** argv) {
         two.mode = program::GpuMode::Split;
         check(program::check_gpu_modes(two, "Qwen4-35B-A3B", gm).empty(), "qwen4exp on old GPUs: gpu-mode split with two cards is taken");
     }
-    for (const char* arch : {"mistral5", "nemotronh"}) {   // --prefill: the longest chunk, in whole pieces of 512 tokens
+    for (const char* arch : {"mistral5", "nemotronh", "hy4flash"}) {   // --prefill: the longest chunk, in whole pieces of 512 tokens
         const model::ModelAdapter* m = model::find_adapter(arch);
+        if (m == nullptr) continue;   // a build without this model
         const auto reads = [&](std::string word, int& chunk) {
             std::string words[] = {"tegel", "--prefill", std::move(word)};
             char* argv[] = {words[0].data(), words[1].data(), words[2].data()};

@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 9f5251dc03112f595d30d784cdfac0494d9a9edbbe089bb241b45013d02fb2d3
+// table sha256 f431c96351b3531798ed55e291fe33789aa456b8438170613f51485287d7f25e
 // models sha256 248d349094d13d75208990c8a03f089c450f515d6bf522fecce85e1d7af1394f
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -117,7 +117,7 @@ BASALT_FLAG(pool_affinity, "--pool-affinity", Choice, true, false, 0x0, 0x0, 0, 
 BASALT_FLAG(pool_workers, "--pool-workers", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ppl_base, "--ppl-base", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ppl_out, "--ppl-out", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(prefill, "--prefill", Custom, false, false, 0xa01, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(prefill, "--prefill", Custom, false, false, 0xa11, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(prefill_cpu_share, "--prefill-cpu-share", F64, false, false, 0xaa9, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(prefill_until, "--prefill-until", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(profile, "--profile", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")

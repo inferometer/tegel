@@ -141,7 +141,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.half_cores = core::devices_tensor_cores(devices);
 
     basalt::oldgpu::LayAsk ask;
-    ask.chunk = static_cast<int>(std::min<int64_t>(kChunk, context_));
+    ask.chunk = static_cast<int>(std::min<int64_t>(req.prompt_chunk > 0 ? req.prompt_chunk : kChunk, context_));   // --prefill
     ask.least_chunk = std::min(kLeastChunk, ask.chunk);
     ask.context = context_;
     ask.two = req.gpus.cards.size() > 1;

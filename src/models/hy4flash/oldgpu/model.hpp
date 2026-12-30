@@ -25,7 +25,7 @@ public:
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
 
-    static constexpr int kChunk = 4096;   ///< a prompt's rows at a time, where the cards have the room
+    static constexpr int kChunk = 4096;   ///< a prompt's rows at a time without --prefill, where the cards have the room
     static constexpr int kWindow = 8;     ///< rows a decoded feed has at most
 
 private:

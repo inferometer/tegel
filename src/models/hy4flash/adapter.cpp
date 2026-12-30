@@ -5,6 +5,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/log.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/json_scan.hpp"
@@ -13,7 +14,6 @@
 #include "models/hy4flash/meta.hpp"
 #include "models/hy4flash/model.hpp"
 #if defined(BASALT_TEGEL_OLDGPU)
-#include "basalt/model/flag_table.hpp"
 #include "models/hy4flash/oldgpu/model.hpp"
 #endif
 
@@ -160,6 +160,11 @@ public:
 
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"f32"}}; }
 #endif
+
+    // --prefill: the longest prompt chunk, on the old-card runtime
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue&, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
+        return row.id == model::Flag::prefill && model::read_prompt_chunk(row, args, o.prompt_chunk, code);
+    }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt hy4flash")) return code;
