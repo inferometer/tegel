@@ -354,16 +354,24 @@ def offer_tune(setup) -> None:
     from serve.bench import BenchError
     from serve.setup import SetupError
     from serve.tune import TuneError, ask_use
-    tuning = setup.tuning()
-    if tuning is None:
+    tuning, offer = setup.tuning(), setup.view()["tune"]
+    if tuning is None or offer is None:
         return
+
+    def later() -> None:
+        say(offer["later"] + "\n")
+        print("  " + paint(offer["command"], "label") + "\n", flush=True)
+    wanted = False
     try:
         tuning.show()
-        say("You can also do it later, with tegel tune.\n")
-        if yes("Tune it now?", False):
+        later()
+        if wanted := yes("Tune it now?", False):
             tuning.run(setup.use or ask_use())
     except (TuneError, SetupError, BenchError, OSError) as e:
-        say("\n", ("The tune did not work: ", "warn"), str(e))
+        say("\n", ("The tune did not work: " if wanted else "Tune cannot be offered now: ", "warn"), str(e))
+        if not wanted:
+            print()
+            later()
     except KeyboardInterrupt:
         say("\nThe tune is stopped. The settings are as they were.")
     print()

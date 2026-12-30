@@ -171,3 +171,45 @@ def test_a_model_with_short_chats_only_is_asked_for_once(pc, monkeypatch, capsys
     assert "a chat of 128K tokens does not fit, 24K does" in shown and "only with chats of up to 24K tokens" in shown
     assert said.count("Set it up all the same? [y/N]") == 2 and pc.view()["state"] == "ready"
     assert json.loads(pc.config.read_text())["models"][0]["max-context"] == 24576
+
+
+@posix
+def test_tune_is_offered_with_its_command_and_only_a_yes_can_fail(pc, tmp_path, monkeypatch, capsys):
+    from serve.tune import TuneError
+    pc.config = tmp_path / "mine.json"
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models/p.basalt").write_bytes(b"ready")
+
+    class Tuning:
+        trials = {"x": None}
+
+        def __init__(self, busy, breaks):
+            self.busy, self.breaks = busy, breaks
+
+        def show(self):
+            if self.busy:
+                raise TuneError("The cards are in use")
+
+        def run(self, use):
+            if self.breaks:
+                raise TuneError("no answer")
+
+    def offered(answers, **how):
+        monkeypatch.setattr(pc, "tuning", lambda: Tuning(**how))
+        monkeypatch.setattr(setup_cli, "ask", lambda q, left=iter(answers): next(left))
+        capsys.readouterr()
+        setup_cli.offer_tune(pc)
+        return " ".join(capsys.readouterr().out.split())
+    pc.use = "mix"
+    monkeypatch.setattr(pc, "tuning", lambda: Tuning(False, False))
+    pc.check()
+    pc.wait()
+    pc.begin("qwen4/UD-IQ4_XS")
+    pc.wait()
+    pc.save("recommended")
+    pc.use = "mix"
+    command = f"tune --config {tmp_path / 'mine.json'}"
+    no, busy, broken = offered(["n"], busy=False, breaks=False), offered([], busy=True, breaks=False), offered(["y"], busy=False, breaks=True)
+    assert command in no and "cannot" not in no and "did not work" not in no
+    assert "Tune cannot be offered now: The cards are in use" in busy and command in busy and "did not work" not in busy
+    assert broken.count(command) == 1 and broken.endswith("The tune did not work: no answer")

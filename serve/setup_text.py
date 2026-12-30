@@ -303,7 +303,7 @@ def config_exists(config: str, another: str) -> dict:
 def tune(command: list[str]) -> dict:
     """`command`: the one that starts the server."""
     return {"text": "Tune measures on this PC which settings are faster, in about 5 minutes. Run it there while Tegel is not running:",
-            "command": shell([command[0], "tune", *command[2:]])}
+            "later": "To tune later, run this in the same folder while Tegel is not running:", "command": shell([command[0], "tune", *command[2:]])}
 
 
 def shell(command: list[str]) -> str:
