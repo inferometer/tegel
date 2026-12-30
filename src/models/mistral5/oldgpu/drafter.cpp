@@ -21,6 +21,16 @@ constexpr int kHeldBlocks = 8;     // while no draft is asked for, written rows 
 
 }  // namespace
 
+Drafter::~Drafter() {
+    if (!apart_) return;   // (the stage is gone by now)
+    const core::OnDevice on(device_);
+    cudaStreamSynchronize(stream_);
+    for (cudaEvent_t* of : {given_, taken_})
+        for (int i = 0; i < 2; ++i)
+            if (of[i] != nullptr) cudaEventDestroy(of[i]);
+    cudaStreamDestroy(stream_);
+}
+
 bool Drafter::find(const std::string& path, const Pack& pack, std::string& err) {
     const Geometry& g = pack.geo;
     pack_ = &pack;
@@ -92,18 +102,29 @@ bool Drafter::head(std::string& err) {
     return true;
 }
 
-bool Drafter::open(const Stage& last, const uint8_t* file, int chunk, int64_t context, bool half_cores, std::string& err) {
-    const core::OnDevice on(last.device());
+bool Drafter::open(const Stage& last, int device, const uint8_t* file, int chunk, int64_t context, bool half_cores, std::string& err) {
+    apart_ = device != last.device();
+    if (apart_) {
+        for (const int d : {last.device(), device}) {   // an event is recorded on the card it was made on
+            const core::OnDevice on(d);
+            for (cudaEvent_t& e : d == device ? taken_ : given_)
+                if (!good(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "an event", err)) return false;
+            if (d == device && !good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err)) return false;
+        }
+    } else {
+        stream_ = last.stream();
+    }
+    last_ = &last, file_ = file, half_cores_ = half_cores, device_ = mem_.device = device;
+    const core::OnDevice on(device);
     size_t before = 0, after = 0, all = 0;
     cudaMemGetInfo(&before, &all);
-    last_ = &last, file_ = file, half_cores_ = half_cores, device_ = mem_.device = last.device(), stream_ = last.stream();
     if (!head(err)) return false;
     cudaMemGetInfo(&after, &all);
     head_bytes_ = before > after ? before - after : 0;
     basalt::oldgpu::Dflash2::Setup s = setup(chunk, context);
     most_ = s.chunk;
     s.half_cores = half_cores, s.device = device_, s.stream = stream_;
-    for (const int layer : block_.layers()) s.crossing += layer < last.first_layer();
+    for (const int layer : block_.layers()) s.crossing += apart_ || layer < last.first_layer();
     s.score = [this](const float* x, int rows, float* logits, int64_t& n, const int32_t*& ids, std::string& e) {
         n = head_.n_out, ids = ids_.data();
         return dense_.run(stream_, head_, x, logits, rows, half_cores_ && head_.int8, e);
@@ -131,14 +152,28 @@ bool Drafter::forward_first(Stage& s, int rows, int64_t pos, bool prompt, bool c
     return s.forward(rows, pos, prompt, cores, err, true, {}, taps(rows, slot, s.stream()));
 }
 
+bool Drafter::forward_apart(Stage& s, int rows, int64_t pos, bool prompt, bool cores, std::string& err) {
+    const int n = std::min(rows, most_), slot = std::exchange(turn_, 1 - turn_);
+    const int64_t first = pos + rows - n;
+    const char* what = "the drafter's rows";
+    if (!good(cudaEventSynchronize(taken_[slot]), what, err) || !s.forward(rows, pos, prompt, cores, err, true, {}, taps(rows, slot, s.stream()))) return false;
+    if (const core::OnDevice on(s.device()); !good(cudaEventRecord(given_[slot], s.stream()), what, err)) return false;
+    const core::OnDevice on(device_);
+    if (!drafter_.begin(n, half_cores_, given_[slot], nullptr, slot, err) || !good(cudaEventRecord(taken_[slot], stream_), what, err)) return false;
+    span_.follow(first, n);
+    drafter_.forget(span_.from());
+    // while drafts are asked for, the rows join beside the output head, which runs on the other card
+    return drafter_.commit(n, first, half_cores_, err) && (!std::exchange(asked_, false) || prompt || drafter_.settle(err));
+}
+
 bool Drafter::forward_last(Stage& s, int rows, int64_t pos, bool prompt, bool cores, int slot, std::string& err, bool stops) {
+    if (apart_) return forward_apart(s, rows, pos, prompt, cores, err);
     const int n = std::min(rows, most_);
     const int64_t first = pos + rows - n;
     if (!drafter_.begin(n, half_cores_, nullptr, s.spare_rows(), slot, err) || !s.forward(rows, pos, prompt, cores, err, stops, {}, taps(rows, slot, nullptr))) return false;
     span_.follow(first, n);
     drafter_.forget(span_.from());
-    // while drafts are asked for, the rows join behind the head at work on them, before the next draft is asked for
-    return drafter_.commit(n, first, half_cores_, err) && (!std::exchange(asked_, false) || prompt || drafter_.settle(err));
+    return drafter_.commit(n, first, half_cores_, err);   // a written window's rows wait for a draft: before the output head they would hold up its picks
 }
 
 bool Drafter::draft(int32_t anchor, int64_t pos, int n, int32_t* ids, float* chance, int& made, std::string& err) {
@@ -147,6 +182,7 @@ bool Drafter::draft(int32_t anchor, int64_t pos, int n, int32_t* ids, float* cha
     asked_ = true;
     const core::OnDevice on(device_);
     note(&anchor, 1);
+    drafter_.drop(pos);   // rows of the last window that did not hold
     return take_noted(err) && drafter_.draft(anchor, pos, n, ids, chance, made, err);
 }
 
@@ -166,7 +202,7 @@ bool Drafter::take_noted(std::string& err) {
         if (ids_[at] >= 0) row_[static_cast<size_t>(ids_[at])] = -1;
         ids_[at] = t, row_[static_cast<size_t>(t)] = static_cast<int32_t>(at);
         // from the output matrix on this card: a copy from host memory waits behind the experts on their way to it
-        const bool here = t < last_->head_matrix().n_out;
+        const bool here = !apart_ && t < last_->head_matrix().n_out;
         const uint8_t* from = here ? last_->head_matrix().w + static_cast<size_t>(t) * row : rows_h_ + k * row;
         if (!here) std::memcpy(rows_h_ + k * row, file_ + output_->offset + static_cast<size_t>(t) * row, row);
         if (!good(cudaMemcpyAsync(rows_ + at * row, from, row, here ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, stream_), "the drafter's head", err)) return false;
@@ -180,11 +216,13 @@ void Drafter::forget() {
     drafter_.drop(0);
 }
 
-void Drafter::state(int64_t pos, bool aside, std::vector<uint8_t>& head, std::vector<core::DeviceRegion>& r) const {
+CardState Drafter::state(int64_t pos, bool aside, std::vector<uint8_t>& head) const {
     const int64_t from = aside ? INT64_MAX : span_.saved_from(pos);
     head.resize(sizeof from);
     std::memcpy(head.data(), &from, sizeof from);
-    drafter_.rings(r);
+    CardState s{{}, stream_, device_};
+    drafter_.rings(s.regions);
+    return s;
 }
 
 void Drafter::restored(int64_t pos, const uint8_t* head) {

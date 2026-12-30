@@ -42,6 +42,8 @@ constexpr int kLeastChunk = 512;      // a card too small for this many rows of 
 // with 2,048 rows at 175,000 it was faster in all three (RTX 3070 + RTX 2070 SUPER, c9582208d and this commit's parent).
 constexpr int kHelperChunk = 1024;
 constexpr int64_t kContextStep = 1024;   // a context named in a message is a multiple of it
+constexpr int kPriceTimes = 9;           // the times of each width at the load: the same rows took 19 to 30 ms
+constexpr uint64_t kDearDrafter = 5;     // a drafter that takes one in so many of its card's experts gets a warning
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 
 /// Every (MoE layer, expert), the profile's order first. The profile counts the drafter's layer, which this runtime lacks.
@@ -341,9 +343,15 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         stages_.push_back(&second_->stage);
     }
     if (drafter_) {
-        if (!drafter_->open(*stages_.back(), map_.data(), chunk_, context_, s.half_cores, err_)) return fail(err_);
+        if (!drafter_->open(*stages_.back(), helper ? s.helper : stages_.back()->device(), map_.data(), chunk_, context_, s.half_cores, err_)) return fail(err_);
         if (second_) second_->drafter = drafter_.get();
-        basalt::log::info("basalt mistral5", "drafter: DFlash 2 on card %d, blocks of %d drafts from %d listed tokens and the conversation's own, %.0f MiB (%.0f kept free)", stages_.back()->device(),
+        const uint64_t taken = s.drafter / pack_.experts.front().blob_bytes;
+        for (const Stage* t : stages_)
+            for (const auto& side : t->experts().sides())
+                if (const auto left = static_cast<uint64_t>(side->card.places()); side->device() == drafter_->device() && kDearDrafter * taken > left + taken)
+                    basalt::log::warn("basalt mistral5", "--mtp takes the room of %llu of %llu experts of card %d: prompts, and text that drafts badly, are slower than without it",
+                                      static_cast<unsigned long long>(taken), static_cast<unsigned long long>(left + taken), side->device());
+        basalt::log::info("basalt mistral5", "drafter: DFlash 2 on card %d, blocks of %d drafts from %d listed tokens and the conversation's own, %.0f MiB (%.0f kept free)", drafter_->device(),
                           drafter_->drafts(), drafter_->listed(), static_cast<double>(drafter_->bytes()) / 1048576.0, static_cast<double>(s.drafter) / 1048576.0);
     }
     for (const Stage* t : stages_)
@@ -362,7 +370,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
             basalt::log::info("basalt mistral5", "card %d%s: %lld experts, %.0f%% of a prompt's uploads", side->device(), side->helper() ? " (experts only)" : "",
                               static_cast<long long>(side->card.places()), 100.0 * side->link);
     if (drafter_ && !req.reproducible) {
-        if (!model::time_windows(*this, window_, prices_)) return fail(err_);
+        if (!model::time_windows(*this, window_, prices_, kPriceTimes)) return fail(err_);
         basalt::log::info("basalt mistral5", "window prices: %.1f ms for 1 row, %.1f for %d, %.1f for a draft, timed in %.2f s", prices_.check.empty() ? 0.0 : prices_.check.front(),
                           prices_.check.empty() ? 0.0 : prices_.check.back(), window_, prices_.draft, prices_.seconds);
     }
@@ -594,23 +602,20 @@ bool Model::shortlist(int row, int n, float temperature, model::ShortList& out) 
 }
 
 void Model::running_state(core::RunningState& s) const {
-    first_->running_state(s.regions);
-    s.stream = first_->stream();
-    if (drafter_) drafter_->state(pos_, false, s.head, second_ ? s.peer_regions : s.regions);
-    if (!second_) return;
-    second_->stage.running_state(s.peer_regions);
-    s.peer_stream = second_->stage.stream();
-    s.peer_device = second_->stage.device();
+    CardState first{{}, first_->stream(), first_->device()}, second, context;
+    first_->running_state(first.regions);
+    if (second_) second.stream = second_->stage.stream(), second.device = second_->stage.device(), second_->stage.running_state(second.regions);
+    if (drafter_) context = drafter_->state(pos_, false, s.head);
+    lay_state(s, std::move(first), std::move(second), std::move(context));
 }
 
 void Model::aside_state(int copy, core::RunningState& s) const {
     second_->settle_through(aside_job_[copy]);   // the second card's copy is made; a chunk that failed there fails the next settle()
-    first_->aside_state(copy, s.regions);
-    s.stream = first_->stream();
-    if (drafter_) drafter_->state(pos_, true, s.head, s.peer_regions);
-    second_->stage.aside_state(copy, s.peer_regions);
-    s.peer_stream = second_->stage.stream();
-    s.peer_device = second_->stage.device();
+    CardState first{{}, first_->stream(), first_->device()}, second{{}, second_->stage.stream(), second_->stage.device()}, context;
+    first_->aside_state(copy, first.regions);
+    second_->stage.aside_state(copy, second.regions);
+    if (drafter_) context = drafter_->state(pos_, true, s.head);
+    lay_state(s, std::move(first), std::move(second), std::move(context));
 }
 
 std::vector<model::ConversationCells> Model::cells(int64_t positions) const {

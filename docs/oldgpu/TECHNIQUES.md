@@ -1534,10 +1534,18 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   the chat's own tokens bring back two thirds of those, 2.3 % could not be drafted. Those were nearly all in two long explanations, and most of
   them are ordinary words with ids below 80,000. Reading the whole matrix gains about 2 % at most before its cost (calculated): not built.
 - **A block drafter for NemoChonk (DFlash 2):** `--mtp FILE` too, from `convert.py --drafter`. It reads the normed inputs of the mixers 5, 21, 39 and 57
-  and of the output head. They cross with the streams where the layers divide, and only for the chunks that reach into a prompt's last 2,048 tokens.
+  and of the output head, for the chunks that reach into a prompt's last 2,048 tokens. Where the layers divide it lies on the second card and the
+  first card's rows cross with the streams; with a helper card it lies there and all of them cross in host memory, so that the main card keeps its
+  prompt chunks and, at a context of 262,144 with 8-bit K/V, room for the helper mode at all (calculated: 494 MiB, and 398 to 429 are free there).
   494 MiB kept free with chunks of 8,192 tokens (calculated): its matrices in 4 bits, 36,864 rows of the output matrix (the list's and the
   chat's own) and 11 MiB for a checkpoint's copy of its context. The windows' prices are timed at the start, every row with another token, since the
   same tokens again would find their experts on the card. Code: `src/models/mistral5/oldgpu/drafter.*`, `src/model/window_prices.*`.
+  The first build (3e69ecce1: drafter on the main card, the faster of two times a width, up to 7 drafts asked for, a gain of 3 % asked) on an RTX 3070 with an
+  RTX 2070 SUPER as helper, UD-Q4_K_XL, FP16 K/V, context 36,864, 256 tokens written after 16,427 to 17,675 read cold, greedy, equal texts, in the order plain, lookup,
+  drafter, drafter, lookup, plain, tok/s: chat 51.7 51.3 51.4 47.9 51.3 51.9, code 54.2 57.1 63.4 63.9 57.9 54.3, prose 51.9 55.2 56.7 57.4 55.9 54.3. A further
+  row cost about 9 ms there beside 19 for a step of one, a draft 2.3. The policy replayed on the host over recorded drafts of 15 replies at those costs gives the lookup's
+  speed +1 % (chat), +10 (code), +2 (prose) for that build, and +4, +13 and +3 with the middle of nine times, two drafts more than the last window kept, and no gain
+  asked for; a chat whose drafts were made to fail half the time -3.4 and -2.4 % (calculated, 200 orders of the texts; the new build is not timed yet).
 - **A block drafter for Qwen4 (DFlash 2):** `--mtp FILE` also takes a block drafter as a pack of its own (0.42 GB; 224 MiB on the card with the
   head, its selector's codebooks stay in RAM). Code: `src/oldgpu/dflash2.*` (shared with Muse), `block_pack.*` and `block_span.hpp` there, `block_*` in Qwen4's runtime.
   The text is plain decode's. RTX 2070 SUPER alone, UD-IQ4_XS, prompts of 2,078 to 2,244 tokens, 256 written, two starts a side in the order A B B A
@@ -1562,7 +1570,7 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   kernels make 3 to 8 rows cost the same, the line is wrong and the trials are lost steps. A session can now hand the policy two numbers for each
   width (`ModelSession::window_shape`: the window's check and the rest of the step). With them no width is tried for its price, no plain round is
   timed, and the drafter is asked for the drafts of the widest window that pays, from the first step and after a window that broke off (before,
-  as many as the last window had rows, so a window grew a row a step). Nor does a copy wait for a round of one row any more: without prices
+  as many as the last window had rows, so a window grew a row a step); where a row costs a quarter of a token or more, for two more than the last window kept. Nor does a copy wait for a round of one row any more: without prices
   the policy times one such round before a copy window when none was timed in the last 64 rounds, and it did so with prices too, which cost a
   whole step for one token at the head of a run of copies (one of 39 ms in a 27B's step log, RTX A4000, before ten windows of 16 rows). On
   another card the table's ratios still hold the policy's prices together: what it times moves all widths alike, and a width that has run is

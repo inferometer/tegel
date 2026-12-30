@@ -106,7 +106,6 @@ private:
     int window_rows() const override { return window_; }
     int window_shape(double* check, double* rest, int n) const override { return prices_.shape(check, rest, n); }
     bool drafts() const override { return drafter_ != nullptr; }
-    double draft_gain() const override { return drafter_ ? kDraftGain : 0.0; }
     bool draft(int32_t anchor, int n, const std::function<bool(int, int)>& need, int32_t* ids, float* chance, int& made) override;
     void set_history(const int32_t* tokens, int64_t n) override { if (drafter_) drafter_->note(tokens, n); }
     bool saving() override { return !drafter_ || (settle() && drafter_->settle(err_)); }
@@ -147,7 +146,6 @@ private:
     bool end_pictures();
 
     static constexpr int kChunk = 4096, kLongChunk = 8192;   ///< a prompt's rows at a time; the longer where the context holds more
-    static constexpr double kDraftGain = 0.03;   ///< the policy drafts where it expects this much more: the prices it goes by are that uncertain
     static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gives back what a long one took
 
 public:

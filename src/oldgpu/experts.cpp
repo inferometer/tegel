@@ -148,7 +148,7 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
     const auto left_on = [&](size_t i, int64_t& left) {
         const core::OnDevice on(sides_[i]->device());
         size_t room = 0, all = 0;
-        const uint64_t kept = keep_free + core::ExpertCache::kReadPast + (i == 0 ? s_.later_bytes : 0);
+        const uint64_t kept = keep_free + core::ExpertCache::kReadPast + (i == 0 ? s_.later_bytes : s_.helper_later_bytes);
         if (!good(cudaMemGetInfo(&room, &all), "free memory", err)) return false;
         left = room > kept ? static_cast<int64_t>(room - kept) : 0;
         return true;

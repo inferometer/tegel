@@ -413,7 +413,8 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.half_life = kUseHalfLife;
     e.max_rows = s_.chunk;
     // the server's own copy of each conversation's state, which a checkpoint leaves by, and the drafter
-    e.later_bytes = static_cast<uint64_t>(n_gdp_) * state_at_.block() * sizeof(float) * static_cast<uint64_t>(std::max(1, s_.chats)) + drafter_bytes();
+    e.later_bytes = static_cast<uint64_t>(n_gdp_) * state_at_.block() * sizeof(float) * static_cast<uint64_t>(std::max(1, s_.chats)) + drafter_bytes(false);
+    e.helper_later_bytes = drafter_bytes(true);
     if (s_.lends) e.own_rows = kPiece, e.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
@@ -435,11 +436,11 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     t.s_ = s, t.g_ = s.pack->geo;
     if (!t.load(err) || !t.buffers(err)) return false;
     const RoutedExperts::Setup e = t.experts_setup();
-    n.main = t.counted_.bytes() + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1);
+    n.main = t.counted_.bytes() + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1) + e.helper_later_bytes;
     // what fill() keeps free for the server, and what the driver rounds each of the tier's allocations up to. One
     // conversation whose chunks do not borrow is planned without them, as it always was: fill() takes them from the reserve
     constexpr uint64_t kRounding = 8 * backend::WeightMemory::kPage;
-    n.main += s.lends || s.chats > 1 ? e.later_bytes + kRounding : t.drafter_bytes();
+    n.main += s.lends || s.chats > 1 ? e.later_bytes + kRounding : t.drafter_bytes(false);
     return true;
 }
 

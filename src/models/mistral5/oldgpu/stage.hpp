@@ -54,7 +54,7 @@ public:
         int window = 1;                    ///< rows a decoded forward has at most; keep() drops all but the first
         int chats = 1;                     ///< conversations side by side: a recurrent state each, and caches that grow each for itself
         uint64_t keep_free = 0;
-        uint64_t drafter = 0;              ///< what a drafter takes after open() on the card with the last block
+        uint64_t drafter = 0;              ///< what a drafter takes after open(): on the helper, or else on the card with the last block
         double cpu_share = -1.0;           ///< RoutedExperts::Setup's
         uint64_t picture_bytes = 0;        ///< RoutedExperts::Setup's: what a picture encoder may borrow of this card
         bool lends = false;                ///< chunks over kPiece rows borrow places of experts; for a longer `chunk` only
@@ -203,7 +203,8 @@ private:
     /// The stage's setup in the experts' terms, once its blocks are known.
     RoutedExperts::Setup experts_setup();
     bool has_last() const { return s_.last == static_cast<int>(g_.blocks.size()); }
-    uint64_t drafter_bytes() const { return has_last() ? s_.drafter : 0; }
+    /// The drafter's on the stage's card, or on the helper.
+    uint64_t drafter_bytes(bool on_helper) const { return has_last() && on_helper == (s_.helper >= 0) ? s_.drafter : 0; }
     bool load(std::string& err);
     bool buffers(std::string& err);
     struct ChunkRows {
