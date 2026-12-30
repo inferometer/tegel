@@ -1,7 +1,7 @@
 // tests/oldgpu/laned_product_parity.cpp - products with matrices in lanes (src/oldgpu/laned_product.hpp). On the host: the
 // layout gives back every weight, FP32 values that are BF16 are told from others, and the sums agree with plain ones in
 // double precision. Then on every visible card, bit for bit: the kernels against the host's sums and against the kernels
-// they took the place of (laned_before.hpp), in Hy4's shapes, 1 to 128 rows, inputs and outputs with strides; nothing
+// they took the place of (laned_before.hpp), in Hy4's shapes, 1 to 1,030 rows, inputs and outputs with strides; nothing
 // written beside the outputs; a row alone has its bits; BF16 and FP32 lanes of the same values agree. Exit 77 without a
 // card when the host part passed. `time`: the kernels' times beside the former ones', on an idle card.
 #include "laned_before.hpp"
@@ -134,8 +134,11 @@ void times() {
         for (const int rows : {1, 2, 8, 128}) {
             const double old = us_of([&] { former(s, d_w32.p, d_w16.p, d_x.p, s.n_in, xr, d_y.p, s.n_out, yr, rows); });
             const double now = us_of([&] { laned_product(m, s.scale, d_x.p, s.n_in, xr, d_y.p, s.n_out, yr, rows, nullptr); });
-            std::printf("time %-26s %3d rows: former %8.1f us, lanes %8.1f us\n", name_of(s, kBf16).c_str(), rows, old, now);
+            std::printf("time %-26s %4d rows: former %8.1f us, lanes %8.1f us\n", name_of(s, kBf16).c_str(), rows, old, now);
         }
+        if (s.heads > 1 || s.n_out < 512) continue;
+        Dev<float> d_x4(bell(static_cast<size_t>(4096 * xr), 1.0f, rng)), d_y4(static_cast<size_t>(4096 * yr));   // the router over a prompt's chunk
+        std::printf("time %-26s 4096 rows: lanes %8.1f us\n", name_of(s, kBf16).c_str(), us_of([&] { laned_product(m, s.scale, d_x4.p, s.n_in, xr, d_y4.p, s.n_out, yr, 4096, nullptr); }));
     }
 }
 
@@ -152,7 +155,8 @@ int main(int argc, char** argv) {
             run({1, 16, 3072, kIndexScale}, rows, rng);   // the indexer's head weights
             run({3, 40, 64, 1.0f}, rows, rng);
         }
-        for (const int rows : {1, 2, 9, 33}) {
+        run({1, 512, 3072, 1.0f}, 1030, rng);             // the router over a prompt's chunk, its last block not full
+        for (const int rows : {1, 2, 9, 33, 128}) {
             run({64, 512, 192, 1.0f}, rows, rng);         // a head's plain query values into the latent
             run({64, 256, 512, 1.0f}, rows, rng);         // a head's latent sum into its values
             run({32, 512, 192, 1.0f}, rows, rng);
