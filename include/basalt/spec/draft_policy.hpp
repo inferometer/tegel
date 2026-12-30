@@ -27,6 +27,10 @@
 // and the window is the t with the most E(t) per millisecond. A row costs what it costs on this machine (more distinct
 // experts on the CPU with every row where RAM holds many), so a window grows only where its drafts pay.
 //
+// A window that loses a draft can take longer than one that keeps them all: a recurrent state goes back, and the lost rows
+// used experts no other row needs. With a model's own prices and a gain asked for, that part is learned apart and weighed
+// with the chance that the window breaks off.
+//
 // The drafter's own time is a round's too, so a window of one row after drafting still costs more than a round with no
 // drafter at all. Whether to draft at all is weighed on whole rounds: tokens committed per ms over rounds that verified
 // the drafter's drafts and drafted again, against one token per ms of a plain round. Drafting is the default; plain
@@ -139,6 +143,8 @@ private:
     bool retry_due() const;                // no window above one row for so long that one is tried again
     double fresh_pair_ms() const;          // two rows at the price the sizes measured lately imply
     bool retry_pays(float chance) const;   // a retry is due and one draft stated at `chance` would pay at that price
+    double window_ms(int t, double whole) const;   // the expected time of a window of t rows that keeps them all with chance `whole`
+    double unbroken_ms(int t, double round_ms);    // a window that broke off: learns what that costs, and returns its time without it
     double mtp_tokens(int t) const;
     Pick lookup_over(int t, double rate, int lookup_k, int match, bool sampled) const;   // the lookup window, if it beats `rate` at t
     double drafter_tokens(const float* chance, int t) const;               // expected tokens of a drafter window of t
@@ -163,6 +169,7 @@ private:
     double scale_ = 0.0;                                   // round ms = scale x base(size)
     std::array<double, kMaxT + 1> base_{}, base_n_{};      // by window size; rounds behind it
     std::array<long, kMaxT + 1> seen_{};                   // the round each size was last measured
+    double lost_ = 0.0, lost_n_ = 0.0;                     // what a window that loses a draft takes beyond a whole one, relative to the scale; those timed
     long round_ = 0;
     long windows_at_ = 0;                                  // the round a window above one row was last measured
     long retry_wait_;                                      // rounds without one before a retry; doubles while retries agree

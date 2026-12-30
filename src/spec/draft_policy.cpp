@@ -64,6 +64,7 @@ constexpr int kPauseFirst = 16, kPauseMost = 256;
 constexpr long kPlainStale = 512;
 constexpr int kPlainKnown = 3, kPlainGap = 2;
 constexpr double kPlainSure = 1.5;
+constexpr double kLostAlpha = 0.05, kLostPrior = 2.0;   // the EMA weight of a window that broke off, and the rounds that costing nothing more is worth at first
 constexpr double kFarBehind = 0.9;   // of the plain rate: below it half a probe is enough to end it
 
 }  // namespace
@@ -217,6 +218,16 @@ double DraftPolicy::cost_ms(int t) const {
     return (scale_ > 0 ? scale_ : 1.0) * base(t);       // before any round: the prior shape
 }
 
+double DraftPolicy::window_ms(int t, double whole) const { return cost_ms(t) + (1.0 - whole) * lost_ * (scale_ > 0 ? scale_ : 1.0); }
+
+double DraftPolicy::unbroken_ms(int t, double round_ms) {
+    if (!shaped_ || gain_ <= 0.0 || !timed_ || round_ms <= 0.0 || scale_ <= 0.0) return round_ms;
+    lost_n_ += 1.0;
+    lost_ += std::max(kLostAlpha, 1.0 / (lost_n_ + kLostPrior)) * (round_ms / scale_ - base(t) - lost_);
+    lost_ = std::max(lost_, 0.0);
+    return std::max(round_ms - lost_ * scale_, 0.5 * round_ms);
+}
+
 double DraftPolicy::mtp_tokens(int t) const {
     if (mtp_n_[t] > 0) return mtp_tok_[t];
     return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance
@@ -254,7 +265,9 @@ DraftPolicy::Pick DraftPolicy::choose_window(const float* chance, int n, int loo
     Pick p;
     p.t = window(chance, n);
     if (lookup_k <= 0) return p;
-    return lookup_over(p.t, drafter_tokens(chance, p.t) / cost_ms(p.t), lookup_k, match, sampled);
+    double whole = 1.0;
+    for (int i = 0; i + 1 < p.t; ++i) whole *= chance_rate(chance[i]);
+    return lookup_over(p.t, drafter_tokens(chance, p.t) / window_ms(p.t, whole), lookup_k, match, sampled);
 }
 
 double DraftPolicy::drafter_tokens(const float* chance, int t) const {
@@ -278,7 +291,7 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
         qi *= q;
         e += qi;
         if (!offered(k + 1, std::min(lookup_k, max_t_ - 1) + 1, e)) continue;
-        const double r = e / cost_ms(k + 1);
+        const double r = e / window_ms(k + 1, qi);
         if (r > best) { best = r; best_t = k + 1; }
     }
     if (best_t > 0 && best > base * (1.0 + margin_)) {
@@ -317,7 +330,7 @@ int DraftPolicy::window(const float* chance, int n) const {
         all *= chance_rate(chance[t - 2]);
         e += all;
         if (!offered(t, most, e)) continue;
-        const double r = e / cost_ms(t);
+        const double r = e / window_ms(t, all);
         if (r > best) { best = r; best_t = t; }
     }
     // as for lookup windows: a size whose cost is only guessed (or old) is tried a few times when its drafts are
@@ -343,7 +356,7 @@ bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
         all *= chance_rate(chance[t - 2]);
         e += all;
         if (!offered(t, most, e)) continue;
-        const double r = e / cost_ms(t);
+        const double r = e / window_ms(t, all);
         if (r > best) { best = r; best_t = t; }
     }
     const double hi = best_rate();
@@ -351,7 +364,7 @@ bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
     for (int t = j + 2; t <= most; ++t) {
         all *= t == j + 2 ? chance_rate(chance[j]) : hi;
         e += all;
-        if (offered(t, most, e) && e / cost_ms(t) > best) return true;
+        if (offered(t, most, e) && e / window_ms(t, all) > best) return true;
     }
     if (!shaped_ && best_t == j + 1 && j + 2 <= every_ && unmeasured(j + 2) && joint >= kProbeChance) return true;
     return j == 0 && best_t == 1 && retry_pays(chance[0]);
@@ -416,7 +429,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     t = std::clamp(t, 1, kMaxT);
     whole_ = accepted + 1 < t || (asked_ && t <= every_) ? 0 : whole_ + (t >= every_);   // a tile's drafts that no window took were not worth asking for
     asked_ = std::exchange(asked_next_, false);
-    observe_cost(t, round_ms);
+    observe_cost(t, accepted + 1 < t ? unbroken_ms(t, round_ms) : round_ms);
     if (lookup) {
         if (!match) return;   // a series has no suffix match to train
         LookupCount& n = lookups_[sampled ? 1 : 0];
