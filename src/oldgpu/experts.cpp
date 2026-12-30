@@ -627,8 +627,9 @@ std::vector<std::vector<RoutedExperts::Group>> RoutedExperts::share(int layer, s
 bool RoutedExperts::launch_held(ExpertSide& side, const ExpertSide::Rows& rows, bool prompt, std::vector<Group>& g, const std::vector<const uint8_t*>& blobs,
                                 const std::vector<int32_t>& places, std::string& err) {
     if (g.empty()) return true;
-    if (!s_.model->ram_form_on_card()) return launch(side, rows, g, blobs, false, err);
     const core::OnDevice on(side.device());
+    // an expert that came out of RAM beside the tokens lies as it did there
+    if (!s_.model->ram_form_on_card()) return side.card.turn(places, size(rows.layer), false, err) && launch(side, rows, g, blobs, false, err);
     // rounded products read the file's form; a token's read RAM's, and a place is turned when a token first uses it; a short
     // prompt's exact products read each place as it lies
     if ((rows.rounded || !prompt) && !side.card.turn(places, size(rows.layer), !rows.rounded, err)) return false;
