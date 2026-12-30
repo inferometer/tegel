@@ -718,7 +718,7 @@ class Setup:
                 out.append(row | {"about": entries[0]["about"], "page": f"{fetching.HUB}/{source['repo']}",
                                                               "licence_text": words.licence(source.get("licence")), "installed": False})
         rank = (table.GOOD, table.SLOW, table.POOR, table.NO)
-        good = next((r for r in [*out, *here] if r["fit"] == table.GOOD), None)
+        good = next((r for r in [*out, *here] if r["fit"] == table.GOOD and not next(s["ask"] for s in r["sizes"] if s["id"] == r["size"])), None)
         for s in (s for r in [*here, *out] for s in r["sizes"] if good and s["ask"]):
             s["ask"] += words.better(good["name"])
         for r in out:
@@ -752,6 +752,9 @@ class Setup:
             if pick and pick["pack"] in packs:
                 pick, _ = table.preselected([(m, f) for m, f in zip(entries, fits) if m["pack"] not in packs])
         first = next((s for s in sizes if pick and s["id"] == pick["id"]), sizes[0])
+        if pick and table.bits(pick["quant"]) < table.LEAST and (larger := [
+                f for m, f in zip(entries, fits) if f["verdict"] == "disk" and table.bits(m["quant"]) >= table.LEAST]):
+            first["ask"] = " ".join(filter(None, (first["ask"], words.tiny(pick, min(larger, key=lambda f: f["disk"])))))
         return {"id": name, "name": entries[0]["name"], "size": pick and pick["id"], "sizes": sizes, "why": first["verdict"].removeprefix(words.NO),
                 **{k: first[k] for k in ("title", "fit", "takes", "verdict", "note", "disk_short")}}
 

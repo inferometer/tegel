@@ -279,6 +279,19 @@ def test_the_size_to_recommend():
     assert of(Q6_K=good, Q8_0=good) == ("Q6_K", False) and of(Q4_K_M=slow, Q8_0=slow) == ("Q4_K_M", False)
 
 
+def test_a_1_bit_file_is_not_taken_unasked_where_only_the_disk_is_short(tmp_path):
+    def qwen4(disk, *cards, **more):
+        s = guided.Setup("no-engine", tmp_path / "models", tmp_path / "c.json")
+        s.report, s.state, s._disk_free = report(*cards, **more), "choose", lambda: disk
+        rows = {m["name"]: m for m in s.view()["models"]}
+        row = rows["Qwen4-35B-A3B"]
+        return row["size"], next(s for s in row["sizes"] if s["id"] == row["size"])["ask"]
+    size, ask = qwen4(49 * 10**9, R3070)
+    assert size == "qwen4/UD-IQ1_S" and ask.startswith("Qwen4-35B-A3B UD-IQ1_S is clearly less accurate than the larger files. This PC can run a larger one, ")
+    assert "GB of disk, and 49 GB are free." in ask and "Qwen4-35B-A3B fits this PC" not in ask and ask.endswith(" fits this PC.")
+    assert qwen4(10**12, R3070) == ("qwen4/UD-IQ4_XS", "")
+
+
 CLOSE = "This is close to the limit: the start will tell for certain"
 
 

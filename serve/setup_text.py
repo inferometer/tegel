@@ -176,6 +176,12 @@ def against(name: str, f: dict, whole: dict | None) -> str:
     return " ".join(out)
 
 
+def tiny(m: dict, larger: dict) -> str:
+    """What to know before a file under 3 bits is taken only because the disk is full. `larger`: fit() of the smallest one above that."""
+    return (f"{m['name']} {m['quant']} is clearly less accurate than the larger files. This PC can run a larger one, but it needs "
+            f"{gb(larger['disk'])} of disk, and {gb(larger['disk_free'] or 0)} are free.")
+
+
 def measured(f: dict) -> str:
     s = f.get("speed")
     return f"about {s['write']:.0f} tok/s, measured on {s['on']}" if s else ""

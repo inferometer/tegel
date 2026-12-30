@@ -45,7 +45,8 @@ of its experts fit in VRAM, so it writes slower.
 
 A file under 3 bits, such as UD-IQ1_S of Qwen4, is never recommended: it is clearly less accurate. Where no larger file fits well, setup
 selects the smallest one of 3 bits or more that starts, without recommending it, and says how much of it is read from the SSD. Only where
-none of those starts does it select the smaller one.
+none of those starts does it select the smaller one. If a larger one would start and only the disk has no room for it, setup says so and asks
+before it takes the smaller one.
 
 For Qwen4-35B-A3B that means (calculated for a chat of 128K tokens, with 13 of 16 GB of RAM free, 20.5 of 24, or 27 of 32):
 
