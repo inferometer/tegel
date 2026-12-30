@@ -207,7 +207,7 @@ the page always shows:
 - Experts: where the last request's expert lookups were served (VRAM, a peer card, CPU and RAM, the SSD), as a legend that adds up to 100% (the SSD is the share of the request's routed lookups
   whose expert had to be read from the file, counted once per read; a later lookup of that RAM copy counts as CPU and RAM), and a map
   of 640 experts sampled evenly from every layer (`experts_map`): its colour is where the expert lives now, its brightness how often
-  decode looked it up lately, an ember edge a lookup off the GPUs in the last second. A dense model shows its weights by bytes.
+  decode looked it up lately; a glow and sparks mark what is busier than most right now. A dense model shows its weights by bytes.
   Experts on the SSD turn the heading amber.
 - With no model loaded, a slow field of basalt columns on its own (8 frames a second, paused while the tab is hidden, one still
   frame under reduced motion).
