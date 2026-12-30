@@ -12,6 +12,7 @@ window.BASALT_LOCALES.hu = {
   "hero.prefill": "Prefill",
   "hero.prefillLastRequest": "utolsó kérés",
   "hero.lastRead": "utolsó olvasás",
+  "hero.prefillFrom": "akkor látszik, ha egy promptban legalább {n} új token van",
   "experts.weights": "Súlyok",
   "experts.experts": "Szakértők",
   "experts.peerCards": "Társkártyák ×{n}",
