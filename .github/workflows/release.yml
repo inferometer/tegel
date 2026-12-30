@@ -3,12 +3,12 @@ name: release
 # Builds Tegel's archives: for each system one for GTX 16, RTX 20 and RTX 30 cards (CUDA 13) and one for GTX 10 (CUDA 12.9, the
 # last toolkit that compiles for them). No runner has a GPU, so a build here shows only that the program compiles, starts and is packed.
 #
-# Pushing a tag vX.Y.Z-tegel.N builds all of them and puts them, with SHA256SUMS, into a draft release. Nothing publishes the
-# draft but a person, after the archives have run on real cards.
+# Pushing a tag tegel-vX.Y.Z, with the version in CMakeLists.txt, builds all of them and puts them, with SHA256SUMS, into a draft
+# release. Tags that begin with v are Basalt's. Nothing publishes the draft but a person, after the archives have run on real cards.
 # A run by hand (workflow_dispatch) builds the branch it is started on; its archives stay with the run for a week.
 on:
   push:
-    tags: ["v*-tegel.*"]
+    tags: ["tegel-v*"]
   workflow_dispatch:
     inputs:
       platforms:
@@ -137,5 +137,5 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Tegel ${GITHUB_REF_NAME#v}" \
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Tegel ${GITHUB_REF_NAME#tegel-v}" \
             --notes "Not tested yet." --repo "$GITHUB_REPOSITORY" -- *
