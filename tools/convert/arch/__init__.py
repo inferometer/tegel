@@ -25,6 +25,13 @@ class Arch:
     # tensor name -> section that holds it alone (2 MiB aligned); such tensors are left out of `gguf`
     own_sections: dict[str, str] = {}
 
+    # --table-beside: a tensor of own_sections may stay in its GGUF, named by the pack (meta_beside says how)
+    table_beside = False
+
+    def meta_beside(self, beside: dict) -> dict:
+        """What the pack's meta says of the tensors that stayed in their GGUF: name -> file, file_offset, file_bytes, bytes."""
+        return {}
+
     def own_section_bytes(self, name, tensor):
         """Bytes of a tensor that gets a section of its own (default: the GGUF block geometry)."""
         return tensor.expected_bytes()

@@ -3,6 +3,8 @@
 // the experts' tier shares a long feed's uploads by the same link rate (RoutedExperts::Setup::link).
 #pragma once
 
+#include "oldgpu/mla.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -41,6 +43,10 @@ double link_rate(cudaStream_t s);
 /// for them (Dense::run, Dense::Room). 0 where it cannot tell.  `warm`: seconds of the same work before the timing; a card
 /// that was idle raises its clock only after some work (kClockWait), and a prompt runs at the raised one.
 double product_rate(cudaStream_t s, int type, const uint8_t* host, int n_out, int n_in, bool cores, bool half_cores, double warm = 0.0);
+
+/// Rows a second of a long prompt over which the current card attends, `rows` a launch and `cells` cells each, FP16 rows:
+/// mla::attend_cores() with `cores` where the card has them, else mla::attend(). 0 where it cannot tell.
+double attention_rate(cudaStream_t s, const mla::Shape& shape, int cells, int rows, bool cores);
 
 /// Multiply-adds a second of the current card's FP16 tensor cores with FP32 sums (`wide`) and with FP16 sums (`half`),
 /// products of eight terms on registers; zeros without the cores. Some cards sum in FP32 at half the rate of FP16 sums
