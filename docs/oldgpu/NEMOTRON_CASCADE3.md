@@ -139,7 +139,7 @@ A prompt right after an answer is read 4 % slower, since the places the answer t
 the answer's gain is many times that. RTX cards keep both matrices by rows: their long prompts would pay more for the turns than the zeros
 save.
 
-Up to 0.16.0, a GGUF in which only some of the expert layers have a second matrix in Q4_0 could write wrong text on GTX 10 and
-GTX 16 cards, for example bartowski's Q4_0, Q3_K_M and Q3_K_L files: where the link takes more than 0.4 ms for an expert, one
-that came onto the card while a reply was written was read in the wrong order. The file that setup offers has Q4_0 in every
-expert layer and was not hit, nor were files without Q4_0 there.
+Up to 0.16.0, a file whose expert layers mix Q4_0 with other types could write wrong text on GTX 10 and GTX 16 cards, and one
+that mixes MXFP4 with others on every card: where the link takes more than 0.4 ms for an expert, one that came onto the card
+while a reply was written was read in the wrong order. The file that setup offers has Q4_0 in every expert layer and was not
+hit. Files whose dense matrices are not all Q8_0 are refused at the start, so they were not hit either.
