@@ -8,7 +8,8 @@
 //   scores   a warp takes 16 of the keys, over the head's width in rising order
 //   softmax  every warp reads the scores of all sides and takes them one after the other, as gqa_cores.cu takes its steps
 //   sums     a warp has 512 / SIDES of the values of its queries' outputs, over the step's keys in rising order
-// Every product and sum is gqa_cores.cu's, in its order.
+// Every product and sum is gqa_cores.cu's, in its order. AHEAD is a prompt's plan; the other is one row's, which has `parts`
+// and `scratch`.
 #include "oldgpu/gqa_cores_teams.hpp"
 
 #include "oldgpu/gqa_cores.cuh"
@@ -22,14 +23,14 @@ namespace {
 
 constexpr int kWidth = 512, kHalf = kWidth / 2, kTurned = kWidth / 8;   // kTurned pairs (d, d + kHalf) of a key are rotated
 
+/// Where value `col` of row `row` lies in rows of whole eights: eight neighbouring rows reach different banks.
+__device__ __forceinline__ int spread(int row, int col) { return col ^ ((row & 7) << 3); }
+
 template <int TILES, int SIDES, bool AHEAD>
 struct Room {
-    // Eight neighbouring rows have to reach different banks. A gap of eight values a row does it, and is the faster way; where
-    // there is no room for it, a row's eights change places.
-    static constexpr int kKeys = 16 * SIDES, kGap = AHEAD ? 8 : 0;
-    __device__ __forceinline__ static int place(int row, int col) { return kGap ? col : col ^ ((row & 7) << 3); }
-    uint16_t v[AHEAD ? 2 : 1][kKeys][kWidth + kGap];
-    uint16_t k[2][kKeys][2 * kTurned + kGap];   // the rotated quarter, and what its rounding left
+    static constexpr int kKeys = 16 * SIDES;
+    uint16_t v[AHEAD ? 2 : 1][kKeys][kWidth];
+    uint16_t k[2][kKeys][2 * kTurned];   // the rotated quarter, and what its rounding left
     float4 score[SIDES][TILES][32];      // of a side's 16 keys, as the products leave them
     float4 turn[kTurned / 2];            // the angles' upper table (gqa::rope_tables) for the 256 keys under way
     float4 weight[kTurned / 2];          // k_weight of the rotated values: pairs (d, d + kHalf)
@@ -39,6 +40,7 @@ template <int TILES, int SIDES, bool AHEAD>
 __global__ void __launch_bounds__(TILES * SIDES * 32) teams_kernel(Cores a, int rows, Parts parts, float* __restrict__ scratch) {
     using R = Room<TILES, SIDES, AHEAD>;
     constexpr int T = TILES * SIDES * 32, kQueries = 8 * TILES, kKeys = R::kKeys, kMine = kWidth / SIDES;
+    constexpr int kLoads = AHEAD ? 1 : 2;   // of 32 values before their products: for a prompt one is faster than two
     extern __shared__ __align__(16) uint4 room[];
     R& m = *reinterpret_cast<R*>(room);
     const Shape& sh = a.sh;
@@ -49,7 +51,7 @@ __global__ void __launch_bounds__(TILES * SIDES * 32) teams_kernel(Cores a, int 
 
     // ---- the block's keys: to its last query's last (one behind it is read as that one), of a few rows one part ----
     int64_t k_begin = 0, k_end = last_of(min(first + kQueries, all) - 1);
-    if (scratch != nullptr) k_begin = (parts.first + blockIdx.z) * parts.keys, k_end = min(k_end, k_begin + parts.keys - 1);
+    if (!AHEAD) k_begin = (parts.first + blockIdx.z) * parts.keys, k_end = min(k_end, k_begin + parts.keys - 1);
 
     uint32_t q[kWidth / 8], q2[kWidth / 8];   // query g's values 8 d + 2 l and the next, and what their rounding left
     {
@@ -89,7 +91,7 @@ __global__ void __launch_bounds__(TILES * SIDES * 32) teams_kernel(Cores a, int 
             const int j = (i * T + t) / (kWidth / 8), col = t % (kWidth / 8) * 8;
             int64_t c = cell0 + (min(k0 + j, k_end) - k0);
             if (c >= a.kv.cap) c -= a.kv.cap;
-            copy16(&m.v[to][j][R::place(j, col)], static_cast<const uint16_t*>(a.kv.v) + (static_cast<size_t>(c) * sh.n_kv + kvh) * kWidth + col);
+            copy16(&m.v[to][j][spread(j, col)], static_cast<const uint16_t*>(a.kv.v) + (static_cast<size_t>(c) * sh.n_kv + kvh) * kWidth + col);
         }
         commit_copies();
     };
@@ -110,11 +112,11 @@ __global__ void __launch_bounds__(TILES * SIDES * 32) teams_kernel(Cores a, int 
             const int p = i * T + t, j = p / (kTurned / 8), d0 = p % (kTurned / 8) * 8;
             uint32_t kx[2][4], ky[2][4];
             turn_eight(reinterpret_cast<const float4*>(a.rope.lo + static_cast<size_t>((k0 + j) & 255) * kHalf * 2) + d0 / 2, m.turn + d0 / 2, m.weight + d0 / 2,
-                       *reinterpret_cast<const uint4*>(&m.v[at][j][R::place(j, d0)]), *reinterpret_cast<const uint4*>(&m.v[at][j][R::place(j, kHalf + d0)]), kx, ky);
+                       *reinterpret_cast<const uint4*>(&m.v[at][j][spread(j, d0)]), *reinterpret_cast<const uint4*>(&m.v[at][j][spread(j, kHalf + d0)]), kx, ky);
 #pragma unroll
             for (int z = 0; z < 2; ++z) {
-                *reinterpret_cast<uint4*>(&m.k[z][j][R::place(j, d0)]) = make_uint4(kx[z][0], kx[z][1], kx[z][2], kx[z][3]);
-                *reinterpret_cast<uint4*>(&m.k[z][j][R::place(j, kTurned + d0)]) = make_uint4(ky[z][0], ky[z][1], ky[z][2], ky[z][3]);
+                *reinterpret_cast<uint4*>(&m.k[z][j][spread(j, d0)]) = make_uint4(kx[z][0], kx[z][1], kx[z][2], kx[z][3]);
+                *reinterpret_cast<uint4*>(&m.k[z][j][spread(j, kTurned + d0)]) = make_uint4(ky[z][0], ky[z][1], ky[z][2], ky[z][3]);
             }
         }
         if (AHEAD && k0 + kKeys <= k_end) copy(at ^ 1, k0 + kKeys);   // behind the angles' reads, which this step waits for
@@ -127,7 +129,7 @@ __global__ void __launch_bounds__(TILES * SIDES * 32) teams_kernel(Cores a, int 
         for (int d = 0; d < kWidth / 16; ++d) {
             const int col = 16 * d;
             const bool turned = col % kHalf < kTurned;
-            const int from = R::place(row, (turned && col >= kHalf ? col - kHalf + kTurned : col) + eight);   // the rotated values' halves lie side by side
+            const int from = spread(row, (turned && col >= kHalf ? col - kHalf + kTurned : col) + eight);   // the rotated values' halves lie side by side
             uint32_t ka[4], ka2[4];
             load4(ka, turned ? &m.k[0][row][from] : &m.v[at][row][from]);
             if (turned) load4(ka2, &m.k[1][row][from]);
@@ -186,13 +188,14 @@ __global__ void __launch_bounds__(TILES * SIDES * 32) teams_kernel(Cores a, int 
                 const uint32_t pb = weights_turned(w[s][b], g, l), pb2 = weights_turned(w2[s][b], g, l);
                 const int key = 16 * s + 8 * b + (lane & 7), part = side * kMine + (lane >> 3) * 8;
 #pragma unroll
-                for (int vt = 0; vt < kMine / 16; vt += 4) {
-                    uint32_t va[4], vb[4];
-                    load4_turned(va, &m.v[at][key][R::place(key, part + 16 * vt)]), load4_turned(vb, &m.v[at][key][R::place(key, part + 16 * vt + 32)]);
-                    product(o[vt], va[0], va[1], pb), product(o[vt + 1], va[2], va[3], pb);
-                    product(o[vt + 2], vb[0], vb[1], pb), product(o[vt + 3], vb[2], vb[3], pb);
-                    product(o[vt], va[0], va[1], pb2), product(o[vt + 1], va[2], va[3], pb2);
-                    product(o[vt + 2], vb[0], vb[1], pb2), product(o[vt + 3], vb[2], vb[3], pb2);
+                for (int vt = 0; vt < kMine / 16; vt += 2 * kLoads) {
+                    uint32_t v[kLoads][4];
+#pragma unroll
+                    for (int i = 0; i < kLoads; ++i) load4_turned(v[i], &m.v[at][key][spread(key, part + 16 * vt + 32 * i)]);
+#pragma unroll
+                    for (int i = 0; i < kLoads; ++i) product(o[vt + 2 * i], v[i][0], v[i][1], pb), product(o[vt + 2 * i + 1], v[i][2], v[i][3], pb);
+#pragma unroll
+                    for (int i = 0; i < kLoads; ++i) product(o[vt + 2 * i], v[i][0], v[i][1], pb2), product(o[vt + 2 * i + 1], v[i][2], v[i][3], pb2);
                 }
             }
         }
@@ -203,7 +206,7 @@ __global__ void __launch_bounds__(TILES * SIDES * 32) teams_kernel(Cores a, int 
     for (int i = 0; i < 4; ++i) {
         const int e = i & 1, h = first + tile * 8 + 2 * l + e, col = side * kMine + g + 8 * (i >> 1);
         if (h >= all) continue;
-        if (scratch != nullptr) {
+        if (!AHEAD) {
             float* const to = scratch + (place(h) * parts.count + blockIdx.z) * (kWidth + 2);
             if (side == 0 && g == 0 && i < 2) to[0] = top[e], to[1] = sum[e];
 #pragma unroll
