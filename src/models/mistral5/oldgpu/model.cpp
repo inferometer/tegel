@@ -93,11 +93,14 @@ bool fits(const Stage::Setup& s, std::string& why, std::string& err) {
     uint64_t main = 0, helper = 0;
     if (!Stage::need(s, need, err) || !free_on(s.device, main, err) || (s.helper >= 0 && !free_on(s.helper, helper, err))) return false;
     const uint64_t experts = static_cast<uint64_t>(s.pack->geo.n_expert) * s.pack->experts.front().blob_bytes;
+    // a drafter lies on the card with the last block, or on that stage's helper
+    const bool drafts = s.drafter > 0 && s.last == static_cast<int>(s.pack->geo.blocks.size());
+    const std::string drafter = drafts ? " (" + gib(s.drafter) + " of it for the drafter of --mtp)" : "";
     if (need.main + s.keep_free > main)
-        why = "blocks " + std::to_string(s.first) + " to " + std::to_string(s.last - 1) + " take " + gib(need.main + s.keep_free) + " on card " + std::to_string(s.device) +
-              " with a context of " + std::to_string(s.context) + " and " + std::to_string(s.chunk) + " rows of a prompt at a time, and " + gib(main) + " are free";
+        why = "blocks " + std::to_string(s.first) + " to " + std::to_string(s.last - 1) + " take " + gib(need.main + s.keep_free) + (s.helper < 0 ? drafter : "") + " on card " +
+              std::to_string(s.device) + " with a context of " + std::to_string(s.context) + " and " + std::to_string(s.chunk) + " rows of a prompt at a time, and " + gib(main) + " are free";
     else if (s.helper >= 0 && need.helper + HeadPart::bytes(output_matrix(*s.pack, s.file, Stage::logit_rows(s))) + s.keep_free + experts > helper)
-        why = "the helper has room for less than a layer's experts, " + gib(helper) + " free";
+        why = "the helper has room for less than a layer's experts, " + gib(helper) + " free" + drafter;
     return true;
 }
 

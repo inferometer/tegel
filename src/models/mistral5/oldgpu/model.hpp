@@ -163,7 +163,7 @@ private:
     int window_ = 1;                   ///< rows a decoded feed may hold (--spec)
     int64_t reading_ = 0;              ///< tokens the feeds read together
     bool rounded_ = false;             ///< in a long prompt's arithmetic
-    std::unique_ptr<Drafter> drafter_;   ///< with --mtp, on the card with the last block; it outlives the second card's thread
+    std::unique_ptr<Drafter> drafter_;   ///< with --mtp, on the helper card or the one with the last block; it outlives the second card's thread
     std::unique_ptr<Stage> first_;
     std::unique_ptr<SecondStage> second_;
     std::unique_ptr<HeadPart> head_rest_;   ///< on the card that does not run the last block; it reads and writes the last stage's host memory
