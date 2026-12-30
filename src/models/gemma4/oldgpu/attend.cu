@@ -57,16 +57,19 @@ __device__ __forceinline__ void read(const float* from, float (&v)[NQ]) {
     }
 }
 
-// grid (group of rows, key head, part). Thread t has the queries NQ (t % 8) on and, of a tile, the keys 8 (t / 8) on, or of
-// the sums the values HD / 32 (t / 8) on.
-template <int HD, bool ONE, int NQ>
-__global__ void __launch_bounds__(kTile) attend_kernel(Attend a, Grid grid, int rows, float* __restrict__ scratch) {
-    constexpr int H = HD / 2, QB = 8 * NQ, kSlice = 32, kStep = 8192 / HD, D = HD / 32;
+// grid (group of rows, key head, part), T threads. A thread has NQ queries, its query place tq times NQ on, and, of a tile, KT
+// keys, or of the sums D values, its key place tk times that many on. A warp's lanes hold 32 neighbouring keys.
+template <int HD, bool ONE, int NQ, int T>
+__global__ void __launch_bounds__(T) attend_kernel(Attend a, Grid grid, int rows, float* __restrict__ scratch) {
+    constexpr int H = HD / 2, QB = 8 * NQ, kSlice = 32, kStep = 8192 / HD, KT = 8 * kTile / T, D = 8 * HD / T, KL = 32 / KT;
     __shared__ __align__(16) float wide[8192];     // a slice of the keys [kSlice][256], or some keys' values [kStep][HD]
     __shared__ __align__(16) float narrow[1024];   // the queries' slice [kSlice][QB], or those keys' weights [kStep][QB]
     __shared__ float each[kTile / 32][QB];
     const LayerShape& sh = a.sh;
-    const int t = threadIdx.x, tq = t & 7, tk = t >> 3, G = sh.n_head / sh.n_kv, h = blockIdx.y;
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    // KL key places in a warp, and 32 / KL query places; the warps that share 32 keys hold the other query places
+    const int tk = lane / (32 / KL) + warp / (T / kTile) * KL, tq = lane % (32 / KL) + warp % (T / kTile) * (32 / KL);
+    const int G = sh.n_head / sh.n_kv, h = blockIdx.y;
     const int in_block = QB / G, r0 = blockIdx.x * in_block, live = min(in_block, rows - r0);
     const int64_t part = grid.part0 + blockIdx.z;
     const auto last_of = [&](int r) { return a.seen >= 0 ? a.seen : a.pos0 + r; };
@@ -97,34 +100,36 @@ __global__ void __launch_bounds__(kTile) attend_kernel(Attend a, Grid grid, int 
             return static_cast<size_t>(c >= a.kv.cap ? c - a.kv.cap : c) * stride;
         };
         // ---- scores ----
-        float s[NQ][8];
+        float s[NQ][KT];
 #pragma unroll
         for (int n = 0; n < NQ; ++n)
 #pragma unroll
-            for (int j = 0; j < 8; ++j) s[n][j] = 0.0f;
-        const bool mine = t >= j0 && t <= j1;
-        const uint16_t* const key = K + (mine ? cell(t) : 0);
-        uint4 next[4];
+            for (int j = 0; j < KT; ++j) s[n][j] = 0.0f;
+        constexpr int kP = 2 * kTile / T;   // pairs of pieces of eight values a thread stages a slice
+        const int kj = t % kTile, e0 = t / kTile;
+        const bool mine = kj >= j0 && kj <= j1;
+        const uint16_t* const key = K + (mine ? cell(kj) : 0);
+        uint4 next[2 * kP];
         const auto fetch = [&](int i) {
             if (!mine) return;
 #pragma unroll
-            for (int e = 0; e < 2; ++e) next[e] = *reinterpret_cast<const uint4*>(key + i + 8 * e), next[2 + e] = *reinterpret_cast<const uint4*>(key + H + i + 8 * e);
+            for (int e = 0; e < kP; ++e) next[e] = *reinterpret_cast<const uint4*>(key + i + 8 * (e0 + e)), next[kP + e] = *reinterpret_cast<const uint4*>(key + H + i + 8 * (e0 + e));
         };
         fetch(0);
         for (int i0 = 0; i0 < H; i0 += kSlice / 2) {
-            // thread t stages key t: values i and i + H of i0 .. i0 + 15
+            // a key a thread: its values i and i + H of i0 .. i0 + 15
 #pragma unroll
-            for (int e = 0; e < 2; ++e) {
+            for (int e = 0; e < kP; ++e) {
                 float x[8], y[8];
-                widen(next[e], x), widen(next[2 + e], y);
+                widen(next[e], x), widen(next[kP + e], y);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int at = i0 + 8 * e + i;
+                    const int at = i0 + 8 * (e0 + e) + i, to = (16 * (e0 + e) + 2 * i) * kTile + kj;
                     float ka = x[i], kb = y[i];
                     if constexpr (ONE) {
                         ka *= a.k_norm[at], kb *= a.k_norm[at + H];
                         if (at < sh.rot) {
-                            const int64_t kp = base + t;
+                            const int64_t kp = base + kj;
                             const float2 lo = reinterpret_cast<const float2*>(a.rope.lo)[static_cast<size_t>(kp & 255) * H + at];
                             const float2 hi = reinterpret_cast<const float2*>(a.rope.hi)[static_cast<size_t>(kp >> 8) * H + at];
                             float c, sn;
@@ -132,10 +137,10 @@ __global__ void __launch_bounds__(kTile) attend_kernel(Attend a, Grid grid, int 
                             row::turn(ka, kb, c, sn);
                         }
                     }
-                    wide[(16 * e + 2 * i) * kTile + t] = mine ? ka : 0.0f, wide[(16 * e + 2 * i + 1) * kTile + t] = mine ? kb : 0.0f;
+                    wide[to] = mine ? ka : 0.0f, wide[to + kTile] = mine ? kb : 0.0f;
                 }
             }
-            for (int x = t; x < QB * (kSlice / 2); x += kTile) {
+            for (int x = t; x < QB * (kSlice / 2); x += T) {
                 const int n = x / (kSlice / 2), e = x % (kSlice / 2);
                 const bool has = n / G < live;
                 const float* q = query(has ? n : 0) + i0 + e;
@@ -147,26 +152,30 @@ __global__ void __launch_bounds__(kTile) attend_kernel(Attend a, Grid grid, int 
             for (int d = 0; d < kSlice; ++d) {
                 float q[NQ];
                 read(narrow + d * QB + NQ * tq, q);
-                const float4 k0 = *reinterpret_cast<const float4*>(wide + d * kTile + 8 * tk), k1 = *reinterpret_cast<const float4*>(wide + d * kTile + 8 * tk + 4);
-                const float k[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
 #pragma unroll
-                for (int n = 0; n < NQ; ++n)
+                for (int j = 0; j < KT; j += 4) {
+                    float k[4];
+                    read(wide + d * kTile + KT * tk + j, k);
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) s[n][j] = fma32(q[n], k[j], s[n][j]);
+                    for (int n = 0; n < NQ; ++n)
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) s[n][j + i] = fma32(q[n], k[i], s[n][j + i]);
+                }
             }
             __syncthreads();
         }
         // ---- softmax: the largest score so far, what was summed before fades, the tile's weights ----
-        const int warp = t >> 5;
+        const bool front = lane / (32 / KL) == 0;   // the lanes that speak for their warp
+        const int keys32 = warp / (T / kTile);
 #pragma unroll
         for (int n = 0; n < NQ; ++n) {
             float m = -INFINITY;
 #pragma unroll
-            for (int j = 0; j < 8; ++j)
-                if (const int64_t kp = base + 8 * tk + j; kp >= first[n] && kp <= last[n]) m = fmaxf(m, s[n][j]);
+            for (int j = 0; j < KT; ++j)
+                if (const int64_t kp = base + KT * tk + j; kp >= first[n] && kp <= last[n]) m = fmaxf(m, s[n][j]);
 #pragma unroll
-            for (int o = 16; o >= 8; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-            if ((t & 24) == 0) each[warp][NQ * tq + n] = m;
+            for (int o = 16; o >= 32 / KL; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            if (front) each[keys32][NQ * tq + n] = m;
         }
         __syncthreads();
         float f[NQ], w[NQ];
@@ -177,23 +186,27 @@ __global__ void __launch_bounds__(kTile) attend_kernel(Attend a, Grid grid, int 
             for (int x = 0; x < kTile / 32; ++x) m = fmaxf(m, each[x][NQ * tq + n]);
             f[n] = M[n] == -INFINITY ? 0.0f : exp_any(M[n] - m);
             M[n] = m;
-            float v[8];
+            float v[KT];
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int64_t kp = base + 8 * tk + j;
+            for (int j = 0; j < KT; ++j) {
+                const int64_t kp = base + KT * tk + j;
                 v[j] = s[n][j] = kp >= first[n] && kp <= last[n] ? exp_any(s[n][j] - m) : 0.0f;
             }
-            // keys 32 warp + i: pairs i, i ^ 16, then ^ 8 across the lanes, ^ 4, ^ 2, ^ 1 within one
+            // the 32 keys' tree: i and i ^ 16, then ^ 8, ^ 4, ^ 2, ^ 1, first across the lanes and then within one
 #pragma unroll
-            for (int o = 16; o >= 8; o >>= 1)
+            for (int o = 16; o >= 32 / KL; o >>= 1)
 #pragma unroll
-                for (int j = 0; j < 8; ++j) v[j] += __shfl_xor_sync(0xffffffffu, v[j], o);
-            w[n] = ((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7]));
+                for (int j = 0; j < KT; ++j) v[j] += __shfl_xor_sync(0xffffffffu, v[j], o);
+#pragma unroll
+            for (int o = KT / 2; o; o >>= 1)
+#pragma unroll
+                for (int j = 0; j < o; ++j) v[j] += v[j + o];
+            w[n] = v[0];
         }
         __syncthreads();
 #pragma unroll
         for (int n = 0; n < NQ; ++n)
-            if ((t & 24) == 0) each[warp][NQ * tq + n] = w[n];
+            if (front) each[keys32][NQ * tq + n] = w[n];
         __syncthreads();
 #pragma unroll
         for (int n = 0; n < NQ; ++n) {
@@ -205,10 +218,10 @@ __global__ void __launch_bounds__(kTile) attend_kernel(Attend a, Grid grid, int 
             for (int d = 0; d < D; ++d) A[n][d] *= f[n];
         }
         // ---- the values' sums ----
-        const auto values = [&](int k0) {   // 1,024 pieces of eight values, four a thread
+        const auto values = [&](int k0) {   // 1,024 pieces of eight values
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int x = e * kTile + t, j = k0 + x / (HD / 8);
+            for (int e = 0; e < 1024 / T; ++e) {
+                const int x = e * T + t, j = k0 + x / (HD / 8);
                 next[e] = j >= j0 && j <= j1 ? *reinterpret_cast<const uint4*>(V + cell(j) + x % (HD / 8) * 8) : make_uint4(0u, 0u, 0u, 0u);
             }
         };
@@ -217,17 +230,17 @@ __global__ void __launch_bounds__(kTile) attend_kernel(Attend a, Grid grid, int 
         for (int k0 = k_from; k0 <= j1; k0 += kStep) {
             __syncthreads();   // the step before has read its values
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
+            for (int e = 0; e < 1024 / T; ++e) {
                 float v[8];
                 widen(next[e], v);
-                float4* to = reinterpret_cast<float4*>(wide + (e * kTile + t) * 8);
+                float4* to = reinterpret_cast<float4*>(wide + (e * T + t) * 8);
                 to[0] = make_float4(v[0], v[1], v[2], v[3]), to[1] = make_float4(v[4], v[5], v[6], v[7]);
             }
-            if (8 * tk >= k0 && 8 * tk < k0 + kStep)
+            if (KT * tk >= k0 && KT * tk < k0 + kStep)
 #pragma unroll
-                for (int j = 0; j < 8; ++j)
+                for (int j = 0; j < KT; ++j)
 #pragma unroll
-                    for (int n = 0; n < NQ; ++n) narrow[(8 * tk + j - k0) * QB + NQ * tq + n] = s[n][j];
+                    for (int n = 0; n < NQ; ++n) narrow[(KT * tk + j - k0) * QB + NQ * tq + n] = s[n][j];
             __syncthreads();
             if (k0 + kStep <= j1) values(k0 + kStep);
 #pragma unroll
@@ -290,9 +303,9 @@ template <int HD, bool ONE>
 void launch(const Attend& a, const Grid& g, int rows, int parts, float* scratch, cudaStream_t s) {
     const int group = a.sh.n_head / a.sh.n_kv;
     const auto grid = [&](int nq) { return dim3(static_cast<unsigned>((rows * group + 8 * nq - 1) / (8 * nq)), static_cast<unsigned>(a.sh.n_kv), static_cast<unsigned>(parts)); };
-    if (rows * group <= 8) attend_kernel<HD, ONE, 1><<<grid(1), kTile, 0, s>>>(a, g, rows, scratch);
-    else if (rows * group <= 16) attend_kernel<HD, ONE, 2><<<grid(2), kTile, 0, s>>>(a, g, rows, scratch);
-    else attend_kernel<HD, ONE, 4><<<grid(4), kTile, 0, s>>>(a, g, rows, scratch);
+    if (rows * group <= 8) attend_kernel<HD, ONE, 1, 256><<<grid(1), 256, 0, s>>>(a, g, rows, scratch);
+    else if (rows * group <= 16) attend_kernel<HD, ONE, 2, 256><<<grid(2), 256, 0, s>>>(a, g, rows, scratch);
+    else attend_kernel<HD, ONE, 4, 512><<<grid(4), 512, 0, s>>>(a, g, rows, scratch);
 }
 
 }  // namespace
