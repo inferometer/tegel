@@ -226,7 +226,9 @@ private:
     void to_ram_forms();
     /// Available memory that copies of residents leave: 9 GiB to stay free, and 2 for what a run takes after hold().
     static constexpr uint64_t kFreeBesideCopies = uint64_t{11} << 30;
-    static constexpr int64_t kTailSpare = 8 << 20;   ///< of the places: what the K/V's part and theirs lose to whole pages
+    static constexpr int kLeastRing = kRing / 2;     ///< parts of the upload ring on a card that lacks room for more
+    /// What long chunks borrow on a card with the ring that fill() left it.
+    uint64_t lent_on(size_t i) const;
     static constexpr uint8_t kByStream = 1, kByUpload = 2;   ///< arriving_
     static constexpr int kAheadRows = 512;
     static constexpr int kStreamPairs = 6;       ///< a prompt's expert with fewer pairs costs less on the CPU than its copy
