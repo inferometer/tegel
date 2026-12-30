@@ -618,6 +618,9 @@ int main() {
     cleared_store(dir + "-cleared", id);
     failed_write_keeps_stored(dir + "-failed", id);
     put_failure_keeps_stored(dir + "-put-failure", id);
+    drive_full_in_a_write(dir + "-full-drive", id);
+    back_while_it_is_written(dir + "-back", id);
+    cut_off_file(dir + "-cut-off", id);
     dir_lock_fail_closed(dir + "-dirlock", id);
     permanent_blockers_after_open(dir + "-blockers", id);
     index_leaves_the_loads_buffers(dir + "-index-buffers", id);
