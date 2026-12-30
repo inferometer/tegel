@@ -46,8 +46,8 @@ a GTX 10 card.
   decoding. `--spec N` sets the window (2 to 8), `--spec 0` or `--suffix-draft 0` turns it off.
 - **Drafter:** the pack holds none; `--mtp FILE` takes one from a file of its own, made from the public DFlash 2 drafter
   ([tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2), under the model's license) as the
-  [model file](../model-file/mistral5.md#a-drafter-for-the-gguf-pack) page says. It proposes up to 7 tokens a pass, and the model checks
-  them in one window of up to 8 rows together with what the lookup finds. The tokens stay those of plain decoding: a row of a window has
+  [model file](../model-file/mistral5.md#a-drafter-for-the-gguf-pack) page says. It proposes up to 3 tokens a pass, which the model checks in one
+  window; a copy the lookup finds may take a window of up to 8 rows instead. The tokens stay those of plain decoding: a row of a window has
   the bits of a single row, and the recurrent state goes back to the last token that held. The drafter lies on the second card, with a
   helper as on the split, and takes the places of about 150 experts there (494 MiB kept free, calculated), those used least; the split's
   layers divide by what is left. On a single card of 8 GB that is a fifth of the experts or more, prompts may be read in shorter chunks,

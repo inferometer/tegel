@@ -577,7 +577,7 @@ bool Model::keep(int64_t position) {
 
 bool Model::draft(int32_t anchor, int n, const std::function<bool(int, int)>&, int32_t* ids, float* chance, int& made) {
     made = 0;
-    return !drafter_ || (settle() && drafter_->draft(anchor, pos_, static_cast<int>(std::min<int64_t>(n, context_ - 1 - pos_)), ids, chance, made, err_));
+    return !drafter_ || (settle() && drafter_->draft(anchor, pos_, static_cast<int>(std::min<int64_t>({n, kDrafted, context_ - 1 - pos_})), ids, chance, made, err_));
 }
 
 double Model::off_card_expert_share() const { return basalt::oldgpu::off_card_share(stages_); }
