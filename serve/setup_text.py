@@ -97,10 +97,12 @@ def drafter(source: dict | None, there: bool = False) -> dict:
     return {"title": "Use the drafter", "text": text}
 
 
-def pictures(size: int, card_mib: list[int], there: bool) -> dict:
-    """`there`: the model's file has the part already."""
+def pictures(size: int, card_mib: list[int], there: bool, linked: tuple[str, str] | None = None) -> dict:
+    """`there`: the model's file has the part already. `linked`: the name of that file and what it points to, where it is a symbolic link."""
     part = (f"The part for that is in the model's file already: {gb(size)} that stay in RAM." if there else
             f"That takes one more part of {gb(size)}, which is added to the model's file and stays in RAM.")
+    if linked and not there:
+        part += f" {linked[0]} is a link, so a yes changes the file it points to: {linked[1]}."
     return {"title": "Read pictures too", "text": f"This model can also read pictures that you send it. {part} While a picture is read, it borrows "
             f"{card_mib[0]} to {card_mib[1]} MB of card memory, depending on the picture's size."}
 

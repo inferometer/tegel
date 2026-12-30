@@ -123,7 +123,8 @@ This is UD-IQ4_XS with K/V in fp16, 28 December 2026, commit 6ef65dda2, on the G
 
 Qwen4-35B-A3B and Qwen3.8-Flash-Next can read pictures that you send them. Setup asks whether you want that; Enter alone means no. For a yes it
 downloads one more file of 0.9 GB, the BF16 `mmproj` of the model's repository, adds it to the model's own file and sets `vision` to `dynamic`.
-Nothing else in that file changes. If the step is cut off, setup puts the file back as it was, at the latest the next time you set this model up.
+Nothing else in that file changes. If the model's file in the models folder is a symbolic link, the file it points to is the one that changes:
+the question says so and names it. If the step is cut off, setup puts the file back as it was, at the latest the next time you set this model up.
 
 The added part stays in RAM. It takes card memory only while a picture is read: the experts lend it about 215 MiB for a picture of 256 tokens,
 340 MiB for one of 1,024 and 832 MiB for one of 3,995; the largest has 4,096. The last was measured with Qwen4 only. [Pictures](oldgpu/PICTURES.md)

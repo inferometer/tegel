@@ -346,7 +346,8 @@ class Setup:
                 out["uses"] = words.uses(drafter.get("measured") and table.gains(self.model, self._cards()))
                 out["drafter"] = words.drafter(drafter.get("source"), "source" in drafter and self._pack(drafter).exists())
             if part := self.model.get("pictures"):
-                out["pictures"] = words.pictures(table.download_bytes(part), part["card-mib"], setup_packs.reads_pictures(self._pack()))
+                out["pictures"] = words.pictures(table.download_bytes(part), part["card-mib"], setup_packs.reads_pictures(self._pack()),
+                                                setup_packs.linked_to(self._pack()))
             out["downloads"] = [[self._download_text(drafts, pictures) for pictures in (False, True)] for drafts in (False, True)]
         if state in WORKING and self.progress:
             out["progress"] = self.progress.view()
@@ -727,7 +728,6 @@ class Setup:
         return [*sorted(here, key=lambda m: (rank.index(m["fit"]), *place[m["id"]])),
                 *sorted(out, key=lambda m: len(rank) if m["id"] == found else max(rank.index(m["fit"]), len(rank) - 1.5 if m["id"] in late else 0))]
 
-    def _row(self, name: str, entries: list[dict], packs: dict[str, dict], missing: bool = False) -> dict:
     def _places(self, packs: dict[str, dict]) -> dict[str, tuple[int, bool]]:
         """By id, what sorts the packs that are here and fit equally: the place of the model in the table, one that is not in it last, then
         whether another size of the model that is here would be chosen before this one."""
@@ -739,6 +739,7 @@ class Setup:
             out[m["id"]] = models.index(m["model"]) if m["model"] in models else len(models), m is not pick
         return out
 
+    def _row(self, name: str, entries: list[dict], packs: dict[str, dict], missing: bool = False) -> dict:
         """`missing`: only with the sizes that are not in the folder. What is recommended is said of all."""
         fits = [self._fit(m) for m in entries]
         sizes = [self._size(m, f, m["pack"] in packs) for m, f in zip(entries, fits)]
