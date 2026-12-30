@@ -488,12 +488,34 @@ void prompt_use(const Named& model, const std::vector<uint8_t>& section, const s
     }
 }
 
-/// A card without room for a long chunk's buffers beside its reserve still opens: they are taken, and no expert has a place.
+/// A card without room for a long chunk's buffers beside its reserve still opens: they lie in places taken of the reserve.
 void no_room(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
     Bench b(0, -1, model, section, path, 2.5, UINT64_MAX, kLent);
     const auto any = [&](int) { return static_cast<int>(b.rng() % kExperts); };
     const bool ok = b.forward(kRows, true, true, any) && b.forward(1, false, false, any) && b.forward(48, true, true, any) && b.forward(kRows, true, true, any);
-    check(ok && b.tier.slots() == 0 && b.tier.lendable() == 0, "a nearly full card has no places " + b.err);
+    check(ok && b.tier.slots() > 0 && b.tier.lendable() > 0, "a nearly full card has " + std::to_string(b.tier.slots()) + " places, for a long chunk's buffers " + b.err);
+}
+
+/// With less and less room the places go one by one, while the K/V and a long chunk's buffers with a long ring want theirs:
+/// the ring gets shorter first, and what still lacks comes out of the reserve. Results stay the same.
+void less_and_less(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
+    constexpr int64_t kMost = 12 * kKvStep;
+    constexpr int kStep = 24, kWant = RoutedExperts::kRing + 6;
+    bool ok = true;
+    int64_t before = 0, largest = 0;
+    int least = kWant;
+    std::string errors, places;
+    for (int resident = 248; resident >= 80; resident -= kStep) {
+        Bench b(0, -1, model, section, path, resident, UINT64_MAX, kLent, 0, kMost, false, 0, true, 1.0, 0.0, kWant);
+        const auto any = [&](int) { return static_cast<int>(b.rng() % kExperts); };
+        bool refused = false;
+        ok = ok && b.opened && b.forward(kRows, true, true, any) && b.forward(1, false, false, any);
+        const int64_t slots = b.tier.slots();
+        ok = ok && b.tier.hold_kv(kMost, false, refused, b.err) && !refused && b.forward(kRows, true, true, any) && b.forward(1, false, false, any);   // the whole K/V, and a long chunk beside it
+        if (before > 0) largest = std::max(largest, before - slots);
+        before = slots, least = std::min(least, b.tier.sides()[0]->ring()), errors += b.err, places += " " + std::to_string(slots);
+    }
+    check(ok && before > 0 && largest <= kStep * 3 / 2 && least < kWant, "places with less and less room:" + places + "; the ring of " + std::to_string(kWant) + " parts went down to " + std::to_string(least) + " " + errors);
 }
 
 /// The K/V takes the last places step by step, keeps what is in it, and gives them back.
@@ -599,15 +621,18 @@ void two_kvs(int helper, const Named& model, const std::vector<uint8_t>& section
     check(ok, "a conversation that left the card gave its step back, and the other one grew to the whole context " + b.err);
 }
 
-/// A card whose free memory beside the reserve is less than the K/V of the whole context: one conversation starts with its
-/// K/V whole, on the reserve and without a place for an expert, as it did before conversations could be several; two are refused.
+/// A card whose free memory beside the reserve is less than the K/V of the whole context: one conversation starts, with places
+/// that the K/V takes later and that lie in the reserve in part; two are refused.
 void tight_start(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
     constexpr int64_t kMost = 12 * kKvStep;
     {
         Bench b(0, -1, model, section, path, 40.0, UINT64_MAX, 0, 0, kMost, false, 0, true);
         const auto any = [&](int) { return static_cast<int>(b.rng() % kExperts); };
-        const bool ok = b.opened && b.kv.backed() == kMost && b.tier.slots() == 0 && b.forward(kRows, true, true, any) && b.forward(1, false, false, any);
-        check(ok, "one conversation starts with its whole K/V on a card that lacks room for it beside the reserve " + b.err);
+        bool refused = false;
+        const auto use = [&] { return b.forward(kRows, true, true, any) && b.forward(1, false, false, any); };
+        const int64_t places = b.tier.slots();
+        const bool ok = b.opened && places > 0 && b.kv.backed() < kMost && use() && b.tier.hold_kv(kMost, false, refused, b.err) && !refused && b.kv.backed() == kMost && use();
+        check(ok, "one conversation starts with " + std::to_string(places) + " places on a card that lacks room for its whole K/V beside the reserve, and it grows to that " + b.err);
     }
     Bench b(0, -1, model, section, path, 40.0, UINT64_MAX, 0, 0, kMost, true, 0, true);
     check(!b.opened && b.err.find("2 conversations") != std::string::npos, "two are refused: " + b.err);
@@ -677,7 +702,7 @@ int main() {
     if (cards > 1) growing(1, large, section, path.string(), kLent);
     two_kvs(-1, large, section, path.string(), 0), two_kvs(-1, large, section, path.string(), kLent);
     if (cards > 1) two_kvs(1, large, section, path.string(), kLent);
-    tight_start(large, section, path.string());
+    tight_start(large, section, path.string()), less_and_less(large, section, path.string());
     std::printf("a form in RAM\n");
     const Named formed(3, true);
     moving(cards > 1 ? 1 : -1, formed, section, path.string(), UINT64_MAX);

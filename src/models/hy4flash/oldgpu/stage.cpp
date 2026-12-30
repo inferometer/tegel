@@ -342,10 +342,7 @@ bool Stage::open(const Setup& s, std::string& err) try {
     s_.lends = s.chunk > kPiece, s_.long_ring = 0;
     if (!good(cudaMemGetInfo(&room, &all), "free memory", err) || !need(s_, n, err)) return false;
     s_.lends = s_.lends && n.main + n.later + kRounding + s.keep_free <= room;
-    // the ring, as long as the model asks for and the card has the room for; it lies in places of experts too
-    for (s_.long_ring = s.long_ring; s_.lends && s_.long_ring > RoutedExperts::kRing; --s_.long_ring)
-        if (!need(s_, n, err)) return false;
-        else if (n.main + n.later + kRounding + s.keep_free <= room) break;
+    s_.long_ring = s.long_ring;   // it lies in places of experts: fill() gives it what they have room for
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
         !good(cudaStreamCreateWithFlags(&expert_stream_, cudaStreamNonBlocking), "a stream", err))
         return false;
