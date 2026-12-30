@@ -235,12 +235,12 @@ int main() {
         ok &= own.uploads().collect(true, err) && same(own.place(12), 65) && !own.ram_form(12) && in_ram(home, 12);
         check(ok, "a card's places may hold their experts in RAM's form");
         // more loose ones at once than there are staged blobs, between two that go straight
-        const int64_t from[] = {70, 71, 72, 73};
-        for (int i = 0; i < 4; ++i) own.upload(20 + i, (i % 3 == 0 ? pinned : loose.data()) + from[i] * kBlob, {kBlob, 0}, i % 3 == 0);
+        const int from[] = {40, 41, 42, 43};
+        for (int i = 0; i < 4; ++i) own.upload(13 + i, (i % 3 == 0 ? pinned : loose.data()) + (size_t) from[i] * kBlob, {kBlob, 0}, i % 3 == 0);
         ok = own.uploads().collect(true, err);
-        for (int i = 0; i < 4; ++i) ok &= same(own.place(20 + i), static_cast<int>(from[i]));
-        own.upload(20, loose.data() + 74 * kBlob, {kBlob, 0}, false), own.upload(21, loose.data() + 75 * kBlob, {kBlob, 0}, false), own.upload(22, loose.data() + 76 * kBlob, {kBlob, 0}, false);
-        ok &= own.uploads().collect(true, err) && same(own.place(20), 74) && same(own.place(21), 75) && same(own.place(22), 76);
+        for (int i = 0; i < 4; ++i) ok &= same(own.place(13 + i), from[i]);
+        for (int i = 0; i < 3; ++i) own.upload(13 + i, loose.data() + (size_t) (44 + i) * kBlob, {kBlob, 0}, false);
+        ok &= own.uploads().collect(true, err) && same(own.place(13), 44) && same(own.place(14), 45) && same(own.place(15), 46);
         check(ok, "locked experts go straight to their places, others through the staged blobs");
         some.assign({7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19});
         ok = own.turn(some, swapped, false, err) && cudaStreamSynchronize(s) == cudaSuccess && own.settled(err);
