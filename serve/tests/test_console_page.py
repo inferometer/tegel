@@ -193,7 +193,7 @@ class MissingFieldsHide(unittest.TestCase):
 
     def test_an_idle_slot_shows_its_last_request(self):
         out = self.draw(self.slot, self.gpu)["idle"]                     # the live shape of an idle slot in a 4-slot server
-        for shown in ("209.7", "18,005", "100%", "18.2K", "70%", "2.5", "108"):
+        for shown in ("209.7", "18,005", "100%", "17.7K", "70%", "2.5", "108"):
             self.assertIn(shown, out)
 
     def test_a_prompt_read_needs_real_reading_for_the_headline_and_the_best(self):

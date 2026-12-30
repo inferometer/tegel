@@ -12,6 +12,7 @@ window.BASALT_LOCALES.es = {
   "hero.prefill": "Prefill",
   "hero.prefillLastRequest": "última petición",
   "hero.lastRead": "última lectura",
+  "hero.prefillFrom": "se muestra si un prompt tiene {n} o más tokens nuevos",
   "experts.weights": "Pesos",
   "experts.experts": "Expertos",
   "experts.peerCards": "Tarjetas extra ×{n}",

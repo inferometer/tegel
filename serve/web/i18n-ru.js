@@ -12,6 +12,7 @@ window.BASALT_LOCALES.ru = {
   "hero.prefill": "Префилл",
   "hero.prefillLastRequest": "последний запрос",
   "hero.lastRead": "последнее чтение",
+  "hero.prefillFrom": "показывается, если в промпте не менее {n} новых токенов",
   "experts.weights": "Веса",
   "experts.experts": "Эксперты",
   "experts.peerCards": "Доп. карты ×{n}",

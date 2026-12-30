@@ -12,6 +12,7 @@ window.BASALT_LOCALES.zh = {
   "hero.prefill": "预填充",
   "hero.prefillLastRequest": "上次请求",
   "hero.lastRead": "上次读取",
+  "hero.prefillFrom": "提示词含 {n} 个或更多新 token 时显示",
   "experts.weights": "权重",
   "experts.experts": "专家",
   "experts.peerCards": "对等卡 ×{n}",

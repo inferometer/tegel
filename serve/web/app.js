@@ -118,9 +118,12 @@ function drawHero(live, hist, reqs, best, slots, total) {
   const pa = tail(hist.prefill_tok_s_mean).map(v => v > 0 ? v : v === 0 ? 0 : null);
   heroChart($("#pre-chart"), pa, livePre ? "var(--accent)" : "var(--fg-2)", "rgba(154,164,173,.08)", pre);
   hoverChart($("#pre-chart"), pa);
+  // the line under the rate: of the request whose rate it is; without a rate, from when on there is one
   const lp = r && num(r.prompt_tokens) ? { tokens: fmt(r.prompt_tokens), seconds: num(r.prompt_ms) ? (r.prompt_ms / 1000).toFixed(2) : null } : null;
   const hit = r && r.prompt_tokens > 0 && num(r.reused) ? Math.round(r.reused / r.prompt_tokens * 100) : null;
-  text($("#pre-sub"), lp ? BTI18N.t(lp.seconds != null ? (hit != null ? 'hero.lastPromptTimedCached' : 'hero.lastPromptTimed') : (hit != null ? 'hero.lastPromptPlainCached' : 'hero.lastPromptPlain'), { ...lp, pct: hit }) : "");
+  text($("#pre-sub"), !num(pre) ? BTI18N.t('hero.prefillFrom', { n: MIN_READ })
+    : !livePre && rp !== r ? BTI18N.t('requests.promptTokensTimed', { tokens: fmt(readOf(rp)), seconds: (rp.prompt_ms / 1000).toFixed(2) })
+    : lp ? BTI18N.t(lp.seconds != null ? (hit != null ? 'hero.lastPromptTimedCached' : 'hero.lastPromptTimed') : (hit != null ? 'hero.lastPromptPlainCached' : 'hero.lastPromptPlain'), { ...lp, pct: hit }) : "");
   title($("#pre-v"), [lp ? BTI18N.t(lp.seconds != null ? 'hero.lastPromptTitleTimed' : 'hero.lastPromptTitlePlain', lp) : "", hit != null ? BTI18N.t('hero.prefixCacheHitLine', { pct: hit }) : "",
     bp ? BTI18N.t('hero.bestPrefillTitle', { rate: fmt(bp.tok_s), id: bp.id, tokens: fmt(bp.read_tokens) }) : ""].filter(Boolean).join("\n"));
 }
@@ -671,13 +674,13 @@ function draw() {
   if (none && !$("#ss")) html($("#none"), `<canvas id="ss" aria-hidden="true"></canvas>`);
   saver(none);
   drawHero(live, hist, reqs, M.best || {}, slots, total);
-  const gpus = M.hardware?.gpus || [], pool = !!M.replicas?.length;
-  if (!none) drawExperts(eng, reqs[0], pool ? 0 : Math.max(0, gpus.length - 1));
+  const gpus = M.hardware?.gpus || [], peers = peerCards(M);
+  if (!none) drawExperts(eng, reqs[0], peers);
   drawTabs(live, listed, slots, total, gpus);
   // only the open pane is drawn; the others are drawn when opened
   if (tab === "req") drawReq(live, listed, total);
   else if (tab === "stats") drawStats(live, reqs);
-  else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total, pool);
+  else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total, peers);
   else if (tab === "hw") drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
 }
 

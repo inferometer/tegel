@@ -12,6 +12,7 @@ window.BASALT_LOCALES.tr = {
   "hero.prefill": "Prefill",
   "hero.prefillLastRequest": "son istek",
   "hero.lastRead": "son okuma",
+  "hero.prefillFrom": "bir promptta en az {n} yeni token varsa gösterilir",
   "experts.weights": "Ağırlıklar",
   "experts.experts": "Uzmanlar",
   "experts.peerCards": "Eş kartlar ×{n}",

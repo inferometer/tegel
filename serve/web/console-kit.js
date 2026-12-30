@@ -17,7 +17,7 @@ const text = (el, v) => { if (el.textContent !== v) el.textContent = v; };
 const title = (el, v) => { if (el.title !== v) el.title = v; };
 const HIST = 60;
 const kt = n => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 100000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);   // 41.2k, 262k, 1M
-const lim = n => n >= 10000 ? kt(n) : fmt(n);   // token limit: 8,192, 41.2k, 262k
+const lim = n => n < 10000 ? fmt(n) : n % 1024 ? kt(n) : ctxText(n);   // token limit: 8,192, 41.2k, 128K
 const tick = n => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${+(n / 1000).toFixed(1)}k` : String(Math.round(n));
 const API = { openai: "OpenAI", anthropic: "Anthropic" };
 

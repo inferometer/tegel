@@ -22,9 +22,22 @@ function modelGpus(state, id) {
   return want.size && used.length === want.size ? used : all;
 }
 const gpuNames = (state, id) => modelGpus(state, id).map(g => shortGpu(g.name)).filter(Boolean).join(" + ");
+// the other cards that compute experts for the shown model. None with one card, with a card for each replica or with the layers
+// split over the cards: the lookups that the engine counts as offloaded are then experts that this card read over PCIe
+function peerCards(state) {
+  const S = state || {}, eng = S.engine || {};
+  return (S.replicas || []).length || String(eng.two_cards || "").startsWith("split") ? 0 : Math.max(0, modelGpus(S, eng.model).length - 1);
+}
 
-/* ---- prompt reads: a request that read at least MIN_READ new tokens has a read rate worth showing; the headline, the best and
-   its fallback all use that rule ---- */
+/* ---- a length in a model's context, written as the setup and the docs do: 131072 reads 128K, 18173 17.7K, 1048576 1M ---- */
+function ctxText(n) {
+  if (n < 1024) return String(n);
+  const k = n / 1024, short = x => +x.toFixed(x < 100 ? 1 : 0);
+  return Math.round(k) < 1024 ? `${short(k)}K` : `${+(k / 1024).toFixed(1)}M`;
+}
+
+/* ---- prompt reads: a request that read at least MIN_READ new tokens has a read rate worth showing; the headline, the best,
+   its fallback and the chat's live state all use that rule ---- */
 const MIN_READ = 512;
 const readOf = x => (x.prompt_tokens || 0) - (x.reused || 0);
 const realRead = x => x.prompt_ms > 0 && readOf(x) >= MIN_READ;
@@ -137,7 +150,6 @@ const BTBar = (function () {
       + `v${esc(b.version)}${copiedBuild || b.commit ? `<span class="vtip" aria-hidden="true">${esc(copiedBuild ? t("topbar.copied") : b.commit)}</span>` : ""}</button>`;
   };
   const rowWord = m => m.asleep && m.status.value === "loaded" ? t("ui.asleep") : WORD()[m.status.value] || m.status.value;
-  const kt = n => n >= 1048576 ? `${+(n / 1048576).toFixed(1)}M` : n >= 1024 ? `${Math.round(n / 1024)}k` : String(n);   // a context length: 32768 reads 32k, 1048576 1M
 
   // whether a model has a request running or waiting: its own counts with several models loaded, else the live figures, which
   // are the one loaded model's
@@ -229,7 +241,7 @@ const BTBar = (function () {
       // the facts line, short: context, cards, then an icon for each input beyond text;
       // the KV type and slots go in the row's tooltip
       const c = m.basalt || {}, ins = [...((m.architecture || {}).input_modalities || []), ...(c.video ? ["video"] : [])], f = (val, lab) => `<span><b>${esc(val)}</b>${lab ? ` ${esc(lab)}` : ""}</span>`;
-      const facts = [m.context_length ? f(kt(m.context_length), "") : "",
+      const facts = [m.context_length ? f(ctxText(m.context_length), "") : "",
         c.gpus ? f(String(c.gpus), t(c.gpus > 1 ? "topbar.factGpus" : "topbar.factGpu")) : "",
         ins.includes("image") || ins.includes("video") ? `<span class="mo">${ins.includes("image") ? `<i title="${esc(t("topbar.factVision"))}">${ICO.eye}</i>` : ""}${ins.includes("video") ? `<i title="${esc(t("topbar.factVideo"))}">${ICO.film}</i>` : ""}</span>` : ""].filter(Boolean).join("");
       const more = [c.kv ? `${t("topbar.factKv")} ${c.kv}` : "", c.slots ? `${c.slots} ${t("topbar.factSlots")}` : ""].filter(Boolean).join(" · ");

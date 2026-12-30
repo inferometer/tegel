@@ -12,6 +12,7 @@ window.BASALT_LOCALES.ko = {
   "hero.prefill": "프리필",
   "hero.prefillLastRequest": "마지막 요청",
   "hero.lastRead": "마지막 읽기",
+  "hero.prefillFrom": "프롬프트의 새 토큰이 {n}개 이상일 때 표시",
   "experts.weights": "가중치",
   "experts.experts": "전문가",
   "experts.peerCards": "보조 GPU ×{n}",

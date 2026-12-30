@@ -12,6 +12,7 @@ window.BASALT_LOCALES.ar = {
   "hero.prefill": "قراءة البرومبت",
   "hero.prefillLastRequest": "آخر طلب",
   "hero.lastRead": "آخر قراءة",
+  "hero.prefillFrom": "تظهر عندما يحتوي البرومبت على {n} توكن جديد أو أكثر",
   "experts.weights": "الأوزان",
   "experts.experts": "الخبراء",
   "experts.peerCards": "بطاقات أخرى ×{n}",
