@@ -119,7 +119,7 @@ function slotStrip(s, series, max) {
 }
 function slotCard(s, series, reqs, max, size, want) {
   const run = s.is_processing, X = slotSections(s, series, reqs, size, want.peers), gap = "<section></section>";
-  // "Slot 1 · OpenAI · chat", the API name in orange while the slot runs, then the request's endpoint; the state word is the tooltip
+  // "Slot 1 · OpenAI · chat", the API name in the accent while the slot runs, then the request's endpoint; the state word is the tooltip
   const head = `<header title="${esc(BTI18N.t('slots.slotTitle', { n: s.id + 1, state: slotWord(s) }))}"><b>${esc(BTI18N.t('slots.slotNamed', { n: s.id + 1 }))}</b><span class="sep">·</span><span class="${run ? "hot" : ""}">${esc(API[s.api] || s.api || slotWord(s))}</span>`
     + `${X.where ? `<span class="sep">·</span><span>${esc(ep(X.where))}</span>` : ""}</header>`;
   // a section another slot shows and this one lacks keeps its column, empty, so the cards line up

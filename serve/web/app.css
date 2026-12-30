@@ -4,9 +4,9 @@
 :root {
   --vw: 1vw; --vh: 1vh;   /* one percent of the screen's height, also under the zoom steps for very wide windows (see the end) */
   --basalt-950: #090B0D; --basalt-900: #0C0F12; --basalt-800: #12161A; --basalt-700: #1E252B; --basalt-500: #56616C; --basalt-300: #9AA4AD;
-  --ember: #F2662B; --ember-hot: #FFB547; --ember-deep: #B8401A;
-  --olivine: #A3B84B; --sulfur: #E9C341; --garnet: #D93A5B; --glass: #6E9CC9;
-  --heat: linear-gradient(90deg, #2A333C 0%, #5A2A1E 30%, #B8401A 48%, #F2662B 64%, #FFB547 82%, #FFF1D6 100%);
+  --salmon: #EF767A; --amber: #EEB868; --salmon-deep: #B0484D;   /* the mark's two colours, and salmon darkened for the heat scale */
+  --olivine: #A3B84B; --sulfur: #E9C341; --raspberry: #D6447C; --blue: #6D9CCB;   /* raspberry: far enough from salmon to tell an error, also for the colour-blind */
+  --heat: linear-gradient(90deg, #2A333C 0%, #622F32 30%, #B0484D 48%, #EF767A 64%, #EEB868 82%, #FFF1D6 100%);
 
   --font-sans: "Geist", "Helvetica Neue", Arial, sans-serif;
   --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -26,10 +26,10 @@
   --fg: #E9ECEE;
   --fg-2: #A7B0B8;          /* basalt-300, lifted a touch for small text on 950 */
   --fg-3: #7E8993;          /* the dimmest text: 5.3:1 on the ground */
-  --accent: #FF7A3D;
-  --accent-line: rgba(255, 122, 61, .45);   /* the landing page's .btn border */
+  --accent: var(--salmon);   /* 7.1:1 on the ground */
+  --accent-line: rgba(239, 118, 122, .45);   /* the landing page's .btn border */
   --warn: var(--sulfur);
-  --err: var(--garnet);
+  --err: var(--raspberry);
   --ok: var(--olivine);
   --t-vram: #C2CAD0; --t-peer: #9A86E0; --t-cpu: #5E6A75;   /* expert tiers */
   --gut: 40px; --head: 64px; --foot: 36px; --bar: 60px;   /* --bar: the top bar, under which the chat starts */
@@ -89,7 +89,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .top .t > .stx:first-child { margin-left: 0; }
 .top .stx[data-s="online"] { color: #9DAF55; }
 .top .stx[data-s="loading"] { color: var(--warn); }
-.top .stx[data-s="offline"] { color: #C4566B; }
+.top .stx[data-s="offline"] { color: #C4567A; }
 .top .stx.ic { display: inline-flex; margin-left: -2px; }
 .top .stx.ic svg { width: 15px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .top .dd > .t.dots { width: 34px; justify-content: center; padding: 0; }
@@ -119,7 +119,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .fld span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: all; }
 .pp .fld button, .pp .mi.md .ib { display: grid; place-items: center; flex: none; width: 26px; height: 26px; border-radius: 3px; color: var(--fg-3); }
 .pp .fld button:hover, .pp .mi.md .ib:hover:not([aria-disabled]), .pp .mi.md .ib:focus-visible { color: var(--fg); background: var(--basalt-800); outline: none; }
-/* a model row's power and sleep icons: orange while loaded / asleep (hover keeps it), dimmed like any disabled control when they can't act */
+/* a model row's power and sleep icons: the accent while loaded / asleep (hover keeps it), dimmed like any disabled control when they can't act */
 .pp .mi.md .ib.on, .pp .mi.md .ib.on:hover:not([aria-disabled]), .pp .mi.md .ib.on:focus-visible { color: var(--accent); }
 .pp .mi.md .ib[aria-disabled] { opacity: .5; cursor: default; }
 .pp .mi.md .ib .ic { color: inherit; }
@@ -178,14 +178,14 @@ body.locked .top { background: #090B0D; border-bottom-color: var(--line-soft); }
 .lock .field { display: flex; flex-wrap: wrap; align-items: center; column-gap: 12px; row-gap: 14px; }
 .lock .inp { flex: 1 1 260px; min-width: 0; display: flex; align-items: center; height: 60px; padding: 0 8px 0 18px; background: #0C0F12; border: 1px solid #1A2026; border-radius: 6px; }
 .lock .inp:focus-within { border-color: var(--accent-line); }
-.lock .inp.bad { border-color: rgba(217, 58, 91, .6); }
+.lock .inp.bad { border-color: rgba(214, 68, 124, .6); }
 .lock .inp input { flex: 1; min-width: 0; height: 100%; background: none; border: 0; outline: 0; font: 20px var(--font-mono); letter-spacing: .08em; color: var(--fg); }
 .lock .inp input::placeholder { color: var(--fg-3); letter-spacing: 0; }
 .lock .inp button { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 4px; color: var(--fg-3); }
 .lock .inp button:hover { color: var(--fg); }
 .lock .inp button svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; }
 .lock .btn { flex: 0 0 auto; margin-inline: auto; height: 60px; padding: 0 28px; border-radius: 8px; font-size: 17px; }
-.lock .note { min-height: 18px; margin-top: 16px; font: 14px var(--font-mono); color: var(--garnet); }
+.lock .note { min-height: 18px; margin-top: 16px; font: 14px var(--font-mono); color: var(--raspberry); }
 .lock .foot { flex: none; height: var(--foot); display: flex; align-items: center; padding: 0 var(--gut); background: #090B0D; border-top: 1px solid #14191E; font: 12px var(--font-mono); color: var(--fg-3); }
 
 main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100%; max-width: 1920px; margin: 0 auto; padding: 0 var(--gut); }
@@ -641,7 +641,7 @@ a.tot { color: inherit; text-decoration: none; }
 .price-in { display: flex; align-items: center; height: 38px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg);
   transition: border-color .12s, box-shadow .12s; }
 .price-in:hover { border-color: var(--raised); }
-.price-in:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 3px rgba(255, 122, 61, .12); }
+.price-in:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 3px rgba(239, 118, 122, .12); }
 .price-in i { font: 400 13px/1 var(--font-mono); font-style: normal; color: var(--fg-3); }
 .price-in input { flex: 1; min-width: 0; height: 100%; padding: 0 0 0 6px; border: 0; outline: 0; background: none;
   font: 400 14px/1 var(--font-mono); font-variant-numeric: tabular-nums; color: var(--fg); }
@@ -659,14 +659,14 @@ a.tot { color: inherit; text-decoration: none; }
 .price-ghost:hover { color: var(--fg); background: var(--basalt-800); }
 /* the landing page's .btn */
 .price-save { min-height: 34px; padding: 0 16px; border: 1px solid var(--accent-line); border-radius: 8px; font: 500 13px/1 var(--font-sans); color: var(--accent); }
-.price-save:hover { filter: brightness(1.1); background: rgba(255, 122, 61, .06); }
+.price-save:hover { filter: brightness(1.1); background: rgba(239, 118, 122, .06); }
 
 /* ---------- about: the footer's info sign and its dialog ---------- */
 .about { flex: none; display: inline-flex; align-items: center; padding: 4px; margin-right: -4px; border-radius: 6px; color: var(--fg-3); transition: color .15s; }
 .about:hover { color: var(--accent); }
 .about-link { display: flex; align-items: center; gap: 12px; min-height: 44px; margin: 18px 24px 0; padding: 0 14px; border: 1px solid var(--line); border-radius: 10px;
   background: var(--bg); color: var(--fg); text-decoration: none; transition: border-color .12s, background .12s; }
-.about-link:hover { border-color: var(--accent-line); background: rgba(255, 122, 61, .04); }
+.about-link:hover { border-color: var(--accent-line); background: rgba(239, 118, 122, .04); }
 .about-link b { font: 500 14px/1 var(--font-sans); }
 .about-link svg { flex: none; color: var(--fg-3); margin-left: auto; }
 .about-link:hover svg { color: var(--accent); }

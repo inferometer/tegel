@@ -160,7 +160,7 @@ const BTBar = (function () {
 
   const startupFailed = () => (M && M.startup && M.startup.failed) || [];
 
-  // a model row's two icon buttons, each orange (on) while its state holds, its tooltip the action a click takes: power (loaded:
+  // a model row's two icon buttons, each in the accent (on) while its state holds, its tooltip the action a click takes: power (loaded:
   // Unload, which asks for its check first; else Load) and sleep (asleep: Wake up; else Sleep, off while not loaded). While the
   // model serves, Unload and Sleep are off with the reason; while any load or control is in flight, every icon is off.
   // A failed load can be tried again; a model the start-up checks refused can't, so its Load is off

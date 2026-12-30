@@ -18,7 +18,7 @@ const ahead = (o, k) => o == null ? undefined : o[k];
 let gid = 0;
 // a hardware chart: filled line between lo and hi; `limit` draws a dashed line at the top
 function sbChart(a, lo, hi, accent, limit) {
-  const id = `sbg${++gid}`, tint = accent ? "255,122,61" : "154,164,173";
+  const id = `sbg${++gid}`, tint = accent ? "239,118,122" : "154,164,173";
   const segs = lines(a, v => clamp(100 - (v - lo) / (hi - lo) * 100, 1, 99));
   return `<div class="sb-ch"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1">`
     + `<stop offset="0" stop-color="rgba(${tint},.16)"/><stop offset="1" stop-color="rgba(${tint},.02)"/></linearGradient></defs>${baseLine}`
@@ -98,7 +98,7 @@ function drawHero(live, hist, reqs, best, slots, total) {
   fig($("#dec-v"), num(dec) ? dec.toFixed(1) : null, "tok/s");
   $("#dec-v").classList.toggle("idle", !liveDec);
   $("#dec-v").style.color = liveDec ? heatAt(Math.max(.56, clamp(dec / heatTop(best.decode && best.decode.tok_s, dec), 0, 1))) : "";
-  heroChart($("#dec-chart"), tail(hist.tok_s), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(255,122,61,.14)" : "rgba(154,164,173,.08)", dec);
+  heroChart($("#dec-chart"), tail(hist.tok_s), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(239,118,122,.14)" : "rgba(154,164,173,.08)", dec);
   hoverChart($("#dec-chart"), tail(hist.tok_s));
   const bd = best.decode, bp = bestRead(best, reqs), conv = M.conversation;
   const act = slots.filter(x => x.is_processing).length;
@@ -230,7 +230,7 @@ function drawExpertMap(map) {
 }
 
 /* ---- the experts at work: a canvas over the cells draws the routing in every mode, over the tier colours. Each cell's lookups a second
-   (the server's map, once a second, the sum of its experts') set its heat, which rises fast and cools slowly in the ember scale of the decode
+   (the server's map, once a second, the sum of its experts') set its heat, which rises fast and cools slowly in the heat scale of the decode
    number; between frames each cell sparks at its own measured rate (scaled down so the whole map sparks ~90 times a
    second at most), and the busiest cells send out a hex ripple. Only drawn while there is heat, paused in a hidden tab;
    prefers-reduced-motion keeps the heat and drops the sparks and ripples, one still frame a second. ---- */
@@ -327,7 +327,7 @@ function actFrame(dt) {
     const v = Math.max(h, s * .9);
     if (v > .01) busy = true;
     if (v < .04) continue;
-    // the cell: the ember scale by heat, a spark lifts it toward gold
+    // the cell: the heat scale by heat, a spark lifts it toward amber
     const col = heatAt(.3 + .56 * Math.min(1, h + s * .45));
     g.globalCompositeOperation = "source-over";
     g.globalAlpha = Math.min(1, v * 1.15);
@@ -339,7 +339,7 @@ function actFrame(dt) {
     if (v > .5) { g.globalAlpha = (v - .5) * .3; g.fillStyle = col; actHex(g, XA.xs[i], XA.ys[i], R * 2); g.fill(); }
   }
   g.globalCompositeOperation = "lighter";
-  // the ripples: an ember hex outline that widens and fades over ~0.9 s
+  // the ripples: a salmon hex outline that widens and fades over ~0.9 s
   g.lineWidth = 1;
   XA.rip = XA.rip.filter(r => (r.a += dt / .9) < 1);
   for (const r of XA.rip) {
@@ -528,7 +528,7 @@ function labelledBar(parts, T, px) {
     + `<div class="lb">${segs.filter(c => c.show || c.right).map(c => `<span style="${c.right ? "right:0;align-items:flex-end" : `left:${c.x.toFixed(2)}%`}"><em>${esc(c[0])}</em><b>${gib(c[2])}</b></span>`).join("")}</div></div>`;
 }
 // the expert slots, the KV cache (when the engine says) and the rest in use: weights, workspaces, other processes
-const VP = () => [["experts", BTI18N.t('ui.experts'), "var(--t-vram)"], ["kv", "KV", "var(--glass)"], ["other", BTI18N.t('ui.other'), "var(--fg-2)"]];
+const VP = () => [["experts", BTI18N.t('ui.experts'), "var(--t-vram)"], ["kv", "KV", "var(--blue)"], ["other", BTI18N.t('ui.other'), "var(--fg-2)"]];
 function vramSplit(g, px) {
   const v = g.vram_parts, T = g.mem_total || 1;
   if (!v) return bar(g.mem_used / T);
@@ -584,7 +584,7 @@ function drawHw(hw, st, hist, eng) {
 }
 
 /* ---- the no-model screen saver: a field of basalt column tops seen from above, on its own. A soft band of light crosses it every ~40 s,
-   and now and then one column flares ember and cools back to stone over ~9 s. The mark sits at the centre: two rings of columns
+   and now and then one column flares salmon and cools back to stone over ~9 s. The mark sits at the centre: two rings of columns
    that cross, and one column inside both. Canvas at 8 frames a second, skipped while the tab is hidden and stopped when a model loads;
    prefers-reduced-motion draws one still frame. ---- */
 const SS = { on: false, timer: 0, cells: [], hot: [], mark: [], W: 0, H: 0, R: 19, t0: 0 };
@@ -626,7 +626,7 @@ function saverFrame(still) {
     let col = mix(c.base, [92, 104, 116], band * .7);
     if (SS.mark.includes(i)) col = mix(col, [239, 118, 122], .75);
     const h = heat.get(i);
-    if (h != null) col = h > .7 ? mix([242, 102, 43], [255, 181, 71], (h - .7) / .3) : mix(col, h > .35 ? [242, 102, 43] : [184, 64, 26], Math.min(1, h / .35));
+    if (h != null) col = h > .7 ? mix([239, 118, 122], [238, 184, 104], (h - .7) / .3) : mix(col, h > .35 ? [239, 118, 122] : [176, 72, 77], Math.min(1, h / .35));
     if (i === SS.mark[0]) col = [238, 184, 104];
     hexPath(g, c.x, c.y, SS.R); g.fillStyle = `rgb(${col})`; g.fill();
   });
