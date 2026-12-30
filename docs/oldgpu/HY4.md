@@ -87,6 +87,25 @@ for each 128 values (four a row), the row vLLM serves this model with (8,640 aga
 
 The sparse layers' rows start small and grow into the places of experts as the chat gets longer.
 
+## Prompt chunks
+
+A prompt is read in chunks of up to 4,096 tokens, shorter where a card lacks the room. `--prefill N` names the longest chunk
+(512 or more, in whole 512s); the output does not depend on it. A shorter chunk leaves more places to the experts and brings
+missed ones up more often.
+
+## A written token's small kernels
+
+One row gives a card little to do at a time, and a kernel that puts it into one block keeps one of 20 to 46 multiprocessors busy.
+Three parts are therefore spread over the card, with the same terms in the same order and so the same bits as the kernels before
+(no speed measured yet):
+
+- **Router, indexer's head weights, key and value matrix per head** (`src/oldgpu/laned_product.*`): BF16 weights lie as a warp reads
+  them, 32 outputs side by side with four weights each. The checkpoint's routers and indexer weights are FP32 values that BF16
+  holds exactly; the start checks every value and reads such a matrix as BF16, any other as FP32.
+- **Latent attention of up to 16 rows** (`src/oldgpu/mla_few.cu`): scores, weights and sums are launches of their own. The sums go
+  over the cells one after the other, so 16 cells are read ahead of them.
+- **Hyper-connection coefficients** (`src/oldgpu/hyper.cu`): one pass over the streams for all projections.
+
 ## What is not there yet
 
 - **The model's drafters** (DFly2 of Hy4-flash, DFly2.1 of Hy4.1-flash). `--spec N` still verifies windows of up to 8 rows with
@@ -105,7 +124,8 @@ The sparse layers' rows start small and grow into the places of experts as the c
 
 `hy4flash_oldgpu_parity`, `oldgpu_mla_parity`, `oldgpu_heads_product_parity` and `oldgpu_pooled_index_parity` hold each new
 kernel against a double-precision host reference with a tolerance, and check on the card that a row alone and the same row in a
-batch give the same bits. `oldgpu_token_rows_test` holds the rows of the embedding and the Engram table (Q8_0, BF16, IQ4_NL,
+batch give the same bits. `oldgpu_laned_product_parity` and `oldgpu_hyper_parity` compare with host twins bit for bit; the first and
+`oldgpu_mla_parity` also with the kernels they had before, and print both kernels' times when called with `time`. `oldgpu_token_rows_test` holds the rows of the embedding and the Engram table (Q8_0, BF16, IQ4_NL,
 E4M3 among its types) against the formats' definitions on the host. `tools/convert/test_convert_hy4flash_small.py` converts a tiny file with Q1_0 experts and an IQ4_NL or
 BF16 Engram table and verifies the pack against its source.
 

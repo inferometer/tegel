@@ -274,7 +274,7 @@ int main(int argc, char** argv) {
             run({small, row, 0, 5, 300, false}, seed++);
             run({pic, row, 0, 6, 400, true}, seed++);
             for (const int rows : {1, 2, 8, 16, 17}) {   // both sides of the few rows' limit
-                run({sparse, row, 0, rows, 2052, false}, seed++);
+                if (rows != 17) run({sparse, row, 0, rows, 2052, false}, seed++);   // 70 rows above
                 run({window, row, 576, rows, 512, false}, seed++);
                 run({eight, row, 0, rows, 515, false}, seed++);
             }

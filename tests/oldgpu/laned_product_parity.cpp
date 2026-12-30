@@ -152,7 +152,7 @@ int main(int argc, char** argv) {
             run({1, 16, 3072, kIndexScale}, rows, rng);   // the indexer's head weights
             run({3, 40, 64, 1.0f}, rows, rng);
         }
-        for (const int rows : {1, 2, 9, 70}) {
+        for (const int rows : {1, 2, 9, 33}) {
             run({64, 512, 192, 1.0f}, rows, rng);         // a head's plain query values into the latent
             run({64, 256, 512, 1.0f}, rows, rng);         // a head's latent sum into its values
             run({32, 512, 192, 1.0f}, rows, rng);

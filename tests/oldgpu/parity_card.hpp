@@ -79,7 +79,7 @@ double size_of(const A* want, size_t n) {
 /// behind a warm-up. The card must be idle beside it.
 template <class F>
 double us_of(F&& launch) {
-    constexpr int kRounds = 5, kLaunches = 200;
+    constexpr int kRounds = 5, kLaunches = 100;
     std::vector<double> us;
     for (int round = 0; round <= kRounds; ++round) {
         cu(cudaDeviceSynchronize(), "the card's work");
