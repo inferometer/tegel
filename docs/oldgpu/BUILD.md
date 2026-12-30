@@ -309,6 +309,17 @@ below is gated on `BASALT_TEGEL_OLDGPU`.
   under the legacy toolchain. `basalt` with all models builds and links for all seven architectures
   (480 MB), and `check_arch_coverage.py --profile legacy` reports them all.
 
+### Versions and tags
+
+Tegel has numbers of its own since 0.16.0, which follows v0.10.0-tegel.5. The version stands in `project()` in `CMakeLists.txt`; the program
+(`tegel --version`), the server and the web page take it from there. A release has the tag `tegel-vX.Y.Z`: Basalt's tags (`v0.10.0`) are in
+the same history, and Basalt may use the same number one day. Pushing the tag starts `.github/workflows/release.yml`, which refuses a tag
+that differs from the version, packs `tegel-vX.Y.Z-linux-x64-gtx10.tar.gz` and the other archives with `tools/package_release.py`, and puts
+them into a draft release named "Tegel X.Y.Z". A person tests the archives and publishes it.
+
+The Basalt release that Tegel is based on is named in the [README](../../README.md#tegel-and-basalt) and in the page's About
+(`BASALT` in `serve/web/app.js`). [The changelog](../changelog/index.md) has Basalt's versions, not Tegel's.
+
 ### Before a release
 
 Build both profiles from a clean checkout with the configure commands above: all models, and without

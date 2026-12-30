@@ -30,7 +30,6 @@
 #include "models/qwen4exp/cli/report.hpp"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
-#include "models/qwen4exp/oldgpu_block_pack.hpp"
 #include "models/qwen4exp/host_routing.hpp"
 #include "models/qwen4exp/host_rows.hpp"
 #include "model/host_sampler.hpp"
@@ -42,6 +41,8 @@
 #include "models/qwen4exp/oldgpu_session.hpp"
 #include "models/qwen4exp/oldgpu_table_check.hpp"
 #include "models/qwen4exp/oldgpu_windows.hpp"
+#include "oldgpu/block_pack.hpp"
+#include "oldgpu/block_span.hpp"
 #include "oldgpu/card_clock.hpp"
 #include "oldgpu/card_rates.hpp"
 #include "oldgpu/cell_copies.hpp"
@@ -620,6 +621,8 @@ private:
     /// --prompt-products fast in force: the three roundings were measured on runs whose cards all have FP16 tensor cores.
     bool products_fast() const { return o_.products_fast && half_cores_; }
     bool half_cores_ = false;   // every card of the run has FP16 tensor cores, which such experts' long chunks take
+    /// --prompt-attention in force: a long prompt's attention rounds once. Known when every card of the run has started.
+    bool attention_once() const { return shape::attention_once(o_.prompt_attention, gm_.ssm_v_heads, half_cores_); }
     bool prompt_covers(int64_t layer) const {
         const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(layer)];
         return prompt_products_ && backend_ext::cuda::prompt_experts_cover(experts_plan(ex), half_cores_);
@@ -928,15 +931,12 @@ private:
     struct Block {
         std::unique_ptr<core::ModelFile> file;
         platform::MappedFile map;
-        BlockPack pack;
+        basalt::oldgpu::BlockPack pack;
         basalt::oldgpu::Dflash2 drafter;
         DraftHead head;
         int most = 0;                        // rows of a chunk that join the context, its last ones
-        int64_t from = 0, at = 0;            // the context holds the positions from `from` up to `at`
+        basalt::oldgpu::BlockSpan span;      // the positions the context holds
         bool asked = false;                  // for a draft since the last rows came
-        bool brought = false;                // the context came with a restored state, and no row has joined it since
-        /// The first position whose cells no later row took: a draft's block, the anchor and its drafts, follows the context's rows.
-        int64_t oldest() const { return at + 1 + drafter.drafts() - drafter.cells(); }
         std::vector<int32_t> tokens;         // of the rows of a part of the head that is scored without a list
     };
     std::unique_ptr<Block> block_;
@@ -1855,7 +1855,7 @@ bool OldGpuQwen4Runtime::validate_request() {
         err_ = "SSM geometry is inconsistent";
         return false;
     }
-    if (o_.attention_once && !shape::attention_once_offered(gm_.ssm_v_heads)) {
+    if (o_.prompt_attention == "fast" && !shape::attention_once_offered(gm_.ssm_v_heads)) {
         err_ = "--prompt-attention fast is for Qwen4-35B-A3B: this model's best token did not hold with it at 32,000 tokens";
         return false;
     }
@@ -2231,7 +2231,7 @@ bool OldGpuQwen4Runtime::setup_layers() {
             L.qsa_attn_plan.gated_output = true;
             L.qsa_attn_plan.eps = eps_;
             L.qsa_attn_plan.fp32 = fp32_attention_;
-            L.qsa_attn_plan.one_rounding = o_.attention_once;
+            L.qsa_attn_plan.one_rounding = attention_once();
         } else {
             L.gdn_slot = n_gdn_++;
             GdnPlan& g = L.gdn;
@@ -2650,7 +2650,7 @@ bool OldGpuQwen4Runtime::allocate_runtime() {
         }
         pa.kv_mode = o_.kv == "int8" ? QsaKvMode::INT8 : QsaKvMode::F16;
         pa.fp32 = fp32_attention_;
-        pa.one_rounding = o_.attention_once;
+        pa.one_rounding = attention_once();
         pa.dense8 = pa.hc_cores = pa.bf16_cores = shape::rounded_products(gm_.ssm_v_heads, products_fast());
         pa.gdn_chunks = shape::gdn_in_chunks(gm_.ssm_v_heads);
         const backend::Result r = ext_.prompt_products(device_, pa);
@@ -5370,7 +5370,7 @@ double OldGpuQwen4Runtime::product_speed() {
     pa.rows = pa.items = kPieceRows;
     pa.cols = w.cols;
     pa.dense8 = pa.hc_cores = pa.bf16_cores = shape::rounded_products(gm_.ssm_v_heads, products_fast());
-    pa.one_rounding = o_.attention_once;
+    pa.one_rounding = attention_once();
     pa.gdn_chunks = shape::gdn_in_chunks(gm_.ssm_v_heads);
     backend_ext::LinearPlan plan;
     plan.weight.source_fmt = plan.weight.device_fmt = w.fmt;
@@ -5828,6 +5828,7 @@ bool OldGpuQwen4Runtime::load_block() {
         err_ = o_.mtp + ": " + why;
         return false;
     }
+    b.span.open(shape.block, b.drafter.cells());
     basalt::log::info("basalt generate", "block drafter on CUDA%d: %d drafts a block from the last %d tokens, %zu head rows, %.0f MiB (%s)", dev_index_, b.drafter.drafts(), shape.window,
                       b.head.ids.empty() ? static_cast<size_t>(n_vocab_) : b.head.listed, static_cast<double>(b.drafter.bytes()) / 1048576.0, o_.mtp.c_str());
     return true;
@@ -5854,10 +5855,8 @@ bool OldGpuQwen4Runtime::block_follow(int64_t pos0, int rows, bool prompt) {
     std::copy(std::begin(stage_ms_), std::end(stage_ms_), before);
     const int n = std::min(rows, b.most);
     const int64_t first = pos0 + rows - n;
-    if (first > b.at || first < b.from) b.from = first;   // rows are missing before these, or none is held
-    else b.from = std::min(first, std::max(b.from, b.oldest()));
-    b.at = first + n, b.brought = false;
-    b.drafter.forget(b.from);
+    b.span.follow(first, n);
+    b.drafter.forget(b.span.from());
     if (prompt && !note_tokens(b.head, chunk_tokens_.data(), rows)) return false;
     // while drafts are asked for, the rows join behind the head at work on them, before the next draft is asked for
     if (!b.drafter.commit(n, first, half_cores_, err_) || (std::exchange(b.asked, false) && !prompt && !b.drafter.settle(err_)) || !mark(kStageHost)) return false;
@@ -5869,8 +5868,7 @@ bool OldGpuQwen4Runtime::block_draft(int32_t anchor, int64_t position, int n, in
     Block& b = *block_;
     made = 0;
     n = static_cast<int>(std::min<int64_t>(n, o_.max_context - 1 - position));
-    // the context ends at the anchor, or a few dropped rows later, which the block writes over
-    if (n < 1 || position > b.at || position <= b.from || b.at - position >= b.pack.shape().block) return true;
+    if (n < 1 || !b.span.drafts_at(position)) return true;
     b.asked = true;
     stage_t0_ = std::chrono::steady_clock::now();
     double before[kStageCount];
@@ -5885,11 +5883,8 @@ void OldGpuQwen4Runtime::forget_context(int64_t from) {
     if (next_ != nullptr) return next_->forget_context(from);
     if (block_ == nullptr) return;
     Block& b = *block_;
-    b.brought = false;
-    b.from = std::max(b.from, b.oldest());
-    b.at = std::min(b.at, std::max<int64_t>(from, 0));
-    b.from = std::min(b.from, b.at);
-    b.drafter.drop(b.at);
+    b.span.forget(from);
+    b.drafter.drop(b.span.at());
 }
 
 /// Drops the draft layer's cells from `from` on, and with them those whose places in the ring they took.
@@ -5915,7 +5910,7 @@ void OldGpuQwen4Runtime::set_history(const int32_t* tokens, int64_t n) {
     const auto [mine, theirs] = std::mismatch(history_tokens_.begin(), history_tokens_.end(), tokens, tokens + n);
     forget_cells((mine - history_tokens_.begin()) - 1);
     OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
-    if (last.block_ != nullptr && !last.block_->brought) forget_context(mine - history_tokens_.begin());   // else it is these tokens' own
+    if (last.block_ != nullptr && !last.block_->span.brought()) forget_context(mine - history_tokens_.begin());   // else it is these tokens' own
     history_tokens_.assign(tokens, tokens + n);
     DraftHead* const head = last.mtp_ != nullptr ? &last.mtp_->head : last.block_ != nullptr ? &last.block_->head : nullptr;
     if (head == nullptr || n == 0) return;
@@ -6102,7 +6097,7 @@ void OldGpuQwen4Runtime::state_of(core::RunningState& s, bool aside) const {
         s.regions.push_back({aside ? d_index_before_ + L.qsa_slot * floats : L.qsa_ib.tail, static_cast<size_t>(floats) * sizeof(float)});
     }
     if (block_ != nullptr) {
-        const int64_t from = aside ? std::numeric_limits<int64_t>::max() : std::max(block_->from, block_->oldest());
+        const int64_t from = aside ? std::numeric_limits<int64_t>::max() : block_->span.saved_from(position_);
         s.head.resize(sizeof from);
         std::memcpy(s.head.data(), &from, sizeof from);
         block_->drafter.rings(s.regions);
@@ -6202,9 +6197,9 @@ void OldGpuQwen4Runtime::restored_head(const uint8_t* head) {
     Block& b = *last.block_;
     int64_t from = 0;
     std::memcpy(&from, head, sizeof from);
-    b.at = position_, b.from = std::min(from, position_), b.brought = true;
+    b.span.restored(position_, from);
     b.drafter.drop(0);
-    b.drafter.forget(b.from);
+    b.drafter.forget(b.span.from());
 }
 
 /// The block drafter's context is made with its own weights: another file of the same shape cannot go on with it.
@@ -6213,7 +6208,7 @@ std::string OldGpuQwen4Runtime::state_form() const {
     const OldGpuQwen4Runtime& last = next_ != nullptr ? *next_ : *this;
     std::string form = last.block_ != nullptr ? "drafter " + std::to_string(core::conversation_store_hash_file(o_.mtp, 1)) : std::string();
     if (pictures_head() != 0) form += form.empty() ? "pictures" : " pictures";   // its head names the conversation's pictures
-    if (o_.attention_once) form += form.empty() ? "attention-once" : " attention-once";   // its prompt rows are other bits
+    if (attention_once()) form += form.empty() ? "attention-once" : " attention-once";   // its prompt rows are other bits
     if (products_fast()) form += form.empty() ? "products-fast" : " products-fast";
     if (rows_int16_) form += form.empty() ? "rows-int16" : " rows-int16";
     return form;
@@ -6473,7 +6468,7 @@ void OldGpuQwen4Runtime::count_dense(std::vector<double>& layers, double& head) 
         if (std::sscanf(name.c_str(), "blk.%d.", &layer) == 1 && layer >= 0 && layer < gm_.n_layers) layers[static_cast<size_t>(layer)] += bytes;
         else if (name.rfind("output", 0) == 0) head += bytes;
     }
-    if (uint64_t bytes = 0; !o_.mtp.empty() && platform::file_size(o_.mtp, bytes)) head += static_cast<double>(bytes - BlockPack::host_bytes(o_.mtp));
+    if (uint64_t bytes = 0; !o_.mtp.empty() && platform::file_size(o_.mtp, bytes)) head += static_cast<double>(bytes - basalt::oldgpu::BlockPack::host_bytes(o_.mtp));
 }
 
 /// Every layer as a cut counts it, and in `head` the output head's bytes with the drafter's.
@@ -6582,9 +6577,12 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     } else {
         cut_.here = one_card();
     }
-    if (o_.attention_once && !half_cores_)
+    if (o_.prompt_attention == "fast" && !half_cores_)
         basalt::log::info("basalt generate", "--prompt-attention fast changes nothing in this run: a GTX card computes the prompt's attention in FP32, and so does an RTX card beside one");
-    if (o_.attention_once && half_cores_) rounding_ = "prompt-attention";
+    if (attention_once()) {
+        rounding_ = "prompt-attention";
+        basalt::log::info("basalt generate", "--prompt-attention %s: a long prompt's attention rounds queries and softmax weights to FP16 once; accurate keeps two halves of each", o_.prompt_attention.c_str());
+    }
     if (o_.products_fast && !half_cores_) basalt::log::info("basalt generate", "--prompt-products fast changes nothing in this run: it is for runs whose cards are all RTX");
     if (products_fast()) rounding_ = "prompt-products";
     // one arithmetic for the run: every card and the CPU have the same bits

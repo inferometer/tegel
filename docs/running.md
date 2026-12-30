@@ -173,7 +173,8 @@ When the engine reports decode windows, `timings.decode_windows` counts them and
 When the engine reports its net read time, `timings.read_ms` is the prompt read from the engine's RESUME to the read's end, the conversation restore's time left out, summed over the request's engine runs, and `timings.read_per_second` counts the newly read tokens per second of it. A reply the server continues in another pass (it closed the thinking) keeps the figures of its first pass, which read the prompt, as `prompt_ms` does. An engine that reports no read time leaves both out.
 
 The engine's own `basalt ...` lines go to `~/.cache/basalt/<id>/engine.log`, one folder per model file (`<id>` is 16 hex digits
-taken from the file); `[server] engine log: PATH` names it at start. A log of 10 MiB or more moves to `engine.log.1` at the
+taken from the file); `[server] engine log: PATH` names it at start. Beside it `window-prices.txt` keeps the step times that a
+model with a drafter took as it loaded (`window-prices` in [the settings](configuration/index.md)); it can be deleted at any time. A log of 10 MiB or more moves to `engine.log.1` at the
 next start. Each line starts with the local time the server received it, `MM-DD HH:MM:SS`. When RAM admission closes, the engine says so once
 at warn level with the free RAM, the amount it needed and which tier closed, and again when it opens, with the count of refusals; the
 stats page and `/metrics` (`basalt_conversation_parking_refused_total`) carry the count since startup, and
@@ -207,7 +208,7 @@ the page always shows:
 - Experts: where the last request's expert lookups were served (VRAM, a peer card, CPU and RAM, the SSD), as a legend that adds up to 100% (the SSD is the share of the request's routed lookups
   whose expert had to be read from the file, counted once per read; a later lookup of that RAM copy counts as CPU and RAM), and a map
   of 640 experts sampled evenly from every layer (`experts_map`): its colour is where the expert lives now, its brightness how often
-  decode looked it up lately, an ember edge a lookup off the GPUs in the last second. A dense model shows its weights by bytes.
+  decode looked it up lately; a glow and sparks mark what is busier than most right now. A dense model shows its weights by bytes.
   Experts on the SSD turn the heading amber.
 - With no model loaded, a slow field of basalt columns on its own (8 frames a second, paused while the tab is hidden, one still
   frame under reduced motion).
@@ -290,7 +291,8 @@ on, the one kept is logged when a newer one replaces it. Its next turn may read 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder: a loaded one
 after five minutes without a request, any when it has to leave RAM, when the model goes to sleep and at exit. A crash costs one read of the
 turns since the last save. [SSD wear](oldgpu/SSD_WEAR.md) says how much that writes. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
-they were made with (a server with another `--kv` neither reads nor removes them, except to keep the budget), and checked by hash; a bad file is deleted. They hold the text of your chats, readable by your own user only
+they were made with (a server with another `--kv`, or for Qwen4 on an older card another form of `--prompt-attention` or `--row-inputs`, neither reads nor removes
+them, except to keep the budget), and checked by hash; a bad file is deleted. They hold the text of your chats, readable by your own user only
 (0600); [where they lie and how to delete them](oldgpu/SSD_WEAR.md#where-they-lie-and-who-can-read-them). The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A chat restored this way can go on with other words than one that was never restarted: what is taken up ends at the last prompt, so the
@@ -306,11 +308,15 @@ RAM and disk space are available. The limit reserves no memory.
 Zero disables queueing. A supported session can still write directly under memory pressure as described below.
 To disable disk caching, set `--conversation-cache-disk-mib 0`. Check the log for the limit that prevented a save.
 
-Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit, or whose image is more than the RAM tier's whole
-budget could ever hold, to the disk tier from the session a few MiB at a time, and reads one that does not fit whole in free RAM with
+A program that is killed while a conversation is on its way to the disk loses that conversation's last turns: the next start takes no
+unfinished file for a whole one, and resumes from the copy stored before, if there is one. An unfinished file goes at a start an hour later
+or more. A normal end waits until the queue is written.
+
+A conversation that the RAM tier cannot hold goes to the writer's queue, and the next request waits only for the copy to RAM. Where the
+queue or free RAM above the guard does not take it either, Qwen3.8-Flash-Next writes it to the disk tier from the session a few MiB at a time, and reads one that does not fit whole in free RAM with
 its K/V going from the files straight into the session: neither needs RAM for the whole conversation, only for the write buffer or the
 running states (a layer split copies whole images as before). `--conversation-cache-park-mode` chooses the route: `auto` (the default)
-is those two cases, `stream` takes it for every park the disk tier will accept so the RAM tier keeps only what streaming cannot, and
+is this order, `stream` takes it for every park the disk tier will accept so the RAM tier keeps only what streaming cannot, and
 `image` keeps the whole-image route whatever RAM can hold. Such a write
 holds no image in the writer's queue, so the queue's cap above does not apply to it; the budget does. Batch slots decode between the
 pieces of such a write made for a request (its park, or an idle conversation that leaves VRAM for its room), unless a layer of it is
@@ -413,9 +419,12 @@ runs to its end first (between two batch windows when slots decode): the call wa
 read again by the turn that would have resumed it. What the cache does not hold stays: a slot's own conversation, kept in VRAM for its
 next turn, and the checkpoints of the live conversation. Files of other settings in the same `--conversation-cache-dir` stay too.
 Servers of one model may share the folder: each resumes what the others stored there, as long as their K/V has the same format and, for
-Qwen4 on an older card, they run the same block drafter (`--mtp`) or all run without one: its context is a part of a stored chat.
+Qwen4 and NemoChonk on an older card, they run the same block drafter (`--mtp`) or all run without one: its context is a part of a stored chat.
+So chats stored before you add, change or leave out such a drafter are read again.
 On cards before Blackwell, chats stored before commit 65d0a12e7 (28 December 2026) are read again once: their files do not say how the K/V is
 laid out, so no server takes them. They count for the budget until newer ones push them out, or until you delete the folder.
+The same holds once for Qwen4-35B-A3B's chats from before Tegel 0.16.0 when every card of the run is an RTX 20 or RTX 30: they were read with
+`--prompt-attention accurate`, the default of that time, and it is `fast` now. A server with `accurate` still takes them.
 `409` says the model is not loaded or asleep, or has no cache; `503` that the engine cannot be asked and `504` that it did not answer in
 time. A clear already sent still runs. A retry waits for the earlier reply before sending another clear. If that
 wait uses the timeout, the server returns `504` without sending the retry.

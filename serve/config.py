@@ -52,8 +52,8 @@ def engine_flags_of(engine_bin: str) -> set[str] | None:
 
 
 def engine_build_of(engine_bin: str) -> dict | None:
-    """{"version": "0.10.0", "commit": "2b6848c5cb" or None} of the engine binary, as `--version` prints it
-    (v0.10.0 (2b6848c5cb); the version alone outside a git checkout); None when it cannot be run or says neither."""
+    """{"version": "0.16.0", "commit": "2b6848c5cb" or None} of the engine binary, as `--version` prints it
+    (v0.16.0 (2b6848c5cb); the version alone outside a git checkout); None when it cannot be run or says neither."""
     try:
         run = subprocess.run([engine_bin, "--version"], capture_output=True, text=True, encoding="utf-8",
                              errors="replace", timeout=30)

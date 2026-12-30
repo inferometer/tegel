@@ -210,11 +210,17 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         basalt::log::info("basalt museglimmer", "drafter: DFlash 2 on card %d, %d layers, blocks of %d, %s", stages_.back()->device(), g.draft.layers, g.draft.block, gib(drafter_->bytes()).c_str());
     }
     // What a window costs depends on the file's types, the cards, where they divide the layers and the form of a row's inputs:
-    // it is timed, not written down.
+    // it is timed, not written down, and kept for the next start of the same.
     if (drafter_ && window_ > 1 && !req.reproducible) {
-        if (!model::time_windows(*this, window_, prices_)) return fail(err_);
-        basalt::log::info("basalt museglimmer", "window prices: a step with 1 to %d rows and the drafter's pass timed in %.2f s, two times of a width at most %.1f %% apart",
-                          window_, prices_.seconds, prices_.apart * 100.0);
+        const std::string placed = "museglimmer " + std::to_string(cut.first) + "/" + std::to_string(g.n_layers) + " hosted " + std::to_string(cut.hosted) + " chunk " + std::to_string(chunk_) +
+                                   " row inputs " + std::to_string(static_cast<int>(rows.form)) + (req.written_attention_cores ? " attention cores; " : "; ");
+        const auto learned = [this](std::vector<double>& times, bool read) {   // the first card's work ahead goes by the same windows
+            if (read) return plan_.times(times);
+            read_clocks(), times = plan_.times();
+            return true;
+        };
+        if (!model::window_prices(*this, window_, req.window_prices, placed + req.timed_on, prices_, learned)) return fail(err_);
+        basalt::log::info("basalt museglimmer", "window prices: %s", model::prices_text(prices_, req.window_prices).c_str());
     }
     return {};
 }
@@ -320,10 +326,13 @@ bool Model::go_ahead(int n, bool done) {
     return first_part(ahead_.tokens.data(), rows, pos_, false, ahead_.slot, false);
 }
 
-void Model::judge(int32_t token) {
-    // the last window has ended: its times are there
+void Model::read_clocks() {
     for (int card = 0; card < 2; ++card)
         clocks_[card].read([&](int64_t, int64_t rows, double us) { plan_.took(static_cast<basalt::oldgpu::WorkAhead::Card>(card), static_cast<int>(rows), us / 1e3); });
+}
+
+void Model::judge(int32_t token) {
+    read_clocks();   // the last window has ended: its times are there
     const size_t at = static_cast<size_t>(std::max<int64_t>(pos_ - block_.pos, 0));
     while (block_.judged < at && block_.judged + 1 < block_.tokens.size()) {
         const size_t i = ++block_.judged;

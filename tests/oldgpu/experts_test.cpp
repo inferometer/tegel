@@ -172,13 +172,15 @@ class Bench {
 public:
     /// `lent`: bytes the stage borrows for chunks over kOwn rows; 0: no chunk borrows. `kv_positions`: of a K/V that grows, 0: none;
     /// `two`: and of a second conversation's beside it. `tight`: a start that may be refused; `opened` says how it went.
-    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0, bool two = false, uint64_t pictures = 0, bool tight = false, double prompt_use = 1.0, int long_ring = 0)
+    /// `link`: bytes a second to the card, 0: timed.
+    Bench(int main_card, int helper, const Named& model, const std::vector<uint8_t>& section, const std::string& path, double resident, uint64_t most_ram, uint64_t lent = 0, uint64_t later_bytes = 0, int64_t kv_positions = 0, bool two = false, uint64_t pictures = 0, bool tight = false, double prompt_use = 1.0, double link = 0.0, int long_ring = 0)
         : model_(model), section_(section), lent_(lent) {
         cudaSetDevice(main_card);
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
         const int layers = static_cast<int>(model.shape().layers.size());
         RoutedExperts::Setup s;
         s.model = &model, s.blobs = section.data(), s.file = basalt::core::FileRange(path, 0, model.section()), s.most_ram = most_ram;
+        s.link[0] = link;
         s.max_rows = kRows, s.own_rows = lent > 0 ? kOwn : 0, s.lent_bytes = lent, s.full_chunks = lent == 0 || long_ring > 0, s.long_ring = long_ring, s.device = main_card, s.helper = helper, s.stream = stream, s.later_bytes = later_bytes, s.picture_bytes = pictures, s.prompt_use = prompt_use;
         for (int e = 0; e < kExperts; ++e)
             for (int l = 0; l < layers; ++l) s.ranked.emplace_back(l, e);
@@ -387,7 +389,7 @@ void longer_ring(const Named& model, const std::vector<uint8_t>& section, const 
     bool ok = true;
     for (const int more : {0, 2}) {
         const int want = RoutedExperts::kRing + more;
-        Bench b(0, -1, model, section, path, 200.0, UINT64_MAX, kLent, 0, 0, false, 0, false, 1.0, want);
+        Bench b(0, -1, model, section, path, 200.0, UINT64_MAX, kLent, 0, 0, false, 0, false, 1.0, 0.0, want);
         const auto& side = *b.tier.sides()[0];
         int step = 0;
         const auto moved = [&](int j) { return (step * 9 + j * 5) % kExperts; };
@@ -455,8 +457,8 @@ void apart(const Named& model, const std::vector<uint8_t>& section, const std::s
 /// Decoded rows that are not counted (a timing at the start): the tier's counts stand, and the experts they used off the card are
 /// where they were; the same rows counted bring them onto the card beside the next one, for the row after it, and there they are
 /// read as they lie: in the file's form or RAM's.
-void uncounted(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
-    Bench b(0, -1, model, section, path, 27.0, UINT64_MAX);
+void uncounted(const Named& model, const std::vector<uint8_t>& section, const std::string& path, double link = 0.0) {
+    Bench b(0, -1, model, section, path, 27.0, UINT64_MAX, 0, 0, 0, false, 0, false, 1.0, link);
     const auto cold = [](int j) { return kExperts - 1 - j; };   // the last of the ranking
     const int64_t hits = b.tier.hits(), lookups = b.tier.lookups(), places = b.tier.slots();
     bool ok = true;
@@ -666,6 +668,10 @@ int main() {
     std::printf("the same in RAM's form, for cards that read the file's, and for cards that read RAM's\n");
     uncounted(Named(3, true), section, path.string()), uncounted(Named(3, true, true), section, path.string());
     prompt_use(model, section, path.string());
+    std::printf("the same in RAM's form, for cards that read the file's, and for cards that read RAM's\n");
+    uncounted(Named(3, true), section, path.string()), uncounted(Named(3, true, true), section, path.string());
+    std::printf("and behind a slow link, where begin() sends the experts and no layer does\n");
+    for (const auto& [form, on_card] : {std::pair{false, false}, {true, false}, {true, true}}) uncounted(Named(3, form, on_card), section, path.string(), 1e9);
     std::printf("a K/V that grows\n");
     growing(-1, large, section, path.string(), 0), growing(-1, large, section, path.string(), kLent);
     if (cards > 1) growing(1, large, section, path.string(), kLent);

@@ -145,6 +145,7 @@ struct CommonOptions {
     bool spec_given = false;           ///< --spec on the command line
     bool prompt_attention_fast = false;    ///< --prompt-attention fast, where the model's adapter keeps it here
     bool written_attention_cores = false;  ///< --written-attention cores
+    std::string window_prices;             ///< --window-prices: the file that keeps the window times taken at the load
     std::string row_inputs;                ///< --row-inputs: a word of the model's own list (model::own_choice), empty: not given
     std::string side_queues = "auto";      ///< --side-queues, where the model's adapter keeps it here (Qwen4 has its own)
     bool suffix_draft_given = false;   ///< --suffix-draft on the command line
@@ -160,6 +161,7 @@ struct CommonOptions {
     /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
     /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.
     bool reproducible = false;
+    std::string mtp;                   ///< --mtp, the drafter as a pack of its own, or the model's file when that has one; empty: no drafter
     std::string spec_oracle;
     int draft_experts = model::flag_default::draft_experts;   ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
     int drafter_device = model::flag_default::diag_drafter_gpu;   ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)

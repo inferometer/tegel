@@ -17,7 +17,7 @@ const text = (el, v) => { if (el.textContent !== v) el.textContent = v; };
 const title = (el, v) => { if (el.title !== v) el.title = v; };
 const HIST = 60;
 const kt = n => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 100000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);   // 41.2k, 262k, 1M
-const lim = n => n >= 10000 ? kt(n) : fmt(n);   // token limit: 8,192, 41.2k, 262k
+const lim = n => n < 10000 ? fmt(n) : n % 1024 ? kt(n) : ctxText(n);   // token limit: 8,192, 41.2k, 128K
 const tick = n => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${+(n / 1000).toFixed(1)}k` : String(Math.round(n));
 const API = { openai: "OpenAI", anthropic: "Anthropic" };
 
@@ -98,7 +98,7 @@ const dur = ms => !num(ms) || ms <= 0 ? "-" : ms < 60000 ? BTI18N.t('ui.seconds'
 const cached = (conv, live) => !["unloaded", "asleep", "loading"].includes(live.state) && conv && num(conv.parked) && conv.parked > 0;
 const usd = v => !num(v) || v === 0 ? "$0" : v < 0.01 ? `$${v.toFixed(4)}` : v < 1 ? `$${v.toFixed(3)}` : v < 100 ? `$${v.toFixed(2)}` : `$${fmt(v, 2)}`;
 /* ---- the heat scale: 0..400 tok/s and up; only the colour of the live decode and prefill numbers uses it ---- */
-const HEAT = [[0, [42, 51, 60]], [.30, [90, 42, 30]], [.48, [184, 64, 26]], [.64, [242, 102, 43]], [.82, [255, 181, 71]], [1, [255, 241, 214]]];
+const HEAT = [[0, [42, 51, 60]], [.30, [98, 47, 50]], [.48, [176, 72, 77]], [.64, [239, 118, 122]], [.82, [238, 184, 104]], [1, [255, 241, 214]]];
 function heatAt(t) {
   t = clamp(t, 0, 1);
   const i = HEAT.findIndex(s => s[0] >= t), b = HEAT[Math.max(1, i)], a = HEAT[Math.max(0, i - 1)];

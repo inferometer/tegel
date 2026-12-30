@@ -362,7 +362,8 @@ def engine_facts(info: dict) -> tuple[dict, list[list[int]]]:
 def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[list[int]]) -> dict:
     """The sampler's reading with what needs the engine: each card's experts, measured link and VRAM split (the expert
     slots, the KV cache when the engine says, and the rest of what is in use: weights, workspaces, other processes), the
-    load of each L3 group of processors (a CCD), and used RAM split into the engine's expert tier and the rest."""
+    load of each L3 group of processors (a CCD), and used RAM split into the engine's experts and the rest. An engine says
+    their size as ram_experts_mib or experts_ram_bytes; without either it is None, not 0."""
     hw = dict(now)
     bus = {g.get("index"): norm_bus(g.get("bus")) for g in static.get("gpus") or []}
     gpus = []
@@ -385,6 +386,8 @@ def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[lis
     cached, used = hw.pop("ram_cached", None), hw.get("ram_used")
     hw["ram_parts"] = None
     if isinstance(cached, int) and isinstance(used, int):
-        experts = min(used, int(info.get("ram_experts_mib") or 0) << 20)
-        hw["ram_parts"] = {"experts": experts, "page_cache": cached, "other": used - experts}
+        mib, held = info.get("ram_experts_mib"), info.get("experts_ram_bytes")
+        experts = mib << 20 if isinstance(mib, int) else held if isinstance(held, int) else None
+        experts = None if experts is None else min(used, experts)
+        hw["ram_parts"] = {"experts": experts, "page_cache": cached, "other": used - (experts or 0)}
     return hw

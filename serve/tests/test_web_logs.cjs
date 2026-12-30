@@ -158,7 +158,7 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
     if (pane) assert.ok(getEl(pane).innerHTML.length > 100, `${tabName}: the pane was not drawn`);
     if (tabName === "slots") {
       // The same offloaded share on two cards, first as peers and then as independent replicas.
-      const moe = { ...snapshot, engine: { expert_slots: 8, expert_total: 16 }, hardware: { gpus: [{ index: 0 }, { index: 1 }] },
+      const moe = { ...snapshot, engine: { expert_slots: 8, expert_total: 16 }, hardware: { gpus: [{ index: 0 }, { index: 1 }] }, hardware_static: { gpus: [{ index: 0 }, { index: 1 }] },
         requests: [{ ...req, hit_rate: .9, pcie_share: .019 }],
         slots: [{ ...slot(0, true), hit: { vram: .883, peer: .019, cpu: .098 } }, slot(1, false)] };
       pageCtx.BTViews.console.state(moe);

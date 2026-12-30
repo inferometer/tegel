@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Packs a built tree into the release archive: tegel-<tag>-<platform>-<cards>.tar.gz (linux-*) or .zip (windows-*).
+"""Packs a built tree into the release archive: <tag>-<platform>-<cards>.tar.gz (linux-*) or .zip (windows-*).
 
 Run from a tree that has been built (bin/tegel is there). The archive holds one top-level directory with the
 program, the server and the Python files it imports, the converter that makes a .basalt file from a GGUF, the expert profiles, draft vocabularies and bench fixtures,
@@ -7,10 +7,10 @@ pyproject.toml and uv.lock, the licences and the docs. No CUDA libraries are pac
 uv.lock pins (tools/package_python.py), so the unpacked folder runs as it is. bin/inferometer-VERSION/ is the benchmark client `tegel bench` runs, with
 its helper and licences: the release INFEROMETER pins, downloaded here and checked against the pinned sum.
 
-    python tools/package_release.py --tag v0.10.0-tegel.1 --platform linux-x64 --cards gtx10 [--root DIR] [--out DIR]
+    python tools/package_release.py --tag tegel-v0.16.0 --platform linux-x64 --cards gtx10 [--root DIR] [--out DIR]
     python tools/package_release.py --client-into bin --platform linux-x64      (the client alone, for the container image)
 
-Without a tag the archive is named after the commit. Prints the archive's path.
+The tag is tegel-v and the version in CMakeLists.txt. Without a tag the archive is named after the commit. Prints the archive's path.
 """
 from __future__ import annotations
 
@@ -89,7 +89,7 @@ def client(into: Path, platform: str) -> list[tuple[Path, str, bool]]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--tag", help="the release tag, v<major>.<minor>.<patch>[-<suffix>]; empty: a test build of this commit")
+    ap.add_argument("--tag", help="the release tag, tegel-v<major>.<minor>.<patch>[-<suffix>]; empty: a test build of this commit")
     ap.add_argument("--platform", required=True,
                     choices=("linux-x64", "linux-arm64", "windows-x64", "windows-arm64"))
     ap.add_argument("--cards", choices=CARDS, help="the cards the program was built for")
@@ -106,13 +106,14 @@ def main() -> int:
     version = re.search(r"project\(basalt VERSION (\S+)", cmake_text)
     if not a.tag and version:
         commit = subprocess.run(["git", "rev-parse", "--short=9", "HEAD"], cwd=a.root, capture_output=True, text=True, check=True)
-        a.tag = f"v{version.group(1)}-dev.{commit.stdout.strip()}"
-    if not re.fullmatch(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", a.tag):
-        sys.exit(f"package_release: tag {a.tag!r} is not of the form v0.3.1")
-    if not version or a.tag[1:].split("-")[0] != version.group(1):
+        a.tag = f"tegel-v{version.group(1)}-dev.{commit.stdout.strip()}"
+    tag = re.fullmatch(r"tegel-v(\d+\.\d+\.\d+)(-[0-9A-Za-z.]+)?", a.tag)       # Basalt's tags, in the same history, begin with v
+    if not tag:
+        sys.exit(f"package_release: tag {a.tag!r} is not of the form tegel-v0.16.0")
+    if not version or tag[1] != version.group(1):
         sys.exit(f"package_release: tag {a.tag} does not match the CMakeLists version {version and version.group(1)}")
     windows = a.platform.startswith("windows")
-    top = f"tegel-{a.tag}-{a.platform}-{a.cards}"
+    top = f"{a.tag}-{a.platform}-{a.cards}"
     a.out.mkdir(parents=True, exist_ok=True)
     path = a.out / (top + (".zip" if windows else ".tar.gz"))
     fetched = tempfile.TemporaryDirectory()             # gone when the packing ends

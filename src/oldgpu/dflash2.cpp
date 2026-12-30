@@ -86,14 +86,16 @@ bool Dflash2::buffers(std::string& err) {
     return mem_.take_host(top_h_, B * parts, err) && mem_.take_host(emb_h_, B * E, err) && mem_.take_host(sel_h_, B * kRank, err);
 }
 
-bool Dflash2::need(const Setup& s, uint64_t& bytes, std::string& err) {
+bool Dflash2::need(const Setup& s, uint64_t& bytes, std::string& err, uint64_t* context) {
     Dflash2 t;
     t.mem_.counting = true;
     t.s_ = s, t.d_ = s.shape, t.width_ = s.shape.width, t.vocab_ = s.shape.vocab;
     if (!t.load(err) || !t.buffers(err)) return false;
     std::vector<core::DeviceRegion> state;   // the server takes as much again after the load: a checkpoint leaves the card through it
     t.rings(state);
-    bytes = t.mem_.counted() + t.mem_.room.bytes() + backend::WeightMemory::kBlock + core::RunningState::sum(state);
+    const uint64_t held = core::RunningState::sum(state);
+    bytes = t.mem_.counted() + t.mem_.room.bytes() + backend::WeightMemory::kBlock + held;
+    if (context != nullptr) *context = held;
     return true;
 }
 
@@ -176,10 +178,17 @@ bool Dflash2::begin(int rows, bool cores, cudaEvent_t after, float* spare, int s
     if (crossed_[slot] == 0) return true;
     const core::OnDevice on(mem_.device);
     if (after != nullptr && !good(cudaStreamWaitEvent(stream_, after, 0), "the drafter's rows", err)) return false;
+    // without room of the caller's, a long forward goes in pieces through the room of the rows that wait: none does now
+    const int piece = holding_ || spare != nullptr ? rows : static_cast<int>(fc_.parts.size()) * s_.hold;
+    if (piece < 1) return err = "the drafter has no room for rows of another card", false;
     for (int j = 0; j < s_.crossing; ++j) {
         if ((crossed_[slot] >> j & 1u) == 0) continue;
-        if (!from_host(holding_ ? held(j) : spare, taps_h_[slot][static_cast<size_t>(j)], rows, err)) return false;
-        if (!holding_ && !project(j, spare, 0, rows, cores, err)) return false;
+        float* const to = holding_ ? held(j) : spare != nullptr ? spare : held_;
+        for (int r = 0; r < rows; r += piece) {
+            const int n = std::min(piece, rows - r);
+            if (!from_host(to, taps_h_[slot][static_cast<size_t>(j)] + static_cast<size_t>(r) * static_cast<size_t>(width_), n, err)) return false;
+            if (!holding_ && !project(j, to, r, n, cores, err)) return false;
+        }
     }
     crossed_[slot] = 0;
     return true;
@@ -308,8 +317,8 @@ bool Dflash2::draft(int32_t anchor, int64_t pos, int n, int32_t* ids, float* cha
         const gqa::TopPart* p = top_h_ + static_cast<size_t>(made) * parts;
         best.clear();
         for (size_t i = 0; i < parts; ++i)
-            for (int k = 0; k < top; ++k)
-                if (std::isfinite(p[i].value[k])) best.emplace_back(p[i].value[k], token_of != nullptr ? token_of[p[i].id[k]] : p[i].id[k]);
+            for (int k = 0; k < gqa::kTopRow; ++k)   // of a part all, since some may name no token
+                if (const int32_t id = std::isfinite(p[i].value[k]) ? token_of != nullptr ? token_of[p[i].id[k]] : p[i].id[k] : -1; id >= 0) best.emplace_back(p[i].value[k], id);
         const size_t held = std::min(best.size(), static_cast<size_t>(top));
         if (held == 0) {   // it costs the rest of the draft alone
             if (!std::exchange(told_invalid_, true)) log::warn("basalt drafter", "%s", "the drafter's logits held an invalid number: replies go on without such drafts");

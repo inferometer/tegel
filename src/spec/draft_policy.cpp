@@ -16,6 +16,7 @@ constexpr double kShape[] = {0.0,  1.0,  1.35, 1.7,  2.05, 2.45, 2.85, 3.25, 3.6
                              8.5,  8.85, 9.2,  9.55, 9.9,  10.25, 10.6, 10.95, 11.3, 11.65, 12.0};
 static_assert(sizeof(kShape) / sizeof(kShape[0]) == DraftPolicy::kMaxT + 1, "kShape must cover 0..kMaxT");
 constexpr double kResidentRow = 0.14;
+constexpr double kDearRow = 0.25;     // of a round of one row: from here on a drafter's whole block is not asked for (drafts)
 // A round's cost is scale x base(size): the scale follows every round fast (the context grows, the tiers move, a
 // request's first windows run cold), each size's base follows its own rounds slowly, so the costs of sizes not taken
 // lately move with the ones taken
@@ -87,6 +88,7 @@ void DraftPolicy::shape(std::span<const double> check, std::span<const double> r
         shape_[t] = (check[u - 1] + rest[u - 1]) / (check[0] + rest[0]) * prior[t] / prior[u];
     }
     plain_share_ = check[0] / (check[0] + rest[0]);
+    dear_rows_ = n > 1 && check[n - 1] - check[0] >= kDearRow * (n - 1) * check[0];
     shaped_ = true;
 }
 
@@ -143,9 +145,10 @@ bool DraftPolicy::dear_tile(int t) const {
     return base_n_[t] >= kTileTrials && round_ - seen_[t] <= std::max(rest_[t], kStale) && base_[t] / t >= base(every_) / every_;
 }
 
-int DraftPolicy::drafts(int n, int most) {
+int DraftPolicy::drafts(int n, int most, int kept) {
     if (every_ >= kMaxT || most < every_) {
         if (!shaped_) return n;
+        if (dear_rows_ && kept >= 0) return std::min(kept + 2, most);
         // every draft that a window can pay for at the model's prices if all of them hold, whatever the last window took
         int widest = 1;
         double best = 1.0 / cost_ms(1);

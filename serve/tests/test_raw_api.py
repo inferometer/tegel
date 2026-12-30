@@ -347,7 +347,9 @@ class KoboldExtras(RawApi):
                          (200, len(self.tok.encode("Tell me a story."))))
         status, body = self.get("/api/extra/version")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["result"], "KoboldCpp")
+        said = json.loads(body)
+        self.assertEqual((said["result"], said["version"].split("-")[0]), ("KoboldCpp", "1.122.1"))    # what clients compare
+        self.assertIn("engine", said)
 
 
 class RequestGrammar(RawApi):

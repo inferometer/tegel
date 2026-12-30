@@ -1,10 +1,13 @@
 // src/program/generate/adapter.cpp - models served by their adapter session: the CLI path and the --serve line protocol.
 #include "run.hpp"
+#include "basalt_version.h"
 #include "session_model.hpp"
 #include "../cli/tokens.hpp"
 #include "../serve/session_engine.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/conversation_store.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
@@ -22,6 +25,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/program/options.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/protocol.hpp"
 #include "basalt/spec/draft_policy.hpp"
@@ -388,6 +392,22 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
     return 0;
 }
 
+// LoadRequest::timed_on. The program goes by its file's size and date, so that a build of one's own counts as another too.
+static std::string timed_on(const basalt::program::CommonOptions& o) {
+    char file[32];
+    std::snprintf(file, sizeof file, "%016llx", (unsigned long long) basalt::core::conversation_store_hash_file(o.model, 1));
+    std::string words = std::string("model ") + file + "; Tegel " + BASALT_VERSION;
+    const std::string program = basalt::platform::module_path();
+    const size_t cut = program.find_last_of("/\\");
+    std::vector<basalt::platform::DirFile> beside;
+    if (cut != std::string::npos && basalt::platform::list_files(program.substr(0, cut), beside))
+        for (const basalt::platform::DirFile& f : beside)
+            if (f.name == program.substr(cut + 1)) words += " of " + std::to_string(f.bytes) + " B at " + std::to_string(f.mtime);
+    if (o.gpus.cards.empty()) words += "; " + basalt::core::device_state_words(0);
+    for (const basalt::model::GpuCards::Card& c : o.gpus.cards) words += "; " + basalt::core::device_state_words(c.device);
+    return words + "; " + basalt::kernels::cpu::cpu_name() + ", " + std::to_string(o.pool_workers) + " workers, affinity " + std::to_string((int) o.pool_affinity);
+}
+
 bool load_request(const basalt::program::CommonOptions& o, const basalt::core::ModelFile& model_file,
                   const basalt::model::ModelAdapter& adapter, basalt::model::LoadRequest& lreq, std::string& err) {
     lreq.paths = o.native_shards;
@@ -422,7 +442,10 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.vram_reserve_given = o.vram_reserve_given;
     lreq.spec = o.spec;
     lreq.reproducible = o.reproducible;
+    lreq.window_prices = o.window_prices;
+    if (!o.window_prices.empty()) lreq.timed_on = timed_on(o);
     lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
+    lreq.drafter_file = o.mtp;
     lreq.drafter_device = o.drafter_device;
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     lreq.draft_experts = o.draft_experts;

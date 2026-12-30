@@ -22,6 +22,9 @@ LINK = {"title": "Another model from Hugging Face", "text": "A link to a reposit
 HERE, POOR, NOT_HERE, NO = "On this PC", "Not recommended on this PC", "Does not fit this PC", "Does not fit: "     # the headings of the models
 DRIVES = {"nvme": "NVMe SSD", "sata": "SATA SSD", "hard": "Hard disk", "usb": "USB drive", "other": "Drive of a kind that Tegel cannot tell"}
 USES = {"code": "Coding", "chat": "Chat", "stories": "Writing stories", "mix": "A mix"}
+ANOTHER = "Another size of "                # before a model's name, where one of its sizes is on this PC already
+NO_ROOM = "Not enough free disk"            # the heading of those that would fit if the disk had room
+NEAR = "This is close to the limit: the start will tell for certain"
 GOES_ON = "What is downloaded stays: the download goes on where it was, also when Tegel or the PC was closed."
 
 
@@ -83,19 +86,23 @@ def takes(f: dict, cards: bool = False) -> str:
     return f"{memory(f['total'])} VRAM and RAM without the chat" if "total" in f else f"{memory(f['vram'])} VRAM{' over both cards' if cards else ''}, {memory(f['ram'])} RAM"
 
 
-def drafter(source: dict | None) -> dict:
-    """`source`: where a drafter with a file of its own comes from."""
+def drafter(source: dict | None, there: bool = False) -> dict:
+    """`source`: where a drafter with a file of its own comes from. `there`: that file is made already."""
     text = ("This model has a drafter: a small extra model that proposes the next words. The model checks each of them, so the answers stay the "
             "same and only the speed changes.")
-    if source:
+    if there:
+        text += " The drafter is on this PC already."
+    elif source:
         text += f" It is a download of its own, {source['repo']} on Hugging Face. {licence(source.get('licence'))}"
     return {"title": "Use the drafter", "text": text}
 
 
-def pictures(size: int, card_mib: list[int], there: bool) -> dict:
-    """`there`: the model's file has the part already."""
+def pictures(size: int, card_mib: list[int], there: bool, linked: tuple[str, str] | None = None) -> dict:
+    """`there`: the model's file has the part already. `linked`: the name of that file and what it points to, where it is a symbolic link."""
     part = (f"The part for that is in the model's file already: {gb(size)} that stay in RAM." if there else
             f"That takes one more part of {gb(size)}, which is added to the model's file and stays in RAM.")
+    if linked and not there:
+        part += f" {linked[0]} is a link, so a yes changes the file it points to: {linked[1]}."
     return {"title": "Read pictures too", "text": f"This model can also read pictures that you send it. {part} While a picture is read, it borrows "
             f"{card_mib[0]} to {card_mib[1]} MB of card memory, depending on the picture's size."}
 
@@ -174,6 +181,12 @@ def against(name: str, f: dict, whole: dict | None) -> str:
     return " ".join(out)
 
 
+def tiny(m: dict, larger: dict) -> str:
+    """What to know before a file under 3 bits is taken only because the disk is full. `larger`: fit() of the smallest one above that."""
+    return (f"{m['name']} {m['quant']} is clearly less accurate than the larger files. This PC can run a larger one, but it needs "
+            f"{gb(larger['disk'])} of disk, and {gb(larger['disk_free'] or 0)} are free.")
+
+
 def measured(f: dict) -> str:
     s = f.get("speed")
     return f"about {s['write']:.0f} tok/s, measured on {s['on']}" if s else ""
@@ -184,7 +197,19 @@ def better(name: str) -> str:
 
 
 def verdict(f: dict) -> str:
-    return how_it_fits(f) + (". This is close to the limit: the start will tell for certain" if f.get("near") and f["fit"] != "no" else "")
+    return ". ".join(filter(None, (how_it_fits(f), warning(f))))
+
+
+def warning(f: dict, note: str = "") -> str:
+    """What else to know of a size that runs, apart from how it fits. `note`: the table's."""
+    return ". ".join(filter(None, (NEAR if f.get("near") and f["fit"] != "no" else "", note)))
+
+
+def other_disk(models_dir: str, some: bool = False, web: bool = False) -> str:
+    """`some`: other models have room. `web`: it is read on the setup's page, so the command opens that again."""
+    program = r"bin\tegel.exe" if os.name == "nt" else "bin/tegel"
+    return (f"There is not enough free disk in {models_dir} for {'some of ' if some else ''}the models. Another disk can take them: end this "
+            f"setup and start it again with --models-dir and a folder on that disk, as in {program} setup{' --web' if web else ''} --models-dir FOLDER")
 
 
 def how_it_fits(f: dict) -> str:
@@ -292,7 +317,7 @@ def config_exists(config: str, another: str) -> dict:
 def tune(command: list[str]) -> dict:
     """`command`: the one that starts the server."""
     return {"text": "Tune measures on this PC which settings are faster, in about 5 minutes. Run it there while Tegel is not running:",
-            "command": shell([command[0], "tune", *command[2:]])}
+            "later": "To tune later, run this in the same folder while Tegel is not running:", "command": shell([command[0], "tune", *command[2:]])}
 
 
 def shell(command: list[str]) -> str:

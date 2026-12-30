@@ -2,6 +2,7 @@
 // loads the pack into a Mistral5Model.
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/window_segs.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
@@ -96,9 +97,18 @@ public:
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
 #endif
-    // --draft-vocab: the MTP head's tokens; --prefill: the longest prompt chunk
+    // --draft-vocab: the MTP head's tokens; --mtp: a drafter's file; --prefill: the longest prompt chunk
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         if (row.id == model::Flag::prefill) return model::read_prompt_chunk(row, args, o.prompt_chunk, code);
+        if (row.id == model::Flag::mtp) {
+#if defined(BASALT_TEGEL_OLDGPU)
+            o.mtp = value.text;
+#else
+            basalt::log::error("basalt mistral5", "--mtp is for the cards the old-GPU runtime serves; here the pack holds the drafter");
+            code = 2;
+#endif
+            return true;
+        }
         if (row.id != model::Flag::draft_vocab) return false;
         draft_vocab_file() = value.text;
         return true;
@@ -109,8 +119,9 @@ public:
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
 #else
-        // no drafter: a server's windows hold what a reply repeats of its conversation (prompt lookup)
-        if (!o.spec_given && o.serve && o.suffix_draft > 0 && !o.reproducible) o.spec = 4;
+        // a drafter's tokens (--mtp), and in a server what a reply repeats of its conversation (prompt lookup). Wider windows
+        // take room on the main card, which can cost a long context its longer prompt chunks
+        if (!o.spec_given && (!o.mtp.empty() || (o.serve && o.suffix_draft > 0 && !o.reproducible))) o.spec = 4;
 #endif
         return std::nullopt;
     }

@@ -272,7 +272,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const bool handoff = bs.size() <= 1 && live_imgs.empty() && req_imgs.empty() &&
                          can_handoff_checkpoints(checks, kept);
     if (!ram_on && !disk.enabled()) return park_untiered(handoff);
-    const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
+    const auto t0 = Clock::now();
     if (ram_on) {
         const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached);
         const size_t dropped = cover
@@ -329,9 +329,15 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // larger than the tier's budget has no RAM home to make room for, so a whole-image copy of it would only sit in
     // the writer's queue until it is written.
     const bool tier_refuses = !conversations->holds(estimate, held, warm_credit);
-    // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
-    // RAM tier makes room for an image that will not come
-    if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses, capture_admit(allocation, floor)) ==
+    const bool ram_admits = capture_admit(allocation, floor);
+    // Such an image goes to the writer where its queue and RAM above the guard's floor take it: the next request then
+    // waits for the copy, not for the drive. The RAM tier makes no room for an image that will not come.
+    const bool writer_takes = disk_wants && (tier_refuses || !ram_admits) &&
+        capture_admit(allocation + park_prefault_inflight_bytes(), guard) &&
+        disk.put_room(in_file, disk_queue_cap()) == basalt::core::ConversationStore::PutRoom::Ok;
+    if (writer_takes && park_mode_route() == basalt::program::serve::ParkModeRoute::Auto) to_disk = true;
+    // no room for the image there either: what the disk tier takes is written from the session instead
+    if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses, ram_admits, writer_takes) ==
                       basalt::program::serve::ParkRoute::Stream) {
         const auto t0 = Clock::now();
         std::string se;
@@ -420,7 +426,11 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     if (to_disk) {
         if (handoff) handoff_checkpoints(checks, image.checkpoints);
-        (void) disk.put(std::move(image), disk_queue_cap());
+        const size_t bytes = image.bytes();
+        if (disk.put(std::move(image), disk_queue_cap()))
+            basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to the disk's writer (%.0f MiB) in %.0f ms",
+                              live.size(), (double) bytes / 1048576.0,
+                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     } else {
         size_t bytes = 0;
         if (put_ram_image(*conversations, std::move(image), held, handoff ? &checks : nullptr, bytes))

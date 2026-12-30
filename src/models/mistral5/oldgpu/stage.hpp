@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -53,6 +54,7 @@ public:
         int window = 1;                    ///< rows a decoded forward has at most; keep() drops all but the first
         int chats = 1;                     ///< conversations side by side: a recurrent state each, and caches that grow each for itself
         uint64_t keep_free = 0;
+        uint64_t drafter = 0;              ///< what a drafter takes after open(): on the helper, or else on the card with the last block
         double cpu_share = -1.0;           ///< RoutedExperts::Setup's
         uint64_t picture_bytes = 0;        ///< RoutedExperts::Setup's: what a picture encoder may borrow of this card
         bool lends = false;                ///< chunks over kPiece rows borrow places of experts; for a longer `chunk` only
@@ -98,7 +100,12 @@ public:
         int64_t pos = 0;
         int rows = 0;
     };
-    bool forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops = true, std::span<const ChatRows> chats = {});
+    /// `tap`: given each mixer's normed input rows by its layer, and with the last block's card the rows the output head reads by the
+    /// number of layers. The rows are the stream's work and stay until the call returns.
+    using Tap = std::function<bool(int layer, const float* x, int rows, std::string& err)>;
+    bool forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops = true, std::span<const ChatRows> chats = {}, const Tap& tap = {});
+    /// Room for a chunk's rows between take_streams() or embed() and its forward.
+    float* spare_rows() const { return xr_; }
     /// The recurrent state after the first `kept` rows of the last forward, a decoded one. The cells past them are written
     /// again by the rows that come.
     bool keep(int kept, std::string& err);
@@ -120,6 +127,9 @@ public:
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
     int blocks() const { return s_.last - s_.first; }
+    int first_layer() const { return g_.blocks[static_cast<size_t>(s_.first)].layer; }
+    /// The last stage's part of the output matrix, its first rows.
+    const Matrix& head_matrix() const { return head_; }
     /// What the K/V has on the card now, and at the full context.
     uint64_t kv_bytes() const;
     uint64_t most_kv_bytes() const { return kv_.backing() + kv_.growth(kv_positions()); }
@@ -151,6 +161,7 @@ private:
         Kind kind = Kind::Gdp;
         int state = -1;                        ///< its index among this stage's blocks of its kind
         int moe = -1;                          ///< its index among this stage's MoE layers
+        int layer = 0;                         ///< the model's
         const float *attn_norm = nullptr, *ffn_norm = nullptr;
         Port attn, ffn;
         Matrix up, down;           ///< the dense MLP, or the shared expert
@@ -191,6 +202,9 @@ private:
     bool port(const std::string& b, const char* what, Port& p, std::string& err);
     /// The stage's setup in the experts' terms, once its blocks are known.
     RoutedExperts::Setup experts_setup();
+    bool has_last() const { return s_.last == static_cast<int>(g_.blocks.size()); }
+    /// The drafter's on the stage's card, or on the helper.
+    uint64_t drafter_bytes(bool on_helper) const { return has_last() && on_helper == (s_.helper >= 0) ? s_.drafter : 0; }
     bool load(std::string& err);
     bool buffers(std::string& err);
     struct ChunkRows {

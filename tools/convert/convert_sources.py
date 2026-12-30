@@ -35,20 +35,21 @@ def model_license(kv: dict) -> dict:
 # how the dense projections are quantized, for the packs' metadata
 DENSE_METHODS = {"q6_k_method": "least-squares 16-value group scales, 8-bit group scales, fp16 super-scale",
                  "q8_0_method": "ggml reference rounding"}
-QWEN4_DRAFT_VOCAB = HERE.parent.parent / "data" / "draft-vocab" / "qwen4-mtp.txt"
+DRAFT_VOCABS = {"qwen4exp": "qwen4-mtp.txt", "mistral5": "mistral5-mtp.txt"}
 
 
-def qwen4_draft_vocab(n_vocab: int) -> bytes | None:
-    """The shipped MTP draft vocabulary as int32 ids, for a checkpoint whose vocabulary it was made for; None for others."""
-    text = QWEN4_DRAFT_VOCAB.read_text()
+def shipped_draft_vocab(arch: str, n_vocab: int) -> bytes | None:
+    """The model's shipped draft vocabulary as int32 ids, for a vocabulary it was made for; None for others."""
+    path = HERE.parent.parent / "data" / "draft-vocab" / DRAFT_VOCABS[arch]
+    text = path.read_text()
     m = re.search(r"n_vocab=(\d+)", text)
     if not m or int(m.group(1)) != n_vocab:
-        print(f"no draft vocabulary: {QWEN4_DRAFT_VOCAB.name} is for {m.group(1) if m else '?'} tokens, the model has "
+        print(f"no draft vocabulary: {path.name} is for {m.group(1) if m else '?'} tokens, the model has "
               f"{n_vocab}", flush=True)
         return None
     ids = [int(x) for line in text.splitlines() if not line.startswith("#") for x in line.split()]
     if not ids or min(ids) < 0 or max(ids) >= n_vocab:
-        die(f"{QWEN4_DRAFT_VOCAB}: an id lies outside the vocabulary")
+        die(f"{path}: an id lies outside the vocabulary")
     return struct.pack(f"<{len(ids)}i", *ids)
 
 
@@ -128,7 +129,7 @@ def from_checkpoint(a) -> None:
             ck_mtp = C.CheckpointMtp(ck)
         except S.ConvertError as e:
             die(str(e))
-    draft_vocab = qwen4_draft_vocab(len(kv["tokenizer.ggml.tokens"])) if ck_mtp is not None else None
+    draft_vocab = shipped_draft_vocab("qwen4exp", len(kv["tokenizer.ggml.tokens"])) if ck_mtp is not None else None
     if vision:
         import checkpoint_qwen35 as Q35
         try:
