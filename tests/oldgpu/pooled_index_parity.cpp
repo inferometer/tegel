@@ -1,11 +1,17 @@
 // tests/oldgpu/pooled_index_parity.cpp - the pooled sparse indexer (src/oldgpu/pooled_index.hpp). On the host: the
 // selection's reference on rows with equal scores. Then on every visible card: raw rows, pooled keys (text and picture
 // positions, a ring that has wrapped), scores against the references, and the selection exactly, with ties, with rows
-// that do not select, and with scores of 40,000 groups. Exit 77 without a card when the host part passed.
+// that do not select, and with scores of 40,000 groups; the scores have the bits of the kernel before (pooled_index_before.cu)
+// for 1 to 128 rows. Exit 77 without a card when the host part passed. `time`: the scores beside the former kernel's.
 #include "oldgpu/pooled_index.hpp"
 #include "parity_card.hpp"
 
 #include <utility>
+
+namespace before {
+void scores(const basalt::oldgpu::index::Shape& s, const float* q, const float* w, float w_scale, const uint16_t* pooled, const int32_t* meta, int rows, int keep, float* out,
+            int64_t stride);
+}
 
 using namespace basalt::oldgpu;
 using namespace parity;
@@ -147,14 +153,67 @@ void selection(int groups, int keep, int pool, int rows, int levels, unsigned se
     check(written == 0, name + ": a row that does not select is left alone");
 }
 
+struct Scored {
+    index::Shape s;
+    int groups, rows, keep = 511;
+    int64_t stride;
+    Dev<float> q, w, out;
+    Dev<uint16_t> keys;
+    Dev<int32_t> meta;
+    Scored(const index::Shape& shape, int n_groups, int n_rows, std::mt19937& rng)
+        : s(shape), groups(n_groups), rows(n_rows), stride((n_groups + 3) / 4 * 4), q(bell(static_cast<size_t>(n_rows) * s.heads * s.dim, 1.0f, rng)),
+          w(bell(static_cast<size_t>(n_rows) * s.heads, 1.0f, rng)), out(static_cast<size_t>(n_rows) * stride), keys(halves(static_cast<size_t>(n_groups) * s.dim, rng)),
+          meta(metas()) {}
+    static std::vector<uint16_t> halves(size_t n, std::mt19937& rng) {   // FP16 values between 2^-6 and 4, both signs
+        std::vector<uint16_t> v(n);
+        for (uint16_t& x : v) x = static_cast<uint16_t>(((rng() & 1u) << 15) | ((9u + rng() % 8u) << 10) | (rng() & 1023u));
+        return v;
+    }
+    std::vector<int32_t> metas() const {
+        std::vector<int32_t> m(static_cast<size_t>(rows) * 3);
+        for (int r = 0; r < rows; ++r) m[3 * static_cast<size_t>(r)] = r % 7 == 3 && rows > 1 ? keep : groups - (rows - 1 - r) / 4, m[3 * r + 1] = groups * s.pool, m[3 * r + 2] = 1;
+        return m;
+    }
+    void now() { index::scores(s, q.p, w.p, 1.0f, keys.p, meta.p, rows, keep, out.p, stride, nullptr); }
+    void former() { before::scores(s, q.p, w.p, 1.0f, keys.p, meta.p, rows, keep, out.p, stride); }
+};
+void former_bits(const index::Shape& s, int groups, int rows, unsigned seed) {
+    std::mt19937 rng(seed);
+    Scored c(s, groups, rows, rng);
+    const std::vector<float> mark(c.out.n, -7.0f);
+    c.out.put(mark), c.now();
+    cu(cudaDeviceSynchronize(), "scores");
+    const std::vector<float> got = c.out.get();
+    c.out.put(mark), c.former();
+    cu(cudaDeviceSynchronize(), "the former scores");
+    check(std::memcmp(got.data(), c.out.get().data(), got.size() * 4) == 0,
+          std::to_string(s.heads) + " heads of " + std::to_string(s.dim) + ", " + std::to_string(rows) + " rows over " + std::to_string(groups) + " groups: the former kernel's scores");
+}
+index::Shape hy4_indexer() {   // Hy4-flash: 16 heads of 128, groups of 4, 64 rotated values
+    index::Shape s;
+    s.heads = 16, s.dim = 128, s.rot = 64, s.pool = 4;
+    return s;
+}
+void times() {
+    std::mt19937 rng(6);
+    Dev<int32_t> cells(2048);
+    for (const int groups : {2048, 8192, 32768})
+        for (const int rows : {1, 4, 128}) {
+            Scored c(hy4_indexer(), groups, rows, rng);
+            const double old = us_of([&] { c.former(); }), now = us_of([&] { c.now(); });
+            const double pick = us_of([&] { index::select(c.out.p, c.stride, c.meta.p, 1, c.keep, c.s.pool, cells.p, 2048, nullptr); });
+            std::printf("time scores %3d rows over %5d groups: former %8.1f us, now %8.1f us; one row's selection %8.1f us\n", rows, groups, old, now, pick);
+        }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "time") return on_cards(times);
     host_part();
     std::printf("host part: %s\n", failures ? "FAILED" : "passed");
     return on_cards([] {
-        index::Shape hy4;   // Hy4-flash: 16 heads of 128, groups of 4, 64 rotated values
-        hy4.heads = 16, hy4.dim = 128, hy4.rot = 64, hy4.pool = 4;
+        const index::Shape hy4 = hy4_indexer();
         index::Shape plain = hy4;   // an unpooled indexer
         plain.pool = 1, plain.heads = 4, plain.dim = 64, plain.rot = 0;
         index::Shape pic = hy4;
@@ -163,6 +222,8 @@ int main() {
         keys_and_scores(hy4, 4 * 700, 2048, false, 2);   // the ring wraps under the rows
         keys_and_scores(plain, 500, 512, false, 3);
         keys_and_scores(pic, 4 * 90, 512, true, 4);
+        for (const int rows : {1, 2, 8, 9, 128}) former_bits(hy4, 1300, rows, 20u + static_cast<unsigned>(rows));
+        former_bits(hy4, 9001, 1, 11), former_bits(hy4, 9001, 11, 12), former_bits(plain, 1300, 9, 13), former_bits(plain, 515, 1, 14);
         selection(2000, 511, 4, 9, 0, 5);
         selection(2000, 511, 4, 9, 7, 6);       // many equal scores
         selection(40000, 511, 4, 5, 0, 7);

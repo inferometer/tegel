@@ -3,7 +3,7 @@
 // (FP16 and FP8 rows, text and picture positions, a ring), the rotation, the attention against the reference over a
 // ring and over lists with sinks and, bit for bit, against the kernel it had before a few rows were spread over the card
 // (mla_attend_before.hpp), a row's bits independent of the rows beside it, and on cards with FP16 tensor cores the same
-// attention on them within the bound of its rounded weights. Exit 77 without a card when the host part passed. `time`: the
+// attention on them within the bound of its rounded weights and with the bits of its former kernels. Exit 77 without a card when the host part passed. `time`: the
 // attention's time beside the former one's, on an idle card.
 #include "mla_attend_before.hpp"
 #include "oldgpu/mla.hpp"
@@ -199,6 +199,9 @@ void run(const Case& c, unsigned seed) {
     for (size_t i = 0; i < got_c.size(); ++i) err_c = !(std::abs(got_c[i] - want[i]) <= 1e300) ? INFINITY : std::max(err_c, std::abs(got_c[i] - want[i]));
     check(err_c <= 1.1 * v_max / 2048.0, name + ": attention on tensor cores against the reference, worst error " + std::to_string(err_c) + " with a bound of " +
                                              std::to_string(1.1 * v_max / 2048.0));
+    before::attend_cores(ds, cache, d_q.p, cl, d_sinks.p, R, c.cap, work_c.p, d_cores.p, nullptr);
+    cu(cudaDeviceSynchronize(), "the former attend_cores");
+    check(std::memcmp(d_cores.get().data(), got_c.data(), got_c.size() * 4) == 0, name + ": on tensor cores the former kernels' bits");
     int differ_c = 0;
     for (int r = 0; r < R; r += std::max(1, R / 5)) {
         const mla::Cells one{d_first.p + r, d_count.p + r, d_list.p + static_cast<size_t>(r) * c.cap, c.cap};
@@ -218,6 +221,35 @@ mla::Shape window_layer() {   // its window layers: 64 heads over a ring
     mla::Shape s = sparse_layer();
     s.heads = 64, s.base = 1e4f;
     return s;
+}
+
+/// A prompt piece's attention on tensor cores: 128 rows, each with the cells of the row before it and one more, as its list or window has them.
+void times_cores() {
+    std::mt19937 rng(4);
+    for (const auto& [s, ring, n, depth] : {std::tuple{window_layer(), 640, 512, 640}, std::tuple{sparse_layer(), 0, 2048, 8192}, std::tuple{sparse_layer(), 0, 2048, 65536}}) {
+        const int W = s.rank + s.rot, rows = 128;
+        Dev<float> kv(bell(static_cast<size_t>(8192) * W, 1.0f, rng)), norm(std::vector<float>(static_cast<size_t>(s.rank), 1.0f)), sinks(bell(static_cast<size_t>(s.heads), 1.0f, rng));
+        std::vector<int32_t> p(8192), first(static_cast<size_t>(rows)), count(static_cast<size_t>(rows), n), list(static_cast<size_t>(rows) * n);
+        Dev<uint8_t> cells(static_cast<size_t>(depth) * mla::row_bytes(mla::Row::fp16, s.rank, s.rot));
+        const mla::Cache cache{cells.p, mla::Row::fp16, ring};
+        if (!mla::attend_cores_ok(cache)) return;
+        for (int at = 0; at < depth; at += 8192) {
+            for (int i = 0; i < 8192; ++i) p[static_cast<size_t>(i)] = std::min(at + i, depth - 1);
+            Dev<int32_t> d_p(p);
+            mla::store(s, kv.p, W, norm.p, d_p.p, std::min(8192, depth - at), cache, nullptr);
+            cu(cudaDeviceSynchronize(), "store");
+        }
+        for (int r = 0; r < rows; ++r) {
+            first[static_cast<size_t>(r)] = ring > 0 ? r : -1;
+            for (int j = 0; j < n; ++j) list[static_cast<size_t>(r) * n + j] = std::min(depth - 1, j / 4 * (depth / n) * 4 + r / 16 * 4 + j % 4);
+        }
+        Dev<int32_t> d_first(first), d_count(count), d_list(list);
+        Dev<float> q(bell(static_cast<size_t>(rows) * s.heads * W, 0.6f, rng)), out(static_cast<size_t>(rows) * s.heads * s.rank), work(mla::attend_work_bytes(s.heads, n, rows) / sizeof(float));
+        const mla::Cells cl{d_first.p, d_count.p, d_list.p, n};
+        const double old = us_of([&] { before::attend_cores(s, cache, q.p, cl, sinks.p, rows, n, work.p, out.p, nullptr); });
+        const double now = us_of([&] { mla::attend_cores(s, cache, q.p, cl, sinks.p, rows, n, work.p, out.p, nullptr); });
+        std::printf("time tensor cores %2d heads, %4d of %5d cells, %d rows: former %8.1f us, now %8.1f us\n", s.heads, n, depth, rows, old, now);
+    }
 }
 
 /// A written token's attention, and a window's: every cell attended lies in the list, four beside each other as groups do.
@@ -252,7 +284,7 @@ void times() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc > 1 && std::string(argv[1]) == "time") return on_cards(times);
+    if (argc > 1 && std::string(argv[1]) == "time") return on_cards([] { times(); times_cores(); });
     host_part();
     check(mla::few_ok(sparse_layer(), 16, 2052) && mla::few_ok(window_layer(), 1, 512) && !mla::few_ok(sparse_layer(), 17, 512) && !mla::few_ok(sparse_layer(), 1, 8193),
           "up to 16 rows go the few rows' way");
@@ -272,6 +304,7 @@ int main(int argc, char** argv) {
             run({window, row, 576, 64, 512, false}, seed++);
             run({window, row, 576, 1, 512, false}, seed++);
             run({small, row, 0, 5, 300, false}, seed++);
+            run({sparse, row, 0, 128, 129, false}, seed++);
             run({pic, row, 0, 6, 400, true}, seed++);
             for (const int rows : {1, 2, 8, 16, 17}) {   // both sides of the few rows' limit
                 if (rows != 17) run({sparse, row, 0, rows, 2052, false}, seed++);   // 70 rows above

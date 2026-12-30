@@ -15,6 +15,8 @@ namespace {
 using latent::axis_pos, latent::block_sum, latent::Turn, latent::turn_of, latent::warp_tree;
 
 constexpr int kSelThreads = 1024;
+constexpr int kMostScoreThreads = 128;
+constexpr int kAloneRows = 8;   ///< up to this many rows a block has one row and 64 groups, so that a written token's blocks fill the card
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -71,43 +73,76 @@ __global__ void __launch_bounds__(kMostDim) pool_kernel(const float* __restrict_
     pooled[static_cast<size_t>(group_pos / n_pool) * dim + d] = __float2half_rn(row[d]);
 }
 
-// A block per kScoreRows rows (y) and 256 groups (x); a thread a group: its key once, for each of the rows that score it.
-__global__ void __launch_bounds__(256) scores_kernel(const float* __restrict__ q, const float* __restrict__ w, float w_scale, const __half* __restrict__ pooled,
-                                                     const int32_t* __restrict__ meta, int rows, int keep, int heads, int dim, float* __restrict__ out, int64_t stride) {
-    __shared__ float qs[kScoreRows][kMostHeads * 128 + kMostHeads];
-    const int r0 = blockIdx.y * kScoreRows, n = min(kScoreRows, rows - r0), t = threadIdx.x, hd = heads * dim;
+// A block per R rows (y) and G groups a thread (x). A thread reads 32 bytes of each of its keys at a time, the next ones
+// while it adds these; a query value it reads serves all its groups, and every head's sum runs beside the others.
+template <int R, int G>
+__global__ void __launch_bounds__(kMostScoreThreads) scores_kernel(const float* __restrict__ q, const float* __restrict__ w, float w_scale, const uint4* __restrict__ pooled,
+                                                                   const int32_t* __restrict__ meta, int rows, int keep, int heads, int dim, float* __restrict__ out,
+                                                                   int64_t stride) {
+    __shared__ float4 qs[R][kMostHeads * 128 / 4];
+    __shared__ float ws[R][kMostHeads];
+    const int r0 = blockIdx.y * R, n = min(R, rows - r0), t = threadIdx.x, threads = blockDim.x, hd = heads * dim;
     int most = 0;
     for (int r = 0; r < n; ++r) most = max(most, meta[(r0 + r) * 3] > keep ? meta[(r0 + r) * 3] : 0);
-    if (static_cast<int>(blockIdx.x) * 256 >= most) return;
-    for (int i = t; i < n * (hd + heads); i += 256) {
-        const int r = i / (hd + heads), c = i - r * (hd + heads);
-        qs[r][c] = c < hd ? q[static_cast<size_t>(r0 + r) * hd + c] : w[static_cast<size_t>(r0 + r) * heads + (c - hd)] * w_scale;
-    }
+    const int g0 = static_cast<int>(blockIdx.x) * threads * G;
+    if (g0 >= most) return;
+    for (int i = t; i < n * hd / 4; i += threads) qs[i / (hd / 4)][i % (hd / 4)] = reinterpret_cast<const float4*>(q + static_cast<size_t>(r0) * hd)[i];
+    if (t < n * heads) ws[t / heads][t % heads] = w[static_cast<size_t>(r0) * heads + t] * w_scale;
     __syncthreads();
-    const int g = blockIdx.x * 256 + t;
+    const int g = g0 + t * G;
     if (g >= most) return;
-    const __half2* key = reinterpret_cast<const __half2*>(pooled + static_cast<size_t>(g) * dim);
-    float total[kScoreRows];
+    const uint4* key[G];
 #pragma unroll
-    for (int r = 0; r < kScoreRows; ++r) total[r] = 0.0f;
-    for (int h = 0; h < heads; ++h) {
-        float dot[kScoreRows];
+    for (int i = 0; i < G; ++i) key[i] = pooled + static_cast<size_t>(min(g + i, most - 1)) * (dim / 8);
+    uint4 now[G][2], next[G][2];
+    const auto read = [&](int d) {
 #pragma unroll
-        for (int r = 0; r < kScoreRows; ++r) dot[r] = 0.0f;
-        for (int i = 0; i < dim / 2; ++i) {
-            const float2 kv = __half22float2(key[i]);
+        for (int i = 0; i < G; ++i) next[i][0] = key[i][d / 8], next[i][1] = key[i][d / 8 + 1];
+    };
+    float dot[kMostHeads][R][G];
 #pragma unroll
-            for (int r = 0; r < kScoreRows; ++r) {
-                dot[r] = fmaf(qs[r][h * dim + 2 * i], kv.x, dot[r]);
-                dot[r] = fmaf(qs[r][h * dim + 2 * i + 1], kv.y, dot[r]);
+    for (int i = 0; i < kMostHeads * R * G; ++i) dot[i / (R * G)][i / G % R][i % G] = 0.0f;
+    read(0);
+    for (int d = 0; d < dim; d += 16) {
+#pragma unroll
+        for (int i = 0; i < G; ++i) now[i][0] = next[i][0], now[i][1] = next[i][1];
+        if (d + 16 < dim) read(d + 16);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 lo[G], hi[G];
+#pragma unroll
+            for (int i = 0; i < G; ++i) {
+                const uint4& v = now[i][k >> 1];
+                const uint32_t a = k & 1 ? v.z : v.x, b = k & 1 ? v.w : v.y;
+                lo[i] = __half22float2(*reinterpret_cast<const __half2*>(&a)), hi[i] = __half22float2(*reinterpret_cast<const __half2*>(&b));
+            }
+#pragma unroll
+            for (int h = 0; h < kMostHeads; ++h) {
+                if (h >= heads) break;
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float4 x = qs[r][(h * dim + d) / 4 + k];
+#pragma unroll
+                    for (int i = 0; i < G; ++i) dot[h][r][i] = fmaf(x.w, hi[i].y, fmaf(x.z, hi[i].x, fmaf(x.y, lo[i].y, fmaf(x.x, lo[i].x, dot[h][r][i]))));
+                }
             }
         }
-#pragma unroll
-        for (int r = 0; r < kScoreRows; ++r) total[r] = fmaf(qs[r][hd + h], fmaxf(dot[r], 0.0f), total[r]);
     }
-    for (int r = 0; r < n; ++r) {
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r >= n) return;
         const int groups = meta[(r0 + r) * 3];
-        if (groups > keep && g < groups) out[static_cast<size_t>(r0 + r) * stride + g] = total[r];
+        if (groups <= keep) continue;
+#pragma unroll
+        for (int i = 0; i < G; ++i) {
+            float total = 0.0f;
+#pragma unroll
+            for (int h = 0; h < kMostHeads; ++h) {
+                if (h >= heads) break;
+                total = fmaf(ws[r][h], fmaxf(dot[h][r][i], 0.0f), total);
+            }
+            if (g + i < groups) out[static_cast<size_t>(r0 + r) * stride + g + i] = total;
+        }
     }
 }
 
@@ -210,8 +245,13 @@ void scores(const Shape& s, const float* q, const float* w, float w_scale, const
             void* stream) {
     if (rows <= 0 || stride <= 0) return;
     check_shape(s);
-    const dim3 grid(static_cast<unsigned>((stride + 255) / 256), (rows + kScoreRows - 1) / kScoreRows);
-    scores_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(q, w, w_scale, reinterpret_cast<const __half*>(pooled), meta, rows, keep, s.heads, s.dim, out, stride);
+    if (reinterpret_cast<uintptr_t>(q) % 16 != 0 || reinterpret_cast<uintptr_t>(pooled) % 16 != 0) throw std::invalid_argument("pooled_index: queries and keys on 16 bytes");
+    const auto launch = [&](auto kernel, int per_block, int groups, int threads) {
+        const dim3 grid(static_cast<unsigned>((stride + groups - 1) / groups), static_cast<unsigned>((rows + per_block - 1) / per_block));
+        kernel<<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(q, w, w_scale, reinterpret_cast<const uint4*>(pooled), meta, rows, keep, s.heads, s.dim, out, stride);
+    };
+    if (rows <= kAloneRows) launch(scores_kernel<1, 1>, 1, 64, 64);
+    else launch(scores_kernel<2, 4>, 2, 4 * kMostScoreThreads, kMostScoreThreads);
     check("index::scores");
 }
 

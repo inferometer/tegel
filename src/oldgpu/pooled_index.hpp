@@ -24,7 +24,7 @@
 
 namespace basalt::oldgpu::index {
 
-inline constexpr int kMostDim = 256, kMostPool = 8, kMostHeads = 16, kScoreRows = 4;
+inline constexpr int kMostDim = 256, kMostPool = 8, kMostHeads = 16;
 
 struct Shape {
     int heads = 0, dim = 0;        ///< dim a multiple of 32, heads * dim at most 2,048
@@ -69,7 +69,7 @@ void pool(const Shape& s, const float* values, const float* gates, const float* 
 
 /// Rows that select: meta [rows][3] = {groups to score, the tail's first cell, its cells}.
 /// scores[r * stride + g] for g < groups of row r, from q [rows][heads][dim] (already rotated) and w [rows][heads] times
-/// w_scale. A row with no more groups than `keep` is left alone.
+/// w_scale. A row with no more groups than `keep` is left alone. q and pooled lie on 16 bytes.
 void scores(const Shape& s, const float* q, const float* w, float w_scale, const uint16_t* pooled, const int32_t* meta, int rows, int keep, float* out, int64_t stride,
             void* stream);
 /// cells[r * cells_stride ..]: keep * pool cells of the chosen groups, then the tail. A row with no more groups than
