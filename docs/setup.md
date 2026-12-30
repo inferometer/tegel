@@ -182,7 +182,8 @@ in the same way, on the settings that won. Tune never switches one on by itself:
 
 - The options that a model's defaults already contain are not tried: Qwen4-35B-A3B rounds a long prompt's attention once on RTX cards
   (`prompt-attention`, [figures](oldgpu/PROMPT_ATTENTION.md)) and a written token's inputs to 16 bits on RTX 30 cards (`row-inputs`). A value
-  that your settings name stays as it is.
+  that your settings name stays as it is. Tune asked about the first one before 0.16.0. A "no" from then is not in the settings: to keep
+  two roundings, set `"prompt-attention": "accurate"`.
 - Where one is clearly faster, tune shows the turn with reading and writing apart, says in a sentence what the model's accuracy test found,
   and asks. Enter alone keeps the exact form; `?` shows the figures below.
 - Without a terminal, as in a script, it only reports. `--allow-rounding` is the yes in advance. The answer stands in `basalt_config.tune.json`.

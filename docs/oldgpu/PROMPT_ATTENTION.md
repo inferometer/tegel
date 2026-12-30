@@ -13,9 +13,9 @@ rounded, and there are two ways to do it:
 the model lacks it.
 
 Rows the model writes, and prompt parts of up to 64 tokens, do not depend on the flag. On GTX cards, and on RTX cards that run
-beside one, the attention is FP32 and the flag changes nothing. The engine's log says at the start which form runs,
-and `rounding` in `/v1/status` and in a benchmark's result names `prompt-attention` where it is `fast`. A chat that Qwen4-35B-A3B stored on
-disk with one form is not read with the other: its next message reads the whole chat again, once.
+beside one, the attention is FP32 and the flag changes nothing. Where `fast` is in force, by default too, the engine's log says so at
+the start, and `rounding` in `/v1/status`, in `/benchinfo` and in a benchmark's result names `prompt-attention`. A chat that
+Qwen4-35B-A3B stored on disk with one form is not read with the other: its next message reads the whole chat again, once.
 That holds for its chats from before 0.16.0 too, unless the server runs with `accurate`. Chats from GTX cards are read as before.
 
 A figure below is measured on the card named. Where a figure is missing, it has not been measured yet.
@@ -25,6 +25,8 @@ A figure below is measured on the card named. Where a figure is missing, it has 
 `fast` is the default where every card of the run is an RTX 20 or RTX 30. It reads sooner, and in our tests nothing was lost up to 32,000
 tokens. At 60,000 tokens it is outside our limits: a small loss there is not ruled out. If you work with contexts far beyond 32,000 tokens, you
 can choose `accurate`: `--prompt-attention accurate`, or `"prompt-attention": "accurate"` in `basalt_config.json`.
+If you answered no to one rounding in `tegel tune` before 0.16.0, set it too: that answer is not in the settings. The accuracy below was
+measured with `--kv fp16`, and that of `--kv int8` with two terms; `fast` and `--kv int8` together have not been measured.
 
 | | `accurate` | `fast` (default) |
 | --- | --- | --- |

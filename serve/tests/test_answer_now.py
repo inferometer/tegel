@@ -325,7 +325,7 @@ class AnswerNowServer(unittest.TestCase):
             def read(self): return {"mem_total": 8 << 30}
 
         self.engine.spawn = ("basalt", ["--model", "/a/m", "--prompt-cache", "0", "--vram-reserve-mib", "300"], None, None, None)
-        self.engine.info = info_facts("INFO kv=int8 chunk=4096 spec=2 gpus=00000000:01:00.0 experts_vram_bytes=300 "
+        self.engine.info = info_facts("INFO kv=int8 chunk=4096 spec=2 rounding=prompt-attention,row-inputs gpus=00000000:01:00.0 experts_vram_bytes=300 "
                                       "experts_ram_bytes=1000 experts_file_bytes=0 trunk_host_bytes=50")
         cards.cache_clear()
         self.addCleanup(cards.cache_clear)
@@ -341,8 +341,8 @@ class AnswerNowServer(unittest.TestCase):
         self.assertEqual(parts["engram"], {"bytes": 5000, "vram_bytes": 0, "ram_bytes": 0, "disk_bytes": 5000})
         self.assertEqual(doc["runtime"]["devices"], [{"vendor": "nvidia", "name": "Card 0", "vram_mb": 8192, "used": False},
                                                      {"vendor": "nvidia", "name": "Card 1", "vram_mb": 8192, "used": True}])
-        self.assertEqual(doc["runtime"]["settings"], {"kv": "int8", "chunk": 4096, "spec": 2, "vram-reserve-mib": 300,
-                                                      "prompt-cache": 0})
+        self.assertEqual(doc["runtime"]["settings"], {"kv": "int8", "chunk": 4096, "spec": 2, "rounding": "prompt-attention,row-inputs",
+                                                      "vram-reserve-mib": 300, "prompt-cache": 0})
         self.assertEqual((doc["engine"]["spec_decoding"], doc["cache"]["prompt_cache"]), (False, False))
         self.assertNotIn("/a/", str(doc))
         self.assertNotIn("/b/", str(doc))
