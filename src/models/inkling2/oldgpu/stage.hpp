@@ -227,7 +227,7 @@ private:
     ChunkRows chunk_rows(uint8_t* at, int rows) const;
     static ChunkRows rows_at(const Geometry& g, uint8_t* at, int rows);
     void use_rows(const ChunkRows& c);
-    /// Before a feed of `rows` rows, with no work on the stream: one over kPiece rows has its rows in places the experts lend,
+    /// Before a feed of `rows` rows, with no work on the stream: one over kFewRows rows has its rows in places the experts lend,
     /// a shorter one in the stage's own.
     bool ready(int rows, std::string& err);
     uint64_t lent_bytes(int held) const;   ///< what a chunk whose buffers hold `held` rows borrows of the experts' places
@@ -277,7 +277,7 @@ private:
     int64_t kv_positions_ = 0;           ///< that the full layers' caches back at the full context
 
     // a chunk's rows (use_rows)
-    uint8_t* own_rows_ = nullptr;        ///< the stage's own: a chunk's, or kPiece where the longer ones are lent
+    uint8_t* own_rows_ = nullptr;        ///< the stage's own: a chunk's, or kFewRows where the longer ones are lent
     bool lends_ = false;
     int chunk_rows_ = 0;                 ///< rows the buffers in use hold
     float* rows_[kRows] = {};

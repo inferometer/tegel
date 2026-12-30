@@ -331,16 +331,17 @@ void Stage::use_rows(const ChunkRows& c) {
 }
 
 uint64_t Stage::lent_bytes(int held) const {
-    if (held <= kPiece) return 0;
-    return chunk_rows(nullptr, held).bytes + (index_.on() ? zha::Index::staged_bytes(index_.shape()) : 0);   // --kv zha's staged chunks lie behind the buffers
+    if (held <= kFewRows) return 0;
+    return chunk_rows(nullptr, held).bytes + (index_.on() && held > kPiece ? zha::Index::staged_bytes(index_.shape()) : 0);   // --kv zha's staged chunks lie behind the buffers
 }
 
 bool Stage::ready(int rows, std::string& err) {
     // a chunk borrows the places its own rows need, in whole pieces: a turn of a chat takes few experts off the card
-    const int held = rows > kPiece ? std::min(s_.chunk, (rows + kPiece - 1) / kPiece * kPiece) : kPiece;
+    const int held = rows > kFewRows ? std::min(s_.chunk, (rows + kPiece - 1) / kPiece * kPiece) : kFewRows;
     if (!lends_ || held == chunk_rows_) return true;
-    if (!experts_.ready(rows, lent_bytes(held), err)) return false;
-    const ChunkRows c = held > kPiece ? chunk_rows(experts_.lent(), held) : chunk_rows(own_rows_, kPiece);
+    // a single piece's experts come through the side's own ring: with the lent one it would empty twice the places
+    if (!experts_.ready(rows, lent_bytes(held), err, held > kPiece ? -1 : 0)) return false;
+    const ChunkRows c = held > kFewRows ? chunk_rows(experts_.lent(), held) : chunk_rows(own_rows_, kFewRows);
     use_rows(c);
     if (index_.on()) index_.lend(held > kPiece ? experts_.lent() + c.bytes : nullptr);
     return true;
@@ -355,7 +356,7 @@ uint8_t* Stage::lend_pictures(uint64_t bytes, std::string& err) {
 bool Stage::end_pictures(std::string& err) {
     const core::OnDevice on(s_.device);
     // as ready() left them: a long chunk's buffers borrowed, or none
-    return good(cudaStreamSynchronize(stream_), "the stage's work", err) && experts_.ready(lends_ && chunk_rows_ > kPiece ? chunk_rows_ : 1, lent_bytes(chunk_rows_), err);
+    return good(cudaStreamSynchronize(stream_), "the stage's work", err) && experts_.ready(lends_ && chunk_rows_ > kFewRows ? chunk_rows_ : 1, lent_bytes(chunk_rows_), err, chunk_rows_ > kPiece ? -1 : 0);
 }
 
 bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
@@ -412,7 +413,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     constexpr uint64_t kRounding = 16 * backend::WeightMemory::kPage, kMargin = backend::WeightMemory::kBlock + kRounding;
     size_t room = 0, all = 0;
     if (!good(cudaMemGetInfo(&room, &all), "free memory", err)) return false;
-    const int own = std::min(kPiece, s_.chunk);
+    const int own = std::min(kFewRows, s_.chunk), least = std::min(kPiece, s_.chunk);
     const uint64_t whole = kv_.growth(kv_positions_);
     uint64_t staged = index_.on() ? zha::Index::staged_bytes(index_.shape()) : 0;   // the chunks a long read brings from RAM
     const auto needs = [&](int rows, int parts, uint64_t grown) {
@@ -440,14 +441,14 @@ bool Stage::open(const Setup& s, std::string& err) {
     const basalt::oldgpu::ChunkFit fit =
         basalt::oldgpu::chunk_to_fit(s_.chunk, kPiece, {RoutedExperts::kLongRing, RoutedExperts::kRing, kLeast}, [&](int rows, int parts) { return needs(rows, parts, whole) <= room; });
     if (fit.rows > 0) s_.chunk = fit.rows;
-    if (const uint64_t need = fit.rows > 0 ? needs(fit.rows, fit.parts, whole) : needs(own, kLeast, whole); need > room) {
+    if (const uint64_t need = fit.rows > 0 ? needs(fit.rows, fit.parts, whole) : needs(least, kLeast, whole); need > room) {
         // what the message names is counted as this start was
         const uint64_t past = need - room;
         if (index_.on())
             return err = "card " + std::to_string(s.device) + " lacks " + std::to_string((past + (1u << 20) - 1) >> 20) + " MiB beside --kv zha's index of " + std::to_string(s.context) + " tokens (" +
                          std::to_string(kv_bytes() >> 20) + " MiB): a smaller --max-context takes less", false;
-        const int64_t fits = basalt::oldgpu::largest_to_fit(basalt::oldgpu::kKvStep, s.context, [&](int64_t context) { return needs(own, kLeast, kv_.growth(context + basalt::oldgpu::kKvPast)) <= room; });
-        const bool int8 = s.kv == Kv::Fp16 && needs(own, kLeast, 2 * full_cells().size() * kv_array_bytes(g_, Kv::Int8, s.context)) <= room;
+        const int64_t fits = basalt::oldgpu::largest_to_fit(basalt::oldgpu::kKvStep, s.context, [&](int64_t context) { return needs(least, kLeast, kv_.growth(context + basalt::oldgpu::kKvPast)) <= room; });
+        const bool int8 = s.kv == Kv::Fp16 && needs(least, kLeast, 2 * full_cells().size() * kv_array_bytes(g_, Kv::Int8, s.context)) <= room;
         return err = "card " + std::to_string(s.device) + " lacks " + std::to_string((past + (1u << 20) - 1) >> 20) + " MiB for the K/V of " + std::to_string(s.context) + " tokens (" +
                      std::to_string(most_kv_bytes() >> 20) + " MiB)" + (fits > 0 ? ": --max-context " + std::to_string(fits) + " fits" : "") +
                      (int8 ? std::string(fits > 0 ? ", and" : ":") + " --kv int8 fits " + std::to_string(s.context) : ""), false;
