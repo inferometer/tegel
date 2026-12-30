@@ -173,7 +173,8 @@ When the engine reports decode windows, `timings.decode_windows` counts them and
 When the engine reports its net read time, `timings.read_ms` is the prompt read from the engine's RESUME to the read's end, the conversation restore's time left out, summed over the request's engine runs, and `timings.read_per_second` counts the newly read tokens per second of it. A reply the server continues in another pass (it closed the thinking) keeps the figures of its first pass, which read the prompt, as `prompt_ms` does. An engine that reports no read time leaves both out.
 
 The engine's own `basalt ...` lines go to `~/.cache/basalt/<id>/engine.log`, one folder per model file (`<id>` is 16 hex digits
-taken from the file); `[server] engine log: PATH` names it at start. A log of 10 MiB or more moves to `engine.log.1` at the
+taken from the file); `[server] engine log: PATH` names it at start. Beside it `window-prices.txt` keeps the step times that a
+model with a drafter took as it loaded (`window-prices` in [the settings](configuration/index.md)); it can be deleted at any time. A log of 10 MiB or more moves to `engine.log.1` at the
 next start. Each line starts with the local time the server received it, `MM-DD HH:MM:SS`. When RAM admission closes, the engine says so once
 at warn level with the free RAM, the amount it needed and which tier closed, and again when it opens, with the count of refusals; the
 stats page and `/metrics` (`basalt_conversation_parking_refused_total`) carry the count since startup, and
