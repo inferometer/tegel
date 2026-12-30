@@ -81,6 +81,9 @@ size_t Stage::across_floats(const Pack& p, int chunk) {
     return static_cast<size_t>(chunk) * hyper::kStreams * static_cast<size_t>(p.geo.n_embd) + engram_floats(p, chunk);
 }
 int Stage::sparse_cells(const Geometry& g) { return index::most_cells(keep_groups(g), g.idx_pool); }
+uint64_t Stage::sparse_kv_bytes(const Geometry& g, bool fp8, int64_t context) {
+    return static_cast<uint64_t>(context + basalt::oldgpu::kKvPast) * (mla::row_bytes(fp8 ? mla::Row::fp8 : mla::Row::fp16, g.kv_lora, g.rope_dim) + kPooledBytes);
+}
 size_t Stage::kv_row_bytes() const { return mla::row_bytes(s_.fp8_kv ? mla::Row::fp8 : mla::Row::fp16, g_.kv_lora, g_.rope_dim); }
 
 mla::Shape Stage::mla_shape(const Layer& l) const {
@@ -320,7 +323,7 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     }
     const RoutedExperts::Setup e = t.experts_setup();
     n.main = t.mem_.counted() + t.extra_ + t.mem_.room.bytes() + 2 * backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0);
-    n.helper = RoutedExperts::bytes(e, 1), n.later = e.later_bytes;
+    n.helper = RoutedExperts::bytes(e, 1), n.later = e.later_bytes, n.lent = RoutedExperts::borrowed(e, 0);
     return true;
 }
 

@@ -4,6 +4,7 @@
 #include "backend/common/cpu_expert_run.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/layer_cut.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <numeric>
 #include <thread>
@@ -78,13 +80,18 @@ std::set<std::string> exact_matrices(const Pack& pack, const uint8_t* file) {
 }
 
 /// The weights a prompt's row meets in layer `l`, by their type. The products per head and the router, whose kernels are their
-/// own, count as BF16 matrices. Without the routed experts.
-std::map<int, double> layer_weights(const Pack& p, int l) {
+/// own, count as BF16 matrices. `experts`: with the routed ones a row takes.
+std::map<int, double> layer_weights(const Pack& p, int l, bool experts) {
+    const Geometry& g = p.geo;
     const std::string b = "blk." + std::to_string(l) + ".";
     std::map<int, double> n;
     for (const auto& [name, t] : p.tensors) {
         if (name.rfind(b, 0) != 0 || t.shape.size() < 2 || (name.compare(b.size(), 5, "attn_") != 0 && name.compare(b.size(), 4, "ffn_") != 0)) continue;
         n[t.type == 0 ? kBf16 : t.type] += std::accumulate(t.shape.begin(), t.shape.end(), 1.0, [](double a, uint64_t d) { return a * static_cast<double>(d); });
+    }
+    if (const ExpertLayer& e = p.experts[static_cast<size_t>(l)]; experts && e.present) {
+        const double matrix = static_cast<double>(g.n_used) * g.n_latent * g.n_ff_exp;
+        n[e.gu_type] += 2.0 * matrix, n[e.d_type] += matrix;
     }
     return n;
 }
@@ -109,7 +116,10 @@ Pace pace_of(const Pack& p, const uint8_t* file, int device, bool half_cores) {
     for (int l = 0; l < g.n_layers; ++l) {
         for (const char* name : {"attn_output.weight", "attn_gate.weight", "attn_q_b.weight", "attn_q_a.weight"})
             if (const TensorRef* t = p.find(l, name); t != nullptr && t->shape.size() == 2) time(t->type, t->offset, static_cast<int>(t->shape[1]), static_cast<int>(t->shape[0]));
+        if (const ExpertLayer& e = p.experts[static_cast<size_t>(l)]; e.present) time(e.gu_type, p.experts_range.offset + e.offset, g.n_ff_exp, g.n_latent);   // an expert begins with its gate matrix
     }
+    for (const ExpertLayer& e : p.experts)   // a type that only down matrices have
+        if (e.present && r.product.count(e.d_type) == 0) r.product[e.d_type] = r.product[e.gu_type];
     for (int l = 0; l < g.n_layers; ++l) {
         const bool window = g.swa[static_cast<size_t>(l)];
         double& rate = window ? r.window : r.sparse;
@@ -122,13 +132,13 @@ Pace pace_of(const Pack& p, const uint8_t* file, int device, bool half_cores) {
     return r;
 }
 
-/// Seconds a card of pace `on` computes for a prompt's row in layer `l` beside the routed experts.
+/// Seconds a card of pace `on` computes for a prompt's row in layer `l`, with or without the routed experts.
 /// kBeside: with the norms, the streams, the indexer, the experts' gathering and their smaller launches. A trace had 120 and 172 ms a
 /// layer and 4,096 rows on an RTX 3070 and an RTX 2070 SUPER, 1.44 and 1.46 times what the rates alone give.
 constexpr double kBeside = 1.45;
-double row_seconds(const Pack& p, int l, const Pace& on) {
+double row_seconds(const Pack& p, int l, const Pace& on, bool experts) {
     double row = 1.0 / (p.geo.swa[static_cast<size_t>(l)] ? on.window : on.sparse);
-    for (const auto& [type, n] : layer_weights(p, l))
+    for (const auto& [type, n] : layer_weights(p, l, experts))
         if (const auto rate = on.product.find(type); rate != on.product.end()) row += n / rate->second;
     return kBeside * row;
 }
@@ -140,12 +150,65 @@ int ring_parts(const Pack& p, int first, int last, const Pace& on, int chunk) {
     int layers = 0;
     for (int l = first; l < last; ++l)
         if (const ExpertLayer& e = p.experts[static_cast<size_t>(l)]; e.present) {
-            seconds += chunk * row_seconds(p, l, on), part += static_cast<double>(core::ExpertCard::kPartExperts * e.blob_bytes);
+            seconds += chunk * row_seconds(p, l, on, false), part += static_cast<double>(core::ExpertCard::kPartExperts * e.blob_bytes);
             ++layers;
         }
     if (!on.known || layers == 0) return RoutedExperts::kRing;
     const int all = (p.geo.n_expert + core::ExpertCard::kPartExperts - 1) / core::ExpertCard::kPartExperts;
     return std::clamp(static_cast<int>(std::ceil(on.link * seconds / part)), std::min(RoutedExperts::kRing, all), all);
+}
+
+/// A split's layers for core::layer_cut(): bytes, and as `work` the seconds a chunk takes on a card of pace `on`.
+std::vector<core::CutLayer> cut_layers(const Pack& p, const Stage::Setup& s, const Pace& on) {
+    const Geometry& g = p.geo;
+    std::vector<core::CutLayer> layers(static_cast<size_t>(g.n_layers));
+    for (const auto& [name, t] : p.tensors)
+        if (const int l = name.rfind("blk.", 0) == 0 ? std::atoi(name.c_str() + 4) : -1; l >= 0 && l < g.n_layers) layers[static_cast<size_t>(l)].dense += static_cast<double>(t.bytes);
+    for (int l = 0; l < g.n_layers; ++l) {
+        core::CutLayer& c = layers[static_cast<size_t>(l)];
+        if (!g.swa[static_cast<size_t>(l)]) c.grows = static_cast<double>(Stage::sparse_kv_bytes(g, s.fp8_kv, s.context));
+        if (const ExpertLayer& e = p.experts[static_cast<size_t>(l)]; e.present) c.experts = static_cast<double>(e.blob_bytes) * g.n_expert;
+        c.work = s.chunk * row_seconds(p, l, on, true);
+    }
+    return layers;
+}
+
+/// Where the slower card takes the least time for a prompt's chunk, by what each does in a second, and what each takes there.
+/// `even`: the cut by free memory or, `given`, by --gpu-share, which stays; without times where a rate is not known or a count fails.
+core::LayerCut quickest_cut(const Stage::Setup& all, int even, bool given, const std::vector<model::GpuCards::Card>& cards, const std::vector<Pace>& paces) {
+    const core::LayerCut plain{even, 0.0, 0.0, 0.0, 0.0, 0, 0.0, {}, {}};
+    const Pack& p = *all.pack;
+    const Geometry& g = p.geo;
+    const Pace &here = paces[0], &there = paces[1];
+    if (!here.known || !there.known) return plain;
+    const std::vector<core::CutLayer> layers = cut_layers(p, all, here), beyond = cut_layers(p, all, there);
+    const auto total = [](const std::vector<core::CutLayer>& v) { return std::accumulate(v.begin(), v.end(), 0.0, [](double t, const core::CutLayer& l) { return t + l.work; }); };
+    // a card's room for its layers: without its buffers, the long chunk's among them, which lie in experts' places
+    core::CutCard card[2];
+    for (int i = 0; i < 2; ++i) {
+        Stage::Setup s = all;
+        (i == 0 ? s.last : s.first) = even;
+        s.device = cards[static_cast<size_t>(i)].device, s.lends = s.chunk > Stage::kPiece, s.long_ring = ring_parts(p, s.first, s.last, paces[static_cast<size_t>(i)], s.chunk);
+        Stage::Need need;
+        std::string none;
+        if (!Stage::need(s, need, none)) return plain;
+        double beside = static_cast<double>(need.main - need.lent) + static_cast<double>(need.later) + static_cast<double>(s.keep_free);
+        for (int l = s.first; l < s.last; ++l) beside -= layers[static_cast<size_t>(l)].dense + layers[static_cast<size_t>(l)].grows;
+        card[i].room = static_cast<double>(cards[static_cast<size_t>(i)].free) - beside, card[i].lent = card[i].keeps = static_cast<double>(need.lent);
+        card[i].speed = i == 0 ? 1.0 : total(layers) / total(beyond), card[i].link = i == 0 ? here.link : there.link;
+    }
+    const core::LayerCut c = core::layer_cut(layers, card[0], card[1], given ? even : g.n_dense + 1, given ? even + 1 : g.n_layers, core::kCutNear);
+    std::string rates;
+    for (const auto& [type, rate] : here.product) {
+        char t[64];
+        std::snprintf(t, sizeof t, "%s%.1f and %.1f (type %d)", rates.empty() ? "" : ", ", 1e-12 * rate, 1e-12 * there.product.at(type), type);
+        rates += t;
+    }
+    basalt::log::info("basalt hy4flash", "the cards' products run at %s T weights a second, their attention at %.0f and %.0f thousand rows, their links at %.2f and %.2f GB/s",
+                      rates.c_str(), 1e-3 * here.window, 1e-3 * there.window, 1e-9 * here.link, 1e-9 * there.link);
+    basalt::log::info("basalt hy4flash", "with layers below %d on card %d, %d prompt rows take %.0f and %.0f ms there, their experts arrive in %.0f and %.0f ms (--gpu-share A,B sets the cut)", c.first,
+                      cards[0].device, all.chunk, 1e3 * c.here.computing, 1e3 * c.there.computing, 1e3 * c.here.uploading, 1e3 * c.there.uploading);
+    return c;
 }
 
 }  // namespace
@@ -242,6 +305,9 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         const double share = req.gpus.given.size() == 2 ? req.gpus.given[0] : static_cast<double>(c[0].free) / static_cast<double>(c[0].free + c[1].free);
         // the last card also holds the output matrix: the layers divide by the shares, a layer with experts on each side
         later.first = first.last = std::clamp(static_cast<int>(share * g.n_layers + 0.5), g.n_dense + 1, g.n_layers - 1);
+        Stage::Setup s = first;
+        s.chunk = ask.chunk;
+        later.first = first.last = quickest_cut(s, first.last, !req.gpus.given.empty(), c, paces).first;
         later.device = c[1].device;
         later.engram = nullptr;   // its rows come with the streams
     };

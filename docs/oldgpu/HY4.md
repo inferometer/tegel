@@ -86,6 +86,8 @@ made from a GGUF as for one made from the checkpoint.
 - **Two cards, split** (`--gpu 0,1 --gpu-mode split`): the first card runs the first layers, the second the rest and the output
   matrix, each with its K/V, its rings and its experts. The four streams of a chunk's rows and their Engram rows go from card
   to card through page-locked RAM.
+  Where to cut follows from both cards' speeds, timed at the start, so that the slower one is waited for as little as possible.
+  The start prints them, the cut and the times it expects; `--gpu-share 25,17` gives the first card 25 layers.
 - **Two cards, helper** (`--gpu 0,1 --gpu-mode peer`): the second card holds and computes experts only.
 - **`--gpu-mode auto`** tries the split first.
 

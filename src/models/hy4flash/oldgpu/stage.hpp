@@ -83,6 +83,7 @@ public:
     };
     struct Need {
         uint64_t main = 0, helper = 0, later = 0;
+        uint64_t lent = 0;                 ///< of `main`: what a long chunk borrows of the experts' places (Setup::lends)
     };
 
     Stage() = default;
@@ -95,8 +96,9 @@ public:
     static size_t engram_floats(const Pack& p, int chunk);
     static size_t across_floats(const Pack& p, int chunk);
     static bool need(const Setup& s, Need& n, std::string& err);
-    /// The most cells a row of a sparse layer attends.
+    /// The most cells a row of a sparse layer attends, and the K/V bytes such a layer has at the full context.
     static int sparse_cells(const Geometry& g);
+    static uint64_t sparse_kv_bytes(const Geometry& g, bool fp8, int64_t context);
 
     bool open(const Setup& s, std::string& err);
     bool reset(std::string& err);

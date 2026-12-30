@@ -381,6 +381,9 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 - **Measured,** two unequal cards: NemoChonk with `--gpu-share 18,10` in place of its own cut, RTX 3070 with RTX 2070 SUPER: 14 % faster at 2,047 tokens, 17 % at 15,999,
   writing 3 % slower (4fa51568e). A cut costs no code to try: `--gpu-share`. Inkling, same pair, 8,191 tokens: the chosen cut (15) reads in
   4,066 and 4,058 ms, the best by hand (15) in 4,059, the cut by free VRAM (12) in 4,686 (c66ca724f; the last 81aa438ce).
+- **Hy4.1-flash** (42 layers, RTX 3070 with RTX 2070 SUPER): what a layer costs is added up from its weights' types and its kind of attention, each timed at the start
+  (`quickest_cut()` in `src/models/hy4flash/oldgpu/model.cpp`); four starts all cut at 24. The same program (083e5048a, one run each) cut by hand at 25 in place of 21, the
+  cut by free memory: 2,048 tokens read at 468 against 440 tok/s, 8,192 at 724 against 635, 32,768 at 833 against 757; a token written after them took 1 to 4 % longer.
 - **NemoChonk's split stays cut by memory.** The rule was built and found the cut that reads fastest (27 of 44 blocks on the RTX 3070, in 5
   of 5 starts), but there every turn writes slower: each card ranks the experts of its own layers, and a card with more layers holds a
   smaller part of them (742 places for 9,216 experts against 977 for 7,168), so more tokens miss. Against the cut by memory (22 blocks),
