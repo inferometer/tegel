@@ -64,7 +64,7 @@ public:
     /// calls it for its taps in order. `cores`: in the prompt arithmetic.
     bool tap(int j, const float* x, int row0, int rows, bool cores, cudaStream_t from, int slot, std::string& err);
     /// Before the first tap on this card, once the cards before it have given theirs (`after`; null: nothing to wait for).
-    /// `spare`: room for the forward's rows on this card.
+    /// `spare`: room for the forward's rows on this card; null, with Setup::hold: they go through the drafter's own in pieces.
     bool begin(int rows, bool cores, cudaEvent_t after, float* spare, int slot, std::string& err);
     /// After the last tap: the rows, at positions pos0 on, join the context. With Setup::hold the rows of a forward no
     /// longer than a block wait on the card: one pass takes them all before the next draft, or when no more fit. While no

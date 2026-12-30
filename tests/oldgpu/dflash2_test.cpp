@@ -1,5 +1,6 @@
 // tests/oldgpu/dflash2_test.cpp - the block drafter's context from small made-up weights: a forward that brings more rows than the
-// drafter projects at once writes nothing behind its buffer for a tap, and leaves the cells of the same rows given piece by piece.
+// drafter projects at once writes nothing behind its buffer for a tap, and leaves the cells of the same rows given piece by piece,
+// also where the caller lends no room for them.
 // With all taps from this card, and with the first ones from another. A down matrix is cut only where one product takes its parts. A ring
 // little longer than the window gives the drafts of a long one. A head's columns without a token are never drafted. On every visible card; exit 77 without one.
 #include "basalt/kernels/f16_bits.hpp"
@@ -165,6 +166,13 @@ void long_forwards(int device, int type, int crossing) {
         check(std::all_of(behind, marks.end(), [](uint8_t b) { return b == kMark; }), name + "nothing is written behind the buffer");
         check(std::any_of(want.begin(), want.end(), [](uint8_t b) { return b != 0; }), name + "the context has cells");
         check(got == want, name + "the context of the rows given piece by piece");
+        if (crossing == kTaps) {
+            Dflash2 roomless;
+            Dflash2::Setup s = setup(w, device, stream, crossing);
+            s.hold = kPiece / 4;   // of three taps: less than a piece, and no divisor of a forward
+            must(roomless.open(s, err), name + "open: " + err);
+            check(read(roomless, taps, kRows, crossing, nullptr, stream, other) == want, name + "the same context without room of the caller's");
+        }
     }
     for (float* t : taps) cudaFree(t);
     cudaFree(spare), cudaFree(mine), cudaStreamDestroy(stream), cudaStreamDestroy(other);
