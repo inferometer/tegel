@@ -63,13 +63,14 @@ public:
     ExpertTally tally() const { return {3, 12, 5, 10, 300, 200, 100, {{s_.device, 3, 300}}}; }
     bool moves_kv(int64_t positions, bool) const { return positions > held_; }
     bool hold_kv(int64_t positions, bool, bool& refused, std::string& err) {
-        if (positions > s_.context) return refused = true, err = "no room", false;
+        if (refuse_room || positions > s_.context) return refused = true, err = "no room", false;
         return held_ = positions, ++holds, true;
     }
     bool copy_cells(void*, const void*, size_t, bool) const { return true; }
 
     int64_t state_ = 0;
     int hows[4] = {0, 0, 0, 0}, holds = 0;
+    bool refuse_room = false;   ///< hold_kv() has none
 
 private:
     Setup s_;

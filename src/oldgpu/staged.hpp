@@ -164,6 +164,7 @@ public:
     }
 
     bool feed(const int32_t* tokens, int n, bool prompt) override {
+        const bool unasked = std::exchange(no_logits_, false);   // for this feed alone, whether it succeeds or not
         if (stages_.empty()) return err_ = "the model is not open", false;
         if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
         if (!prompt && n > window_) return err_ = "this runtime decodes up to " + std::to_string(window_) + " tokens at a time", false;
@@ -177,7 +178,7 @@ public:
         if (!prompt) begin_step(n, grows);
         Feed how = !prompt ? Feed::decoded : rounded_ || n > Stage::kFewRows ? Feed::long_prompt : Feed::prompt;
         if constexpr (requires { requires Stage::kKnowsUnread; })
-            if (std::exchange(no_logits_, false) && how == Feed::long_prompt) how = Feed::long_unread;
+            if (unasked && how == Feed::long_prompt) how = Feed::long_unread;
         unread_ = how == Feed::long_unread;
         if (!advance(tokens, n, how)) {
             // the second card may still be at an earlier chunk, and a checkpoint that comes back next must not meet its writes
