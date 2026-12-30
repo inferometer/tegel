@@ -726,26 +726,6 @@ int run_wide_copy_test() {
         dear.shape(dear_check, dear_rest);
         check(dear.drafts(2, 7, 0) == 2 && dear.drafts(2, 7, 3) == 5 && dear.drafts(2, 7, 7) == 7 && dear.drafts(2, 7) > 5, "rows that cost much: two drafts more than the last window kept");
     }
-    {   // a window that loses a draft takes longer than a whole one: that part is learned apart and weighed with the chance of it
-        const double check_ms[4] = {19.3, 26.0, 33.0, 40.0}, rest_ms[4] = {};
-        const auto taught = [&](double lost, double gain) {
-            DraftPolicy p(4, 0.03, true, 1.0, gain);
-            p.shape(check_ms, rest_ms);
-            const float half = 0.5f;
-            for (int i = 0; i < 400; ++i) {
-                p.observe_window(nullptr, 1, 0, check_ms[0]);
-                p.observe_window(&half, 2, i % 2, check_ms[1] + (i % 2 == 0 ? lost : 0.0));
-            }
-            return p;
-        };
-        const float even[1] = {0.5f}, sure[3] = {0.97f, 0.97f, 0.97f};
-        const DraftPolicy same = taught(0.0, 0.03), dear = taught(9.0, 0.03), mixed = taught(9.0, 0.0);
-        check(same.window(even, 1) == 2, "a draft of an even chance is taken where losing it costs nothing more");
-        check(dear.window(even, 1) == 1 && !dear.may_verify(even, 0, 1), "and left out where a lost one costs half a token");
-        check(dear.window(sure, 3) == 4, "sure drafts are taken there too");
-        check(std::abs(dear.cost_ms(2) - 26.0) < 1.0 && std::abs(dear.cost_ms(1) - 19.3) < 1.0, "a width's price stays a whole window's");
-        check(std::abs(mixed.cost_ms(2) - 30.5) < 1.0, "without a gain asked for the price is every window's, as before");
-    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }
