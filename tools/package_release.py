@@ -27,11 +27,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import bench_client  # noqa: E402
 from tools import package_python  # noqa: E402
 
-INFEROMETER = "0.3.0"
+INFEROMETER = "0.3.1"
 INFEROMETER_SHA256 = {                      # of the release's archives; Inferometer has none for Windows on Arm
-    "linux-x64": "1be0a6317b32f42185fb954645e8b91ac1408fc3e1084d4ebc1af6f6472bdccd",
-    "linux-arm64": "358906844937d024d05ea2c13a133f7801aeb297e5d86225d40adafedb854aee",
-    "windows-x64": "be28d77c12987066c107dc9fda17b2001e161a53f7b5f65a5a29dfff9e95a00f",
+    "linux-x64": "adeffcf385c9caf5cf6d15c6c600e622efb45f4fea548ae0e31e3cac62514cc3",
+    "linux-arm64": "3821ea1da3f2ca7571c4f2ef165e0c16990e8dc1967dc4174ac0a16abfbd8de7",
+    "windows-x64": "e7f524446069fe6f1fb2535218daaaa24ceff74bc0873ab93e2e6486f9a98cb9",
 }
 
 EXECUTABLES = ("tegel",)                    # without the image encoder: pictures do not run on old cards yet
