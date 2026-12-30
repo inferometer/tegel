@@ -105,6 +105,19 @@ A prompt is read in chunks of up to 4,096 tokens, shorter where a card lacks the
 (512 or more, in whole 512s); the output does not depend on it. A shorter chunk leaves more places to the experts and brings
 missed ones up more often.
 
+On two cards the engine picks the lengths itself, by the times it took at the start: while the first card reads the first chunk the
+second waits, and the first waits through the last one, so a prompt of a few chunks is read a little sooner in shorter ones. Each
+chunk brings the missing experts up again, so a long prompt keeps 4,096. Read in tokens a second, RTX 3070 with RTX 2070 SUPER,
+128K context, chunks of a fixed length on one start (31 December, same texts; the engine's choice in bold, a short rest read with
+the chunk before it):
+
+| Prompt | 1,024 | 2,048 | 2,560 | 3,072 | 4,096 |
+|---|---|---|---|---|---|
+| 2,048 tokens | 444 | **552** | - | - | - |
+| 8,192 tokens (means of two but for 1,024) | 578 | 844 | **859** | 851 | 827 |
+| 16,384 tokens | - | - | 939 | chosen, not measured yet | 895 |
+| 32,768 tokens | - | 886 | 917 | 929 | **975** |
+
 ## A written token's small kernels
 
 One row gives a card little to do at a time, and a kernel that puts it into one block keeps one of 20 to 46 multiprocessors busy.

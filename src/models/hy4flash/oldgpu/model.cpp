@@ -306,8 +306,9 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         // the last card also holds the output matrix: the layers divide by the shares, a layer with experts on each side
         later.first = first.last = std::clamp(static_cast<int>(share * g.n_layers + 0.5), g.n_dense + 1, g.n_layers - 1);
         Stage::Setup s = first;
-        s.chunk = ask.chunk;
-        later.first = first.last = quickest_cut(s, first.last, !req.gpus.given.empty(), c, paces).first;
+        cut_rows_ = s.chunk = ask.chunk;
+        cut_ = quickest_cut(s, first.last, !req.gpus.given.empty(), c, paces);
+        later.first = first.last = cut_.first;
         later.device = c[1].device;
         later.engram = nullptr;   // its rows come with the streams
     };
@@ -346,6 +347,23 @@ model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_p
     sessions.push_back(model::make_conversation_session(*this, first_->fp8_kv() ? "fp8" : "fp16"));
     return {};
 }
+
+/// The chunks a prompt of `tokens` is read in on two cards, by the times taken at the start. One card waits through the first
+/// chunk and the other through the last, so a prompt of a few chunks is read sooner in shorter ones; but every chunk uploads
+/// the missing experts again. Part of that is never hidden behind the kernels, and a chunk takes no less than most of it.
+/// Both shares come from 14 reads of 2,048 to 32,768 tokens in chunks of 1,024 to 4,096 (RTX 3070 with RTX 2070 SUPER).
+void Model::reading(int64_t tokens, bool rounded) {
+    constexpr double kWaits = 0.2, kLeast = 0.7;   // of the seconds the uploads of a layer's experts take
+    Staged<Stage>::reading(tokens, rounded);
+    plan_ = {};
+    if (stages_.size() < 2 || cut_rows_ == 0 || !(cut_.here.computing > 0.0) || !(cut_.there.computing > 0.0) || chunk_ < kLeastPlanned) return;
+    const auto seconds = [this](const core::CutPart& part) {
+        return [this, part](int64_t rows) { return std::max(part.computing * static_cast<double>(rows) / cut_rows_ + kWaits * part.uploading, kLeast * part.uploading); };
+    };
+    plan_ = core::chunk_plan(tokens, Stage::kPiece, kLeastPlanned, chunk_ / Stage::kPiece * Stage::kPiece, seconds(cut_.here), seconds(cut_.there));
+}
+
+int Model::next_rows(int64_t left) const { return static_cast<int>(plan_.rows > 0 ? plan_.next(left) : std::min<int64_t>(left, chunk_)); }
 
 bool Model::reset() {
     history_.clear();

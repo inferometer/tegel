@@ -5,6 +5,7 @@
 #pragma once
 
 #include "basalt/backend/types.hpp"
+#include "basalt/core/layer_cut.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/platform/mapped_file.hpp"
@@ -27,11 +28,14 @@ public:
 
     static constexpr int kChunk = 4096;   ///< a prompt's rows at a time without --prefill, where the cards have the room
     static constexpr int kWindow = 8;     ///< rows a decoded feed has at most
+    static constexpr int kLeastPlanned = 1024;   ///< rows of the shortest chunks a prompt is planned in: below, the kernels no longer fill the card
 
 private:
     int64_t vocab() const override { return pack_.geo.n_vocab; }
     std::vector<model::ConversationCells> cells(int64_t positions) const override;
     bool reset() override;
+    void reading(int64_t tokens, bool rounded) override;
+    int next_rows(int64_t left) const override;
     /// The tokens of the conversation so far: a row's Engram rows are hashed from it and the two tokens before it.
     void set_history(const int32_t* tokens, int64_t n) override { history_.assign(tokens, tokens + n); }
     /// Stage::EngramRows.
@@ -41,6 +45,9 @@ private:
     model::ModelDesc desc_;
     platform::MappedFile map_;
     std::string two_cards_;
+    core::LayerCut cut_;          ///< a split's, with the times of a chunk of cut_rows_ rows on each card
+    int cut_rows_ = 0;            ///< 0: the layers are not divided
+    core::ChunkPlan plan_;        ///< the chunks of what the feeds read together; no rows: chunks of chunk_
     std::unique_ptr<ngram::PleReader> engram_;
     std::vector<const float*> lookup_norm_;   ///< by Engram layer: [cols][values] in the mapped pack
     std::vector<int32_t> history_;
