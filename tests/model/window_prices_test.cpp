@@ -19,6 +19,7 @@ public:
     bool drafter = true, breaks = false;
     std::set<int32_t> seen;
     bool again = false;       // a token came twice
+    int slow = 0;             // ms more for the first step that counts
     int fed = 0, picked = 0, drafted = 0, resets = 0;
     int64_t vocab() const override { return 100000; }
     int64_t max_context() const override { return 4096; }
@@ -28,7 +29,7 @@ public:
     bool feed(const int32_t* t, int n, bool prompt) override {
         if (breaks && !prompt) return false;
         for (int i = 0; i < n; ++i) again |= !seen.insert(t[i]).second;
-        if (!prompt) fed += n, std::this_thread::sleep_for(std::chrono::milliseconds(2 + n));
+        if (!prompt) fed += n, std::this_thread::sleep_for(std::chrono::milliseconds(2 + n + (++steps_ == 2 ? slow : 0)));
         return pos_ += n, true;
     }
     bool settle() override { return true; }
@@ -50,6 +51,7 @@ public:
 
 private:
     int64_t pos_ = 0;
+    int steps_ = 0;
     std::string error_;
 };
 
@@ -59,14 +61,19 @@ int main() {
     check(p.shape(step, rest, 8) == 0, "no prices before they are timed");
     {
         Waiting c;
-        check(time_windows(c, 8, p) && p.check.size() == 8, "a price for each width");
+        check(time_windows(c, 8, p, 3) && p.check.size() == 8, "a price for each width");
         bool rises = true;
         for (size_t t = 1; t < p.check.size(); ++t) rises &= p.check[t] >= p.check[0];
         check(rises && p.check[0] >= 3.0 && p.check[7] >= 10.0 && p.draft >= 3.0, "no price is below its wait");
         check(!c.again, "each row has a token of its own");
         check(c.picked == c.fed, "every row of a window is picked from");
-        check(c.drafted == 2 && c.position() == 0 && c.resets == 2, "two drafts, and an empty conversation at the end");
+        check(c.drafted == 3 * 6 && c.position() == 0 && c.resets == 2, "a draft after every window, and an empty conversation at the end");
         check(p.shape(step, rest, 5) == 5 && step[4] == p.check[4] && rest[0] == 0.0 && rest[1] == p.draft, "a drafted step carries the draft");
+    }
+    {
+        Waiting c;
+        c.slow = 40;
+        check(time_windows(c, 2, p, 3) && p.check[0] < 20.0 && p.apart > 1.0, "one slow step does not make the price");
     }
     {
         Waiting c;
