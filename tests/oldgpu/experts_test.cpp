@@ -9,6 +9,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -245,6 +247,9 @@ public:
         return good && (need_ == 0 || untouched());
     }
 
+    /// Waits for the experts that begin() sent into places beside the last row.
+    bool landed() { return tier.sides()[0]->card.uploads().collect(true, err); }
+
     static constexpr uint64_t kCell = 2048;
     basalt::core::SharedKvPool kv_pool;
     basalt::core::PooledKv kv, other;
@@ -274,9 +279,23 @@ private:
             std::memcpy(row, e, kPart * 4), std::memcpy(row + kPart, e + l.bytes - kPart * 4, kPart * 4);
             std::memcpy(row + 2 * kPart, v.x_h + static_cast<size_t>(p / kUsed) * kWidth, kPart * 4);
             if (v.rounded) reinterpret_cast<uint8_t*>(row + kWidth)[-1] = 0x3f;
-            if (std::memcmp(row, (v.off[p] ? v.out_h : got_.data()) + static_cast<size_t>(p) * kWidth, sizeof row) != 0) return false;
+            const float* got = (v.off[p] ? v.out_h : got_.data()) + static_cast<size_t>(p) * kWidth;
+            if (std::memcmp(row, got, sizeof row) == 0) continue;
+            return err += "(" + wrong(v, p, l, e, row, got) + ")", false;
         }
         return true;
+    }
+    /// Which product is wrong, where it was computed, and in which of its parts.
+    std::string wrong(const Visit& v, int p, const ExpertLayer& l, const uint8_t* e, const float* want, const float* got) const {
+        std::string s = "layer " + std::to_string(v.layer) + ", expert " + std::to_string(v.ids[p]) + ", row " + std::to_string(p / kUsed) + " of " + std::to_string(v.rows) + (v.prompt ? " of a prompt" : "") +
+                        (&v == &visits_[1] ? ", second visit" : ", first visit") + (v.off[p] ? ", in host memory" : ", on the card") + ": values";
+        constexpr const char* kParts[] = {" of its first bytes", " of its last bytes", " of its row", " behind it"};
+        for (int k = 0; k < 4; ++k) {
+            const int n = static_cast<int>(std::inner_product(want + k * kPart, want + (k + 1) * kPart, got + k * kPart, 0, std::plus<>(), [](float a, float b) { return std::memcmp(&a, &b, 4) != 0 ? 1 : 0; }));
+            if (n > 0) s += " " + std::to_string(n) + " of " + std::to_string(kPart) + kParts[k];
+        }
+        const uint8_t* half = e + l.bytes / 2;
+        return s + (std::memcmp(got, half, kPart * 4) == 0 && std::memcmp(got + kPart, half - kPart * 4, kPart * 4) == 0 ? ": it was read in the other form" : "");
     }
 
     const Named& model_;
@@ -414,7 +433,8 @@ void apart(const Named& model, const std::vector<uint8_t>& section, const std::s
 }
 
 /// Decoded rows that are not counted (a timing at the start): the tier's counts stand, and the experts they used off the card are
-/// where they were; the same rows counted bring them onto the card.
+/// where they were; the same rows counted bring them onto the card beside the next one, for the row after it, and there they are
+/// read as they lie: in the file's form or RAM's.
 void uncounted(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
     Bench b(0, -1, model, section, path, 27.0, UINT64_MAX);
     const auto cold = [](int j) { return kExperts - 1 - j; };   // the last of the ranking
@@ -427,22 +447,22 @@ void uncounted(const Named& model, const std::vector<uint8_t>& section, const st
     ok = b.forward(1, false, false, cold);
     const int64_t looked = b.tier.lookups() - lookups;
     check(ok && looked > 0 && b.first_hits == 0, "the experts they used 40 times were still off the card: " + std::to_string(looked) + " lookups of the next row, " + std::to_string(b.first_hits) + " hits on first visits " + b.err);
-    ok = b.forward(1, false, false, cold);
-    check(ok && b.first_hits > 0, "one counted row brought them onto it: " + std::to_string(b.first_hits) + " hits on the next row's first visits " + b.err);
+    ok = b.forward(1, false, false, cold) && b.landed() && b.forward(1, false, false, cold);
+    check(ok && b.first_hits > 0, "one counted row brought them onto it beside the next: " + std::to_string(b.first_hits) + " hits on the first visits of the row after " + b.err);
 }
 
-/// A prompt's use counts what the setup says: experts that written rows have used on four visits give way to those that four rows
+/// A prompt's use counts what the setup says: experts that written rows have used on six visits give way to those that four rows
 /// of a prompt use (eight visits), and keep their places where a prompt row counts 0.3 of a written one.
 void prompt_use(const Named& model, const std::vector<uint8_t>& section, const std::string& path) {
     for (const double use : {1.0, 0.3}) {
         Bench b(0, -1, model, section, path, 27.0, UINT64_MAX, 0, 0, 0, false, 0, false, use);
         const auto cold = [](int j) { return kExperts - 1 - j; };
         bool ok = true;
-        for (int twice = 0; twice < 2; ++twice)
+        for (int round = 0; round < 3; ++round)
             for (int first = 0; first + 2 * kUsed <= kExperts; first += kUsed) ok &= b.forward(1, false, false, [first](int j) { return first + j; });
-        ok &= b.forward(4, true, false, cold) && b.forward(1, false, false, cold) && b.forward(1, false, false, cold);
+        ok &= b.forward(4, true, false, cold) && b.forward(1, false, false, cold) && b.forward(1, false, false, cold) && b.landed() && b.forward(1, false, false, cold);
         check(ok && (b.first_hits > 0) == (use == 1.0), "a prompt's use counting " + std::to_string(use).substr(0, 3) + (use == 1.0 ? " brings its experts onto the card: " : " leaves the written rows' experts there: ") +
-                                                            std::to_string(b.first_hits) + " hits on the next row's first visits " + b.err);
+                                                            std::to_string(b.first_hits) + " hits on the third row's first visits " + b.err);
     }
 }
 
@@ -623,6 +643,8 @@ int main() {
     late_lending(large, section, path.string());
     apart(large, section, path.string()), no_room(large, section, path.string());
     uncounted(model, section, path.string());
+    std::printf("the same in RAM's form, for cards that read the file's, and for cards that read RAM's\n");
+    uncounted(Named(3, true), section, path.string()), uncounted(Named(3, true, true), section, path.string());
     prompt_use(model, section, path.string());
     std::printf("a K/V that grows\n");
     growing(-1, large, section, path.string(), 0), growing(-1, large, section, path.string(), kLent);
