@@ -64,7 +64,7 @@ Counts from the published files' headers, not measurements:
 | Token embedding | 0.4 to 0.7 GiB | RAM |
 | K/V of the 12 sparse layers | 13,824 + 768 bytes a position in FP16: 1.79 GiB at 128K | the card that runs the layer; grows with the chat |
 | Window rings and indexer rows | 24 MiB | the cards; this is the state a checkpoint keeps |
-| Experts | 34.7 GiB (GSQ-RCO IQ2_XXS) to 53 GiB (IQ3_XXS) | what fits beside the rest on the cards, the others in RAM |
+| Experts | 39.0 GiB in the pack (GSQ-RCO IQ2_XXS; 34.7 GiB in its GGUF, whose Q1_0 rows are stored as Q2_0) to 53 GiB (IQ3_XXS) | what fits beside the rest on the cards, the others in RAM |
 | Engram table | 35.6 to 126.7 GB | the file; 64 rows a token are read from it |
 
 The dense part and the K/V of a long context do not fit one 8 GB card together, so on two such cards the split is tried before
