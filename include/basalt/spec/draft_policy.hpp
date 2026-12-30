@@ -72,8 +72,9 @@ public:
     char plain_why() const { return probing_plain_ ? 'p' : 'r'; }
     /// The drafts to ask for where a loop would ask for `n` of a drafter and a window has room for `most`. With whole tiles: those of a
     /// window up to `rows`, as a drafter's further rows cost time too, or a tile's once the last windows kept every row they had.
-    /// With a model's own prices: at least the drafts of the widest window that pays when every draft holds.
-    int drafts(int n, int most);
+    /// With a model's own prices: at least the drafts of the widest window that pays when every draft holds. Where a row costs a
+    /// quarter of a token or more by them, long windows are rare: two more than the last window kept, if `kept` says how many.
+    int drafts(int n, int most, int kept = -1);
 
     struct Pick {
         bool lookup = false;
@@ -156,6 +157,7 @@ private:
     bool timed_;
     std::array<double, kMaxT + 1> shape_{};
     bool shaped_ = false;                                  // shape_ is the model's own
+    bool dear_rows_ = false;                               // and a further row costs a good part of a token by it
     double plain_share_ = 1.0;                             // a plain round's part of a drafted step of one row
     mutable char probed_ = 0;
     double scale_ = 0.0;                                   // round ms = scale x base(size)

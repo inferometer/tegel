@@ -720,6 +720,11 @@ int run_wide_copy_test() {
             ++rounds, drafted_rounds += drafted;
         }
         check(drafted_rounds < rounds / 4, "drafts that never hold end drafting, by the shape's price of a plain round");
+        check(shaped.drafts(2, 7, 0) == 7, "rows that cost little: every draft, whatever the last window kept");
+        const double dear_check[8] = {17, 24, 31, 38, 45, 52, 59, 66}, dear_rest[8] = {0, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5};
+        DraftPolicy dear(8, 0.03, true, 0.0);   // experts off the card: a row costs four tenths of a token
+        dear.shape(dear_check, dear_rest);
+        check(dear.drafts(2, 7, 0) == 2 && dear.drafts(2, 7, 3) == 5 && dear.drafts(2, 7, 7) == 7 && dear.drafts(2, 7) > 5, "rows that cost much: two drafts more than the last window kept");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
