@@ -63,7 +63,7 @@ template <int HD, bool ONE, int NQ, int T>
 __global__ void __launch_bounds__(T) attend_kernel(Attend a, Grid grid, int rows, float* __restrict__ scratch) {
     constexpr int H = HD / 2, QB = 8 * NQ, kSlice = 32, kStep = 8192 / HD, KT = 8 * kTile / T, D = 8 * HD / T, KL = 32 / KT;
     __shared__ __align__(16) float wide[8192];     // a slice of the keys [kSlice][256], or some keys' values [kStep][HD]
-    __shared__ __align__(16) float narrow[1024];   // the queries' slice [kSlice][QB], or those keys' weights [kStep][QB]
+    __shared__ __align__(16) float narrow[kSlice * QB];   // the queries' slice [kSlice][QB], or those keys' weights [kStep][QB]
     __shared__ float each[kTile / 32][QB];
     const LayerShape& sh = a.sh;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
@@ -77,12 +77,12 @@ __global__ void __launch_bounds__(T) attend_kernel(Attend a, Grid grid, int rows
     const int64_t all0 = first_of(r0), all1 = last_of(r0 + live - 1);
     if (all1 < part * grid.per * kTile || all0 >= (part + 1) * grid.per * kTile) return;
     const auto query = [&](int n) { return a.q + (static_cast<size_t>(r0 + n / G) * sh.n_head + static_cast<size_t>(h) * G + n % G) * HD; };
-    int64_t first[NQ], last[NQ];
+    int first[NQ], last[NQ];   // of the keys a query sees; a context is below 2^31
     float M[NQ], L[NQ], A[NQ][D];
 #pragma unroll
     for (int n = 0; n < NQ; ++n) {
         const int r = (NQ * tq + n) / G;
-        first[n] = r < live ? first_of(r0 + r) : 1, last[n] = r < live ? last_of(r0 + r) : 0;
+        first[n] = r < live ? static_cast<int>(first_of(r0 + r)) : 1, last[n] = r < live ? static_cast<int>(last_of(r0 + r)) : 0;
         M[n] = -INFINITY, L[n] = 0.0f;
 #pragma unroll
         for (int d = 0; d < D; ++d) A[n][d] = 0.0f;
@@ -110,7 +110,17 @@ __global__ void __launch_bounds__(T) attend_kernel(Attend a, Grid grid, int rows
         const bool mine = kj >= j0 && kj <= j1;
         const uint16_t* const key = K + (mine ? cell(kj) : 0);
         uint4 next[2 * kP];
+        constexpr int kQ = (QB * (kSlice / 2) + T - 1) / T;   // pairs of a query's values a thread stages a slice
+        float2 nq[kQ];
         const auto fetch = [&](int i) {
+#pragma unroll
+            for (int e = 0; e < kQ; ++e) {
+                const int x = e * T + t, n = x / (kSlice / 2);
+                if (x >= QB * (kSlice / 2)) continue;
+                const bool has = n / G < live;
+                const float* q = query(has ? n : 0) + i + x % (kSlice / 2);
+                nq[e] = has ? make_float2(q[0], q[H]) : make_float2(0.0f, 0.0f);
+            }
             if (!mine) return;
 #pragma unroll
             for (int e = 0; e < kP; ++e) next[e] = *reinterpret_cast<const uint4*>(key + i + 8 * (e0 + e)), next[kP + e] = *reinterpret_cast<const uint4*>(key + H + i + 8 * (e0 + e));
@@ -140,12 +150,9 @@ __global__ void __launch_bounds__(T) attend_kernel(Attend a, Grid grid, int rows
                     wide[to] = mine ? ka : 0.0f, wide[to + kTile] = mine ? kb : 0.0f;
                 }
             }
-            for (int x = t; x < QB * (kSlice / 2); x += T) {
-                const int n = x / (kSlice / 2), e = x % (kSlice / 2);
-                const bool has = n / G < live;
-                const float* q = query(has ? n : 0) + i0 + e;
-                narrow[2 * e * QB + n] = has ? q[0] : 0.0f, narrow[(2 * e + 1) * QB + n] = has ? q[H] : 0.0f;
-            }
+#pragma unroll
+            for (int e = 0; e < kQ; ++e)
+                if (const int x = e * T + t, n = x / (kSlice / 2), at = x % (kSlice / 2) * 2; x < QB * (kSlice / 2)) narrow[at * QB + n] = nq[e].x, narrow[(at + 1) * QB + n] = nq[e].y;
             __syncthreads();
             if (i0 + kSlice / 2 < H) fetch(i0 + kSlice / 2);
 #pragma unroll
@@ -172,7 +179,7 @@ __global__ void __launch_bounds__(T) attend_kernel(Attend a, Grid grid, int rows
             float m = -INFINITY;
 #pragma unroll
             for (int j = 0; j < KT; ++j)
-                if (const int64_t kp = base + KT * tk + j; kp >= first[n] && kp <= last[n]) m = fmaxf(m, s[n][j]);
+                if (const int kp = static_cast<int>(base) + KT * tk + j; kp >= first[n] && kp <= last[n]) m = fmaxf(m, s[n][j]);
 #pragma unroll
             for (int o = 16; o >= 32 / KL; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
             if (front) each[keys32][NQ * tq + n] = m;
@@ -189,7 +196,7 @@ __global__ void __launch_bounds__(T) attend_kernel(Attend a, Grid grid, int rows
             float v[KT];
 #pragma unroll
             for (int j = 0; j < KT; ++j) {
-                const int64_t kp = base + KT * tk + j;
+                const int kp = static_cast<int>(base) + KT * tk + j;
                 v[j] = s[n][j] = kp >= first[n] && kp <= last[n] ? exp_any(s[n][j] - m) : 0.0f;
             }
             // the 32 keys' tree: i and i ^ 16, then ^ 8, ^ 4, ^ 2, ^ 1, first across the lanes and then within one
