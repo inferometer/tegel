@@ -93,9 +93,11 @@ class Hy4Flash(Arch):
                 "hf_config": conf, "rope": {"mrope_section": section, "interleaved": interleaved}}
 
     def default_name(self, first_gguf, kv, sections_from=False):
-        stem = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", Path(first_gguf).name)
-        base = "Hy4-flash"
-        tail = stem[len(base):].strip("-_ ") if stem.startswith(base) else ""
+        stem = re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", Path(first_gguf).name)
+        own = re.match(r"hy4(\.1)?[-_ ]flash", stem, re.IGNORECASE)
+        newer = own.group(1) if own else re.search(r"hy4\.1[-_ ]flash", str(kv.get("general.name", "")), re.IGNORECASE)
+        base = "Hy4.1-flash" if newer else "Hy4-flash"
+        tail = stem[own.end():].strip("-_ ") if own else ""
         return f"{base} {tail}" if tail else base
 
     def check(self, kv, own):
