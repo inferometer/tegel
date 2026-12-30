@@ -73,8 +73,9 @@ a GTX 10 card.
     | story | 51.9 to 53.6 (+3.4 %) | 1,832 to 1,836 |
 
     The chat text drafts badly: about half of the 84 to 87 steps of its first half took no draft, and each still paid the
-    drafter's 2.4 ms. The split was run too, and the tokens are the same there, but no speed of it is given: other work on the PC may have
-    run beside those runs.
+    drafter's 2.4 ms. The split, and a helper with FP16 K/V, were run too: the texts are
+    the same there, but no table is given, since other work on the PC may have run beside them. As an indication, code and the story
+    gained as here or more, and chat came out between 2 % slower and 4 % faster.
 - **Several chats at once:** one request runs at a time unless `--max-running N` (2 to 4, with `--serve`) asks for more; a
   larger N runs 4, with a warning. Each
   chat then has its own recurrent state on the cards (30 MiB), and as much is kept free for its checkpoint; the start line says
