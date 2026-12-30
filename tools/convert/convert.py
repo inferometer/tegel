@@ -215,7 +215,7 @@ from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, SMALL_SECTIONS_BYTE
                          mtp_lost_matrices, mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
-from convert_sources import from_checkpoint, from_exl3, qwen4_draft_vocab, requant_dense  # noqa: E402
+from convert_sources import from_checkpoint, from_exl3, requant_dense, shipped_draft_vocab  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
 
 
@@ -936,7 +936,7 @@ def main():
             ap.error("--drafter with --out alone takes a DFlash 2 drafter's directory, --draft-vocab, --name and --force: the drafter as a pack of its own")
         from dflash2_attach import write_pack
         try:
-            write_pack(a, source_record, (lambda n: S.draft_vocab_bytes(a.draft_vocab, n)) if a.draft_vocab else qwen4_draft_vocab)
+            write_pack(a, source_record, (lambda arch, n: S.draft_vocab_bytes(a.draft_vocab, n)) if a.draft_vocab else shipped_draft_vocab)
         except S.ConvertError as e:
             die(str(e))
         return

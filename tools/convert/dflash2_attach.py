@@ -179,7 +179,11 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
         die("the engine runs sliding-window layers only")
     theta = rope_theta(cfg)
     targets = [int(x) for x in dc["target_layer_ids"]]
-    if not targets or any(not 0 <= t < n_layers - 1 for t in targets):
+    mode = dc.get("tap_mode")
+    if mode not in (None, "readout"):
+        die(f"dflash_config.tap_mode is {mode}; the engine reads layers' outputs or, with readout, their normed inputs")
+    last = n_layers if mode == "readout" else n_layers - 2   # a readout of the layer after the last is the output head's
+    if not targets or any(not 0 <= t <= last for t in targets):
         die(f"target layers {targets} do not fit the target's {n_layers} layers")
     head, base = read_header(path)
     tensors = {}
@@ -204,7 +208,7 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
         "rope_theta": theta, "eps": float(cfg.get("rms_norm_eps", 1e-6)),
         "conv_group": int(dc["conv_group_size"]), "rank": int(dc["selector_rank"]), "top_k": int(dc["selector_top_k"]),
         "tensors": {k: v for k, v in tensors.items() if k in want},
-    }
+    } | ({"tap_mode": mode} if mode else {})
 
 
 def add_dflash2(a, source_record=None) -> None:
@@ -247,7 +251,8 @@ def add_dflash2(a, source_record=None) -> None:
 def write_pack(a, source_record, draft_vocab) -> None:
     """--drafter with --out alone: the drafter as a pack of its own, the `dflash2` section and meta.dflash2 as a model's pack
     would hold them, for a model whose pack has no drafter.  The engine checks it against the model at the start.
-    `draft_vocab`: gives the vocabulary's size the token ids (bytes of int32) whose head rows a draft scores, or None."""
+    `draft_vocab`: gives the model's architecture and vocabulary size the token ids (bytes of int32) whose head rows a draft
+    scores, or None."""
     import model_sections as S
     out = Path(a.out)
     if out.exists() and not a.force:
@@ -259,6 +264,7 @@ def write_pack(a, source_record, draft_vocab) -> None:
     cfg = json.loads(cfg_path.read_text())
     targets = (cfg.get("dflash_config") or {}).get("target_layer_ids") or [0]
     rec = dflash2_record(src, cfg, int(cfg["hidden_size"]), int(cfg["vocab_size"]), max(int(t) for t in targets) + 2)
+    arch = "mistral5" if "tap_mode" in rec else "qwen4exp"   # readouts are the wide residual streams'
     partial, w = S.stage_pack(out)
     ok = False
     try:
@@ -267,11 +273,11 @@ def write_pack(a, source_record, draft_vocab) -> None:
             rec["bytes"] = tmp.tell()
             tmp.close()
             w.add_file(SECTION, tmp.name)
-        if (ids := draft_vocab(int(cfg["vocab_size"]))) is not None:
+        if (ids := draft_vocab(arch, int(cfg["vocab_size"]))) is not None:
             w.add_bytes("mtp/draft_vocab", ids)
         w.add_bytes("meta", json.dumps({
             "format": "basalt", "version": 2, "name": a.name or d.name, "converter": {"tool": "tools/convert/convert.py"},
-            "sources": [source_record(src)], "gguf_kv": {"general.architecture": "qwen4exp"}, "dflash2": rec,
+            "sources": [source_record(src)], "gguf_kv": {"general.architecture": arch}, "dflash2": rec,
         }, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
