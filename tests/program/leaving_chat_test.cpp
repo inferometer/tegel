@@ -164,6 +164,7 @@ struct Chat {
     }
     void save(int64_t pos) {
         at = pos;
+        where = {};
         must(s.running_state(pos, true, where), "the state");
         state.assign(where.bytes(), 0);
         std::copy(where.head.begin(), where.head.end(), state.begin());
@@ -171,6 +172,7 @@ struct Chat {
         must(core::running_copy_out(where, state.data(), err), err);
     }
     void back() {
+        where = {};
         must(s.running_state(at, false, where), "the state's place");
         std::string err;
         must(where.bytes() == state.size(), "the state's size");
