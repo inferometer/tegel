@@ -192,6 +192,7 @@ uv tool run --from huggingface-hub hf download tlwu/NemoChonk-Nano-95B-A7B-DFlas
 ```
 
 `--mtp models/NemoChonk-DFlash2.basalt` then loads it. The file has 0.55 GB: the projections as NVFP4 planes, the convolutions and the
-selector in BF16 as stored, and the tokens it may propose from `data/draft-vocab/mistral5-mtp.txt` (`--draft-vocab FILE` gives another list). Its
+selector in BF16 as stored, and the tokens it may propose from `data/draft-vocab/mistral5-mtp.txt` (`--draft-vocab FILE` gives another list:
+the ids as raw int32 values, not as text). Its
 `tap_mode` is `readout`: a target layer names the mixer whose normed input the drafter reads, and 72, the number of sublayers, what
 the output head reads. A drafter that reads layers' outputs is refused, as this one is by a model that gives those.

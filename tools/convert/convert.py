@@ -47,7 +47,8 @@ Inputs
   --mtp-dense FILE   a tuned `mtp/dense` section (raw bytes, same layout as the source; needs --mtp-source); the packs
                      with a self-distilled MTP layer carry one. Its size is checked and its SHA-256 goes to meta.mtp.
                      With --sections-from and --checkpoint it replaces the mtp/dense copied from BASE (same size required)
-  --draft-vocab FILE the token subset the draft head may propose (int32 ids; needs --mtp-source)
+  --draft-vocab FILE the token subset the draft head may propose (raw int32 ids, not text; needs --mtp-source, --mtp-only or --drafter
+                     with --out)
   --drafter FILE     with a qwen35 --gguf: the model's DFlash 2 block drafter as a GGUF (general.architecture `dflash`,
                      e.g. z-lab/Qwen3.8-27B-DFlash2-GGUF), added as dflash.* tensors, every byte as stored, with its
                      settings as qwen35.dflash.*; --verify takes the same --drafter FILE
@@ -708,7 +709,8 @@ def main():
     ap.add_argument("--mtp-only", action="store_true",
                     help="with a qwen4exp --gguf and --out: only the GGUF's next-n draft layer, as a pack for the engine's --mtp")
     ap.add_argument("--mtp-dense", metavar="FILE", help="a tuned (self-distilled) mtp/dense section to embed (needs --mtp-source)")
-    ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source or --mtp-only)")
+    ap.add_argument("--draft-vocab", metavar="FILE", help="the token ids the draft head may propose, as raw int32 values, not text (needs --mtp-source, --mtp-only or "
+                    "--drafter with --out)")
     ap.add_argument("--name")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
