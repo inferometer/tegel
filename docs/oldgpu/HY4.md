@@ -3,10 +3,18 @@
 An old-GPU build has a runtime of its own for both models, `src/models/hy4flash/oldgpu`, on the shared kernels of `src/oldgpu`.
 The upstream runtime needs FP8 and FP4 tensor cores and CUDA graphs of sm_80 and later.
 
-**State: written and compiled, never run on a model.** The program links for sm_61 and for sm_75 with sm_86, and the kernels this
-model added have parity tests against plain host references. No prompt has been read and no token written with it, so this page
-has no speed and no accuracy figure. Everything below that is not a count of bytes is a description of the code, and the first
-runs may change it.
+**State: Hy4.1-flash answers on two 8 GB cards; its accuracy has not been measured.** On 29 December 2026 the GSQ-RCO IQ2_XXS
+pack answered five chat questions sensibly on an RTX 3070 with an RTX 2070 SUPER (split, contexts of 8K and 128K), and this
+model's kernels passed their parity tests on both cards. Its logits have not been compared with llama.cpp's yet, Hy4-flash itself
+has not run, and no GTX 10 card has run either model: that program is compiled and linked only.
+
+Speed on that pair in the following night (commit 7efb1b2d2, 220 and 240 W, 128K context, FP16 K/V, no drafts; each prompt read
+cold, then 128 tokens written greedily):
+
+| Prompt | Read | Written |
+|---|---|---|
+| 2,048 tokens | 203 tok/s | 7.3 tok/s |
+| 8,192 tokens | 247 tok/s | 7.4 tok/s |
 
 ## What the model is
 
@@ -97,7 +105,7 @@ missed ones up more often.
 
 One row gives a card little to do at a time, and a kernel that puts it into one block keeps one of 20 to 46 multiprocessors busy.
 Three parts are therefore spread over the card, with the same terms in the same order and so the same bits as the kernels before
-(no speed measured yet):
+(written after the runs above: neither their parity tests nor their speed have run on a card yet):
 
 - **Router, indexer's head weights, key and value matrix per head** (`src/oldgpu/laned_product.*`): BF16 weights lie as a warp reads
   them, 32 outputs side by side with four weights each. The checkpoint's routers and indexer weights are FP32 values that BF16
@@ -116,18 +124,19 @@ Three parts are therefore spread over the card, with the same terms in the same 
 - **Tensor-core forms of the products per head and of the indexer.** They run in FP32 in prompts of any length. The matrices
   of `oldgpu::Dense`, the experts and, on cards with FP16 tensor cores (RTX 20 and later), the latent attention itself take
   the cores in a long prompt: the attention's query as two FP16 halves, its weights rounded to FP16 once
-  (`mla::attend_cores`; written and compiled, its parity test has not run on a card, and it is not tuned). GTX 10 cards and
+  (`mla::attend_cores`; its parity test passed on both cards of the pair above, and it is not tuned). GTX 10 cards and
   sparse layers with `--kv fp8` keep the FP32 attention.
 - **One 8 GB card at 128K.** It would need block 0's FFN and the Engram projections on the CPU.
 
 ## Tests
 
 `hy4flash_oldgpu_parity`, `oldgpu_mla_parity`, `oldgpu_heads_product_parity` and `oldgpu_pooled_index_parity` hold each new
-kernel against a double-precision host reference with a tolerance, and check on the card that a row alone and the same row in a
-batch give the same bits. `oldgpu_laned_product_parity` and `oldgpu_hyper_parity` compare with host twins bit for bit; the first and
-`oldgpu_mla_parity` also with the kernels they had before, and print both kernels' times when called with `time`. `oldgpu_token_rows_test` holds the rows of the embedding and the Engram table (Q8_0, BF16, IQ4_NL,
-E4M3 among its types) against the formats' definitions on the host. `tools/convert/test_convert_hy4flash_small.py` converts a tiny file with Q1_0 experts and an IQ4_NL or
-BF16 Engram table and verifies the pack against its source.
+kernel against a double-precision host reference with a tolerance, and check on the card that a row alone and the same row in
+a batch give the same bits. `oldgpu_laned_product_parity` and `oldgpu_hyper_parity` compare with host twins bit for bit; the
+first and `oldgpu_mla_parity` also with the kernels they had before, and print both kernels' times when called with `time`.
+`oldgpu_token_rows_test` holds the rows of the embedding and the Engram table (Q8_0, BF16, IQ4_NL, E4M3 among its types)
+against the formats' definitions on the host. `tools/convert/test_convert_hy4flash_small.py` converts a tiny file with Q1_0
+experts and an IQ4_NL or BF16 Engram table and verifies the pack against its source.
 
 ## Sources
 

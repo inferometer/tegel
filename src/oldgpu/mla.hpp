@@ -6,11 +6,11 @@
 // denominator also holds exp(sink[head]), and the output is the weighted sum of the rows' latent parts.
 //
 // The formulas are those of Basalt's mla_prepare and mla_attend (docs/oldgpu/TECHNIQUES.md, 14, names the file), which
-// follow llama.cpp's graph of the first model with this attention (MIT, The ggml authors). The kernels here are plain FP32 for sm_60 to sm_86: no cp.async,
-// no tensor cores, and one stated order for every sum, so a row has the same bits in any call and beside any other rows.
-// Against Basalt's kernels the values agree within rounding, not bit for bit (other orders of the sums, 1 / sqrt in place
-// of rsqrt). The host functions at the end are plain references in double precision for the parity test
-// (tests/oldgpu/mla_parity.cpp), not twins with the card's bits.
+// follow llama.cpp's graph of the first model with this attention (MIT, The ggml authors). The kernels here are plain
+// FP32 for sm_60 to sm_86: no cp.async, no tensor cores, and one stated order for every sum, so a row has the same bits
+// in any call and beside any other rows. Against Basalt's kernels the values agree within rounding, not bit for bit
+// (other orders of the sums, 1 / sqrt in place of rsqrt). The host functions at the end are plain references in double
+// precision for the parity test (tests/oldgpu/mla_parity.cpp), not twins with the card's bits.
 //
 // Device pointers unless noted; a call enqueues on the stream; a failed launch throws std::runtime_error.
 #pragma once
@@ -73,12 +73,15 @@ struct Cells {
     int stride = 0;
 };
 
-/// Device bytes of the scratch of attend() and attend_cores() for calls of up to `rows` rows over at most `cells` cells each.
+/// Device bytes of the scratch of attend() and attend_cores() for calls of up to `rows` rows over at most `cells` cells
+/// each.
 size_t attend_work_bytes(int heads, int cells, int rows);
-/// out [rows][heads][rank] from q [rows][heads][rank + rot]. sinks [heads], `work` 16-byte aligned. The scores
-/// (element i of a row adds to lane i % 32 with one FMA, the lanes pairwise at 16, 8, 4, 2, 1), the largest of them and the sink, the weights exp(score - largest) and their sum (cell j to lane j % 256, lanes as above, the warps in
-/// order, then + exp(sink - largest)), and the weighted sum cell after cell with one FMA each, times the inverse of that sum.
-/// Many rows take a block per row and kHeadGroup heads, up to 16 rows three launches spread over the card (mla_few.hpp).
+/// out [rows][heads][rank] from q [rows][heads][rank + rot]. sinks [heads], `work` 16-byte aligned. In this order:
+/// the scores (element i of a row adds to lane i % 32 with one FMA, the lanes pairwise at 16, 8, 4, 2, 1); the largest of
+/// them and the sink; the weights exp(score - largest) and their sum (cell j to lane j % 256, lanes as above, the warps
+/// in order, then + exp(sink - largest)); the weighted sum, cell after cell with one FMA each, times the inverse of that
+/// sum. Many rows take a block per row and kHeadGroup heads, up to 16 rows three launches spread over the card
+/// (mla_few.hpp).
 void attend(const Shape& s, const Cache& c, const float* q, const Cells& cells, const float* sinks, int rows, int most_cells, void* work, float* out, void* stream);
 
 /// attend() for the rows of a long prompt on FP16 tensor cores (mla_cores.cu): the same cells, sinks and outputs, with
