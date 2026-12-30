@@ -33,13 +33,15 @@ const char* mode_name(ParkModeRoute mode) {
 
 const char* route_name(ParkRoute route) { return route == ParkRoute::Stream ? "written from the session" : "held as a whole image"; }
 
-void route_case(ParkModeRoute mode, bool can_stream, bool tier_refuses, bool ram_admits, ParkRoute want) {
+void route_case(ParkModeRoute mode, bool can_stream, bool tier_refuses, bool ram_admits, bool writer_takes,
+                ParkRoute want) {
     const std::string what = std::string(mode_name(mode)) + ", " +
                              (can_stream ? "a model that streams its cells" : "a model that copies its cells") + ", " +
                              (tier_refuses ? "the RAM tier refuses a park that size" : "the RAM tier would hold the park") +
-                             ", " + (ram_admits ? "RAM admits the image" : "RAM cannot admit the image") +
+                             ", " + (ram_admits ? "RAM admits the image" : "RAM cannot admit the image") + ", " +
+                             (writer_takes ? "the writer takes it" : "the writer does not take it") +
                              ": the route is " + route_name(want);
-    check(park_route(mode, can_stream, tier_refuses, ram_admits) == want, what);
+    check(park_route(mode, can_stream, tier_refuses, ram_admits, writer_takes) == want, what);
 }
 
 void ask_case(bool stored, bool refused_before, bool want) {
@@ -51,22 +53,27 @@ void ask_case(bool stored, bool refused_before, bool want) {
 }  // namespace
 
 int run_park_route_test() {
-    // auto: only a park that was never going to stay in RAM leaves the card written from the session
-    route_case(ParkModeRoute::Auto, true, false, true, ParkRoute::Image);
-    route_case(ParkModeRoute::Auto, true, false, false, ParkRoute::Stream);
-    route_case(ParkModeRoute::Auto, true, true, true, ParkRoute::Stream);
-    route_case(ParkModeRoute::Auto, true, true, false, ParkRoute::Stream);
+    // auto: only a park that was never going to stay in RAM, and that the writer does not take, leaves the card written from the session
+    route_case(ParkModeRoute::Auto, true, false, true, false, ParkRoute::Image);
+    route_case(ParkModeRoute::Auto, true, false, false, false, ParkRoute::Stream);
+    route_case(ParkModeRoute::Auto, true, true, true, false, ParkRoute::Stream);
+    route_case(ParkModeRoute::Auto, true, true, false, false, ParkRoute::Stream);
+    // and not where the writer takes the image: it is written behind the request that waits for the session
+    route_case(ParkModeRoute::Auto, true, true, true, true, ParkRoute::Image);
+    route_case(ParkModeRoute::Auto, true, false, false, true, ParkRoute::Image);
+    route_case(ParkModeRoute::Auto, true, true, false, true, ParkRoute::Image);
     // stream: the disk tier takes the park wherever it can, whatever RAM could have held
-    route_case(ParkModeRoute::Stream, true, false, true, ParkRoute::Stream);
-    route_case(ParkModeRoute::Stream, true, true, false, ParkRoute::Stream);
+    route_case(ParkModeRoute::Stream, true, true, true, true, ParkRoute::Stream);
+    route_case(ParkModeRoute::Stream, true, false, true, false, ParkRoute::Stream);
+    route_case(ParkModeRoute::Stream, true, true, false, false, ParkRoute::Stream);
     // image: the single route Basalt had before the flag, whatever the tiers say
-    route_case(ParkModeRoute::Image, true, false, false, ParkRoute::Image);
-    route_case(ParkModeRoute::Image, true, true, true, ParkRoute::Image);
+    route_case(ParkModeRoute::Image, true, false, false, false, ParkRoute::Image);
+    route_case(ParkModeRoute::Image, true, true, true, false, ParkRoute::Image);
     // a model that copies its cells rather than writing them has no stream to ask for, in any mode
-    route_case(ParkModeRoute::Stream, false, false, false, ParkRoute::Image);
-    route_case(ParkModeRoute::Stream, false, true, false, ParkRoute::Image);
-    route_case(ParkModeRoute::Auto, false, false, false, ParkRoute::Image);
-    route_case(ParkModeRoute::Auto, false, true, true, ParkRoute::Image);
+    route_case(ParkModeRoute::Stream, false, false, false, false, ParkRoute::Image);
+    route_case(ParkModeRoute::Stream, false, true, false, false, ParkRoute::Image);
+    route_case(ParkModeRoute::Auto, false, false, false, false, ParkRoute::Image);
+    route_case(ParkModeRoute::Auto, false, true, true, false, ParkRoute::Image);
 
     ask_case(true, false, false);
     ask_case(true, true, false);
