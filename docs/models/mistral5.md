@@ -97,6 +97,10 @@ a GTX 10 card.
     with fp8): its state, the room kept for its checkpoint and the first 2,048 positions of its caches. One card, more
     than two chats and longer contexts were not measured. The server holds 18 checkpoints of 30 MiB in RAM with two chats,
     6 with one.
+- **Files that could be answered with wrong text up to 0.16.0:** those with MXFP4 in the second matrix of some expert layers, but not in
+  both matrices of all of them, Unsloth's UD-Q3_K_XL for example. Where the link takes more than 0.4 ms for an expert (PCIe 3.0 x8 or
+  slower), one that came onto the card while a reply was written was read in the wrong order. UD-Q4_K_XL, which setup offers, has MXFP4 in all
+  of them and was not hit. This is read from the code and the files' headers; no such file was run.
 - **First read after a start:** a little slower than later ones, once: the CPU's part of the experts goes by measured times, and the first
   prompt has none yet. 601 tokens took 1,203 ms, against 1,172 ms with the fixed rule before (RTX 3070 with an RTX 2070 SUPER, 8b0b0b82f).
 
