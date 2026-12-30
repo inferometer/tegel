@@ -234,6 +234,8 @@ const BTBar = (function () {
   const pp = (cls, body, label, role = "menu") => `<div class="pp${cls}" role="${role}" aria-label="${esc(label)}">${body}</div>`;
   const ib = (id, b, icon) => `<button type="button" class="ib${b.on ? " on" : ""}" data-k="${b.act}:${esc(id)}" data-act="${b.act}" data-id="${esc(id)}"`
     + `${b.off ? ' aria-disabled="true"' : ""} title="${esc(b.title)}" aria-label="${esc(b.title)}">${icon}</button>`;
+  // the program as the PC that the server runs on calls it: its commands are typed there, not where this page is open
+  const program = () => ((M && M.hardware_static) || {}).os === "windows" ? "bin\\tegel.exe" : "bin/tegel";
   function modelPop(v) {
     if (!v.models.length) return "";
     const rows = v.models.map(m => {
@@ -255,7 +257,7 @@ const BTBar = (function () {
         + `<button type="button" class="tx${cp ? " ok" : ""}" data-k="rcopy:${esc(m.id)}" data-act="rcopy" data-id="${esc(m.id)}" title="${copyLabel}" aria-label="${copyLabel}">`
         + `<span class="nm"><span>${esc(m.id)}</span><i class="ci">${cp ? ICO.check : ICO.copy}</i></span>${line}</button>${power}${ib(m.id, r.sleep, ICO.sleep)}</div>`;
     }).join("");
-    const setup = `<div class="mi nt"><span class="tx">${esc(t("topbar.setupModel"))}<code>bin/tegel setup --web</code></span></div>`;
+    const setup = `<div class="mi nt"><span class="tx">${esc(t("topbar.setupModel"))}<code>${program()} setup --web</code></span></div>`;
     return pp(" mdl", rows + setup, t("topbar.models"), "dialog");
   }
   function morePop(v) {
@@ -269,7 +271,7 @@ const BTBar = (function () {
     const can = !v.off && !v.none && !!shareData();
     return pp(" r sm", `<button type="button" class="mi" data-k="s:best" data-act="best"${can ? "" : ` disabled title="${esc(t("topbar.shareNeeds"))}"`}><span class="tx">${esc(t("topbar.bestSession"))}</span></button>`
       + `<button type="button" class="mi" data-k="s:bench" data-act="bench"><span class="tx">${esc(t("topbar.bench"))}</span></button>`
-      + `<div class="mi nt"><span class="tx">${esc(t("topbar.benchPublish"))}<code>bin/tegel bench</code></span></div>`, t("topbar.share"));
+      + `<div class="mi nt"><span class="tx">${esc(t("topbar.benchPublish"))}<code>${program()} bench</code></span></div>`, t("topbar.share"));
   }
   function markup() {
     if (locked && !M) return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Tegel</span></a>${verTag()}<span class="sep"></span><span class="locked">${esc(t("ui.locked"))}</span>`;
