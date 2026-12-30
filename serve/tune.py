@@ -164,6 +164,8 @@ def drafting(model: dict, entry: dict, _report: dict, folder: Path, state) -> Ch
     """The drafter, lookup in the chat, or both. Which models have lookup, and with which number, is what data/flags.toml says."""
     drafter, lookup = model.get("drafter"), flag_table.load()["engine"]["suffix-draft"]
     looks = model["arch"] in lookup["flag"]["models"]
+    if not drafter and entry.get("mtp"):                        # the person's own, which the setup does not offer
+        drafter = {"on": {"mtp": entry["mtp"]}, "off": {}}
     on, off = (dict(drafter[k]) for k in ("on", "off")) if drafter else ({}, {})
     if "mtp" in on:                                             # a file of its own, beside the model's
         on["mtp"] = entry.get("mtp") or Path(entry["model"]).with_name(on["mtp"]).as_posix()

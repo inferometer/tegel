@@ -163,7 +163,7 @@ bool Stage::load(std::string& err) {
         const mistral5::Block& src = g_.blocks[static_cast<size_t>(i)];
         const std::string b = "blk." + std::to_string(src.layer) + ".";
         Block w;
-        w.kind = src.kind;
+        w.kind = src.kind, w.layer = src.layer;
         if (w.kind != Kind::Mlp && (!f32(b + "attn_norm", E, w.attn_norm, err) || !port(b, "attn", w.attn, err))) return false;
         if (w.kind == Kind::Gdp) {
             w.state = n_gdp_++;
@@ -209,7 +209,7 @@ bool Stage::load(std::string& err) {
         }
         blocks_.push_back(w);
     }
-    if (s_.last != static_cast<int>(g_.blocks.size())) return true;
+    if (!has_last()) return true;
     return matrix("output", g_.n_vocab, E, head_, err, s_.head_rows) && f32("output_norm", E, output_norm_, err) && f32("readout", kStreams, readout_, err);
 }
 
@@ -411,8 +411,9 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.log = "basalt mistral5";
     e.half_life = kUseHalfLife;
     e.max_rows = s_.chunk;
-    // the server's own copy of each conversation's state, which a checkpoint leaves by
-    e.later_bytes = static_cast<uint64_t>(n_gdp_) * state_at_.block() * sizeof(float) * static_cast<uint64_t>(std::max(1, s_.chats));
+    // the server's own copy of each conversation's state, which a checkpoint leaves by, and the drafter
+    e.later_bytes = static_cast<uint64_t>(n_gdp_) * state_at_.block() * sizeof(float) * static_cast<uint64_t>(std::max(1, s_.chats)) + drafter_bytes(false);
+    e.helper_later_bytes = drafter_bytes(true);
     if (s_.lends) e.own_rows = kPiece, e.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
@@ -434,11 +435,11 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     t.s_ = s, t.g_ = s.pack->geo;
     if (!t.load(err) || !t.buffers(err)) return false;
     const RoutedExperts::Setup e = t.experts_setup();
-    n.main = t.counted_.bytes() + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1);
+    n.main = t.counted_.bytes() + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1) + e.helper_later_bytes;
     // what fill() keeps free for the server, and what the driver rounds each of the tier's allocations up to. One
     // conversation whose chunks do not borrow is planned without them, as it always was: fill() takes them from the reserve
     constexpr uint64_t kRounding = 8 * backend::WeightMemory::kPage;
-    if (s.lends || s.chats > 1) n.main += e.later_bytes + kRounding;
+    n.main += s.lends || s.chats > 1 ? e.later_bytes + kRounding : t.drafter_bytes(false);
     return true;
 }
 
@@ -679,7 +680,7 @@ bool Stage::experts_done(const Block& b, int rows, bool prompt, bool cores, std:
     return dense_.run(stream_, b.lat_up, lat_, routed_, rows, cores, err);
 }
 
-bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops, std::span<const ChatRows> chats) try {
+bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string& err, bool stops, std::span<const ChatRows> chats, const Tap& tap) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > rows_ || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
     int of_chats = 0;
@@ -727,6 +728,7 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
             } else {
                 step({read(b.attn.read, b.attn_norm, xa_)});
             }
+            if (tap && !tap(b.layer, xa_, rows, err)) return false;
             const bool beside = b.kind == Kind::Gdp && cores && rows > kPiece && piece_[1].proj != nullptr;
             const auto mixer = [&](size_t at, int n, int64_t p) {
                 return b.kind == Kind::Gdp ? gdp(b, xa_ + at, upd_ + at, n, cores, err) : attention(b, xa_ + at, upd_ + at, n, p, static_cast<int>(at / E), cores, err);
@@ -747,7 +749,12 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
         if (b.moe >= 0 && !experts_done(b, rows, prompt, cores, err)) return false;
         upd = upd_, upd2 = b.moe >= 0 ? routed_ : nullptr, to = b.ffn;
     }
-    if (upd != nullptr) step({});
+    if (tap && readout_ != nullptr) {
+        step({read(readout_, output_norm_, xa_)});
+        if (!tap(static_cast<int>(g_.pattern.size()), xa_, rows, err)) return false;
+    } else if (upd != nullptr) {
+        step({});
+    }
     experts_.end(rows);
     return good(cudaGetLastError(), "the forward", err);
 } catch (const std::exception& e) {

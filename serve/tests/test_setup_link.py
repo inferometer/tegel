@@ -323,15 +323,20 @@ def test_the_part_for_pictures_is_added_to_the_pack(link_pc, site, tiny, tmp_pat
                 link_pc.answer("mix", False, True)
             assert link_pc.model is plain and not link_pc.pictures and link_pc.view()["state"] == "use"
     monkeypatch.setattr(link_pc, "_disk_free", lambda: len(part) + len(part) // 2)     # its file is there already: room for one more copy is enough
+    elsewhere = tmp_path / "elsewhere.basalt"                               # the pack lies on another disk, and here is a link to it
+    pack.rename(elsewhere)
+    pack.symlink_to(elsewhere)
     asked = again(True)
     after = arrive(link_pc, "settings")
+    assert f"{pack.name} is a link, so a yes changes the file it points to: {elsewhere}." in asked["pictures"]["text"]
+    assert "is a link" not in view["pictures"]["text"] and pack.is_symlink()
     assert asked["downloads"][0] == ["", "The files are downloaded. Adds the part for pictures"] and after["can_delete"] == ["mm.gguf (10 KB)"]
     assert ModelFile(str(pack)).read("vision/mmproj") == part and not undo.exists()
     assert {k: v for k, v in ModelFile(str(pack)).sections.items() if k not in ("meta", "vision/mmproj")}.items() < _sections(before, tmp_path).items()
     link_pc.save("recommended")
     assert json.loads(link_pc.config.read_text())["models"][0]["vision"] == "dynamic"
     asked = again(True)
-    assert asked["downloads"][0] == ["", ""] and "already: 10 KB" in asked["pictures"]["text"]
+    assert asked["downloads"][0] == ["", ""] and "already: 10 KB" in asked["pictures"]["text"] and "is a link" not in asked["pictures"]["text"]
 
 
 def _sections(pack: bytes, folder: Path) -> dict:

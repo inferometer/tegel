@@ -60,6 +60,11 @@ def reads_pictures(path: Path) -> bool:
         return False
 
 
+def linked_to(path: Path) -> tuple[str, str] | None:
+    """The pack's name and the file behind it where it is a symbolic link: what is added to the pack changes that file."""
+    return (path.name, str(path.resolve())) if path.is_symlink() else None
+
+
 def take_back(path: Path, undo: Path) -> None:
     """Undoes an addition to the pack that did not end, from what convert.py kept in `undo`, and deletes that folder. If it is not whole, the
     pack was not touched yet."""

@@ -3,6 +3,10 @@
 For Qwen4-35B-A3B and Qwen3.8-Flash-Next. The attention cache (K/V) of these models takes 20.5 and 24.6 KB of VRAM a token with
 `--kv fp16`: 2.5 and 3.0 GiB at 128K (calculated for Flash-Next). On an 8 GB card that is most of the room the experts have.
 
+**For contexts far beyond 32,000 tokens** Qwen4-35B-A3B has a more exact way to read on RTX 20 and RTX 30 cards: `--prompt-attention accurate`. The
+default there, `fast`, reads 4 to 5 % faster on an RTX 3070 and lost nothing in our tests up to 32,000 tokens, but at 60,000 it was outside our
+limits ([figures](PROMPT_ATTENTION.md)).
+
 **In VRAM the K/V grows with the chat.** At the start it has memory for 2,048 tokens, and the experts have the rest. As the chat grows,
 the experts' last places give way, 2,048 tokens at a time. So a large `--max-context` takes no experts from a short chat. When a
 short chat follows a long one, the experts get the room back once an answer has written 64 tokens in a row. The server closes a thinking

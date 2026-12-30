@@ -545,7 +545,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     s.pop(k, None)
                 self._json(200, s)
             elif path == "/api/extra/version":
-                self._json(200, {"result": "KoboldCpp", "version": "1.122.1-basalt-raw"})
+                # clients compare "version" with KoboldCpp's to know what they can ask for: it is the KoboldCpp whose API this is
+                build = router.build()
+                self._json(200, {"result": "KoboldCpp", "version": "1.122.1-basalt-raw", "engine": build["version"] if build else None})
             elif path in ("/v1/models", "/models"):
                 if self._authorized():
                     models = router.models()

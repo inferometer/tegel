@@ -111,6 +111,11 @@ def follow(setup) -> dict:
     return view
 
 
+def fits(m: dict) -> list[str | tuple[str, str]]:
+    """How a model or a size fits, and behind it what else to know of it."""
+    return [(m["verdict"], FITS[m["fit"]]), *([". ", (m["note"], "warn")] if m["note"] else [])]
+
+
 def show_pc(view: dict) -> None:
     for line in view["pc"]["lines"]:
         say(line, indent=2)
@@ -129,9 +134,11 @@ def choose_model(view: dict) -> dict | None:
 
     def model(i: int, m: dict) -> None:
         item(i, (m["name"], "label"), ("  " + m["about"], "secondary"))
-        say(f"{m['title']}: {m['takes']}. ", (m["verdict"], FITS[m["fit"]]), "\n" if m not in poor[-1:] else "", indent=5)
+        say(f"{m['title']}: {m['takes']}. ", *fits(m), "\n" if m not in poor[-1:] else "", indent=5)
     head(view["heading"])
     say((view["basis"], "secondary"), "\n")
+    if view["other_disk"]:
+        say(("Note: ", "warn"), view["other_disk"], "\n")
     for i, m in enumerate(can, 1):
         if here and i in (1, here + 1):
             say((view["names"]["here"] if i == 1 else "To download", "label"), "\n")
@@ -141,9 +148,10 @@ def choose_model(view: dict) -> dict | None:
         head(view["names"]["poor"], "label")
         for i, m in enumerate(poor, len(can) + 2):
             model(i, m)
-    if cannot:
-        head(view["names"]["not_here"], "label")
-        for m in cannot:
+    for name, short in (("no_room", True), ("not_here", False)):
+        for i, m in enumerate(m for m in cannot if m["disk_short"] == short):
+            if not i:
+                head(view["names"][name], "label")
             say((m["name"], "label"), f"  {m['title']}: ", (m["why"], "warn"), indent=5)
     for left in view["leftovers"]:
         say("\n", ("Note: ", "warn"), left)
@@ -169,7 +177,7 @@ def choose_size(m: dict) -> dict:
     say((lines[0], "secondary"), indent=5)
     for s, line in zip(m["sizes"], lines[1:]):
         mark = f"{can.index(s) + 1:>2}" if s in can else " -"
-        say((mark, "accent"), "  " + line, (s["verdict"], FITS[s["fit"]]), (", recommended" if s["recommended"] else "", "secondary"), indent=1, hang=hang)
+        say((mark, "accent"), "  " + line, *fits(s), (", recommended" if s["recommended"] else "", "secondary"), indent=1, hang=hang)
     print()
     if len(can) == 1:
         return can[0]
@@ -226,7 +234,7 @@ def get_model(setup, view: dict) -> dict:
             elif view["state"] == "confirm":
                 m = view["chosen"]
                 head(view["heading"])
-                say((m["name"], "label"), f"  {m['title']}: {m['takes']}. ", (m["verdict"], FITS[m["fit"]]))
+                say((m["name"], "label"), f"  {m['title']}: {m['takes']}. ", *fits(m))
                 if agreed(m["download_text"]):
                     print()
                     setup.begin(m["id"])
@@ -346,16 +354,24 @@ def offer_tune(setup) -> None:
     from serve.bench import BenchError
     from serve.setup import SetupError
     from serve.tune import TuneError, ask_use
-    tuning = setup.tuning()
-    if tuning is None:
+    tuning, offer = setup.tuning(), setup.view()["tune"]
+    if tuning is None or offer is None:
         return
+
+    def later() -> None:
+        say(offer["later"] + "\n")
+        print("  " + paint(offer["command"], "label") + "\n", flush=True)
+    wanted = False
     try:
         tuning.show()
-        say("You can also do it later, with tegel tune.\n")
-        if yes("Tune it now?", False):
+        later()
+        if wanted := yes("Tune it now?", False):
             tuning.run(setup.use or ask_use())
     except (TuneError, SetupError, BenchError, OSError) as e:
-        say("\n", ("The tune did not work: ", "warn"), str(e))
+        say("\n", ("The tune did not work: " if wanted else "Tune cannot be offered now: ", "warn"), str(e))
+        if not wanted:
+            print()
+            later()
     except KeyboardInterrupt:
         say("\nThe tune is stopped. The settings are as they were.")
     print()

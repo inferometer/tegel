@@ -141,10 +141,14 @@ inline constexpr bool rounded_products(int64_t gdn_value_heads, bool fast) { ret
 /// their FP32 ones, without them none (docs/precision/qwen38-flash-next.md).
 inline constexpr bool gdn_in_chunks(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
 /// Whether --prompt-attention fast exists for the model: a long prompt's attention then rounds queries and softmax weights
-/// to FP16 once on RTX cards, where it keeps two halves. The 35B-A3B, as a choice with a measured price: against the exact
-/// arithmetic it held at 16,000 and 32,000 tokens and not at 60,000. Flash-Next did not hold at 32,000
-/// (docs/oldgpu/TECHNIQUES.md) and has no such choice.
+/// to FP16 once on RTX cards, where accurate keeps two halves. The 35B-A3B alone: against the exact arithmetic it held at
+/// 16,000 and 32,000 tokens and not at 60,000. Flash-Next did not hold at 32,000 (docs/oldgpu/TECHNIQUES.md).
 inline constexpr bool attention_once_offered(int64_t gdn_value_heads) { return gdn_value_heads == 32; }
+/// Whether a run's long prompts do so. `setting` (--prompt-attention): fast, accurate or auto, which is fast for a model that
+/// has it. half_cores: every card of the run has FP16 tensor cores; without them the attention is FP32 whatever is asked for.
+inline constexpr bool attention_once(std::string_view setting, int64_t gdn_value_heads, bool half_cores) {
+    return half_cores && attention_once_offered(gdn_value_heads) && setting != "accurate";
+}
 /// Whether a run reads the inputs of its written tokens' large products in 16 bits, for all of its cards and the CPU alike: the bits are
 /// then the same wherever a product is computed. `setting` (--row-inputs): int16, fp32 or auto. auto is by what was measured
 /// (docs/oldgpu/TECHNIQUES.md, 46): the 35B-A3B with every card an RTX 30. Flash-Next keeps FP32 until its own outputs are measured.

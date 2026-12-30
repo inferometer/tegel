@@ -1,6 +1,6 @@
-// tests/models/qwen4exp/oldgpu_block_pack_test.cpp - a pack's DFlash 2 section as the old cards' drafter reads it: the
+// tests/oldgpu/block_pack_test.cpp - a pack's DFlash 2 section as the old cards' drafter reads it: the
 // settings, the tensors under the drafter's names, a matrix's scale, and what is refused (host only).
-#include "models/qwen4exp/oldgpu_block_pack.hpp"
+#include "oldgpu/block_pack.hpp"
 
 #include "basalt/backend/types.hpp"
 
@@ -12,7 +12,7 @@
 namespace {
 
 using basalt::backend::QuantFormat;
-using basalt::models::qwen4exp::BlockPack;
+using basalt::oldgpu::BlockPack;
 
 int failures = 0;
 void check(bool ok, const std::string& what) {
@@ -25,9 +25,9 @@ std::string meta(const std::string& targets, const std::string& tensors) {
            tensors + "}}}";
 }
 
-bool open(BlockPack& p, const std::string& text, const std::vector<uint8_t>& section, std::string& err) {
+bool open(BlockPack& p, const std::string& text, const std::vector<uint8_t>& section, std::string& err, bool readouts = false) {
     basalt::core::Json j;
-    return basalt::core::parse_json(text.data(), text.size(), j, err) && p.open(j, section.data(), section.size(), 40, 2048, 1000, err);
+    return basalt::core::parse_json(text.data(), text.size(), j, err) && p.open(j, section.data(), section.size(), 40, 2048, 1000, err, readouts);
 }
 
 }  // namespace
@@ -57,6 +57,10 @@ int main() {
     check(t("selector.pred", x) && x.bytes == 512, "a codebook");
     check(!t("blk.0.attn_q.weight", x) && !t("something.else", x), "a tensor the section lacks");
     check(!open(p, meta("[19,39]", tensors), section, err), "a target that is the model's last layer is refused");
+    const auto readout = [&](const std::string& targets, const char* mode) { return meta(targets + ",\"tap_mode\":\"" + mode + "\"", tensors); };
+    check(open(p, readout("[5,21,40]", "readout"), section, err, true) && p.layers() == std::vector<int>({5, 21, 40}), "readouts are named by the layer that reads them, the head's by the layers' number: " + err);
+    check(!open(p, readout("[5,41]", "readout"), section, err, true), "a readout past the head's is refused");
+    check(!open(p, readout("[5]", "readout"), section, err) && !open(p, meta("[5]", tensors), section, err, true), "a drafter whose taps the model does not give is refused: " + err);
     check(!open(p, meta("[23,19]", tensors), section, err) && !open(p, meta("[19,19]", tensors), section, err), "targets out of order are refused");
     const auto with = [&](const std::string& from, const std::string& to) {
         std::string text = meta("[19,23,35]", tensors);
@@ -67,6 +71,6 @@ int main() {
     check(!open(p, meta("[19]", R"("fc.weight":{"offset":4000,"bytes":128})"), section, err) && err.find("fc.weight") != std::string::npos, "a tensor past the section is refused: " + err);
     check(!open(p, meta("[19]", R"("fc.weight":{"offset":0,"bytes":128,"type":"Q4_K"})"), section, err), "an unknown type is refused");
     check(!open(p, R"({"dflash2":{"layers":5}})", section, err), "a section without its settings is refused");
-    std::printf("qwen4exp oldgpu block pack: %s\n", failures == 0 ? "ok" : "FAILED");
+    std::printf("oldgpu block pack: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;
 }

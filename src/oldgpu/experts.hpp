@@ -52,6 +52,7 @@ public:
         cudaStream_t stream = nullptr;                       ///< the stage's
         int ring = 0;                                        ///< the main card's upload ring has at most so many parts; 0: as many as suit it
         uint64_t later_bytes = 0;                            ///< what the owner still takes on the main card after fill()
+        uint64_t helper_later_bytes = 0;                     ///< and on the helper
         core::PooledKv* kv = nullptr;                        ///< the main card's K/V, which grows into the experts' places (hold_kv); it outlives them
         core::SharedKvPool* kv_pool = nullptr;
         int64_t kv_positions = 0;                            ///< that it backs at the full context

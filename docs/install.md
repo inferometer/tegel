@@ -22,8 +22,8 @@ us how it goes in the [issues](https://github.com/inferometer/tegel/issues), goo
 
 ## 2. Unpack
 
-Take the archive for your card and system from the [releases](https://github.com/inferometer/tegel/releases). To check the
-download, compare it with `SHA256SUMS` on the same page: `sha256sum FILE` on Linux, `Get-FileHash FILE` in PowerShell.
+Take the archive for your card and system from the [releases](https://github.com/inferometer/tegel/releases), for example
+`tegel-v0.16.0-linux-x64-gtx16-rtx20-rtx30.tar.gz`. To check the download, compare it with `SHA256SUMS` on the same page: `sha256sum FILE` on Linux, `Get-FileHash FILE` in PowerShell.
 
 Unpack it, on Linux with `tar xzf FILE`. The new folder holds `bin`, `serve`, `python` and more; it can lie anywhere, but its parts belong
 together. To check the installation, open a terminal in it:
@@ -57,4 +57,8 @@ download its GGUF files in the browser and convert them with the command of the 
 ## Update
 
 Unpack the new archive into a new folder beside the old one, not over it, and move `models` and `basalt_config.json` from the old folder to
-the new one. The `.basalt` files can be used again.
+the new one. The `.basalt` files can be used again, and so can the chats on disk. Only Qwen4-35B-A3B
+on RTX 20 and RTX 30 cards reads chats from before 0.16.0 again, once ([why](oldgpu/PROMPT_ATTENTION.md)). What `tegel tune` found is in
+`basalt_config.json`; to take it back later with `tegel tune --undo`, move `basalt_config.tune.json` and the older settings files (`basalt_config-2.json` and so on) too.
+
+Tegel 0.16.0 follows v0.10.0-tegel.5. Up to then a release had the number of the Basalt it was made from, now it has its own.

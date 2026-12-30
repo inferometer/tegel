@@ -180,9 +180,11 @@ def fit(model: dict, report: dict, disk_needed: int = 0, disk_free: int | None =
     if context or out["verdict"] not in ("vram", "ram"):
         return out
     steps = range(SHORTEST, out["context"], STEP)
+    if not steps:                                                                   # the model's own longest context is no longer than that
+        return out
     fitting = bisect.bisect_left(steps, True, key=lambda n: at(n)["fit"] == NO)
     if not fitting:
-        return out
+        return first if (first := at(steps[0]))["verdict"] == "disk" else out       # a shorter one would fit, but for the disk
     f = at(steps[fitting - 1])
     return shortened(f, out["context"])
 
@@ -359,7 +361,7 @@ def changed(settings: dict, fields: list[dict], changes: dict) -> dict:
             raise ValueError(f"{key} cannot be changed here")
         if "choices" in field:
             if value not in field["choices"]:
-                raise ValueError(f"{field['label']}: one of {', '.join(field['choices'])}")
+                raise ValueError(f"{field['label']}: {' or '.join(field['choices'])}")
         elif not isinstance(value, int) or isinstance(value, bool) or not field["min"] <= value <= field["max"]:
             raise ValueError(f"{field['label']}: a whole number from {field['min']:,} to {field['max']:,}")
         out[key] = value

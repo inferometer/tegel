@@ -1,11 +1,14 @@
-// tests/oldgpu/mistral5_state_layout_test.cpp - a checkpoint of NemoChonk's recurrent state has the same bytes for every division of the blocks.
+// tests/oldgpu/mistral5_state_layout_test.cpp - a checkpoint of NemoChonk's recurrent state has the same bytes for every division of the blocks,
+// with the drafter's context behind them on whichever card.
 #include "models/mistral5/oldgpu/state_layout.hpp"
 
 #include <cstdio>
+#include <string>
+#include <utility>
 #include <vector>
 
 int main() {
-    using basalt::models::mistral5::oldgpu::StateLayout;
+    using basalt::models::mistral5::oldgpu::CardState, basalt::models::mistral5::oldgpu::lay_state, basalt::models::mistral5::oldgpu::StateLayout;
     constexpr int kBlocks = 32;
     const StateLayout s{48, 7};
     // each card's state as its stage lays it out, the first card's before the second's, as a checkpoint takes them
@@ -27,6 +30,28 @@ int main() {
     int failed = 0;
     for (const int v : one) failed += v < 0;
     for (const int cut : {13, 16, 31}) failed += checkpoint({cut, kBlocks - cut}) != one;
+
+    // blocks 0 to 3 and the context's two parts, each a byte with its number: in the order in which a checkpoint takes the cards' regions
+    char state[] = "0123ab";
+    const auto part = [&](size_t from, size_t to, int device) {
+        CardState c;
+        c.device = device, c.stream = state + device;
+        for (size_t i = from; i < to; ++i) c.regions.push_back({state + i, 1});
+        return c;
+    };
+    const auto bytes = [&](CardState first, CardState second, CardState context, int peer) {
+        basalt::core::RunningState s;
+        lay_state(s, std::move(first), std::move(second), std::move(context));
+        failed += s.stream != state || s.peer_device != peer || s.peer_stream != (peer < 0 ? nullptr : state + peer) || s.peer_regions.empty() != (peer < 0);
+        std::string all;
+        for (const auto* regions : {&s.regions, &s.peer_regions})
+            for (const auto& r : *regions) all += *static_cast<const char*>(r.dev);
+        return all;
+    };
+    failed += bytes(part(0, 4, 0), {}, part(4, 6, 0), -1) != state;                 // one card
+    failed += bytes(part(0, 4, 0), {}, part(4, 6, 1), 1) != state;                  // the context on the helper
+    for (const size_t cut : {1, 3}) failed += bytes(part(0, cut, 0), part(cut, 4, 1), part(4, 6, 1), 1) != state;   // a split
+    failed += bytes(part(0, 2, 0), part(2, 4, 1), {}, 1) != "0123";                 // without a drafter
     std::printf("mistral5_state_layout_test: %s\n", failed == 0 ? "ok" : "FAILED");
     return failed == 0 ? 0 : 1;
 }
