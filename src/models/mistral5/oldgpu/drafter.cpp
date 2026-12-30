@@ -218,8 +218,9 @@ void Drafter::forget() {
 
 CardState Drafter::state(int64_t pos, bool aside, std::vector<uint8_t>& head) const {
     const int64_t from = aside ? INT64_MAX : span_.saved_from(pos);
-    head.resize(sizeof from);
-    std::memcpy(head.data(), &from, sizeof from);
+    static_assert(sizeof from == kStateHead);
+    head.resize(kStateHead);
+    std::memcpy(head.data(), &from, kStateHead);
     CardState s{{}, stream_, device_};
     drafter_.rings(s.regions);
     return s;

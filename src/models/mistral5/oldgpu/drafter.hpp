@@ -45,6 +45,7 @@ public:
     /// The context as a part of a state saved at `pos`: its cells, and where they begin; `aside`: a state that a chunk left
     /// behind, whose cells the next one takes.
     bool settle(std::string& err) { return drafter_.settle(err); }
+    static constexpr size_t kStateHead = sizeof(int64_t);   ///< bytes of `head`, which a state has beside the cells
     CardState state(int64_t pos, bool aside, std::vector<uint8_t>& head) const;
     void restored(int64_t pos, const uint8_t* head);
     /// Names the file: a context goes with the weights that made it.

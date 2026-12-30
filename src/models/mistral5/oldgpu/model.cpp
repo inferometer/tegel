@@ -283,6 +283,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     if (!req.drafter_file.empty() && req.draft && window_ > 1) {
         drafter_ = std::make_unique<Drafter>();
         if (!drafter_->find(req.drafter_file, pack_, err_) || !drafter_->need(chunk, context_, s.chats, s.drafter, context_bytes, err_)) return fail(err_);
+        context_bytes += Drafter::kStateHead;   // a block set aside for less takes no checkpoint
     } else if (!req.drafter_file.empty()) {
         basalt::log::warn("basalt mistral5", "%s", "--mtp: no drafter is loaded, since --spec leaves no room for a draft or --spec-oracle gives them");
     }
