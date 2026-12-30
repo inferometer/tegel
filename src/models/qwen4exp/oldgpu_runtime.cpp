@@ -1076,6 +1076,8 @@ private:
         core::PooledKv kv;
         float *ple = nullptr, *ple_before = nullptr, *gdn = nullptr, *gdn_before = nullptr, *index_before = nullptr;
         std::vector<Layer> layers;   // by QSA layer
+        basalt::oldgpu::BlockSpan span;   // of the block drafter's context
+        bool asked = false;
     };
     std::vector<Chat> chats_;   // by slot, with two or more conversations; the current one's entry holds nothing
     int chat_ = 0;              // the current one
@@ -1813,7 +1815,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
 
 bool OldGpuQwen4Runtime::validate_request() {
     if (o_.batch > 1) {   // several conversations take turns: what only one can have yet is refused by name
-        const char* one = !o_.serve ? "a server (--serve)" : o_.vision ? "no --vision" : !o_.mtp.empty() ? "no --mtp" : o_.spec > 1 ? "no --spec" : nullptr;
+        const char* one = !o_.serve ? "a server (--serve)" : o_.vision ? "no --vision" : nullptr;
         if (one != nullptr) {
             err_ = "--max-running " + std::to_string(o_.batch) + ": several conversations on this card need " + one + " for now";
             return false;
@@ -2528,6 +2530,7 @@ void OldGpuQwen4Runtime::swap_chat(Chat& c) {
     std::swap(c.written, written_), std::swap(c.rounded, rounded_), std::swap(c.long_read, long_), std::swap(c.plan, plan_);
     std::swap(c.aside_next, aside_next_), std::swap(c.window, window_), std::swap(c.copied, copied_), std::swap(c.cut_rows, cut_rows_);
     std::swap(c.cutting, cutting_), std::swap(c.tokens, history_tokens_), std::swap(c.kv, kv_);
+    if (block_ != nullptr) std::swap(c.span, block_->span), std::swap(c.asked, block_->asked);
     std::swap(c.ple, ple_hist_dev_), std::swap(c.ple_before, d_ple_before_), std::swap(c.gdn, d_gdn_state_all_);
     std::swap(c.gdn_before, d_gdn_state_before_), std::swap(c.index_before, d_index_before_);
     for (LayerRuntime& L : layers_)
@@ -2561,6 +2564,7 @@ bool OldGpuQwen4Runtime::select(int slot) {
         r->swap_chat(r->chats_[static_cast<size_t>(r->chat_)]);
         r->swap_chat(r->chats_[static_cast<size_t>(slot)]);
         r->chat_ = slot;
+        if (r->block_ != nullptr) r->block_->drafter.select(slot);
     }
     return true;
 }
@@ -5622,6 +5626,7 @@ bool OldGpuQwen4Runtime::open_mtp() {
         err_ = o_.mtp + ": " + why;
         return false;
     }
+    if (o_.batch > 1) return err_ = o_.mtp + ": a draft layer keeps one conversation; several (--max-running " + std::to_string(o_.batch) + ") take a block drafter", false;
     mtp_ = std::make_unique<Mtp>();
     Mtp& m = *mtp_;
     m.file = std::move(file);
@@ -5963,7 +5968,7 @@ bool OldGpuQwen4Runtime::load_block() {
     const basalt::oldgpu::Dflash2Shape& shape = b.pack.shape();
     b.most = static_cast<int>(std::min<int64_t>(chunk_rows_, shape.window));
     basalt::oldgpu::Dflash2::Setup s;
-    s.shape = shape, s.pack = b.pack.tensors(), s.context = o_.max_context, s.chunk = b.most, s.piece = static_cast<int>(std::min<int64_t>(piece_rows_, b.most));
+    s.shape = shape, s.pack = b.pack.tensors(), s.context = o_.max_context, s.chats = std::max(1, o_.batch), s.chunk = b.most, s.piece = static_cast<int>(std::min<int64_t>(piece_rows_, b.most));
     s.hold = std::min(s.piece, 8 * shape.block);   // while the policy asks for no drafts, the context is brought up to date once in so many rows
     if (!load_draft_head(*b.file, b.head)) return false;
     if (b.head.ids.empty() && b.head.first > 0) {
@@ -5990,6 +5995,7 @@ bool OldGpuQwen4Runtime::load_block() {
         return false;
     }
     b.span.open(shape.block, b.drafter.cells());
+    for (Chat& c : chats_) c.span = b.span;
     basalt::log::info("basalt generate", "block drafter on CUDA%d: %d drafts a block from the last %d tokens, %zu head rows, %.0f MiB (%s)", dev_index_, b.drafter.drafts(), shape.window,
                       b.head.ids.empty() ? static_cast<size_t>(n_vocab_) : b.head.listed, static_cast<double>(b.drafter.bytes()) / 1048576.0, o_.mtp.c_str());
     return true;
@@ -6014,6 +6020,21 @@ bool OldGpuQwen4Runtime::block_follow(int64_t pos0, int rows, bool prompt) {
     Block& b = *block_;
     double before[kStageCount];
     std::copy(std::begin(stage_ms_), std::end(stage_ms_), before);
+    if (!together_.empty()) {   // a row of each of several conversations; no draft of theirs waits for them
+        std::vector<basalt::oldgpu::Dflash2::Place> places;
+        for (int r = 0; r < rows; ++r) {
+            const ChatRow& row = together_[static_cast<size_t>(r)];
+            basalt::oldgpu::BlockSpan& span = chat_of(r) != nullptr ? chat_of(r)->span : b.span;
+            span.follow(row.pos, 1);
+            b.drafter.select(row.slot);
+            b.drafter.forget(span.from());
+            places.push_back({row.slot, row.pos});
+        }
+        b.drafter.select(chat_);
+        if (!b.drafter.commit(places, half_cores_, err_) || !mark(kStageHost)) return false;
+        book_draft(before);
+        return true;
+    }
     const int n = std::min(rows, b.most);
     const int64_t first = pos0 + rows - n;
     b.span.follow(first, n);
@@ -6531,7 +6552,7 @@ bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
 bool OldGpuQwen4Runtime::feed_slots(std::span<const model::SlotRows> rows) {
     const core::OnDevice on(dev_index_);
     const int n = static_cast<int>(rows.size());
-    bool fits = n >= 1 && n <= slots_rows() && !windows_;
+    bool fits = n >= 1 && n <= slots_rows();
     for (int i = 0; fits && i < n; ++i) {
         fits = rows[i].n == 1 && rows[i].slot >= 0 && rows[i].slot < static_cast<int>(chats_.size());
         for (int k = 0; fits && k < i; ++k) fits = rows[k].slot != rows[i].slot;
@@ -6794,8 +6815,7 @@ int OldGpuQwen4Runtime::run(std::unique_ptr<OldGpuQwen4Runtime> next, int64_t vr
     const int shape = shape_of(gm_);
     lookup_measured_ = shape == kA3bShape || (shape == kFlashShape && next != nullptr);
     if (!validate_request()) return fail(2, err_);
-    // several conversations write a token at a time: a window's rows are one conversation's until it has kept them
-    if (o_.batch <= 1 && o_.spec_oracle.empty() && o_.spec == 0 && (!o_.mtp.empty() || (lookup_drafts() && !o_.spec_given))) o_.spec = kRowTokens;
+    if (o_.spec_oracle.empty() && o_.spec == 0 && (!o_.mtp.empty() || (lookup_drafts() && !o_.spec_given))) o_.spec = kRowTokens;
     windows_ = o_.spec > 1;
     keeps_before_ = windows_ || (o_.serve && o_.prompt_cache > 0 && o_.prompt_cache_every > 0);
     if (next != nullptr) next->windows_ = windows_, next->keeps_before_ = keeps_before_;

@@ -578,13 +578,27 @@ bool Runtime::batch_round() {
     // DraftCost prices each draft row against a single-window t(R) = a + b R + c U(R) model (pruning down to 1 row/slot
     // whenever drafts do not pay), so it supersedes both the coarse SpecPolicy on/off switch and GroupPolicy splitting.
     const bool bandits = measured && !dcost_on;
+    // windows longer than a session's part of a batch: each in its turn, or a row of each together
+    const int part = slot_session(act[0]).batch_session_rows();
+    const bool choice = part > 0 && n_act > 1 && !any_reading && slot_session(act[0]).max_window() > part;
+    const int in_class = 4 * n_act;   // each number of slots up to four is a class of its own
+    const bool in_turn = choice && (o.reproducible || spolicy.draft(in_class));
     const bool spec = !bandits || slot_session(act[0]).full_draft_windows(n_act) || spolicy.draft(n_act);
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act);
+    if (in_turn) {   // as each slot would run alone
+        spec_cap = per_slot_cap = 1 << 20;
+        wins.resize(act.size()), rows.resize(act.size());
+        for (size_t i = 0; i < act.size(); ++i) {
+            slot_window_begin(act[i], wins[i], spec_cap);
+            rows[i] = wins[i].T;
+        }
+    } else {
+        plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act);
+    }
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
     if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {
@@ -618,7 +632,7 @@ bool Runtime::batch_round() {
     }
 
     std::vector<std::vector<size_t>> groups =
-        bandits ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
+        bandits ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap, basalt::kernels::kWindowSegsMax, part);
     if (any_reading) {
         // Forced rows ignore draft shares. Above the model's preferred width the expert plan can change.
         const int prefix_cap = slot_session(act[0]).round_rows(1);
@@ -651,6 +665,8 @@ bool Runtime::batch_round() {
     if (bandits && n_act > 1 && ++gp_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s",
                           gpolicy.describe().c_str(), spolicy.describe().c_str());
+    if (choice && ++gp_rounds_ % 256 == 0)
+        basalt::log::info("basalt batch", "tokens a ms by slot class, drafted windows in turn and a row of each together:%s", spolicy.describe().c_str());
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
     int round_tokens = 0, round_fin = 0;
@@ -777,7 +793,7 @@ bool Runtime::batch_round() {
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
-    if (bandits) spolicy.observe(round_tokens, round_ms);
+    if (bandits || choice) spolicy.observe(round_tokens, round_ms);
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     return true;
 }

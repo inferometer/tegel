@@ -17,7 +17,9 @@ int SessionRuntime::init_before_input() {
     if (const int all = session().every_window_to(); all > 0) policy->whole_tiles_above(all), bpolicy->whole_tiles_above(all);
     double check[basalt::spec::DraftPolicy::kMaxT], rest[basalt::spec::DraftPolicy::kMaxT];
     const int priced = session().window_shape(check, rest, basalt::spec::DraftPolicy::kMaxT);
-    if (priced > 0) policy->shape({check, static_cast<size_t>(priced)}, {rest, static_cast<size_t>(priced)});   // a batch's rounds cost otherwise
+    if (priced > 0) policy->shape({check, static_cast<size_t>(priced)}, {rest, static_cast<size_t>(priced)});
+    // a batch's rounds cost otherwise, but for a model whose long windows run alone there too
+    if (priced > 0 && session().batch_session_rows() > 0) bpolicy->shape({check, static_cast<size_t>(priced)}, {rest, static_cast<size_t>(priced)});
     if (session().policy_window() > 1) {
         std::string steps;
         char one[32];

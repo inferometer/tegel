@@ -411,6 +411,8 @@ int run_batch_plan_test() {
     check(batch_groups({10, 8, 6}, 16) == Groups{{0, 2}, {1}}, "first fit: a later window fills the first group");
     check(batch_groups({1, 16, 1}, 16) == Groups{{0, 2}, {1}}, "first fit skips a window that does not fit");
     check(batch_groups({}, 16).empty(), "no windows, no groups");
+    check(batch_groups({1, 4, 1, 8, 1}, 8, 64, 1) == Groups{{0, 2, 4}, {1}, {3}}, "one row of a session at most: longer windows run alone, the single rows together");
+    check(batch_groups({1, 1, 1}, 2, 64, 1) == Groups{{0, 1}, {2}}, "single rows past the cap take another batch");
     {
         // More than kWindowSegsMax windows with room in `cap` must split so no group exceeds kWindowSegsMax segments.
         const size_t kMax = (size_t) basalt::kernels::kWindowSegsMax;

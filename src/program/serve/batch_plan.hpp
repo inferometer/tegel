@@ -141,14 +141,15 @@ inline int pipeline_share_slots(int job_slots, int total_slots, bool full_draft)
 /// order: each group starts at the first window not yet taken and takes every later one that still fits. Any window
 /// larger than `cap` runs alone in its own group rather than being dropped.
 inline std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& rows, int cap,
-                                                     size_t max_segs = basalt::kernels::kWindowSegsMax) {
+                                                     size_t max_segs = basalt::kernels::kWindowSegsMax, int part = 0) {
     std::vector<std::vector<size_t>> out;
     const size_t seg_cap = std::max<size_t>(1, max_segs);
     std::vector<bool> taken(rows.size(), false);
     for (size_t first = 0; first < rows.size(); ++first) {
         if (taken[first]) continue;
         std::vector<size_t> group;
-        if (rows[first] > cap) {
+        const int most = part > 0 ? part : cap;
+        if (rows[first] > most) {
             group.push_back(first);
             taken[first] = true;
             out.push_back(std::move(group));
@@ -156,7 +157,7 @@ inline std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& row
         }
         int n = 0;
         for (size_t i = first; i < rows.size() && group.size() < seg_cap; ++i)
-            if (!taken[i] && n + rows[i] <= cap) {
+            if (!taken[i] && rows[i] <= most && n + rows[i] <= cap) {
                 group.push_back(i);
                 taken[i] = true;
                 n += rows[i];

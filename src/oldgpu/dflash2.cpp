@@ -62,8 +62,12 @@ bool Dflash2::buffers(std::string& err) {
     const char* what = "the drafter's buffers";
     // a chunk's rows join before any of them is read; behind the window a few more cells, for windows whose last rows are dropped
     const int64_t cap = (std::max<int64_t>(d_.window, s_.chunk) + 2 * gqa::kKeys - 1) / gqa::kKeys * gqa::kKeys;
-    for (Layer& l : layers_)
-        if (!mem_.cells(l.kv, cap, kv, err)) return false;
+    from_.assign(static_cast<size_t>(s_.chats), 0);
+    for (Layer& l : layers_) {
+        l.kv.resize(static_cast<size_t>(s_.chats));
+        for (gqa::Cells& c : l.kv)
+            if (!mem_.cells(c, cap, kv, err)) return false;
+    }
     const size_t V = static_cast<size_t>(s_.head_rows > 0 ? s_.head_rows : vocab_), parts = static_cast<size_t>(gqa::top_parts(static_cast<int64_t>(V)));
     uint8_t* scratch = nullptr;
     if (!mem_.rope(d_.hd, d_.rope_base, s_.context + d_.block, rope_, err) || !mem_.take(sum_, R * E, what, err) ||
@@ -201,14 +205,14 @@ bool Dflash2::settle(std::string& err) try {
     const core::OnDevice on(mem_.device);
     const std::vector<Held> waiting = std::move(waiting_);
     waiting_.clear(), held_n_ = 0, holding_ = false;
-    for (size_t i = 0; i < waiting.size();) {   // forwards that follow one another in the text, in one pass
+    for (size_t i = 0; i < waiting.size();) {   // forwards whose rows follow one another, in one pass
         size_t e = i + 1;
         int rows = waiting[i].rows;
-        for (; e < waiting.size() && waiting[e].at == waiting[i].at + rows && waiting[e].pos0 == waiting[i].pos0 + rows && waiting[e].cores == waiting[i].cores; ++e) rows += waiting[e].rows;
+        for (; e < waiting.size() && waiting[e].at == waiting[i].at + rows && waiting[e].cores == waiting[i].cores; ++e) rows += waiting[e].rows;
         const int64_t E = width_;
         for (int r = 0; r < rows; r += Dense::kSumRows)
             if (!dense_.run(stream_, fc_, held_ + (waiting[i].at + r) * E, s_.hold * E, E, each_, sum_ + r * E, std::min(Dense::kSumRows, rows - r), waiting[i].cores, err)) return false;
-        if (rows > 0 && !commit(rows, waiting[i].pos0, waiting[i].cores, err)) return false;
+        if (rows > 0 && !join({waiting.begin() + static_cast<std::ptrdiff_t>(i), waiting.begin() + static_cast<std::ptrdiff_t>(e)}, rows, waiting[i].cores, err)) return false;
         i = e;
     }
     return true;
@@ -218,38 +222,62 @@ bool Dflash2::settle(std::string& err) try {
 }
 
 void Dflash2::drop(int64_t pos) {
-    for (Held& h : waiting_) h.rows = static_cast<int>(std::clamp<int64_t>(pos - h.pos0, 0, h.rows));
+    for (Held& h : waiting_)
+        if (h.chat == chat_) h.rows = static_cast<int>(std::clamp<int64_t>(pos - h.pos0, 0, h.rows));
 }
 
 bool Dflash2::commit(int rows, int64_t pos0, bool cores, std::string& err) try {
-    if (holding_) {
-        waiting_.push_back({held_n_, rows, pos0, cores});
-        held_n_ += rows;
-        return true;
-    }
-    const core::OnDevice on(mem_.device);
-    add_norm(sum_, nullptr, hidden_norm_, rows, width_, d_.eps, sum_, stream_);
-    const int64_t kv = static_cast<int64_t>(d_.n_kv) * d_.hd, all = static_cast<int64_t>(layers_.size()) * 2 * kv;
-    for (int r = 0; r < rows; r += kContextRows) {
-        const int n = std::min(kContextRows, rows - r);
-        if (!side_by_side(kv_, kv_at_, all, sum_ + static_cast<int64_t>(r) * width_, kvs_, n, false, cores, err)) return false;
-        for (size_t i = 0; i < layers_.size(); ++i) {
-            const Layer& l = layers_[i];
-            gqa::Prepare p;
-            p.k = kvs_ + static_cast<int64_t>(2 * i) * kv, p.v = p.k + kv, p.ld = all;
-            p.k_weight = l.k_norm, p.eps = d_.eps, p.pos0 = pos0 + r, p.rope = rope_, p.sh = sh_, p.kv = l.kv;
-            gqa::prepare(p, n, stream_);
-        }
-    }
+    if (!holding_) return join({{0, rows, chat_, pos0, cores}}, rows, cores, err);
+    waiting_.push_back({held_n_, rows, chat_, pos0, cores});
+    held_n_ += rows;
     return true;
 } catch (const std::exception& e) {
     err = e.what();
     return false;
 }
 
+bool Dflash2::commit(const std::vector<Place>& rows, bool cores, std::string& err) try {
+    std::vector<Held> pieces;
+    for (const Place& p : rows) pieces.push_back({(holding_ ? held_n_ : 0) + static_cast<int>(pieces.size()), 1, p.chat, p.pos, cores});
+    if (!holding_) return join(pieces, static_cast<int>(rows.size()), cores, err);
+    waiting_.insert(waiting_.end(), pieces.begin(), pieces.end());
+    held_n_ += static_cast<int>(rows.size());
+    return true;
+} catch (const std::exception& e) {
+    err = e.what();
+    return false;
+}
+
+bool Dflash2::join(const std::vector<Held>& pieces, int rows, bool cores, std::string& err) {
+    const core::OnDevice on(mem_.device);
+    add_norm(sum_, nullptr, hidden_norm_, rows, width_, d_.eps, sum_, stream_);
+    const int64_t kv = static_cast<int64_t>(d_.n_kv) * d_.hd, all = static_cast<int64_t>(layers_.size()) * 2 * kv;
+    for (int r = 0; r < rows; r += kContextRows) {
+        const int n = std::min(kContextRows, rows - r);
+        if (!side_by_side(kv_, kv_at_, all, sum_ + static_cast<int64_t>(r) * width_, kvs_, n, false, cores, err)) return false;
+        int first = 0;   // of the piece, among all rows
+        for (size_t i = 0; i < pieces.size();) {
+            // pieces of one conversation that follow one another in its text are one
+            int m = pieces[i].rows;
+            size_t e = i + 1;
+            for (; e < pieces.size() && pieces[e].chat == pieces[i].chat && pieces[e].pos0 == pieces[i].pos0 + m; ++e) m += pieces[e].rows;
+            const int from = std::max(first, r), to = std::min(first + m, r + n);
+            for (size_t l = 0; from < to && l < layers_.size(); ++l) {
+                gqa::Prepare p;
+                p.k = kvs_ + (from - r) * all + static_cast<int64_t>(2 * l) * kv, p.v = p.k + kv, p.ld = all;
+                p.k_weight = layers_[l].k_norm, p.eps = d_.eps, p.pos0 = pieces[i].pos0 + (from - first), p.rope = rope_, p.sh = sh_;
+                p.kv = layers_[l].kv[static_cast<size_t>(pieces[i].chat)];
+                gqa::prepare(p, to - from, stream_);
+            }
+            first += m, i = e;
+        }
+    }
+    return true;
+}
+
 void Dflash2::rings(std::vector<core::DeviceRegion>& r) const {
     for (const Layer& l : layers_)
-        for (void* p : {l.kv.k, l.kv.v}) r.push_back({p, static_cast<size_t>(l.kv.cap) * static_cast<size_t>(d_.n_kv) * static_cast<size_t>(d_.hd) * 2});
+        for (const gqa::Cells& c = l.kv[static_cast<size_t>(chat_)]; void* p : {c.k, c.v}) r.push_back({p, static_cast<size_t>(c.cap) * static_cast<size_t>(d_.n_kv) * static_cast<size_t>(d_.hd) * 2});
 }
 
 // ---- a block ----------------------------------------------------------------------------------------------------------
@@ -262,13 +290,14 @@ bool Dflash2::layer(const Layer& l, int64_t pos, int B, std::string& err) {
     if (!dense_.run(stream_, l.conv_a, xn_, dyn_, B, cores(l.conv_a), err)) return false;
     gqa::block_conv(xn_, dyn_, ld, l.base_a, B, E, d_.conv_group, b_, stream_);
     const int64_t q = static_cast<int64_t>(d_.n_head) * d_.hd, kv = static_cast<int64_t>(d_.n_kv) * d_.hd;
+    const gqa::Cells& cells = l.kv[static_cast<size_t>(chat_)];
     if (!side_by_side(l.qkv, l.qkv_at, q + 2 * kv, b_, qkv_, B, true, false, err)) return false;
     gqa::Prepare p;
     p.q = qkv_, p.k = qkv_ + q, p.v = p.k + kv, p.ld = q + 2 * kv, p.q_weight = l.q_norm, p.k_weight = l.k_norm, p.q_out = q_;
-    p.q_scale = 1.0f / std::sqrt(static_cast<float>(d_.hd)), p.eps = d_.eps, p.pos0 = pos, p.rope = rope_, p.sh = sh_, p.kv = l.kv;
+    p.q_scale = 1.0f / std::sqrt(static_cast<float>(d_.hd)), p.eps = d_.eps, p.pos0 = pos, p.rope = rope_, p.sh = sh_, p.kv = cells;
     gqa::prepare(p, B, stream_);
     gqa::Attend a;
-    a.q = q_, a.pos0 = pos, a.sh = sh_, a.kv = l.kv, a.last = d_.causal ? -1 : pos + B - 1, a.first = std::min(from_, pos), a.out = gate_;
+    a.q = q_, a.pos0 = pos, a.sh = sh_, a.kv = cells, a.last = d_.causal ? -1 : pos + B - 1, a.first = std::min(from_[static_cast<size_t>(chat_)], pos), a.out = gate_;
     gqa::attend_rows(a, B, scratch_, stream_);
     if (!dense_.run(stream_, l.o, gate_, y_, B, cores(l.o), err)) return false;
     gqa::block_conv(y_, dyn_ + 2 * groups, ld, l.base_a + 2 * E, B, E, d_.conv_group, b_, stream_);

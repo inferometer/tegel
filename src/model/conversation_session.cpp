@@ -176,6 +176,7 @@ public:
         return {};
     }
     int batch_rows() const override { return slots_ != nullptr ? slots_->slots_rows() : 0; }
+    int batch_session_rows() const override { return slots_ != nullptr ? slots_->chat_rows() : 0; }
     /// Several conversations write as many rows each as a pass takes of one; one that writes alone has its whole window.
     int round_rows(int slots) const override {
         if (slots_ == nullptr) return 0;
