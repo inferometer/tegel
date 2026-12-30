@@ -357,7 +357,7 @@ void RoutedExperts::to_ram_forms() {
 
 bool RoutedExperts::hold(std::string& err) {
     RamExperts::Setup r;
-    r.file = s_.file, r.n_expert = n_expert_, r.spares = static_cast<int>(ExpertCard::kUploads) * static_cast<int>(sides_.size());
+    r.file = s_.file, r.n_expert = n_expert_, r.spares = ExpertCard::kLeaving * static_cast<int>(sides_.size());
     for (int l = 0; l < n_layers_; ++l) r.at.push_back(layout(l).file_at), r.bytes.push_back(layout(l).bytes);
     // the experts in places that may be lent and those off the cards, then copies of the other residents, those that will leave first before the rest
     uint64_t want = 0, residents = 0;

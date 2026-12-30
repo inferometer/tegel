@@ -23,7 +23,8 @@ namespace basalt::core {
 class ExpertCard {
 public:
     static constexpr int kPartExperts = 16;      ///< most of a part
-    static constexpr int kUploads = 4;           ///< experts on their way into places beside decoded tokens
+    static constexpr int kUploads = 24;          ///< experts on their way into places beside decoded tokens
+    static constexpr int kLeaving = 4;           ///< places in RAM kept free for experts that leave the card beside them and have none
 
     using Size = ExpertSize;
     struct Setup {
