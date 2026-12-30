@@ -33,6 +33,7 @@ public:
 private:
     int64_t vocab() const override { return pack_.geo.n_vocab; }
     std::vector<model::ConversationCells> cells(int64_t positions) const override;
+    int64_t pooled_cells() const override { return pack_.geo.idx_pool; }
     bool reset() override;
     void reading(int64_t tokens, bool rounded) override;
     int next_rows(int64_t left) const override;

@@ -12,6 +12,7 @@
 #include "models/hy4flash/engram.hpp"
 #include "models/hy4flash/meta.hpp"
 #include "models/hy4flash/oldgpu/kernels.hpp"
+#include "models/hy4flash/oldgpu/layer_cells.hpp"
 #include "oldgpu/card_rates.hpp"
 #include "oldgpu/cells.hpp"
 #include "oldgpu/expert_ranking.hpp"
@@ -409,11 +410,10 @@ bool Model::engram_rows(const int32_t* tokens, int rows, int64_t pos0, float* ou
 
 std::vector<model::ConversationCells> Model::cells(int64_t positions) const {
     std::vector<model::ConversationCells> all;
-    const Geometry& g = pack_.geo;
     for (const Stage* s : stages_)
         for (int l = 0; l < s->n_caches(); ++l) {
             const Stage::Cache c = s->cache(l);
-            all.push_back(basalt::oldgpu::cells_of(s->device(), positions, 1, g.kv_lora + g.rope_dim, {{c.kv, s->kv_row_bytes()}, {c.pooled, Stage::kPooledBytes}}, s->fp8_kv() ? 2 : 0));
+            all.push_back(layer_cells(pack_.geo, s->device(), positions, c.kv, s->kv_row_bytes(), c.pooled, s->fp8_kv()));
         }
     return all;
 }
