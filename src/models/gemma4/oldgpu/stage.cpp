@@ -404,7 +404,7 @@ bool Stage::give_rows(float* host, int rows, std::string& err) {
 
 bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_), "the stage's work", err); }
 
-bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::string& err) {
+bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, bool cells, std::string& err) {
     const LayerShape& sh = l.sh;
     const size_t E = static_cast<size_t>(g_.n_embd), qd = static_cast<size_t>(sh.n_head) * sh.hd, kd = static_cast<size_t>(sh.n_kv) * sh.hd;
     // Where every card of the run has FP16 tensor cores (a run's cards round alike) the attention runs on them: a long
@@ -418,7 +418,7 @@ bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::s
         const bool one = rows == 1 && !cores && l.qkv.w != nullptr;
         float *q = one ? one_ : q_, *k = one ? one_ + qd : k_, *v = one ? one_ + qd + kd : v_;
         if (one ? !dense_.run(stream_, l.qkv, x, one_, 1, false, err)
-                : !dense_.run(stream_, l.q, x, q_, n, cores, err) || !dense_.run(stream_, l.k, x, k_, n, cores, err, true) ||
+                : (!cells && !dense_.run(stream_, l.q, x, q_, n, cores, err)) || !dense_.run(stream_, l.k, x, k_, n, cores, err, !cells) ||
                       (!sh.one && !dense_.run(stream_, l.v, x, v_, n, cores, err, true)))
             return false;
         for (int at = 0; at < n;) {
@@ -430,15 +430,18 @@ bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::s
             basalt::oldgpu::gqa::Cores c;
             c.q = a.q, c.pos0 = a.pos0, c.k_weight = a.k_norm, c.rope = a.rope, c.kv = a.kv;
             c.sh.n_head = sh.n_head, c.sh.n_kv = sh.n_kv, c.sh.hd = sh.hd, c.sh.rot = sh.rot, c.sh.window = sh.window;
-            if (!one_pass) {   // one pass has no scratch
-                const size_t a_row = cores_ ? basalt::oldgpu::gqa::cores_scratch_floats(c, 1) : attend_scratch_floats(1, sh.n_head, sh.hd, attend_parts(a, group));
-                group = static_cast<int>(std::clamp<size_t>(kScratch / 4 / a_row, 1, static_cast<size_t>(group)));
-            }
+            if (!cores_) group = attend_rows_at_once(a, group, kScratch / 4);
+            else if (!one_pass)   // one pass has no scratch
+                group = static_cast<int>(std::clamp<size_t>(kScratch / 4 / basalt::oldgpu::gqa::cores_scratch_floats(c, 1), 1, static_cast<size_t>(group)));
             Prepare p;
             p.q = q + static_cast<size_t>(at) * qd, p.k = k + static_cast<size_t>(at) * kd, p.v = v + static_cast<size_t>(at) * kd;
             p.q_norm = l.q_norm, p.k_norm = l.k_norm, p.eps = g_.rms_eps, p.pos0 = a.pos0, p.rope = l.rope, p.sh = sh, p.kv = l.kv;
-            p.q_out = qp_ + static_cast<size_t>(at) * qd;
+            p.q_out = qp_ + static_cast<size_t>(at) * qd, p.cells_only = cells;
             prepare(p, group, stream_);
+            if (cells) {
+                at += group;
+                continue;
+            }
             a.out = q + static_cast<size_t>(at) * qd;   // over the projection's rows, which prepare() has read
             c.out = a.out;
             if (one_pass) basalt::oldgpu::gqa::attend_on_cores(c, group, !s_.prompt_once, stream_);
@@ -446,7 +449,7 @@ bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::s
             else attend(a, group, scratch_, stream_);
             at += group;
         }
-        if (!dense_.run(stream_, l.o, q, y_ + static_cast<size_t>(r0) * E, n, cores, err)) return false;
+        if (!cells && !dense_.run(stream_, l.o, q, y_ + static_cast<size_t>(r0) * E, n, cores, err)) return false;
     }
     return true;
 }
@@ -485,7 +488,7 @@ bool Stage::run_experts(const Layer& l, int rows, Rows how, std::string& err) {
     for (core::SpinWait wait; (e = cudaEventQuery(routed_ev_)) == cudaErrorNotReady;) wait();
     if (!good(e, "the routes", err)) return false;
     RoutedExperts::Call c;
-    c.layer = l.moe, c.rows = rows, c.prompt = how != Rows::decoded, c.rounded = how == Rows::long_prompt;
+    c.layer = l.moe, c.rows = rows, c.prompt = how != Rows::decoded, c.rounded = how == Rows::long_prompt || how == Rows::long_unread;
     c.ids = ids_h_, c.x = expert_in_, c.host_x = h_h_, c.out = pairs_, c.host_out = pairs_h_, c.off = off_h_;
     if (!experts_.run(c, err)) return false;
     // every block of the sum asks where its row's pairs are: for many rows that is asked on the card, where no block waits for the link
@@ -499,17 +502,21 @@ bool Stage::run_experts(const Layer& l, int rows, Rows how, std::string& err) {
 bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
     const core::OnDevice on(s_.device);
     if (rows < 1 || rows > rows_ || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
-    const bool prompt = how != Rows::decoded, cores = how == Rows::long_prompt;
+    const bool prompt = how != Rows::decoded, cores = how == Rows::long_prompt || how == Rows::long_unread;
     if (!cores && rows > kFewRows) return err = "more rows than are computed one by one", false;
     if (!prompt && rows > s_.window) return err = "more decoded rows than the window holds", false;
     if (!drain(err) || !experts_.begin(prompt, cores, err)) return false;
     decoded_ = prompt ? 0 : rows, logit_rows_ = 0;
-    const auto ahead = [&](int moe) { return !prompt || moe >= n_moe_ || experts_.read_ahead(moe, rows, err); };
+    // of a prompt's rows nobody reads the last layer leaves its cells alone
+    const size_t whole = layers_.size() - (how == Rows::long_unread && s_.last == g_.n_layers ? 1 : 0);
+    const int moe_end = whole < layers_.size() && layers_.back().moe >= 0 ? layers_.back().moe : n_moe_;
+    const auto ahead = [&](int moe) { return !prompt || moe >= moe_end || experts_.read_ahead(moe, rows, err); };
     if (!ahead(0)) return false;
     norm_rows(x_, layers_.front().attn_norm, rows, g_.n_embd, g_.rms_eps, in_, stream_);
     for (size_t i = 0; i < layers_.size(); ++i) {
         const Layer& l = layers_[i];
-        if (!attention(l, rows, pos0, cores, err)) return false;
+        if (!attention(l, rows, pos0, cores, i >= whole, err)) return false;
+        if (i >= whole) break;
         AfterAttention a;
         a.x = x_, a.y = y_, a.w_post = l.post_attn, a.ffn_norm = l.ffn_norm, a.mlp_in = in_, a.eps = g_.rms_eps;
         if (l.moe >= 0) a.pre_ffw2 = l.pre_ffw2, a.router_in = routed_, a.expert_in = expert_in_;

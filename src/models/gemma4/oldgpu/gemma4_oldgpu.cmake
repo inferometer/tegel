@@ -1,6 +1,6 @@
 # src/models/gemma4/oldgpu/gemma4_oldgpu.cmake - Gemma 4 on cards without FP8 tensor cores (sm_61, sm_75, sm_86): its own
 # kernels, their host twins, the stage of layers and the model. Included from cmake/model_libs.cmake in Tegel builds.
-add_library(gemma4_oldgpu STATIC src/models/gemma4/oldgpu/kernels.cu src/models/gemma4/oldgpu/kernels_host.cpp)
+add_library(gemma4_oldgpu STATIC src/models/gemma4/oldgpu/kernels.cu src/models/gemma4/oldgpu/attend.cu src/models/gemma4/oldgpu/kernels_host.cpp)
 target_link_libraries(gemma4_oldgpu PRIVATE core)   # device_tensor_cores
 target_include_directories(gemma4_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(gemma4_oldgpu PUBLIC ${_gpu_runtime_target})

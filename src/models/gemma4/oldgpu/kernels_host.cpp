@@ -1,10 +1,11 @@
 // src/models/gemma4/oldgpu/kernels_host.cpp - the host twins of kernels.cu: the same arithmetic in the same order from
-// row_math.hpp, so the glue and prepare() agree with the card bit for bit, and a plain reference of the attention in
-// double precision. No CUDA here.
+// row_math.hpp, so the glue, prepare() and attend() agree with the card bit for bit, and a plain reference of the attention
+// in double precision. No CUDA here.
 #include "models/gemma4/oldgpu/kernels.hpp"
 
 #include "models/gemma4/oldgpu/row_math.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -12,6 +13,7 @@
 namespace basalt::models::gemma4::oldgpu {
 namespace {
 
+using basalt::backend::expert_math::exp_any;
 using basalt::backend::expert_math::fma32;
 using row::kHeadLanes;
 using row::kLanes;
@@ -40,10 +42,18 @@ uint16_t half_bits(float f) {
     return static_cast<uint16_t>(sign | h);
 }
 
-float half_value(uint16_t h) {
+float value_of(uint16_t h) {
     const uint32_t e = (h >> 10) & 31u, m = h & 0x3ffu;
     const float v = e == 0 ? std::ldexp(static_cast<float>(m), -24) : e == 31 ? (m ? NAN : INFINITY) : std::ldexp(static_cast<float>(m | 0x400u), static_cast<int>(e) - 25);
     return (h & 0x8000u) ? -v : v;
+}
+float half_value(uint16_t h) {   // the attention's twins read each cell once a query
+    static const std::vector<float> table = [] {
+        std::vector<float> t(65536);
+        for (uint32_t i = 0; i < 65536; ++i) t[i] = value_of(static_cast<uint16_t>(i));
+        return t;
+    }();
+    return table[h];
 }
 
 }  // namespace
@@ -121,7 +131,7 @@ void prepare_host(const Prepare& p, int rows) {
     const int hd = sh.hd, h = hd / 2;
     const int items = p.q_only ? sh.n_head : sh.n_head + sh.n_kv + (sh.one ? 0 : sh.n_kv);
     for (int r = 0; r < rows; ++r)
-        for (int item = 0; item < items; ++item) {
+        for (int item = p.cells_only ? sh.n_head : 0; item < items; ++item) {
             const int64_t pos = p.pos0 + r;
             const float* x;
             const float* w = nullptr;
@@ -166,10 +176,95 @@ void prepare_host(const Prepare& p, int rows) {
         }
 }
 
-void attend_reference(const Attend& a, int rows) {
+void attend_host(const Attend& a, int rows) {
     const LayerShape& sh = a.sh;
     const int hd = sh.hd, h = hd / 2, group = sh.n_head / sh.n_kv;
     const uint16_t* K = static_cast<const uint16_t*>(sh.one ? a.kv.v : a.kv.k);
+    const uint16_t* V = static_cast<const uint16_t*>(a.kv.v);
+    std::vector<float> key(static_cast<size_t>(hd)), A, part_a;
+    for (int r = 0; r < rows; ++r) {
+        const row::Parts parts = row::parts_of(a.pos0 + r, a.seen, sh.window);
+        for (int head = 0; head < sh.n_head; ++head) {
+            const float* q = a.q + (static_cast<size_t>(r) * sh.n_head + head) * hd;
+            float* out = a.out + (static_cast<size_t>(r) * sh.n_head + head) * hd;
+            const auto cell = [&](const uint16_t* c, int64_t kp) { return c + (static_cast<size_t>(kp % a.kv.cap) * sh.n_kv + head / group) * hd; };
+            std::vector<float> part_m, part_l;
+            part_a.clear();
+            for (int c = 0; c < parts.n; ++c) {
+                float M = -INFINITY, L = 0.0f;
+                A.assign(static_cast<size_t>(hd), 0.0f);
+                for (int ti = 0; ti < parts.per; ++ti) {
+                    const int64_t base = ((parts.part0 + c) * parts.per + ti) * row::kTile;
+                    if (base > parts.last || base + row::kTile - 1 < parts.first) continue;
+                    float p[row::kTile], m = -INFINITY;
+                    for (int j = 0; j < row::kTile; ++j) {
+                        const int64_t kp = base + j;
+                        p[j] = -INFINITY;
+                        if (kp < parts.first || kp > parts.last) continue;
+                        const uint16_t* from = cell(K, kp);
+                        const float* lo = sh.one ? a.rope.lo + static_cast<size_t>(kp & 255) * h * 2 : nullptr;
+                        const float* hi = sh.one ? a.rope.hi + static_cast<size_t>(kp >> 8) * h * 2 : nullptr;
+                        float s = 0.0f;
+                        for (int i = 0; i < h; ++i) {
+                            float ka = half_value(from[i]), kb = half_value(from[i + h]);
+                            if (sh.one) {
+                                ka *= a.k_norm[i], kb *= a.k_norm[i + h];
+                                if (i < sh.rot) {
+                                    float cs, sn;
+                                    row::angle(hi[2 * i], hi[2 * i + 1], lo[2 * i], lo[2 * i + 1], cs, sn);
+                                    row::turn(ka, kb, cs, sn);
+                                }
+                            }
+                            s = fma32(q[i], ka, s);
+                            s = fma32(q[i + h], kb, s);
+                        }
+                        p[j] = s, m = std::max(m, s);
+                    }
+                    const float top = std::max(M, m), f = M == -INFINITY ? 0.0f : exp_any(M - top);
+                    for (float& x : p) x = x == -INFINITY ? 0.0f : exp_any(x - top);
+                    M = top, L = fma32(L, f, row::lanes_total(p, row::kTile));
+                    for (float& x : A) x *= f;
+                    for (int j = 0; j < row::kTile; ++j) {
+                        if (base + j < parts.first || base + j > parts.last) continue;
+                        const uint16_t* v = cell(V, base + j);
+                        for (int d = 0; d < hd; ++d) A[static_cast<size_t>(d)] = fma32(p[j], half_value(v[d]), A[static_cast<size_t>(d)]);
+                    }
+                }
+                part_m.push_back(M), part_l.push_back(L), part_a.insert(part_a.end(), A.begin(), A.end());
+            }
+            float M = -INFINITY, L = 0.0f;
+            for (const float m : part_m) M = std::max(M, m);
+            A.assign(static_cast<size_t>(hd), 0.0f);
+            for (size_t c = 0; c < part_m.size(); ++c) {
+                const float w = part_m[c] == -INFINITY ? 0.0f : exp_any(part_m[c] - M);
+                L = fma32(part_l[c], w, L);
+                for (size_t d = 0; d < A.size(); ++d) A[d] = fma32(part_a[c * A.size() + d], w, A[d]);
+            }
+            for (int d = 0; d < hd; ++d) out[d] = parts.n > 0 ? A[static_cast<size_t>(d)] / L : 0.0f;
+        }
+    }
+}
+
+void reference_key(const Attend& a, int64_t kp, int kvh, double* key) {
+    const LayerShape& sh = a.sh;
+    const int hd = sh.hd, h = hd / 2;
+    const uint16_t* cell = static_cast<const uint16_t*>(sh.one ? a.kv.v : a.kv.k) + (static_cast<size_t>(kp % a.kv.cap) * sh.n_kv + kvh) * hd;
+    for (int i = 0; i < hd; ++i) key[i] = half_value(cell[i]);
+    if (!sh.one) return;
+    for (int i = 0; i < hd; ++i) key[i] *= a.k_norm[i];
+    for (int i = 0; i < sh.rot; ++i) {
+        const float* lo = a.rope.lo + (static_cast<size_t>(kp & 255) * h + i) * 2;
+        const float* hi = a.rope.hi + (static_cast<size_t>(kp >> 8) * h + i) * 2;
+        const double c = static_cast<double>(hi[0]) * lo[0] - static_cast<double>(hi[1]) * lo[1];
+        const double s = static_cast<double>(hi[1]) * lo[0] + static_cast<double>(hi[0]) * lo[1];
+        const double x = key[i], y = key[i + h];
+        key[i] = x * c - y * s, key[i + h] = y * c + x * s;
+    }
+}
+
+void attend_reference(const Attend& a, int rows) {
+    const LayerShape& sh = a.sh;
+    const int hd = sh.hd, group = sh.n_head / sh.n_kv;
     const uint16_t* V = static_cast<const uint16_t*>(a.kv.v);
     std::vector<double> key(static_cast<size_t>(hd)), score, sum(static_cast<size_t>(hd));
     for (int r = 0; r < rows; ++r) {
@@ -181,19 +276,7 @@ void attend_reference(const Attend& a, int rows) {
             score.clear();
             double top = -INFINITY;
             for (int64_t kp = parts.first; kp <= parts.last; ++kp) {
-                const uint16_t* cell = K + (static_cast<size_t>(kp % a.kv.cap) * sh.n_kv + kvh) * hd;
-                for (int i = 0; i < hd; ++i) key[static_cast<size_t>(i)] = half_value(cell[i]);
-                if (sh.one) {
-                    for (int i = 0; i < hd; ++i) key[static_cast<size_t>(i)] *= a.k_norm[i];
-                    for (int i = 0; i < sh.rot; ++i) {
-                        const float* lo = a.rope.lo + (static_cast<size_t>(kp & 255) * h + i) * 2;
-                        const float* hi = a.rope.hi + (static_cast<size_t>(kp >> 8) * h + i) * 2;
-                        const double c = static_cast<double>(hi[0]) * lo[0] - static_cast<double>(hi[1]) * lo[1];
-                        const double s = static_cast<double>(hi[1]) * lo[0] + static_cast<double>(hi[0]) * lo[1];
-                        const double x = key[static_cast<size_t>(i)], y = key[static_cast<size_t>(i + h)];
-                        key[static_cast<size_t>(i)] = x * c - y * s, key[static_cast<size_t>(i + h)] = y * c + x * s;
-                    }
-                }
+                reference_key(a, kp, kvh, key.data());
                 double d = 0.0;
                 for (int i = 0; i < hd; ++i) d += static_cast<double>(q[i]) * key[static_cast<size_t>(i)];
                 score.push_back(d);

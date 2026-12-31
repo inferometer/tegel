@@ -11,9 +11,11 @@
 // Products are m16n8k8 with FP32 sums: eight terms each, which sm_75 and sm_86 round alike.
 #include "oldgpu/gqa_cores.hpp"
 
+#include "oldgpu/gqa_cores.cuh"
+#include "oldgpu/gqa_cores_teams.hpp"
+
 #include "basalt/core/device.hpp"
 
-#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -23,40 +25,7 @@
 namespace basalt::oldgpu::gqa {
 namespace {
 
-__device__ __forceinline__ uint32_t pack(float lo, float hi) {
-    const __half2 h = __floats2half2_rn(lo, hi);
-    return *reinterpret_cast<const uint32_t*>(&h);
-}
-__device__ __forceinline__ float2 unpack(uint32_t x) { return __half22float2(*reinterpret_cast<const __half2*>(&x)); }
-
-// Below sm_75 these are empty, and the kernel over them is never launched.
-__device__ __forceinline__ void load4(uint32_t (&r)[4], const void* p) {
-#if __CUDA_ARCH__ >= 750
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(p))));
-#endif
-}
-__device__ __forceinline__ void load4_turned(uint32_t (&r)[4], const void* p) {
-#if __CUDA_ARCH__ >= 750
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(p))));
-#endif
-}
-/// c [16][8] += a [16][8] b [8][8]. Lane (g, l) = (lane / 4, lane % 4) holds a0 = a[g][2l, 2l+1], a1 = a[g+8][2l, 2l+1],
-/// b = b[2l, 2l+1][g], c = {c[g][2l], c[g][2l+1], c[g+8][2l], c[g+8][2l+1]}.
-__device__ __forceinline__ void product(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t b) {
-#if __CUDA_ARCH__ >= 750
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b));
-#endif
-}
-
 constexpr int kJoin = 128, kMostParts = 64;
-/// The parts a few rows' keys are walked in: `keys` each on the grid of positions, `count` from part `first` on.
-struct Parts {
-    int64_t keys = 0, first = 0;
-    int count = 0;
-};
 
 /// HD the head's width, NT a warp's tiles of 8 queries, W the warps, S a step's keys, QS where the queries lie (0 in
 /// registers; 1 in shared memory; 2 in the queries' own place of the output, in the order the cores' registers take them,
@@ -534,6 +503,7 @@ void launch_512(const Cores& a, int rows, const Parts& parts, float* scratch, cu
 }
 /// A few rows: two terms.
 void launch_few(const Cores& a, int rows, const Parts& parts, float* scratch, cudaStream_t s) {
+    if (attend_in_teams(a, rows, parts, scratch, s)) return;
     const size_t most = shared_room();
     if (a.sh.hd == 128) (void) launch<128, 1, 16, 64, 0, false, true>(a, rows, parts, scratch, most, s);
     else if (a.sh.hd == 256) (void) launch<256, 1, 8, 32, 0, false, true>(a, rows, parts, scratch, most, s);

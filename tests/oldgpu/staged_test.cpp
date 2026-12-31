@@ -105,7 +105,7 @@ public:
         return open_stages(a, two ? &b : nullptr, static_cast<size_t>(chunk) * kWidth, err_);
     }
     int64_t vocab() const override { return kWidth; }
-    const FakeStage& first() const { return *first_; }
+    FakeStage& first() const { return *first_; }
     const FakeStage& last() const { return *stages_.back(); }
 };
 
@@ -141,6 +141,20 @@ void conversation(bool two) {
     expect(whole == pieces && whole == single && sw[0] == sp[0] && sw[1] == sp[1] && sw[1] == ss[1], cards + "the rows and states do not depend on the feeds");
     expect(a.position() == 300 && a.first().hows[2] == 300 && a.first().hows[1] == 0 && c.last().hows[2] == 300, cards + "every row of a long read is rounded, however few a feed has");
     expect(a.first().holds == 1 && c.first().holds == 1, cards + "the read's room is asked for once");
+
+    // a chunk whose logits nobody asks for: the stages hear it, for that feed alone
+    Model u;
+    std::vector<float> none, rest;
+    expect(u.open(two, 512, 8, 4096), cards + "open");
+    u.reading(300, true), u.no_logits();
+    expect(u.feed(t.data(), 200, true) && u.settle() && u.last().hows[3] == 200 && !u.logits(199, none), cards + "a chunk without logits, and none are given");
+    expect(u.feed(t.data() + 200, 100, true) && u.settle() && u.last().hows[2] == 100 && u.logits(99, rest) && rest == whole && u.last().state_ == sw[1], cards + "the next chunk has them again");
+    u.no_logits();
+    expect(u.feed(t.data(), 1, false) && u.last().hows[0] == 1 && u.logits(0, none), cards + "a decoded row always has its logits");
+    u.first().refuse_room = true, u.reading(100, true), u.no_logits();
+    expect(!u.feed(t.data(), 100, true), cards + "a chunk without room is refused");
+    u.first().refuse_room = false;
+    expect(u.feed(t.data(), 100, true) && u.settle() && u.last().hows[3] == 200 && u.logits(99, rest), cards + "a refused chunk takes the wish for no logits with it");
 
     // a short read is exact, a decoded window too
     Model d;

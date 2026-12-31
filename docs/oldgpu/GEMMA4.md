@@ -3,16 +3,14 @@
 An old-GPU build has a runtime of its own for Gemma 4, `src/models/gemma4/oldgpu`, with the shared kernels of `src/oldgpu`.
 The upstream runtime needs FP8 and FP4 tensor cores.
 
-**State: the 26B A4B runs and answers as llama.cpp does; it is slower than llama.cpp except for reading short prompts.**
-Run with one file, unsloth's UD-IQ2_XXS. The comparison with the reference and with llama.cpp was made on one kind of card only, two
-RTX A4000 (sm_86, 16 GB); speed was also measured on an RTX 3060, and on an RTX 2070 and an RTX 3070 with part of the experts in RAM (42 to 48 %),
-where the trial of the two ways of a written token also ran ([Measured](#measured)). The exact path (up to
-64 rows, and every written token) agrees with an independent reference layer by layer and writes llama.cpp's tokens; the
-rounded path for long prompts is inside llama.cpp's own spread between two batch sizes on the texts tried, which is a
-wide yardstick for a 2-bit file. No Gemma 4 has run on a GTX card, and on the RTX 2070 its answers were compared only among
-its own settings, not with the reference: the code compiles for sm_61 and sm_75 and its kernel test passed there before the first real
-run found two faults, so the accuracy check on sm_75 and the first run on sm_61 are owed. The 31B, the dense sizes and a file larger
-than UD-IQ2_XXS have not run either.
+**State: the 26B A4B runs, answers as llama.cpp does, and reads and writes faster than llama.cpp on the two 8 GB cards where both
+were measured with one file: a GTX 1080 and an RTX 3070, unsloth's UD-IQ4_XS, prompts of 4,096 to 32,768 tokens
+([Measured](#measured)).** With UD-IQ2_XXS on an RTX A4000 that holds every expert, an earlier commit read long prompts and wrote slower than
+llama.cpp; that comparison has not been repeated. The comparison with the reference and with llama.cpp's output was made with UD-IQ2_XXS on
+two RTX A4000 (sm_86, 16 GB). The exact path (up to 64 rows, and every written token) agrees with an independent reference layer by layer and
+writes llama.cpp's tokens; the rounded path for long prompts is inside llama.cpp's own spread between two batch sizes on the texts tried,
+which is a wide yardstick for a 2-bit file. On the RTX 2070 and the GTX 1080 the answers were compared only among its own settings and
+programs, not with the reference: the kernel test passes there, and the accuracy check is owed. The 31B and the dense sizes have not run.
 
 ## Pack
 
@@ -56,9 +54,13 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
   blocks and joined in one order, and queries, derived keys and weights are two FP16 terms each (the value and what its
   rounding left), so the result is within FP32's own error of unrounded sums and a row has the same bits alone and in a
   window.
-- **Attention in FP32** for every row on GTX cards, and on every card of a run that has one, with one order of sums.
-  This kernel gives each row blocks of its own, so each row reads all its keys again: 205 MB of cells a row in the 26B's
-  25 window layers, and 20 KB a position of depth in its five full layers (calculated from the cells' sizes).
+- **Attention in FP32** for every row on GTX cards, and on every card of a run that has one, with one order of sums
+  (`src/models/gemma4/oldgpu/attend.cu`). A block takes up to 32 queries of a key head through one part of their keys, as a matrix
+  product: keys, queries and values are staged in shared memory a slice at a time, and a read serves several sums. A score adds the
+  values in rising order, a tile's weights add up warp by warp and a value's sum takes the keys in rising order, however many rows a
+  block has, so the bits are those of the kernel before, which had a block for each row, part and head.
+- **A prompt's last layer** computes its keys and values alone where nobody asks the rows' logits (the last token of a prompt is a
+  decode window of its own; [technique 47](TECHNIQUES.md#47-a-prompts-last-layer-stops-at-the-keys-and-values)).
 - **Experts.** The router's eight of 128 a token. Up to 64 rows are computed exactly in FP32, on the card for the experts
   it holds and on the CPU for the others; longer pieces of a prompt go through the shared tier's rounded products. No
   expert is ever left out. The router's result goes to the host first and the dense MLP of the same layer is computed while
@@ -113,8 +115,7 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
 
 - The assistant drafter (Google's `mtp` GGUF): its layers read the last window and full layers' caches of the model.
 - Images, video and audio.
-- Rows that share their keys on GTX cards (the FP32 kernel reads them once a row); tensor-core attention for written
-  rows; INT8 options for K/V or scores; a journal to rewind a window layer's ring further than 64 positions (a longer
+- INT8 options for K/V or scores; a journal to rewind a window layer's ring further than 64 positions (a longer
   rewind reads the prompt again from the last saved state).
 - The output matrix's second half on the first card of a split (the last card computes all of it).
 
@@ -122,6 +123,40 @@ The dry run of the memory plan (`--gpu-plan`) gives per card the weights, the K/
 the experts it holds at both, and what is left to RAM.
 
 ## Measured
+
+### On 8 GB cards, against llama.cpp
+
+`gemma-4-26B-A4B-it-UD-IQ4_XS.gguf` (13,597,177,568 bytes), K/V in FP16, `--spec 0 --max-context 36864`, part of the experts in RAM. Every prompt read
+cold after a warm-up prompt, 128 tokens written, greedy, by the engines' own counters; tok/s of both runs of an arm. llama.cpp has the same file, prompt ids, K/V and
+context, and is shown with the settings that were its fastest of those tried on that card. The two cards had different versions of it.
+
+GTX 1080 (180 W, PCIe 3.0 x8), commit 749f44a4a, in the order before, Tegel, Tegel, llama.cpp, llama.cpp:
+
+| | reads 4,096 | 16,384 | 32,768 | writes after 4,096 | 16,384 | 32,768 |
+|---|---|---|---|---|---|---|
+| Tegel before (47b4b3fda), one run | 246 | 146 | | 33.7 | 26.6 | |
+| Tegel | 951 / 940 | 703 / 692 | 548 / 532 | 36.3 / 36.2 | 33.2 / 33.1 | 29.6 / 29.6 |
+| llama.cpp 7b923e60a, expert cache (1) | 598 / 590 | 474 / 470 | 358 / 354 | 28.4 / 28.6 | 28.3 / 28.4 | 25.4 / 25.5 |
+
+RTX 3070 (220 W, PCIe 4.0 x8), 1,321 of 3,840 experts in VRAM, three jobs of one evening: before, (3), an earlier form, the same again, (3), before; then an earlier
+form, (2), (2), another; then the commit of this table (2e0b9527d) twice. Two arms of one Tegel program were at most about 2 % apart:
+
+| | reads 4,096 | 16,384 | 32,768 | writes after 4,096 | 16,384 | 32,768 |
+|---|---|---|---|---|---|---|
+| Tegel before (47b4b3fda) | 3,190 / 3,189 | 2,385 / 2,388 | 1,812 / 1,811 | 64.1 / 62.7 | 57.8 / 57.2 | 50.9 / 50.9 |
+| Tegel | 3,778 / 3,766 | 2,984 / 2,985 | 2,353 / 2,355 | 64.8 / 64.5 | 60.6 / 60.7 | 54.6 / 54.4 |
+| llama.cpp b13759, expert cache (2) | 1,817 / 1,808 | 1,914 / 1,910 | 1,791 / 1,790 | 51.7 / 51.6 | 53.5 / 53.6 | 48.2 / 48.1 |
+| llama.cpp b13759, its own fit (3) | 1,972 / 1,962 | 2,035 / 2,065 | 1,932 / 1,943 | 16.5 / 21.6 | 16.4 / 18.9 | 16.6 / 20.9 |
+
+(1) `-cmoe -lm none --moe-cache-mib 2600 --moe-cache-cpu-share 0.8 -ub 2048 -b 2048`. (2) the same with 2,800 MiB and share 0. (3) its own fit with `-ub 4096 -b 4096`.
+Also tried, one run each at 4,096 and 16,384: its own fit with `-ub` 512, 2,048 and 4,096 on both cards, and on the RTX 3070 `--moe-cache-fit` and a share of
+0.4. On the GTX 1080 one cache size and one share were measured; a cache of 3,400 MiB or more did not fit either card.
+
+The logits of 48 written rows after 4,096 and after 16,384 tokens have the same hash before and after on the GTX 1080. On the RTX 3070 they do too (after 4,096 compared with the
+form of the kernel before the last one, efdf36793). The kernel test
+passes on the GTX 1080, an RTX 2070 SUPER, the RTX 3070, and the last two in one process. Not measured: an RTX 20 card's speed after these changes, two cards, other files.
+
+### Accuracy and speed on two RTX A4000, an earlier commit
 
 All on a rented PC with two RTX A4000 (140 W limit each), `unsloth/gemma-4-26B-A4B-it-GGUF` revision `c099eb48`,
 `gemma-4-26B-A4B-it-UD-IQ2_XXS.gguf` (9,922,480,608 bytes, sha256 `52f98e6f...2343` as the repository states), all 3,840
@@ -216,7 +251,7 @@ started on a card again (the rented cards were returned): the layout's host test
 the home pair of 8 GB cards, where the main card has no room for every expert, `auto` still takes the helper (one
 start, measured with the new form).
 
-**Where the time goes.** A kernel trace of 8,192 read and 128 written, before the ring grew (microseconds a token on
+**Where the time went, UD-IQ2_XXS on an RTX A4000, before the changes of this page's first table.** A kernel trace of 8,192 read and 128 written, before the ring grew (microseconds a token on
 the card, Tegel against llama.cpp): reading: attention of the window layers 171 against 16, of the full layers 145
 against 28, experts 79 against 144, dense products 82 against 91, router and weighted sum 63 against 29, all kernels
 587 against 387. Writing: dense products 4,599 against 3,838, experts 2,606 against 1,889, attention of the full layers
@@ -226,13 +261,13 @@ router and sum 793 against 433, all 16,026 against 11,256.
 | What is slow | Seen | Remedy | Expected (calculated, not measured) |
 |---|---|---|---|
 | Window layers of a long prompt | 64 rows a launch, 16 blocks | Done: the ring keeps 512 rows beyond the window | Measured: reading +17 % at 2,048, +19 % at 8,192, +15 % at 16,384 |
-| Full layers of a long prompt | 14.8 ms a launch of 512 rows at depth 4,000 against llama.cpp's 2.9 | Keys and values staged in shared memory, not read in place | Up to -115 us a token at 8,192: about 2,700 tok/s; more at depth |
-| Attention of written tokens | Exact FP32: 482 us a full layer and 83 us a window layer against 118 and 46 | A tensor-core kernel on RTX cards, behind the accuracy gate | Up to -2.6 ms of 16.0 ms a token at 8,192 |
+| Full layers of a long prompt | 14.8 ms a launch of 512 rows at depth 4,000 against llama.cpp's 2.9 | Done, twice on RTX cards and once on GTX cards: techniques [44](TECHNIQUES.md#44-one-attention-kernel-on-tensor-cores-for-wide-heads-written-rows-in-two-terms) and [36](TECHNIQUES.md#36-fp32-prompt-attention-in-tiles) | Measured: the first table of this section |
+| Attention of written tokens | Exact FP32: 482 us a full layer and 83 us a window layer against 118 and 46 | Done: tensor cores in two terms on RTX cards, tiles on GTX cards | One row at 8,192 keys: RTX 3070 135 us, GTX 1080 297 |
 | Dense products of a written token | 170 launches a token against 87 | Query, key and value rows from one read of the input | Up to -0.7 ms |
 | Experts of a written token | 51 and 37 us a launch against 35 and 28 | Not looked into | Up to -0.7 ms |
 | Norms after attention and MLP | 18 and 15 us a launch against 3 | Fewer barriers a row | Up to -0.6 ms |
 | Routes copied to the host in a written token | The card idles 14 us a layer between the router and the MLP (two small copies in the same stream) | The MLP in a second stream, or the routes written by a launch into page-locked memory | -0.4 ms |
-| Router of a long prompt | 40 us a token against 2 | A real matrix product (other sums: behind the gate). A kernel with the same sums a row at a time gained nothing (measured) | Up to -35 us a token |
+| Router of a long prompt | 40 us a token against 2 | Done: tiles with the same sums ([28](TECHNIQUES.md#28-a-block-keeps-its-weights-while-many-rows-pass)) | Measured on a GTX 1080: 64.5 to 19.6 us a token |
 
 **A written token's launches** (above). UD-IQ2_XXS, every expert in VRAM, `--spec 0 --max-context 16896`, prompts read cold,
 128 tokens written, tok/s of the two runs of an arm; the arms of a job in turn, there and back; every arm wrote the same
@@ -313,17 +348,17 @@ decisions fits those figures; a step's MAD is 1.1 to 2.3 % of its median.
 
 ## Owed before it is called working
 
-1. The kernel test on an RTX 20 card (sm_75) and a GTX 10 card (sm_61) with the shared Q8_0 repair, and a first run on the GTX 10
-   card; logits of short prompts equal on the three card families, and with every expert forced to the CPU.
+1. Logits of short prompts equal on the three card families, and with every expert forced to the CPU. (The kernel test passes on a GTX 1080, an
+   RTX 2070 SUPER and an RTX 3070, and the model runs on all three families.)
 2. The accuracy gate with more texts until its bound decides, and with prompts of 8,000 and 16,000 tokens; if the
    rounded prompt path does not stay inside llama.cpp's own spread there, it goes behind a flag.
-3. A file larger than UD-IQ2_XXS, the 31B and a dense size.
+3. The accuracy of a file larger than UD-IQ2_XXS (UD-IQ4_XS runs, only its speed is measured), the 31B and a dense size.
 4. Rewind and prefix reuse across the window layers' rings; park and restore.
 5. `--gpu-plan` against the peak of a long prompt.
 6. `verify_pack.py` does not know this pack's form (experts fused as gate and up, the folded router, rows left out): it
    reports problems on a correct pack.
 7. The token ids of the engine's own prompts against llama.cpp's tokenizer (every run so far fed token ids).
-8. The speed items of the table above; until then no release calls Gemma 4 fast.
+8. The comparison with llama.cpp on a card that holds every expert, again: the A4000's tables are of an earlier commit.
 
 Sources: Basalt's Gemma 4 runtime (the layer's order, the pack's keys), llama.cpp (the GGUF's names and types, its graph
 for the two folds, MIT), FlashAttention's one pass with a running softmax as Basalt's prompt attention and Tegel's Muse

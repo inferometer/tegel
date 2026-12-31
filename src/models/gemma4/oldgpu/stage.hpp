@@ -46,6 +46,7 @@ class Stage {
 public:
     using Rows = basalt::oldgpu::Feed;
     static constexpr int kPiece = Dense::kPiece;   ///< rows a layer's dense products take at once
+    static constexpr bool kKnowsUnread = true;     ///< Feed::long_unread
     static constexpr int kFewRows = 64;            ///< a prompt of at most this many has the bits of single rows
     /// Cells a window layer's ring has beyond its window. A window layer's rows are prepared and attended this many at a
     /// time: each such group writes its cells and reads its window before the next group writes over the oldest ones, so a
@@ -174,7 +175,8 @@ private:
     /// A stage that counts: what load() and buffers() would take.
     bool count(const Setup& s, std::string& err);
 
-    bool attention(const Layer& l, int rows, int64_t pos0, bool cores, std::string& err);
+    /// `cells`: the rows' keys and values alone, and nothing into y_.
+    bool attention(const Layer& l, int rows, int64_t pos0, bool cores, bool cells, std::string& err);
     /// In queue `s`: the caller ties it to the main one.
     bool mlp(const Layer& l, int rows, bool cores, cudaStream_t s, std::string& err);
     /// The router's choices on their way to the host; then, behind them, whatever the caller queues while the host waits.
