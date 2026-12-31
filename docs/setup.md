@@ -28,7 +28,7 @@ browser, as long as there is no `basalt_config.json` in Tegel's folder; with one
    each card free where it can, and unloads the model after 10 minutes without a question. By hand you can change the context, the cards,
    the memory left free, the port and, for Inkling 2 Mini and NemoChonk Nano, how many chats write at the same time, up to 8
    ([Inkling 2 Mini](oldgpu/INKLING2_KV.md#several-chats-at-once), [NemoChonk](models/mistral5.md#on-rtx-20-and-rtx-30-cards): `max-running`). More than one was run with chats
-   up to 32K only, and with NemoChonk only two at a time on two 8 GB cards. The settings are written to `basalt_config.json`. A file that is there already is never replaced without
+   up to 32K only (Inkling: up to 4 chats at 32K, 8 at 8,192 on one RTX 2070), and with NemoChonk only two at a time on two 8 GB cards. The settings are written to `basalt_config.json`. A file that is there already is never replaced without
    asking, and the old one is kept beside it.
 6. **Start.** Setup shows the command to start Tegel later, and starts it now if you like. Before that it offers to [tune](#tune), where there
    is something to tune; Enter alone means later. The page only shows the command for it. Tune asks before it keeps a setting that
