@@ -1591,8 +1591,12 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   Speed on the GTX 1080, Qwen4 35B-A3B UD-IQ4_XS, K/V in FP16, no drafter, before / after / after / before (99398d290, 54ea23814), together
   with the places filled beside the launches (5) and the first launch before the sums' tables (43): at 4,096 tokens 1,161 / 1,203 / 1,201 /
   1,162 tok/s (+3.5 %), at 16,384 1,092 / 1,133 / 1,134 / 1,093 (+3.8 %), at 32,000 1,027 / 1,070 / 1,069 / 1,027 (+4.1 %). The first 25 written
-  tokens took as long as before within 1 %, with at most one in a hundred of their experts fewer on the card; the text before was the same one. RTX cards: not measured yet.
-  Flash-Next has the same runtime and was not run.
+  tokens took as long as before within 1 %, with at most one in a hundred of their experts fewer on the card; the text before was the same one.
+  With the dense stages' joined launches (30) too, same card and flags, 8e1afdd10 / 727f44ad4 / 727f44ad4 / 8e1afdd10: at 4,096 tokens 1,154 /
+  1,200 / 1,199 / 1,154 tok/s (+3.9 %), at 16,384 1,082 / 1,134 / 1,133 / 1,081 (+4.8 %), at 32,000 1,026 / 1,078 / 1,078 / 1,025 (+5.1 %), the same
+  written ids. After a change of subject, code before text, 16,384 tokens: the first 25 written tokens took 25.97 / 25.83 / 25.80 / 25.99 ms each,
+  with 76.7 / 79.5 / 79.3 / 76.9 % of their experts on the card; text before code, 8,192 tokens: 26.35 / 25.98 / 25.97 / 25.86 ms and 77.4 / 78.4 /
+  78.2 / 77.3 %. RTX cards: not measured yet. Flash-Next has the same runtime and was not run.
 - **Not yet in the other models.** All of them read prompts through the same session, so the call reaches them. What each needs: with
   experts the last layer's MLP is skipped too, which changes the layer's heat counts and so the expert placement, to be measured on the
   first written tokens; Nemotron's last block keeps its scan state; Inkling keeps the tail rows of two conv states.
