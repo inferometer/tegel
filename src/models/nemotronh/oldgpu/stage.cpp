@@ -21,6 +21,9 @@ using basalt::oldgpu::ExpertShape, basalt::oldgpu::RowExperts, basalt::oldgpu::k
 namespace {
 
 constexpr int kF32 = 0;
+// How experts take each other's places (TECHNIQUES.md 7): a use counts half after 24 tokens, a prompt's row 0.3 of a written token.
+constexpr double kUseHalfLife = 24.0;
+constexpr double kPromptUse = 0.3;
 
 bool good(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
@@ -254,6 +257,8 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.device = s_.device;
     e.stream = stream_;
     e.cpu_share = s_.cpu_share;
+    e.half_life = kUseHalfLife;
+    e.prompt_use = kPromptUse;
     for (const auto& [layer, expert] : s_.ranked)
         if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);
     if (s_.lends) e.own_rows = kPiece, e.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
