@@ -291,6 +291,7 @@ void inside(Chat& c, int n) {
         return true;
     });
     if (under_way) under_way->land();
+    check(!made.empty(), "a read of several chunks has checkpoints inside");
     for (size_t i = 0; i < made.size(); ++i)
         same(held[i]->p, made[i], "checkpoint " + std::to_string(i + 1) + " inside a read");
     std::printf("%-44s %zu checkpoints%s\n", ("a read of " + std::to_string(n) + " tokens").c_str(), made.size(), left().c_str());
@@ -306,7 +307,7 @@ int run_session(CommonOptions&, core::ModelFile&, const model::ModelAdapter&, mo
     must(s.prepare(), "the session");
     std::printf("after the load%s\n", left().c_str());
     Chat c{s, {}, 0, {}, {}};
-    c.text.resize(12000);
+    c.text.resize(22000);
     for (size_t i = 0; i < c.text.size(); ++i) c.text[i] = static_cast<int32_t>(1000 + (i * 7919 + i * i * 31) % 40000);
     constexpr int kRead = 3000;
     c.read(0, kRead, false);
@@ -359,7 +360,7 @@ int run_session(CommonOptions&, core::ModelFile&, const model::ModelAdapter&, mo
                 must(s.decode_batch(both, r, 2), "a pass of two chats");
             });
     }
-    inside(c, 8000);
+    inside(c, 18000);                    // two chunks of the longest size and a rest
     c.back();
     // last: the cells before the checkpoint go
     Locked host(c.state.size());
@@ -375,7 +376,7 @@ int run_session(CommonOptions&, core::ModelFile&, const model::ModelAdapter&, mo
 
 int main(int argc, char** argv) {
     std::vector<std::string> words(argv, argv + argc);
-    words.insert(words.begin() + 1, {"--serve", "--max-context", "16384"});
+    words.insert(words.begin() + 1, {"--serve", "--max-context", "24576"});
     std::vector<char*> args;
     for (std::string& w : words) args.push_back(w.data());
     const int code = basalt::program::generate::run(static_cast<int>(args.size()), args.data());
