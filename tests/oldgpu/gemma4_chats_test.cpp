@@ -1,7 +1,8 @@
 // tests/oldgpu/gemma4_chats_test.cpp - several conversations in one runtime on the cards, over a small made-up model with
 // routed experts of which some are in RAM: each one's logits are those it has in a runtime of its own whoever shares its
-// passes, a checkpoint that is on its way while a pass writes over its rings has the bytes of its call, and a conversation
-// that leaves the card gives its room to the others. Needs a GPU; with two the layers are also divided.
+// passes, a checkpoint that is on its way while a pass writes over its rings has the bytes of its call, one that is cancelled
+// leaves the others as they were, and one that leaves the card gives its room to them. Needs a GPU; with two the layers are
+// also divided, so that each card in turn is the one whose room the conversations share.
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/device.hpp"
 #include "models/gemma4/oldgpu/stage.hpp"
@@ -106,8 +107,9 @@ private:
 
 class Runtime final : public basalt::oldgpu::Staged<Stage> {
 public:
-    /// `held`: of the experts, beside the room that the K/V and long chunks take of them.
-    bool open(const Toy& toy, int chats, const std::vector<int>& devices, double held) {
+    /// `held`: of the experts, beside the room that the K/V and long chunks take of them; below 0: less than that room.
+    /// `cut`: the first layer of the second card, if there is one.
+    bool open(const Toy& toy, int chats, const std::vector<int>& devices, int cut, double held) {
         const auto& g = toy.pack.geo;
         Stage::Setup a;
         a.pack = &toy.pack, a.file = toy.file.data();
@@ -123,13 +125,13 @@ public:
             for (int l = 0; l < g.n_layers; ++l) a.ranked.emplace_back(l, e);
         a.device = devices.front();
         Stage::Setup b = a;
-        if (devices.size() > 1) a.last = b.first = 2, b.device = devices[1];
+        if (devices.size() > 1) a.last = b.first = cut, b.device = devices[1];
         for (Stage::Setup* s : {&a, &b}) {
             Stage::Need n;
             size_t free = 0, all = 0;
             cudaSetDevice(s->device);
             if (!Stage::need(*s, n, err_) || cudaMemGetInfo(&free, &all) != cudaSuccess) return false;
-            const uint64_t taken = n.kv_start + n.weights + n.buffers + static_cast<uint64_t>(held * static_cast<double>(n.expert_bytes));
+            const uint64_t taken = n.kv_start + n.weights + n.buffers + static_cast<uint64_t>(static_cast<int64_t>(held * static_cast<double>(n.expert_bytes)));
             s->keep_free = free > taken ? free - taken : 0;
         }
         cudaSetDevice(a.device);
@@ -189,15 +191,17 @@ std::vector<uint8_t> rings(Runtime& m, size_t i, std::vector<core::DeviceRegion>
     return v;
 }
 
-void run(const Toy& toy, const std::vector<int>& devices) {
+/// `cut`, `held`: Runtime::open's. `shares`: the card with experts enough for the conversations' K/V to grow into their places, one
+/// whole context's room for all. On a card with fewer every conversation has its whole K/V from the start, and none is refused.
+void run(const Toy& toy, const std::vector<int>& devices, int cut, int shares, double held = 0.0) {
     constexpr int kChats = 4;
     const int prompt[kChats] = {1500, 40, 700, 130};
     Runtime m, alone[kChats];
-    if (!check(m.open(toy, kChats, devices, 0.0) && m.shares(), "four conversations open", m.error())) return;
+    if (!check(m.open(toy, kChats, devices, cut, held) && m.shares(), "four conversations open", m.error())) return;
     std::vector<float> got, want;
     bool ok = true;
     for (int c = 0; c < kChats; ++c) {
-        ok = check(alone[c].open(toy, 1, devices, 0.05 * c), "one opens", alone[c].error()) && ok;
+        ok = check(alone[c].open(toy, 1, devices, cut, 0.05 * c), "one opens", alone[c].error()) && ok;
         ok = ok && read(alone[c], text(c, prompt[c]), want) && m.select(c) && read(m, text(c, prompt[c]), got) && same(got, want) && std::set<float>(got.begin(), got.end()).size() > got.size() / 2;   // not all at the cap
     }
     if (!check(ok, "each prompt has the logits it has alone", m.error())) return;
@@ -224,6 +228,18 @@ void run(const Toy& toy, const std::vector<int>& devices) {
         ok = pass({who.begin(), who.begin() + 1 + static_cast<int>(rng() % 4)});
     }
     check(ok, "80 passes of one to four conversations in any order have the logits of each alone", m.error());
+
+    // cancelled between two passes: the others write on, and its next turn is read while they do
+    const auto turn = [&](int c, const std::vector<int32_t>& t) { return m.select(c) && read(m, t, got) && read(alone[c], t, want) && same(got, want); };
+    ok = ok && pass({0, 1, 2, 3}) && pass({3, 0, 1}) && pass({1, 0, 3}) && turn(2, text(7, 600)) && pass({2, 0, 3, 1});
+    check(ok, "a conversation cancelled between two passes leaves the others as alone and has its next turn", m.error());
+    // cancelled inside a chunk of its read: what it had is lost, the others' is not
+    std::atomic<int> asked{0};
+    m.stop_when([&] { return ++asked > 2; });
+    ok = ok && m.select(2) && !read(m, text(8, 2000), got) && m.error() == model::kReadStopped;
+    m.stop_when({});
+    ok = ok && m.settle() && pass({1, 3, 0}) && m.select(2) && (m.trim(0), m.reset()) && alone[2].reset() && turn(2, text(8, 700)) && pass({0, 2, 1, 3});
+    check(ok, "one whose read is stopped inside a chunk does too, and a new one takes its place", m.error());
 
     // a window of one between the passes, and cut
     const std::vector<int32_t> w = {7, 77, 777, 1007};
@@ -281,8 +297,10 @@ void run(const Toy& toy, const std::vector<int>& devices) {
     check(ok, "and brought back it goes on with the same logits");
 
     // one context's room for all of them
-    ok = m.select(0) && m.hold(7000) && m.select(1) && !m.hold(5000) && m.refused();
-    check(ok, "a conversation is refused the room another one has: " + m.error());
+    ok = m.select(0) && m.hold(7000) && m.select(1);
+    const bool refused = ok && !m.hold(5000) && m.refused();
+    ok = refused && m.error().find("on CUDA" + std::to_string(shares) + ":") != std::string::npos;
+    check(ok, "a conversation is refused the room another one has on card " + std::to_string(shares), refused ? m.error() : "it was not refused");
     ok = ok && m.select(0) && (m.trim(0), m.select(1)) && m.hold(5000);
     check(ok, "and has it once that one left the card", m.error());
     for (int i = 0; i < 20 && ok; ++i) ok = pass({1, 3, 2});
@@ -297,8 +315,11 @@ int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return std::puts("no CUDA device: skipped"), 77;
     const Toy toy;
-    for (int d = 0; d < n; ++d) std::printf("card %d\n", d), run(toy, {d});
-    if (n > 1) std::printf("cards 0 and 1\n"), run(toy, {0, 1});
+    for (int d = 0; d < n; ++d) std::printf("card %d\n", d), run(toy, {d}, 0, d);
+    // the K/V of layers 2 and 4 grows: both on the second card, with room for not quite all of its experts; then one on each
+    // card, where the second one's experts are too few to share
+    if (n > 1) std::printf("cards 0 and 1, cut at layer 1\n"), run(toy, {0, 1}, 1, 1, -0.25);
+    if (n > 1) std::printf("cards 0 and 1, cut at layer 3\n"), run(toy, {0, 1}, 3, 0);
     std::puts(failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

@@ -249,6 +249,7 @@ private:
     bool feed_ram_form_ = false;                 ///< this feed's uploaded experts lie in RAM's form on the card
     int64_t slots_ = 0;                          ///< every card's places, the main card's first, those the K/V has taken included
     int64_t taken_ = 0, taken_most_ = 0;         ///< the places the K/V has now, and at the full context
+    int64_t kv_floor_ = 0;                       ///< the main card's bytes of places that no K/V takes
     enum class Loan { None, Chunk, Pictures };
     /// Gives the last places to a long chunk's buffers of `need` bytes or to the picture encoder, or back to the experts.
     bool lend(Loan to, uint64_t need, int ring, std::string& err);

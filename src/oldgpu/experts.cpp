@@ -41,7 +41,7 @@ void RoutedExperts::close() {
     }
     apart_.clear(), lent_at_ = nullptr, loan_ = Loan::None, lent_now_ = 0, ring_now_ = -1, lent_begin_ = 0, picture_at_ = nullptr, picture_room_ = 0;
     ram_.close();
-    slots_ = taken_ = taken_most_ = n_layers_ = 0, held_bytes_ = 0;
+    slots_ = taken_ = taken_most_ = kv_floor_ = n_layers_ = 0, held_bytes_ = 0;
     owner_.clear(), landing_.clear(), missed_.clear(), blobs_.clear(), arriving_.clear(), share_.clear();
     moved_ = false, timed_rows_ = 0;
     heat_ = {};
@@ -221,7 +221,7 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
         if (tail > 0 && !s_.kv_pool->hold_floor(s_.kv_pool->reservoir.owned_bytes(), err)) return false;   // what the K/V has stays the program's
         if (!side.card.fill(from, n_layers_, n_expert_, err, tail)) return false;
         const int32_t end = static_cast<int32_t>(tail > 0 ? places_in(side.card.cache(), side.card.cache().mapped_bytes() - tail) : side.card.places());
-        if (tail > 0) taken_most_ = side.card.places() - end, side.lent_from = side.lent_to = side.first + end;
+        if (tail > 0) kv_floor_ = side.card.cache().mapped_bytes() - tail, taken_most_ = side.card.places() - end, side.lent_from = side.lent_to = side.first + end;
         if (const int64_t need = static_cast<int64_t>(lent_on(i)); need > 0) {
             uint8_t* at = nullptr;
             if (apart[i]) {
@@ -326,12 +326,6 @@ bool RoutedExperts::hold_kv(int64_t positions, bool give_back, bool& refused, st
     if (!moves_kv(positions, give_back, kv, left)) return true;
     ExpertSide& side = *sides_[0];
     core::ExpertCache& places = side.card.cache();
-    // with several K/Vs the places below those one whole context's K/V takes never leave: a long chunk's buffers lie there
-    if (const int64_t want = kv_step(positions, s_.kv_positions); !s_.more_kv.empty() && want > kv->backed() &&
-        end_of(0) - places_in(places, places.mapped_bytes() - static_cast<int64_t>(kv->growth(want))) > taken_most_) {
-        refused = true;
-        return err = "the conversations' K/V together would pass one whole context's room on the card", false;
-    }
     const core::OnDevice on(side.device());
     // nothing may be on its way into a place or out of one; a long chunk's buffers lie before the places that move
     if (!good(cudaStreamSynchronize(side.stream()), "the experts' work", err) || !settle_arrivals(err) || !land(true, err)) return false;
@@ -339,6 +333,7 @@ bool RoutedExperts::hold_kv(int64_t positions, bool give_back, bool& refused, st
     int64_t from = all - taken_;   // the first place without an expert afterwards
     KvMove m;
     m.want = kv_step(positions, s_.kv_positions), m.stream = side.stream(), m.log = s_.log;
+    if (!s_.more_kv.empty()) m.floor = kv_floor_;   // a long chunk's buffers lie below it
     m.lend = [&](int64_t at) {
         from = at;
         heat_.lend(at, all);
