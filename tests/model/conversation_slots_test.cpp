@@ -188,7 +188,9 @@ int main() {
     int32_t apart[7] = {-3, -3, -3, -3, -3, -3, -3};
     check(windows(single, true, apart, passes) && passes == 0, "windows longer than a pass takes are no pass");
     check(std::equal(want, want + 7, apart), "and have the same picks");
-    check(s->batch_rows() == 0, "a session that is not a slot's has no batch");
+    const auto of_slot = make_slot_session(*b, single, 1, "fp16");
+    check(of_slot->batch_session_rows() == 1 && of_slot->max_window() == 4 && of_slot->round_rows(3) == 3, "the server learns that a pass takes one row of a session and its own windows are longer");
+    check(s->batch_rows() == 0 && s->batch_session_rows() == 0, "a session that is not a slot's has no batch");
 
     if (failures) return std::printf("%d failed\n", failures), 1;
     std::printf("conversation_slots_test: all passed\n");

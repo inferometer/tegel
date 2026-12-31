@@ -411,6 +411,8 @@ int run_batch_plan_test() {
     check(batch_groups({10, 8, 6}, 16) == Groups{{0, 2}, {1}}, "first fit: a later window fills the first group");
     check(batch_groups({1, 16, 1}, 16) == Groups{{0, 2}, {1}}, "first fit skips a window that does not fit");
     check(batch_groups({}, 16).empty(), "no windows, no groups");
+    check(batch_groups({1, 4, 1, 8, 1}, 8, 64, 1) == Groups{{0, 2, 4}, {1}, {3}}, "one row of a session at most: longer windows run alone, the single rows together");
+    check(batch_groups({1, 1, 1}, 2, 64, 1) == Groups{{0, 1}, {2}}, "single rows past the cap take another batch");
     {
         // More than kWindowSegsMax windows with room in `cap` must split so no group exceeds kWindowSegsMax segments.
         const size_t kMax = (size_t) basalt::kernels::kWindowSegsMax;
@@ -599,6 +601,15 @@ int run_batch_plan_test() {
         drop.observe(100, 100.0 / 0.28);
         drop.draft(1);
         check(retried && !drop.draft(4), "SpecPolicy: lone slot during a retry closes it cleanly");
+        basalt::program::serve::SpecPolicy apart;   // windows in turn pay with two slots and not with four, in turns of 40 rounds
+        int two = 0, four = 0;
+        for (int i = 0; i < 1280; ++i) {
+            const int slots = i / 40 % 2 == 0 ? 2 : 4;
+            const bool d = apart.in_turn(slots);
+            (slots == 2 ? two : four) += d;
+            apart.observe(100, 100.0 / (d ? 0.30 : slots == 2 ? 0.25 : 0.40));
+        }
+        check(two > 640 * 3 / 4 && four < 640 / 4, "SpecPolicy: windows in turn are judged for each number of slots");
     }
 
     {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor

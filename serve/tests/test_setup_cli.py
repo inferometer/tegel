@@ -10,7 +10,7 @@ from serve.tests.test_setup import drafts, hub, pc, posix  # noqa: F401 - fixtur
 @posix
 def test_the_terminal_asks_and_starts(pc, tmp_path, monkeypatch, capsys):
     (tmp_path / "basalt_config.json").write_text("mine")
-    answers = iter(["x", "1", "", "", "4", "16k", "16384", "", "", "", "", "", "", ""])
+    answers = iter(["x", "1", "", "", "4", "16k", "16384", "", "", "", "", "", "", "", ""])   # one of them for how many chats write at once
     started = []
     monkeypatch.setattr(setup_cli, "ask", lambda q: next(answers))
     monkeypatch.setattr(setup_cli.os, "execv", lambda path, words: started.append(words))

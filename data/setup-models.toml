@@ -54,6 +54,8 @@ repo = "unsloth/Qwen4-35B-A3B-GGUF"
 revision = "b068eeccbecff93347583944ec4d42bca763b8ce"
 licence = "apache-2.0"
 takes = { context-kib = 21.9, history-kib = 20, card-mib = 584, lent-mib = 410 }
+# card-mib: 125 experts a further chat between two and four chats on an RTX 3070, 32,768 tokens, fp16, with the drafter (188 MiB without)
+chats = { most = 4, card-mib = 204, measured = "on one 8 GB card with chats of up to 32,768 tokens", drafter = "on one 8 GB card the drafter takes room from several chats: with it, four at once wrote no more in all than one after the other" }
 disk = { state-mib = 63 }
 convert = ["--compat-bf16", "--no-vision", "--name", "Qwen4-35B-A3B"]
 two-cards = "split"

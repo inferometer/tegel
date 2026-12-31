@@ -378,7 +378,13 @@ def test_several_chats_are_offered_where_the_runtime_writes_them_together():
     def fields(name, *cards):
         settings = {**table.presets(by_id(name), report(*cards))[0]["settings"], "port": 8080}
         return settings, table.details(by_id(name), cards, settings)
-    assert not any(f["key"] == "max-running" for f in fields("qwen4/UD-IQ4_XS", R3070)[1])
+    assert not any(f["key"] == "max-running" for f in fields("muse/GSQ-RCO-IQ3_S", R3070)[1])
+    qwen = next(f for f in fields("qwen4/UD-IQ4_XS", R3070)[1] if f["key"] == "max-running")
+    assert (qwen["value"], qwen["max"]) == (1, 4) and "0.2 GB" in qwen["label"] and "measured on one 8 GB card" in qwen["label"]
+    def label(*cards, **more):
+        return next(f for f in table.details(by_id("qwen4/UD-IQ4_XS"), cards, {**fields("qwen4/UD-IQ4_XS", *cards)[0], **more}) if f["key"] == "max-running")["label"]
+    assert "the drafter takes room" in label(R3070, mtp="d.basalt") and "the drafter takes room" not in label(R3070) + label(R3070, R2070, mtp="d.basalt")
+    assert "chats" not in table.with_pictures(by_id("qwen4/UD-IQ4_XS"))   # its runtime reads pictures with one chat only
     settings, offered = fields("inkling2/IQ4_NL", R3070)
     field = next(f for f in offered if f["key"] == "max-running")
     assert (field["value"], field["max"]) == (1, 4) and "0.6 GB" in field["label"]

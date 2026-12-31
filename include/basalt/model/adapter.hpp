@@ -261,6 +261,10 @@ public:
     virtual int prefill_mixed_chunk_rows() const { return 0; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
+    /// The most rows one session brings to a decode_batch of several; a longer window runs alone. 0: what batch_rows() leaves.
+    /// Where a session's own windows are longer, a round runs either every session's window in its turn or a row of each
+    /// together, whichever gave more tokens a ms at that many running slots.
+    virtual int batch_session_rows() const { return 0; }
     /// The rows one batch window may hold: what decode_batch accepts. A model whose packing cap (batch_rows) can move between
     /// a round's planning and its window returns the larger one here.
     virtual int batch_capacity() const { return batch_rows(); }
