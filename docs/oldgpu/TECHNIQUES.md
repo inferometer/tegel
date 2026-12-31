@@ -1372,7 +1372,7 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   waits for every read it uses, so one read at a time inside the loop leaves the card idle. A position in a ring is computed once a step, not
   with a 64-bit modulo a cell.
 - **When:** FP32 attention over a long cache: prompts on GTX 10 and GTX 16 cards, and on every card of a run that has one (14).
-- **Where:** `next.fetch()` in `src/oldgpu/attend.cu` (27B), `read(k0 + kTileKeys)` in Nemotron's `prompt_kernel`, `ahead[]` in
+- **Where:** `next.fetch()` in `src/oldgpu/attend.cu` (27B), `read(k0 + kTileKeys)` in Nemotron's `prompt_kernel`, `bring[]` in
   `src/models/inkling2/oldgpu/attend.cu`.
 - **Measured,** Inkling 2 Mini on a GTX 1080 (PCIe 3.0 x8, 180 W): the kernel alone 80.8 to 37.6 ms for 512 rows at position 7,600. A cold prompt of
   1,999 tokens read 17 % faster (7,737 to 6,593 ms), one of 8,191 tokens 29 % faster (35.4 to 27.4 s). Same bits. More threads a block without
@@ -1421,7 +1421,20 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   window layer 4.68 to 3.69 ms, a full layer over 8,000 keys 30.0 to 25.7 ms, over 32,000 keys 114.7 to 99.0 ms; RTX 2070 SUPER 4.15 to 3.01,
   26.6 to 21.2 and 103 to 81.7 ms; RTX 3070 2.04 to 1.66, 13.3 to 11.8 and 50.9 to 45.5 ms. Same bits. Inkling 2 Mini on the GTX 1080, a cold
   prompt of 8,190 tokens: 15.6 and 15.4 s to 14.5 and 14.4 s. Twice the threads a block were slower (5.3 ms for the window layer).
-  What the kernel still is: 37 % of its instructions are multiply-adds, and it runs them at about a fifth of the card's FP32 rate.
+  At that point 37 % of its instructions were multiply-adds, and it ran them at about a fifth of the card's FP32 rate.
+- **Fewer reads of shared memory a sum, Inkling 2 (108daf1df):** that kernel still read four bytes of shared memory for every multiply-add, as
+  Muse's did before its tiles (36): a lane had one key for its scores and one dimension for its values. Now a lane has a key of each of three
+  tiles of 32, so a read of four of a query's values serves three keys, and four dimensions of the values, so a read of four weights serves
+  four sums. A warp has rows of its own from their scores to their output, so only the cells pass between warps, with four barriers for 96 keys
+  where 32 had four, and the values are staged like the keys, in the same place, and asked for while the scores are made. Unlike in (36) no sum
+  changes its order: a score is one lane's sum over the dimensions, an output one lane's over the keys, and the online softmax goes from tile
+  to tile. Same bits over FP16 and int8 cells. Kernel alone, GTX 1080, 512 rows: a window layer 3.63 to 2.31 ms, a full layer over 8,000 keys
+  25.3 to 16.0 ms, over 32,000 keys 97.3 to 61.2 ms; int8 cells 3.9 to 2.9, 28.0 to 20.7 and 108 to 80 ms. The model is under
+  [Inkling's output](INKLING2.md#output). Not timed on an RTX card, which runs this kernel only beside a GTX card.
+  Other shapes with the same bits, ms over 32,000 keys: 8 tokens, 8 warps and two tiles 65.4, one tile 79.5; 4 warps with two tiles 71.3; 12
+  tokens, 12 warps, two tiles 63.6; 16 tokens, 8 warps, one tile 64.6; 2 warps 209, where nothing covers a warp's waits. FP16 values made FP32
+  by a 16-bit product and a mask in place of the card's conversion, which runs at a quarter of its rate, were slower (69.6 against 67.1):
+  more instructions, and the conversion runs beside the sums.
 - **How to find it** on a card without counters: time the kernel alone with the reads moved, bits frozen by a hash of the old kernel's outputs.
 - **Addresses and the bias table, Inkling 2 (855325e68):** the same kernel computed every cell's address as a 64-bit product, ten instructions on
   sm_61, which has no 32-bit multiplier, and its relative bias read 16 table values from the card's memory for every row and key, each lane of a
