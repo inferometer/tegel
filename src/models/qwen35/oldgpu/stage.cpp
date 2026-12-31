@@ -253,8 +253,9 @@ bool Stage::buffers(std::string& err) {
     if (!counting_ && !dense_.open(dense_room_, err)) return false;
     if (last()) {
         const size_t vocab = static_cast<size_t>(g.n_vocab);
-        if (!room(hidden_, R * E, what, err) || !room(logits_, W * vocab, what, err) || !room(best_, W, what, err) || !room(log_chance_, W, what, err) ||
-            !host_room(logits_h_, vocab, err) || !host_room(best_h_, W, err) || !host_room(log_chance_h_, W, err))
+        const size_t H = std::max(W, nchats);   // a fused pass's one row a conversation; W for one conversation
+        if (!room(hidden_, R * E, what, err) || !room(logits_, H * vocab, what, err) || !room(best_, H, what, err) || !room(log_chance_, H, what, err) ||
+            !host_room(logits_h_, vocab, err) || !host_room(best_h_, H, err) || !host_room(log_chance_h_, W, err))
             return false;
         if (s_.mtp && (!room(carried_, E, what, err) || !room(next_, P * E, what, err) || !room(draft_x_, P * E, what, err) || !room(draft_update_, W * E, what, err) ||
                           !room(draft_out_, E, what, err) || !room(draft_logits_, static_cast<size_t>(draft_head_.n_out), what, err)))
@@ -446,6 +447,83 @@ bool Stage::attention(const Layer& l, float* out, int rows, int64_t pos0, bool c
     return dense_.run(stream_, l.o, o, out, rows, cores, err);
 }
 
+float* Stage::state_slot(int slot, const Layer& l) const {
+    const int which = slot == chat_ ? now_ : chats_[static_cast<size_t>(slot)]->now;
+    const float* base = slot == chat_ ? gdn_state_[which] : chats_[static_cast<size_t>(slot)]->gdn_state[which];
+    return const_cast<float*>(base) + static_cast<size_t>(l.state) * gdn_.state_floats();
+}
+
+float* Stage::history_slot(int slot, const Layer& l) const {
+    const int which = slot == chat_ ? now_ : chats_[static_cast<size_t>(slot)]->now;
+    const float* base = slot == chat_ ? gdn_history_[which] : chats_[static_cast<size_t>(slot)]->gdn_history[which];
+    return const_cast<float*>(base) + static_cast<size_t>(l.state) * gdn_.history_floats();
+}
+
+attention_ops::Cache Stage::cache_slot(int slot, int i) const {
+    if (!grows_) {
+        const size_t at = static_cast<size_t>(i) * attention_ops::Cache::values(attn_.kv_heads, s_.context, cells_form());
+        uint16_t* base_k = slot == chat_ ? kv_k_ : chats_[static_cast<size_t>(slot)]->kv_k;
+        uint16_t* base_v = slot == chat_ ? kv_v_ : chats_[static_cast<size_t>(slot)]->kv_v;
+        return {base_k + at, base_v + at, s_.context, 0, 0, cells_form()};
+    }
+    const size_t h = static_cast<size_t>(i) * static_cast<size_t>(attn_.kv_heads);
+    const std::vector<uint16_t*>& keys = slot == chat_ ? head_k_ : chats_[static_cast<size_t>(slot)]->head_k;
+    const std::vector<uint16_t*>& values = slot == chat_ ? head_v_ : chats_[static_cast<size_t>(slot)]->head_v;
+    attention_ops::Cache c{keys[h], values[h], s_.context, 0, 0, cells_form()};
+    const auto apart = [](const uint16_t* a, const uint16_t* b) { return (reinterpret_cast<intptr_t>(b) - reinterpret_cast<intptr_t>(a)) / static_cast<intptr_t>(sizeof(uint16_t)); };
+    if (attn_.kv_heads > 1) c.k_next = apart(keys[h], keys[h + 1]), c.v_next = apart(values[h], values[h + 1]);
+    return c;
+}
+
+bool Stage::recurrent_slots(const Layer& l, float* out, int rows, const SlotRow* at, std::string& err) {
+    const size_t n = static_cast<size_t>(rows), C = static_cast<size_t>(gdn_.channels()), V = static_cast<size_t>(gdn_.width()), HV = static_cast<size_t>(gdn_.v_heads);
+    float* raw = work_;
+    float* z = raw + n * C;
+    float* o = z + n * V;
+    float* h = o + n * V;
+    float* ab = h + n * C;
+    if (!dense_.run(stream_, l.qkv, normed_, raw, rows, false, err) || !dense_.run(stream_, l.z, normed_, z, rows, false, err, true) ||
+        !dense_.run(stream_, l.ab, normed_, ab, rows, false, err, true))
+        return false;
+    for (int r = 0; r < rows; ++r) {
+        const int slot = at[r].slot;
+        float* raw_r = raw + static_cast<size_t>(r) * C;
+        float* z_r = z + static_cast<size_t>(r) * V;
+        float* o_r = o + static_cast<size_t>(r) * V;
+        float* h_r = h + static_cast<size_t>(r) * C;
+        float* ab_r = ab + static_cast<size_t>(r) * 2 * HV;
+        float* st = state_slot(slot, l);
+        float* hi = history_slot(slot, l);
+        gdn::inputs(gdn_, l.gdn, raw_r, hi, 1, h_r, stream_);
+        gdn::history(gdn_, raw_r, hi, 1, hi, stream_);
+        gdn::scan(gdn_, l.gdn, h_r, ab_r, st, st, 1, o_r, stream_);
+        gdn::close(gdn_, l.gdn, z_r, 1, o_r, stream_);
+    }
+    return dense_.run(stream_, l.out, o, out, rows, false, err);
+}
+
+bool Stage::attention_slots(const Layer& l, float* out, int rows, const SlotRow* at, std::string& err) {
+    const size_t n = static_cast<size_t>(rows), width = static_cast<size_t>(attn_.heads) * attention_ops::kDim, kv = static_cast<size_t>(attn_.kv_heads) * attention_ops::kDim;
+    float* k = work_;
+    float* v = k + n * kv;
+    float* qg = v + n * kv;
+    float* q = qg + n * 2 * width;
+    float* o = q + n * width;
+    if (!dense_.run(stream_, l.k, normed_, k, rows, false, err) || !dense_.run(stream_, l.v, normed_, v, rows, false, err, true) ||
+        !dense_.run(stream_, l.q, normed_, qg, rows, false, err, true))
+        return false;
+    for (int r = 0; r < rows; ++r) {
+        const int slot = at[r].slot;
+        const int64_t pos = at[r].pos;
+        const attention_ops::Cache cache = cache_slot(slot, l.state);
+        attention_ops::store(attn_, cache, k + static_cast<size_t>(r) * kv, v + static_cast<size_t>(r) * kv, l.k_norm, pos, 1, stream_);
+        attention_ops::queries(attn_, qg + static_cast<size_t>(r) * 2 * width, l.q_norm, pos, 1, q + static_cast<size_t>(r) * width, stream_);
+        attention_ops::attend(attn_, cache, q + static_cast<size_t>(r) * width, qg + static_cast<size_t>(r) * 2 * width, pos, 1, false, attend_scratch_,
+                              o + static_cast<size_t>(r) * width, stream_);
+    }
+    return dense_.run(stream_, l.o, o, out, rows, false, err);
+}
+
 bool Stage::mlp(const Layer& l, float* out, int rows, bool cores, std::string& err) {
     Mlp m = l.mlp;
     if (l.hosted >= 0 && !cores && rows <= s_.window) {
@@ -517,6 +595,47 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, bool unrea
     add_norm(x_, owed ? update_ : nullptr, output_norm_, rows, g.n_embd, g.eps, hidden_, stream_, 0, invalid_.card());
     forward_pos_ = pos0, forward_rows_ = rows;
     return carried_ == nullptr || good(cudaMemcpyAsync(carried_, hidden_ + static_cast<size_t>(rows - 1) * E, E * 4, cudaMemcpyDeviceToDevice, stream_), "the last row", err);
+} catch (const std::exception& e) {
+    err = e.what();
+    return false;
+}
+
+bool Stage::forward_slots(int rows, const SlotRow* at, std::string& err) try {
+    const core::OnDevice on(s_.device);
+    const dense::Geometry& g = s_.pack->geo;
+    if (rows < 1 || rows > static_cast<int>(chats_.size()) || rows > kFewRows) return err = "a fused pass outside its conversations or rows", false;
+    if (windows()) return err = "fused written passes run without decoded windows", false;
+    for (int r = 0; r < rows; ++r)
+        if (at[r].slot < 0 || at[r].slot >= static_cast<int>(chats_.size()) || at[r].pos < 0 || at[r].pos + 1 > s_.context)
+            return err = "a fused row outside its conversation or context", false;
+    const bool routes = moe();
+    // the experts decoded tokens missed take their places now (no prompt's read-ahead for written rows)
+    if (routes && (!drain(err) || !ready(rows, err) || !experts_.begin(false, false, err))) return false;
+    if (!invalid_.none(err)) return false;
+    bool owed = false;
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        const Layer& l = layers_[i];
+        for (int r = 0; r < rows; r += kPiece) {
+            const int n = std::min(kPiece, rows - r);
+            float* x = x_ + static_cast<size_t>(r) * g.n_embd;
+            float* update = update_ + static_cast<size_t>(r) * g.n_embd;
+            add_norm(x, owed ? update : nullptr, l.attn_norm, n, g.n_embd, g.eps, normed_, stream_, 0, invalid_.card());
+            // the rows are a few written ones: exact arithmetic; a fused pass has rows <= 8
+            if (!(l.recurrent ? recurrent_slots(l, update, n, at + r, err) : attention_slots(l, update, n, at + r, err))) return false;
+            if (routes) continue;
+            add_norm(x, update, l.ffn_norm, n, g.n_embd, g.eps, normed_, stream_, 0, invalid_.card());
+            if (!mlp(l, update, n, false, err)) return false;
+        }
+        if (routes) {
+            add_norm(x_, update_, l.ffn_norm, rows, g.n_embd, g.eps, h_, stream_, 0, invalid_.card());
+            if (!routed(l, update_, rows, Rows::window, err)) return false;
+        }
+        owed = true;
+    }
+    if (routes) experts_.end(rows);
+    add_norm(x_, owed ? update_ : nullptr, output_norm_, rows, g.n_embd, g.eps, hidden_, stream_, 0, invalid_.card());
+    forward_pos_ = at[0].pos, forward_rows_ = rows;
+    return true;
 } catch (const std::exception& e) {
     err = e.what();
     return false;
