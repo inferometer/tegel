@@ -112,21 +112,34 @@ bool Stage::caches_room(std::string& err) {
     const uint64_t kRow = static_cast<uint64_t>(attention_ops::cell_words(cells_form())) * sizeof(uint16_t);
     const uint64_t heads = static_cast<uint64_t>(n_attention_) * static_cast<uint64_t>(attn_.kv_heads);
     grows_ = heads > 0;
+    // one whole context's room, which every conversation's K/V shares (RoutedExperts::hold_kv), and the first step each backs at start
     kv_pages_ = 2 * heads * ((static_cast<uint64_t>(s_.context) * kRow + kPage - 1) / kPage * kPage);   // each range ends on a page of its own
+    const uint64_t first = static_cast<uint64_t>(std::min<int64_t>(basalt::oldgpu::kKvStep, s_.context));
+    kv_step_pages_ = 2 * heads * ((first * kRow + kPage - 1) / kPage * kPage);
     if (counting_ || !grows_) return true;
-    for (uint64_t i = 0; i < heads; ++i)
-        for (std::vector<uint16_t*>* of : {&head_k_, &head_v_}) {
-            void* at = kv_.add(kRow, s_.context, err);
-            if (at == nullptr) return false;
-            // the kernels read a cell in words of 16 bytes (attention::Cache)
-            if (reinterpret_cast<uintptr_t>(at) % 16 != 0) return err = "the K/V's ranges do not begin on a 16-byte boundary", false;
-            of->push_back(static_cast<uint16_t*>(at));
-        }
+    const size_t nchats = std::max<size_t>(1, static_cast<size_t>(s_.chats));
+    for (size_t c = 0; c < nchats; ++c) {
+        core::PooledKv& kv = c == 0 ? kv_ : chats_[c]->kv;
+        std::vector<uint16_t*>& keys = c == 0 ? head_k_ : chats_[c]->head_k;
+        std::vector<uint16_t*>& values = c == 0 ? head_v_ : chats_[c]->head_v;
+        for (uint64_t i = 0; i < heads; ++i)
+            for (std::vector<uint16_t*>* of : {&keys, &values}) {
+                void* at = kv.add(kRow, s_.context, err);
+                if (at == nullptr) return false;
+                // the kernels read a cell in words of 16 bytes (attention::Cache)
+                if (reinterpret_cast<uintptr_t>(at) % 16 != 0) return err = "the K/V's ranges do not begin on a 16-byte boundary", false;
+                of->push_back(static_cast<uint16_t*>(at));
+            }
+    }
     kv_pool_.pool.set_budget(UINT64_MAX);
     std::string none;
     bool refused = false;
-    (void) kv_pool_.open_reservoir(none);   // without virtual memory the caches are whole from the start
-    return kv_.back(std::min<int64_t>(basalt::oldgpu::kKvStep, s_.context), kv_pool_, stream_, refused, err);
+    (void) kv_pool_.open_reservoir(none);   // without virtual memory the caches stay whole from the start
+    for (size_t c = 0; c < nchats; ++c) {
+        core::PooledKv& kv = c == 0 ? kv_ : chats_[c]->kv;
+        if (!kv.empty() && !kv.back(std::min<int64_t>(basalt::oldgpu::kKvStep, s_.context), kv_pool_, stream_, refused, err)) return false;
+    }
+    return true;
 }
 
 /// A chunk's rows for the routed FFN. The device buffers of a chunk over kPiece rows are not the stage's: they lie in the
@@ -185,6 +198,8 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.stream = stream_;
     e.cpu_share = s_.cpu_share;
     if (!kv_.empty()) e.kv = &kv_, e.kv_pool = &kv_pool_, e.kv_positions = s_.context;
+    for (size_t i = 1; i < chats_.size(); ++i)
+        if (!chats_[i]->kv.empty()) e.more_kv.push_back(&chats_[i]->kv);
     if (lends_) e.own_rows = kPiece, e.lent_bytes = routed_rows(nullptr, s_.chunk).bytes;
     for (const auto& [layer, expert] : s_.ranked) {
         if (layer >= s_.first && layer < s_.last) e.ranked.emplace_back(layer - s_.first, expert);
@@ -198,8 +213,9 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     t.counting_ = true;
     if (!t.open(s, err)) return false;
     n = {};
-    n.kv = t.kv_pages_;
-    n.main = t.arena_need() + t.beside_ + t.kv_pages_;
+    const size_t chats = std::max<size_t>(1, static_cast<size_t>(s.chats));
+    n.kv = t.kv_pages_ + (chats > 1 ? (chats - 1) * t.kv_step_pages_ : 0);   // one whole context's room, and every further conversation's first step
+    n.main = t.arena_need() + t.beside_ + n.kv;
     if (!t.moe()) return true;
     const RoutedExperts::Setup e = t.experts_setup();
     n.main += RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1);
@@ -232,12 +248,12 @@ bool Stage::holds_all(const Setup& s, uint64_t free, bool& all, uint64_t& bytes,
 
 basalt::oldgpu::ExpertTally Stage::tally() const { return moe() ? basalt::oldgpu::tally_of(experts_) : basalt::oldgpu::ExpertTally{}; }
 
-bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err) {
+bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, bool left) {
     refused = false;
     if (!grows_) return true;
     const core::OnDevice on(s_.device);
     if (!drain(err)) return false;
-    if (experts_.hold_kv(positions, give_back, refused, err)) return true;
+    if (experts_.hold_kv(positions, give_back, refused, err, &kv_now(), left)) return true;
     if (refused) err = "the K/V could not grow to " + std::to_string(positions) + " tokens on card " + std::to_string(s_.device) + ": " + err;
     return false;
 }

@@ -350,6 +350,25 @@ drafter; 5,933 of 10,240 experts on the card): read 4,170 / 3,884 / 3,479 tok/s 
 94.4; with `--spec 4`, one load, 180.0 / 180.0 / 151.1 (84 of 104, 85 of 105 and 75 of 109 drafts accepted). Its rows are the
 RTX 3060's too.
 
+## Several conversations
+
+With `--max-running N` (N from 2 to 8; 1, or leaving it out, is the single conversation as before) the server admits N requests
+and runs them in turns: each written token of an active conversation passes the model in its turn, one token a pass. This is
+timesliced decoding, not a fused multi-slot pass; prompts still read one at a time.
+
+Each conversation has its own recurrent state (the gated delta-net state and history) and its own `PooledKv` K/V. The first
+2,048 positions of every conversation's K/V are backed at start, and further growth runs through the experts' tier with the
+`more_kv`/`hold_kv` rule (as NemoChonk and Inkling 2 Mini do): an active conversation grows into the room it needs, an idle or
+trimmed one gives room back, and the tier's growth past one whole context's room is refused. The start's fit check counts every
+conversation's first K/V step and its state and state copy. When N > 1 the drafters and multi-token windows are off (`--spec` has no effect on them): every
+conversation decodes single plain rows, and its tokens and logits are the same bits as its plain single-conversation decode.
+Slot 0's allocations and the single-conversation code path are unchanged.
+
+Checked on an RTX 2070 (8 GB) with UD-IQ2_M, context 8,192, `--kv fp16`, eight conversations of 44 to 1,152 prompt tokens and 8
+written tokens each, `--spec 0`: all 8 turns' texts and all 64 decoded rows' logit hashes were the same alone and concurrently
+(the start placed about 3,900 experts on the card against about 5,500 for one). With the default drafter the same 8 texts were equal and
+the 64 plain rows' hashes equal. Speed with several conversations has not been measured.
+
 ## Checked
 
 `qwen35_oldgpu_moe_test` runs the runtime on three synthetic packs (`tools/convert/make_tiny_qwen35moe_packs.py`: a GDN layer and an attention

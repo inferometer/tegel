@@ -201,16 +201,40 @@ bool Stage::buffers(std::string& err) {
     const size_t C = static_cast<size_t>(gdn_.channels()), V = static_cast<size_t>(gdn_.width()), HV = static_cast<size_t>(gdn_.v_heads), N = static_cast<size_t>(n_recurrent_);
     const size_t q = static_cast<size_t>(g.n_head) * static_cast<size_t>(g.head_dim), kv = static_cast<size_t>(g.n_kv) * static_cast<size_t>(g.head_dim);
     const size_t work = std::max({2 * static_cast<size_t>(g.n_ff), 2 * C + 2 * V + 2 * HV, 4 * q + 2 * kv, 2 * E});
+    const size_t nchats = std::max<size_t>(1, static_cast<size_t>(s_.chats));
     // a long prompt's recurrence in chunks of 16 rows on the FP16 tensor cores, where every card of the run has them
     if (s_.half_cores && n_recurrent_ > 0 && basalt::oldgpu::gdn_chunk_covers(gdn::kDim, gdn_.k_heads, gdn_.v_heads)) {
         if (!room(gdn_chunks_, static_cast<size_t>(basalt::oldgpu::gdn_chunk_bytes(static_cast<int64_t>(P), gdn_.k_heads, gdn_.v_heads)), "the recurrence's chunks", err)) return false;
         basalt::oldgpu::load_gdn_chunk();
     }
+    const size_t state_n = N * gdn_.state_floats(), history_n = N * gdn_.history_floats();
     for (int i = 0; i < (windows() ? 2 : 1); ++i)
-        if (!room(gdn_state_[i], N * gdn_.state_floats(), "the recurrent state", err) || !room(gdn_history_[i], N * gdn_.history_floats(), "the recurrent state", err)) return false;
+        if (!room(gdn_state_[i], nchats * state_n, "the recurrent state", err) || !room(gdn_history_[i], nchats * history_n, "the recurrent state", err)) return false;
+    // the conversations beside the first: a state each from the start; their K/V is allocated here (dense) or by caches_room
+    chats_.clear();
+    if (nchats > 1) {
+        chats_.resize(nchats);
+        for (size_t c = 1; c < nchats; ++c) {
+            chats_[c] = std::make_unique<Chat>();
+            if (counting_) continue;
+            for (int i = 0; i < (windows() ? 2 : 1); ++i) {
+                chats_[c]->gdn_state[i] = gdn_state_[i] + c * state_n;
+                chats_[c]->gdn_history[i] = gdn_history_[i] + c * history_n;
+                if (!good(cudaMemsetAsync(chats_[c]->gdn_state[i], 0, state_n * 4, stream_), "clearing a further conversation's state", err) ||
+                    !good(cudaMemsetAsync(chats_[c]->gdn_history[i], 0, history_n * 4, stream_), "clearing a further conversation's state", err))
+                    return false;
+            }
+        }
+    }
     const size_t cells = static_cast<size_t>(n_attention_) * attention_ops::Cache::values(g.n_kv, s_.context, cells_form());
     kv_bytes_ = 4 * cells;
-    if (moe() ? !caches_room(err) || !routed_buffers(err) : !room(kv_k_, cells, "the KV cache", err) || !room(kv_v_, cells, "the KV cache", err)) return false;
+    if (moe()) {
+        if (!caches_room(err) || !routed_buffers(err)) return false;
+    } else {
+        if (!room(kv_k_, nchats * cells, "the KV cache", err) || !room(kv_v_, nchats * cells, "the KV cache", err)) return false;
+        if (!counting_)
+            for (size_t c = 1; c < nchats; ++c) chats_[c]->kv_k = kv_k_ + c * cells, chats_[c]->kv_v = kv_v_ + c * cells;
+    }
     const char* what = "the rows' buffers";
     uint8_t* scratch = nullptr;
     if (!room(x_, R * E, what, err) || !room(update_, R * E, what, err) || !room(normed_, P * E, what, err) || !room(work_, P * work, what, err) ||
@@ -375,6 +399,26 @@ bool Stage::turns(int64_t from, int64_t end, const float* rows, std::string& err
     const core::OnDevice on(s_.device);
     const size_t row = static_cast<size_t>(attn_.rot);   // rot / 2 pairs of a cosine and a sine
     return good(cudaMemcpyAsync(turns_ + static_cast<size_t>(from) * row, rows, static_cast<size_t>(end - from) * row * 4, cudaMemcpyHostToDevice, stream_), "the positions' angles", err);
+}
+
+void Stage::select(int chat) {
+    if (chat == chat_ || chats_.empty()) return;
+    if (!chats_[static_cast<size_t>(chat_)]) chats_[static_cast<size_t>(chat_)] = std::make_unique<Chat>();
+    Chat& from = *chats_[static_cast<size_t>(chat_)];
+    Chat& to = *chats_[static_cast<size_t>(chat)];
+    for (int i = 0; i < 2; ++i) {
+        from.gdn_state[i] = gdn_state_[i], gdn_state_[i] = to.gdn_state[i], to.gdn_state[i] = from.gdn_state[i];
+        from.gdn_history[i] = gdn_history_[i], gdn_history_[i] = to.gdn_history[i], to.gdn_history[i] = from.gdn_history[i];
+    }
+    from.now = now_, now_ = to.now, to.now = from.now;
+    from.kv_k = kv_k_, kv_k_ = to.kv_k, to.kv_k = from.kv_k;
+    from.kv_v = kv_v_, kv_v_ = to.kv_v, to.kv_v = from.kv_v;
+    from.head_k.swap(head_k_), head_k_.swap(to.head_k);
+    from.head_v.swap(head_v_), head_v_.swap(to.head_v);
+    from.forward_pos = forward_pos_, forward_pos_ = to.forward_pos, to.forward_pos = from.forward_pos;
+    from.forward_rows = forward_rows_, forward_rows_ = to.forward_rows, to.forward_rows = from.forward_rows;
+    from.followed = followed_, followed_ = to.followed, to.followed = from.followed;
+    chat_ = chat;
 }
 
 // ---- the forward ------------------------------------------------------------------------------------------------------

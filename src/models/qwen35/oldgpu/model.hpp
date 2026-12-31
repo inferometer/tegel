@@ -8,6 +8,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
+#include "model/conversation_slots.hpp"
 #include "models/qwen35/oldgpu/stage.hpp"
 #include "models/qwen35/oldgpu/windows.hpp"
 #include "oldgpu/side_ways.hpp"
@@ -24,8 +25,9 @@
 
 namespace basalt::models::qwen35::oldgpu {
 
-class Model final : public model::LoadedModel, private model::Conversation {
+class Model final : public model::LoadedModel, private model::Conversation, private model::ConversationSlots {
 public:
+    static constexpr int kMostChats = 8;   ///< conversations side by side (--max-running)
     ~Model() override;
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return context_; }
@@ -84,6 +86,11 @@ private:
     void pictures(std::span<const model::PrefillImageSpan> spans) override { spans_ = spans; }
     bool hold(int64_t positions) override { return hold_kv(positions, false); }
     bool refused() const override { return refused_; }
+    /// With several conversations the calls above reach the one select() named last; by default one conversation at a time.
+    bool select(int slot) override;
+    /// A conversation at a time: the server interleaves the slots' decode windows one token each, without a fused pass.
+    int slots_rows() const override { return 0; }
+    void trim(int64_t positions) override;
     double off_card_expert_share() const override { return basalt::oldgpu::off_card_expert_share(stages_); }
     uint64_t weights_in_file() const override { return weight_places().experts_file; }
     model::ModelSession::ExpertCounts expert_counts() const override { return basalt::oldgpu::expert_counts(stages_); }
@@ -108,6 +115,22 @@ private:
     bool hold_kv(int64_t positions, bool give_back) {
         return basalt::oldgpu::hold_kv(stages_, positions, give_back, [this] { return settle(); }, refused_, err_);
     }
+    /// A prompt's rows at a time; the longer where MLPs stream to the card, once a chunk, and where a layer's experts do.
+    static constexpr int kChunk = 512, kLongChunk = 2048;
+    static constexpr int kLookup = 16;   ///< a window of copies where the few-row kernel runs: the rows it takes in one pass, exact rows as every window
+    /// --row-inputs auto. int8 passed on chats and failed at depth (first choice -0.34 points after 16,000 tokens); int16 has no gate yet.
+    static constexpr std::string_view kRowInputs = "fp32";
+    static_assert(kLookup >= Stage::kWindow);
+
+    /// One conversation's metadata: saved when another slot runs and put back by select().
+    struct Chat {
+        int64_t pos = 0, read_to = 0, written = 0, fed_pos = 0;
+        int fed_rows = 0;
+        bool refused = false, no_logits = false, fed_prompt = false, draft_told = false;
+        bool unread[2] = {false, false};
+        Stage::Rows how = Stage::Rows::prompt;
+        int32_t window_tokens[kLookup] = {}, best[kLookup] = {};
+    };
     /// The tokens' embeddings.
     bool embed(const int32_t* tokens, int n, float* out);
     /// The pack's block drafter beside the stage with the head (null: as open() would take it, for its size).
@@ -197,6 +220,9 @@ private:
     bool fed_prompt_ = false;
     int32_t window_tokens_[kCopies] = {}, best_[kCopies] = {};
     basalt::oldgpu::CellCopies cell_copies_;   // conversations on their way to RAM and back
+    std::vector<Chat> chats_;            ///< by slot with several conversations (empty for one)
+    std::vector<std::unique_ptr<model::Conversation>> slots_;   ///< the view of each slot
+    int chat_ = 0;                       ///< the slot whose fields are in the members above
     std::string err_;
 };
 

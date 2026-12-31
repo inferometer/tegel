@@ -276,6 +276,18 @@ those of a card without tensor cores from the first token. That card ran the leg
 CUDA 13 builds need: the build's 13 kernel test programs pass there, tensor-core chunks included, and with Qwen4-35B-A3B it gives the logits
 measured on other RTX cards. With this file its logits were not compared with a CUDA 13 build.
 
+## Several conversations
+
+With `--max-running N` (N from 2 to 8; 1, or leaving it out, is the single conversation as before) the server admits N requests
+and runs them in turns: each written token of an active conversation passes the model in its turn, one token a pass. This is
+timesliced decoding, not a fused multi-slot pass; prompts still read one at a time.
+
+Each conversation has its own recurrent state (the gated delta-net state and history) and its own K/V. For the dense model every
+conversation's K/V is its own whole-context allocation, so N conversations reserve N times the K/V cells and the start's memory
+check counts them (a start that does not fit is refused with its numbers). When N > 1 the drafters and multi-token windows are
+off (`--spec` has no effect on them): every conversation decodes single plain rows, and its tokens and logits are the same bits as
+its plain single-conversation decode. Slot 0's allocations and the single-conversation code path are unchanged.
+
 ## Not there yet
 
 One conversation at a time, `--kv fp16` only, no `--kv-resident`, no rope scaling, and at most two cards.

@@ -33,7 +33,12 @@ public:
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
     // with the KV pool the slots are state slots, as many as kMaxRunning, their windows packed into batch windows of
     // kBatch rows
-    int max_slots() const override { return own() ? 1 : kMaxRunning; }
+    int max_slots() const override {
+#if defined(BASALT_TEGEL_OLDGPU)
+        if (own()) return oldgpu::Model::kMostChats;   // conversations side by side (oldgpu/model.hpp)
+#endif
+        return kMaxRunning;
+    }
     int quality_window() const override { return 0; }
     // the slots cost their recurrent state alone while every cell backs from the KV pool (not with --kv-resident, nor on a
     // layer split, whose later layers' cells sit on the cards that hold them)
@@ -55,11 +60,14 @@ public:
         o.side_queues = value.text != nullptr ? value.text : "auto";
         return true;
     }
-    std::vector<model::Flag> unread_flags() const override {   // one conversation at a time; the dense model has no experts
-        if (own() && moe_) return {model::Flag::max_running, model::Flag::resident_budget_gib};
+    std::vector<model::Flag> unread_flags() const override {   // the dense model has no experts
+        if (own()) {
+            if (moe_) return {model::Flag::resident_budget_gib};
+            return {model::Flag::resident_budget_gib, model::Flag::expert_profile};
+        }
         std::vector<model::Flag> unread{model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::expert_profile};
-        if (moe_) unread.push_back(model::Flag::side_queues);   // the queues are this card's runtime's
-        if (!own()) unread.push_back(model::Flag::row_inputs);  // the rows' inputs are the old-GPU runtime's
+        if (moe_) unread.push_back(model::Flag::side_queues);
+        unread.push_back(model::Flag::row_inputs);
         return unread;
     }
     // peer: one prompt stage (on this card's runtime with routed experts: a helper card for experts); split: up to 8 cards
