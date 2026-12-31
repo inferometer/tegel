@@ -2,6 +2,7 @@
 // visible card, each row in any division of the rows into calls, and the FP32 results of one card against the next.
 #include "models/nemotronh/oldgpu/kernels.hpp"
 
+#include "basalt/artifact/dequant.hpp"
 #include "basalt/core/device.hpp"
 
 #include <cuda_runtime.h>
@@ -178,15 +179,30 @@ void mamba() {
     as_first_card("mamba: the state", whole.state);
 }
 
-void attention(int device) {
+void attention(int device, int64_t pos0, int rows) {
     std::mt19937 rng(12);
-    const int kv_heads = 2, heads = kv_heads * kGroupHeads, rows = 75;
-    const int64_t pos0 = 470, keys = pos0 + rows;
+    const int kv_heads = 2, heads = kv_heads * kGroupHeads;
+    const int64_t keys = pos0 + rows;
+    const std::string what = "attention at " + std::to_string(pos0) + ", " + std::to_string(rows) + " rows";
     const size_t qw = static_cast<size_t>(heads) * kAttnDim, kw = static_cast<size_t>(kv_heads) * kAttnDim;
-    const Floats q = normal(rng, rows * qw), k = normal(rng, static_cast<size_t>(keys) * kw, 1.5f), v = normal(rng, static_cast<size_t>(keys) * kw);
+    Floats q = normal(rng, rows * qw), k = normal(rng, static_cast<size_t>(keys) * kw, 1.5f), v = normal(rng, static_cast<size_t>(keys) * kw);
+    for (size_t i = 0; i < q.size(); ++i) q[i] *= 1.0f + 3.0f * static_cast<float>(i / qw % 3);   // every third row attends evenly, the others to few keys
     Dev<float> dq(q), dk(k), dv(v), out(q.size());
     Dev<uint16_t> kv(static_cast<size_t>(keys) * kv_row_values(kv_heads));
     for (int64_t p = 0; p < keys; p += 100) kv_store(dk.p + p * static_cast<int64_t>(kw), dv.p + p * static_cast<int64_t>(kw), kv_heads, p, static_cast<int>(std::min<int64_t>(100, keys - p)), kv.p, nullptr);
+    // the reference works from the cells, so that the cache's rounding is measured apart from the sums'
+    const auto cells = kv.host();
+    double rounded = 0;
+    for (size_t p = 0; p < static_cast<size_t>(keys); ++p)
+        for (int g = 0; g < kv_heads; ++g)
+            for (int i = 0; i < kAttnDim; ++i) {
+                const uint16_t* c = cells.data() + p * kv_row_values(kv_heads) + static_cast<size_t>(g) * 2 * kAttnDim + i;
+                const size_t at = p * kw + static_cast<size_t>(g) * kAttnDim + i;
+                const float key = basalt::fp16_to_fp32(c[0]), value = basalt::fp16_to_fp32(c[kAttnDim]);
+                rounded = std::max<double>({rounded, std::fabs(key - k[at]), std::fabs(value - v[at])});
+                k[at] = key, v[at] = value;
+            }
+    expect(rounded <= 4e-3, what + ": the cells");   // half a step of FP16 between 4 and 8, or 8 and 16
     Doubles want(q.size());
     for (int r = 0; r < rows; ++r)
         for (int h = 0; h < heads; ++h) {
@@ -207,26 +223,36 @@ void attention(int device) {
     Dev<uint8_t> scratch(attend_scratch_bytes(rows, keys, kv_heads));
     attend(dq.p, kv_heads, pos0, rows, kv.p, scratch.p, out.p, nullptr);
     const Floats all = out.host();
-    below(row_error(all, want, qw), 2e-3, "attention: FP32 over the FP16 cache");
+    below(row_error(all, want, qw), 2e-5, what + ": FP32 over the FP16 cache");
     bool alone = true;
     for (int r = 0; r < rows; ++r) {
         attend(dq.p + r * qw, kv_heads, pos0 + r, 1, kv.p, scratch.p, out.p, nullptr);
         alone = alone && std::memcmp(out.host().data(), all.data() + r * qw, qw * 4) == 0;
     }
-    expect(alone, "attention: the same bits row by row");
-    as_first_card("attention", all);
-    if (!basalt::core::device_tensor_cores(device)) return;
-    attend_prompt(dq.p, kv_heads, pos0, rows, kv.p, out.p, nullptr);
-    const Floats many = out.host();
-    below(row_error(many, want, qw), 4e-3, "attention: on the tensor cores");
-    bool parts = true;
-    for (int r = 0; r < rows; r += 21) {
-        const int n = std::min(21, rows - r);
-        attend_prompt(dq.p + r * qw, kv_heads, pos0 + r, n, kv.p, out.p, nullptr);
-        const Floats some = out.host();
-        parts = parts && std::memcmp(some.data(), many.data() + r * qw, static_cast<size_t>(n) * qw * 4) == 0;
-    }
-    expect(parts, "attention: on the tensor cores the same bits in any call");
+    expect(alone, what + ": the same bits row by row");
+    as_first_card(what, all);
+    // a long prompt's rows, in one call and cut otherwise
+    const auto prompt = [&](const auto& attend_rows, double most, const std::string& how) {
+        attend_rows(dq.p, pos0, rows, out.p);
+        const Floats many = out.host();
+        below(row_error(many, want, qw), most, what + how);
+        bool same = true;
+        for (const int cut : {1, 3, 4, 21})
+            for (int r = 0; r < rows; r += cut) {
+                const int n = std::min(cut, rows - r);
+                attend_rows(dq.p + r * qw, pos0 + r, n, out.p);
+                const Floats some = out.host();
+                same = same && std::memcmp(some.data(), many.data() + r * qw, static_cast<size_t>(n) * qw * 4) == 0;
+            }
+        expect(same, what + how + ", the same bits in any call");
+        return many;
+    };
+    as_first_card(what + ", a long prompt's in FP32", prompt([&](const float* rq, int64_t p, int n, float* o) { attend_prompt_fp32(rq, kv_heads, p, n, kv.p, o, nullptr); },
+                                                            2e-5, ", a long prompt's in FP32"));
+    const int piece = attend_prompt_fp32_rows(512, kv_heads, device);
+    expect(piece > 256 && piece <= 512, what + ": a call of " + std::to_string(piece) + " of at most 512 rows fills the card");
+    if (basalt::core::device_tensor_cores(device))
+        prompt([&](const float* rq, int64_t p, int n, float* o) { attend_prompt(rq, kv_heads, p, n, kv.p, o, nullptr); }, 4e-3, ", on the tensor cores");
 }
 
 void glue() {
@@ -278,7 +304,7 @@ int main() try {
         cudaSetDevice(d);
         std::printf("%s (sm_%d%d)\n", p.name, p.major, p.minor);
         mamba();
-        attention(d);
+        attention(d, 0, 70), attention(d, 470, 75), attention(d, 4089, 13), attention(d, 36850, 7);   // from the start, over the borders of a part and of a prompt chunk, deep
         glue();
         const cudaError_t e = cudaGetLastError();
         expect(e == cudaSuccess, std::string("CUDA state ") + cudaGetErrorString(e));
