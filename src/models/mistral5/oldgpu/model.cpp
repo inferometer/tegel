@@ -368,7 +368,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                           static_cast<double>(t->kv_bytes()) / kGiB, static_cast<double>(t->most_kv_bytes()) / kGiB,
                           static_cast<long long>(t->experts().lendable()), Stage::kPiece);
     if (s.chats > 1)
-        basalt::log::info("basalt mistral5", "%d conversations: a recurrent state of %.0f MiB each on the cards and as much kept free for its checkpoint; their K/V share one context's room; "
+        basalt::log::info("basalt mistral5", "%d conversations: a recurrent state of %.0f MiB each on the cards; their K/V share one context's room; "
                           "while several write, each writes a token a pass%s",
                           s.chats, static_cast<double>(static_cast<uint64_t>(g.gdp_layers()) * state_layout(g.gdp).block() * sizeof(float)) / 1048576.0,
                           windows_.drafted > 1 ? ", and the windows of --spec are for one that writes alone" : "");
