@@ -5,8 +5,8 @@
 //   qwen4exp_unread_test [IDS.txt] --model PACK --max-context 36864 [--gpu 0 --kv int8 --mtp FILE --max-running 2 ...]
 //
 // IDS.txt: token ids of a text, else made-up ones. The other words are the program's own flags; it needs the model and an old card.
-// The lines that begin with "bits" are the same for two programs with the same output, those with "places" for two that keep the same
-// experts on the card; diff those of two builds.
+// The lines that begin with "bits" are the same for two programs with the same output; diff those of two builds. "places" tells how many
+// of the written tokens' experts were on the card, which moves a little with the time an upload takes.
 // The program starts as a server does; serve() below stands where the server's own is (oldgpu_session.cpp).
 #include "models/qwen4exp/oldgpu_session.hpp"
 
@@ -177,7 +177,7 @@ Seen turns(Conversation& c, int first, int more, bool unread, const std::string&
     return s;
 }
 
-/// `kept` tokens, then a read that is stopped at `stop_at` (0: none), the state before it again, and another read.
+/// `kept` tokens, a read that is stopped at `stop_at` (0: no such read), the state before it again, and another read.
 Seen stopped(Conversation& c, int kept, int n, int stop_at, const std::string& name) {
     Seen s;
     std::string err;
@@ -187,13 +187,13 @@ Seen stopped(Conversation& c, int kept, int n, int stop_at, const std::string& n
     if (stop_at > 0) {
         check(!read(c, kept, kept + n, true, false, stop_at, name), name + ": the read is stopped");
         (void) c.settle();
-        basalt::core::RunningState now;
-        c.running_state(now);
-        check(now.bytes() == state.size() && basalt::core::running_copy_in(now, state.data(), err), name + ": the state comes back: " + err);
-        c.restored(kept);
-        c.restored_head(state.data());
-        c.set_history(g_tokens.data(), kept);
     }
+    basalt::core::RunningState now;
+    c.running_state(now);
+    check(now.bytes() == state.size() && basalt::core::running_copy_in(now, state.data(), err), name + ": the state comes back: " + err);
+    c.restored(kept);
+    c.restored_head(state.data());
+    c.set_history(g_tokens.data(), kept);
     if (!read(c, kept, kept + n / 2, true, false, 0, name)) return s;
     write(c, g_tokens[static_cast<size_t>(kept + n / 2)], 16, s, name);
     s.of.push_back(cells_of(c, name));
@@ -213,6 +213,8 @@ int serve(Options&, core::ModelFile&, const core::ModelGeometry&, model::Convers
         if (n > room || n >= static_cast<int>(g_tokens.size())) continue;
         const std::string name = std::to_string(n) + " tokens";
         const bool aside = n == 9000 || n == 16384;
+        // a drafter names the tokens it has seen, in earlier conversations too: both arms begin with all of this one's
+        if (c.drafts()) (void) cold(c, n, false, false, name + " before");
         const Seen whole = cold(c, n, false, aside, name + " whole"), unread = cold(c, n, true, aside, name + " unread");
         judge(whole, unread, name);
         show(name, unread);
