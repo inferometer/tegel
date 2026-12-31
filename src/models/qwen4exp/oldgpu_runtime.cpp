@@ -3975,7 +3975,7 @@ bool OldGpuQwen4Runtime::run_row_moe(LayerRuntime& L, int rows, bool prompt) {
         row_write_[r].n_slots = top_k;
         row_write_[r].shared = d_shared_out_ + r * N;
         row_write_[r].shared_gate = shared_gate + r;
-        const double heat = heat_.use_weight(r);
+        const double heat = heat_.use_weight(r, rows);
         for (int k = 0; k < top_k; ++k) {
             row_write_[r].weights[k] = weights[static_cast<size_t>(r * top_k + k)];
             if (tier_.valid() && !own) heat_.use(li, ids[static_cast<size_t>(r * top_k + k)], heat);
@@ -5157,7 +5157,7 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
     }
     if (tier_.valid())
         for (int r = 0; r < rows; ++r) {
-            const double w = heat_.use_weight(r) * (cpu_rows ? 1.0 : kPromptHeat);
+            const double w = heat_.use_weight(r, rows) * (cpu_rows ? 1.0 : kPromptHeat);
             for (int k = 0; k < top_k; ++k) heat_.use(li, ids[static_cast<size_t>(r * top_k + k)], w);
         }
     // streamed experts enter the tier on this stream, so the places on their way are settled first

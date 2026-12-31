@@ -36,6 +36,7 @@ class ExpertHeat {
 public:
     static constexpr double kHalfLife = 300.0;
     static constexpr double kMargin = 1.5;
+    static constexpr double kFarLives = 768.0;   ///< half-lives: 2^768 beside a weight of 1e60 and all of a chunk's uses stays finite
     static constexpr int32_t kNone = -1;
     enum class Card { First, Second, Any };
     /// The last expert that has run: a layer after it gives up no place, nor does its own while a later expert is the coldest.
@@ -85,13 +86,17 @@ public:
     bool taken(int64_t place) const { return owner_[static_cast<size_t>(place)] != kNobody; }
     double heat(int64_t layer, int64_t expert) const { return heat_[key(layer, expert)] / weight_; }
 
-    /// What one use by the token `ahead` places after the last `advance` adds.
-    double use_weight(int64_t ahead) const { return weight_ * std::exp2(static_cast<double>(ahead) / half_life_); }
+    /// What one use by row `row` of a forward's `rows` adds, which advance(rows) ends. A row counts 2^(row / half_life) of the
+    /// first, and a double ends at 2^1024: of a longer chunk the rows up to kFarLives before its end count as its first.
+    double use_weight(int64_t row, int64_t rows) const {
+        const double far = std::max(0.0, static_cast<double>(rows) - kFarLives * half_life_);
+        return weight_ * std::exp2(std::max(0.0, static_cast<double>(row) - far) / half_life_);
+    }
     void use(int64_t layer, int64_t expert, double weight) { heat_[key(layer, expert)] += weight; }
 
     void advance(int64_t tokens) {
-        weight_ = use_weight(tokens);
-        if (weight_ < 1e60) return;   // a long chunk's rows raise it by 2^(rows / half_life) at once
+        weight_ = use_weight(tokens, tokens);
+        if (weight_ < 1e60) return;
         for (double& h : heat_) h /= weight_;
         weight_ = 1.0;
         for (Places& p : coldest_) p = {};

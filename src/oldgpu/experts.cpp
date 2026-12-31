@@ -751,7 +751,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
     const bool counted = !uncounted_;
     if (counted) lookups_ += pairs;
     for (int r = 0; counted && r < c.rows; ++r) {
-        const double w = heat_.use_weight(r) * (c.prompt ? s_.prompt_use : 1.0);
+        const double w = heat_.use_weight(r, c.rows) * (c.prompt ? s_.prompt_use : 1.0);
         for (int j = 0; j < k_; ++j) heat_.use(c.layer, c.ids[r * k_ + j], w);
     }
     for (Group& g : all) {
