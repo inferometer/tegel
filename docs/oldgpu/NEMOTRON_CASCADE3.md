@@ -10,7 +10,8 @@ compares with llama.cpp. Where to get the model and how to convert it: [the mode
   tokens are divided into calls or on whether the card or the CPU computes an expert.
 - A longer prompt rounds the activations for the integer products, to 16 bits before the Q8_0 matrices and to 8 bits before the
   experts, and uses FP16 tensor cores for attention. All its tokens are computed that way, whatever the chunk size.
-- Attention uses the tensor cores only when every card of the run has them (RTX 20 and later).
+- Attention uses the tensor cores only when every card of the run has them (RTX 20 and later). In other runs a longer prompt's attention
+  stays in FP32, in a kernel of its own that adds in another order than the one for generated tokens.
 
 ## Checked against llama.cpp
 
@@ -123,6 +124,26 @@ of two cards in the same PC (Ryzen 5 3600XT). Prompts read cold, one card alone,
 
 The first column's two rows for the RTX 3070 are from another day's runs. A turn of 300 new tokens takes 0.48 s on the RTX 3070 with either
 of the last two rules, and took 0.89 s before the CPU had a share.
+
+## Long prompts on cards without tensor cores
+
+A run with a GTX card computed a long prompt's attention with the kernel for written tokens, at 19 % of the card's FP32 rate. It now has one
+for many rows ([TECHNIQUES.md](TECHNIQUES.md#36-fp32-prompt-attention-in-tiles)), which reaches about 60 %. GTX 1080 8 GB (PCIe 3.0 x8), Ryzen 5 2600, FP16 K/V,
+context 36,864, `--spec 0`, prompts read cold, 256 tokens written, two runs each in the order old, new, new, old:
+
+| Prompt | da1864799 | 959c3fd1e |
+|---|---|---|
+| 4,021 tokens | 1,034 tok/s | 1,138 tok/s |
+| 16,146 | 768 | 1,012 |
+| 32,645 | 564 | 873 |
+| 901 new tokens in a kept chat of 5,520 | 564 | 617 |
+
+The two runs of a kind differed by at most 0.4 %. The last bits of a long prompt changed, so a reply can take other words; generated tokens
+and prompts of up to 64 tokens kept their bits. A prompt read in chunks of 1,501 tokens has the bits of one read in chunks of 4,096.
+
+Over 4,056 rows of eight texts of 300 to 32,645 tokens the loss moved by +0.0014 with a standard error of 0.0021, and the first choice stayed the same in
+97.4 %. The mean KL divergence between old and new was 0.0005 to 0.014 a text, single rows up to 1.8. That is how strongly the model answers
+any last bit: turning round the order of the new kernel's sums gave 0.0004 to 0.018 on four of the texts, single rows up to 6.3.
 
 ## Experts by columns on cards without tensor cores
 
