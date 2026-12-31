@@ -167,7 +167,7 @@ int parts_of(int64_t keys) { return static_cast<int>((keys + kKeysPart - 1) / kK
 
 constexpr int kStepRows = 4;   ///< rows a block takes, which share the reads of the cells
 constexpr int kStepKeys = 32;  ///< keys a step takes
-constexpr int kStepBlocks = 2; ///< blocks a processor holds: its registers' worth
+constexpr int kStepBlocks = 2; ///< blocks a processor holds: its registers' worth, and on sm_75 all its 64 KiB of shared memory
 
 struct Sum {
     __device__ __forceinline__ float operator()(float a, float b) const { return a + b; }
@@ -218,7 +218,7 @@ __global__ void __launch_bounds__(64 * kStepRows, kStepBlocks) walk_kernel(const
     static_assert(N == 32 && kHeads == 16 && kStepRows == 4, "in the softmax a lane is a key");
     __shared__ __align__(16) uint16_t keys[N][kDim], values[N][kDim];
     __shared__ __align__(16) float p[2][kStepRows][N][kHeads];   // the scores of a step, the weights of the one before
-    __shared__ __align__(16) float by_head[kStepRows][kHeads];   // what a step's larger maximum leaves of the sums before it; at the end the sum of the weights
+    static_assert(sizeof(keys) + sizeof(values) + sizeof(p) == 65536 / kStepBlocks);
     // the four first warps before the four second ones: every scheduler of a processor has one of each
     const int t = threadIdx.x, lane = t & 31, row = t >> 5 & 3, half = lane >> 4 << 3, dims = (lane & 15) * 8;
     const bool adds = t >> 7;
@@ -261,7 +261,7 @@ __global__ void __launch_bounds__(64 * kStepRows, kStepBlocks) walk_kernel(const
         if (s < steps) read(next_values, s, kDim);
         if (!adds && s < steps) {
             const int odd = lane >> 3 & 1;
-#pragma unroll 1   // unrolled it is 5 % slower
+#pragma unroll 1   // by two it is no faster
             for (int k = 0; k < N; k += 2) {
                 float v[16];   // [key][head]
 #pragma unroll
@@ -281,6 +281,7 @@ __global__ void __launch_bounds__(64 * kStepRows, kStepBlocks) walk_kernel(const
             }
         } else if (adds && s > 0) {
             float (&w)[N][kHeads] = p[~s & 1][row];
+            float fade;   // what a step's larger maximum leaves of the sums before it
             {   // the softmax: a lane a key, in x[i] and y[i] of head i ^ turn; two lanes end with a head
                 const int turn = lane >> 1;
                 const bool sees = (s - 1) * N + lane <= own;
@@ -290,9 +291,9 @@ __global__ void __launch_bounds__(64 * kStepRows, kStepBlocks) walk_kernel(const
 #pragma unroll
                 for (int h = 0; h < kHeads; ++h) y[h] = x[h] = sees ? x[h] : -FLT_MAX;
                 fold_turned<kHeads, 16>(y, Most());
-                const float high = fmaxf(top, y[0]), fade = exp_below(top - high);
+                const float high = fmaxf(top, y[0]);
+                fade = exp_below(top - high);
                 top = high;
-                if ((lane & 1) == 0) by_head[row][turn] = fade;
 #pragma unroll
                 for (int h = 0; h < kHeads; ++h) {
                     const float its = h ? __shfl_xor_sync(0xffffffffu, high, 2 * h) : high;
@@ -302,12 +303,12 @@ __global__ void __launch_bounds__(64 * kStepRows, kStepBlocks) walk_kernel(const
                 all = fmaf(all, fade, y[0]);
             }
             __syncwarp();
-            float by[8];
-            eight(by_head[row] + half, by);
 #pragma unroll
-            for (int h = 0; h < 8; ++h)
+            for (int h = 0; h < 8; ++h) {
+                const float by = __shfl_sync(0xffffffffu, fade, 2 * (half + h));
 #pragma unroll
-                for (int i = 0; i < 8; ++i) m[h][i] *= by[h];
+                for (int i = 0; i < 8; ++i) m[h][i] *= by;
+            }
 #pragma unroll 2
             for (int k = 0; k < N; ++k) {
                 float x[8], y[8];
@@ -321,11 +322,9 @@ __global__ void __launch_bounds__(64 * kStepRows, kStepBlocks) walk_kernel(const
         __syncthreads();
     }
     if (!adds || r0 + row >= rows) return;
-    if ((lane & 1) == 0) by_head[row][lane >> 1] = all;
-    __syncwarp();
 #pragma unroll
     for (int h = 0; h < 8; ++h) {
-        const float sum = by_head[row][half + h];
+        const float sum = __shfl_sync(0xffffffffu, all, 2 * (half + h));
 #pragma unroll
         for (int i = 0; i < 8; ++i) out[(head + h) * kDim + dims + i] = m[h][i] / sum;
     }
