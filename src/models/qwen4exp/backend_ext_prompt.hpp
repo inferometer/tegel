@@ -44,6 +44,8 @@ const uint16_t* prompt_hc_half(cudaStream_t stream, const uint8_t* down, const u
 /// PromptProductsArgs::bf16_cores), and that product, a pure enqueue.
 bool prompt_bf16_cores(const detail::MatView& w, const float* x, int64_t rows);
 void prompt_bf16_product(cudaStream_t stream, const detail::MatView& w, const float* x, float* out, int64_t rows);
+/// Two of these products with the same rows in one launch, with their bits; false, and nothing enqueued, for matrices that do not share one.
+bool prompt_bf16_two(cudaStream_t stream, const detail::MatView& w, const detail::MatView& w2, const float* x, float* out, float* out2, int64_t rows);
 
 /// Whether prompt_product() takes this product now: the device is in the prompt arithmetic, prompt_products_op() readied it,
 /// and the format, the matrix and the row count suit it.

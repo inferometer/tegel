@@ -561,8 +561,10 @@ Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
     float* beta_buf = alpha_buf + rows * HV;
     if (Result r = cuda::gemm(stream, qkv, args.x, qkv_buf, rows, "gdn qkv"); !r.ok()) return r;
     if (Result r = cuda::gemm(stream, gate, args.x, z_buf, rows, "gdn gate", &qkv); !r.ok()) return r;
-    if (Result r = cuda::gemm(stream, alpha, args.x, alpha_buf, rows, "gdn alpha"); !r.ok()) return r;
-    if (Result r = cuda::gemm(stream, beta, args.x, beta_buf, rows, "gdn beta"); !r.ok()) return r;
+    if (!cuda::prompt_bf16_two(stream, alpha, beta, args.x, alpha_buf, beta_buf, rows)) {
+        if (Result r = cuda::gemm(stream, alpha, args.x, alpha_buf, rows, "gdn alpha"); !r.ok()) return r;
+        if (Result r = cuda::gemm(stream, beta, args.x, beta_buf, rows, "gdn beta"); !r.ok()) return r;
+    }
     unsigned conv_blocks = 0, norm_blocks = 0;
     if (!grid_blocks(C, kThreads, conv_blocks, e, "gdn conv")) return e;
     if (!grid_blocks(rows * 2 * HK, kWarps, norm_blocks, e, "gdn norm")) return e;

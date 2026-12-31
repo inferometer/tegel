@@ -217,6 +217,13 @@ void prompt_bf16_product(cudaStream_t stream, const detail::MatView& w, const fl
                                 static_cast<int>(w.rows), static_cast<int>(w.cols)});
 }
 
+bool prompt_bf16_two(cudaStream_t stream, const detail::MatView& w, const detail::MatView& w2, const float* x, float* out, float* out2, int64_t rows) {
+    if (!prompt_bf16_cores(w, x, rows) || !prompt_bf16_cores(w2, x, rows) || w.rows != w2.rows || w.cols != w2.cols || !bf16_cores_two_fit(w.rows, w.cols)) return false;
+    bf16_cores_product(stream, {reinterpret_cast<const uint16_t*>(w.data), x, out, static_cast<float*>(products_here()->low), static_cast<int>(rows),
+                                static_cast<int>(w.rows), static_cast<int>(w.cols), reinterpret_cast<const uint16_t*>(w2.data), out2});
+    return true;
+}
+
 bool prompt_covers(const detail::MatView& w, int64_t rows) {
     const Products* p = prompt_arithmetic() ? products_here() : nullptr;
     return p != nullptr && rows <= p->size.rows && mmq::q8_bytes(rows, w.cols) <= p->activation_bytes &&

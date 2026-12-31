@@ -1801,6 +1801,9 @@ void test_prompt_stages(QuantFormat first, QuantFormat second, QuantFormat last,
         run(ops->gdn_chunk(*device, p, a), "gdn of a prompt");
         const float* const z = scr + static_cast<size_t>(rows) * C;
         bits(name + ", gdn gate", fetch(z, static_cast<size_t>(rows) * V), alone(*gate, x));
+        const float* const alpha = z + 2 * static_cast<size_t>(rows) * V;
+        bits(name + ", gdn alpha", fetch(alpha, static_cast<size_t>(rows) * HV), alone(*al, x));
+        bits(name + ", gdn beta", fetch(alpha + static_cast<size_t>(rows) * HV, static_cast<size_t>(rows) * HV), alone(*be, x));
         // with 8-bit codes the last step writes them in place of its FP32 rows, so the scratch still has what it read
         float* const y = dev(fetch(z + static_cast<size_t>(rows) * V, static_cast<size_t>(rows) * V));
         if (coarse) ext::cuda::gdn_close(stream, y, z, p.norm_w, static_cast<int64_t>(rows) * HV, p.gate_silu, p.eps);
@@ -1899,6 +1902,49 @@ void test_rounded_in_place(bool timed) {
     check(!mmq::quantize_swiglu(nullptr, nullptr, nullptr, static_cast<int>(QuantFormat::Q2_K), 1, 512, stream), "Q2_K's groups of 64 values are left to quantize()");
 }
 
+/// Two BF16 matrices of few outputs in one launch on the tensor cores against a launch for each: the same bits.
+void test_prompt_bf16_two(bool timed) {
+    if (!core::device_tensor_cores()) return;
+    ext::PromptProductsArgs sizes{2048, 2048, 4096};
+    sizes.dense8 = sizes.bf16_cores = true;
+    if (!ops->prompt_products(*device, sizes).ok()) return;
+    ext::cuda::prompt_arithmetic(true);
+    const int N = 2048;
+    for (const int outs : timed ? std::vector<int>{32} : std::vector<int>{32, 24, 1})
+        for (const int rows : timed ? std::vector<int>{2048} : std::vector<int>{1, 130, 512}) {
+            inputs_of("prompt bf16 two " + std::to_string(outs) + " " + std::to_string(rows));
+            const auto w = mat(QuantFormat::BF16, outs, N), w2 = mat(QuantFormat::BF16, outs, N);
+            const float* const x = dev(randn(static_cast<size_t>(rows) * N));
+            const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(outs);
+            float* out[4];   // each alone, then the two together, with a row more that must stay as it was
+            for (float*& p : out) p = dev(std::vector<float>(n + 64, 7.0f));
+            ext::detail::MatView a, b;
+            std::string why;
+            check(ext::detail::make_plan_view(w->d, a, why, "first") && ext::detail::make_plan_view(w2->d, b, why, "second"), "views of the matrices");
+            const auto apart = [&] { ext::cuda::prompt_bf16_product(stream, a, x, out[0], rows), ext::cuda::prompt_bf16_product(stream, b, x, out[1], rows); };
+            const auto together = [&] { return ext::cuda::prompt_bf16_two(stream, a, b, x, out[2], out[3], rows); };
+            apart();
+            check(together(), "two BF16 matrices of few outputs take one launch");
+            cu(cudaStreamSynchronize(stream), "two BF16 matrices");
+            const std::string name = "two BF16 matrices of " + std::to_string(outs) + " outputs, " + std::to_string(rows) + " rows";
+            const std::vector<float> want[2] = {fetch(out[0], n + 64), fetch(out[1], n + 64)}, got[2] = {fetch(out[2], n + 64), fetch(out[3], n + 64)};
+            check(want[0] != want[1], name + " differ");
+            for (int i = 0; i < 2; ++i) bits(name + ", matrix " + std::to_string(i), got[i], want[i]);
+            if (timed) {
+                const double before = micros(apart, 100), now = micros([&] { (void) together(); }, 100);
+                std::printf("  bench %s: %8.1f us in two launches, %8.1f us in one, bits %016llx %016llx\n", name.c_str(), before, now,
+                            static_cast<unsigned long long>(hash_of({want[0], want[1]})), static_cast<unsigned long long>(hash_of({got[0], got[1]})));
+            }
+            free_all();
+        }
+    const auto wide = mat(QuantFormat::BF16, 48, N);
+    ext::detail::MatView v;
+    std::string why;
+    check(ext::detail::make_plan_view(wide->d, v, why, "wide") && !ext::cuda::prompt_bf16_two(stream, v, v, dev_zero<float>(N), nullptr, nullptr, 1), "matrices that fill more than half a tile keep a launch each");
+    ext::cuda::prompt_arithmetic(false);
+    free_all();
+}
+
 void test_prompt_stages() {
     for (const bool coarse : {false, true}) {
         test_prompt_stages(QuantFormat::Q5_K, QuantFormat::Q5_K, QuantFormat::Q5_K, coarse);
@@ -1906,6 +1952,7 @@ void test_prompt_stages() {
         test_prompt_stages(QuantFormat::Q5_K, QuantFormat::Q8_0, QuantFormat::IQ4_XS, coarse);   // and two that do not
     }
     test_rounded_in_place(false);
+    test_prompt_bf16_two(false);
 }
 
 void test_prompt_products(bool coarse) {
@@ -3044,7 +3091,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 2 && std::string(argv[2]) == "prompt-stages") {   // the launches a long piece's dense stages share, then timed
         test_prompt_stages();
-        for (int i = 0; i < 2; ++i) test_rounded_in_place(true);
+        for (int i = 0; i < 2; ++i) test_rounded_in_place(true), test_prompt_bf16_two(true);
         std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
         return fails == 0 ? 0 : 1;
     }

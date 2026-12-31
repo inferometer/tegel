@@ -20,6 +20,8 @@ struct Bf16CoresArgs {
     float* out;          ///< [rows][n_out]
     float* work;         ///< rows * kBf16WorkFloats floats
     int rows, n_out, n_in;
+    const uint16_t* w2 = nullptr;   ///< optional: another matrix of this size for the same rows, where bf16_cores_two_fit()
+    float* out2 = nullptr;
 };
 
 /// Into how many parts the inputs are divided: parts of 256 or more that `work` holds, one where it holds no two.
@@ -30,6 +32,8 @@ constexpr int bf16_cores_segments(int64_t n_out, int64_t n_in) {
     return static_cast<int>(s);
 }
 constexpr bool bf16_cores_covers(int64_t n_out, int64_t n_in) { return n_out > 0 && n_in > 0 && n_in % 256 == 0; }
+/// Whether one launch takes two such matrices: each fills half a tile, and the parts are those of one alone, as are the bits.
+constexpr bool bf16_cores_two_fit(int64_t n_out, int64_t n_in) { return bf16_cores_covers(n_out, n_in) && n_out <= 32 && bf16_cores_segments(n_out, n_in) > 1; }
 /// Enqueues the product on `stream`.  Only on a card with FP16 tensor cores.
 void bf16_cores_product(cudaStream_t stream, const Bf16CoresArgs& args);
 /// Loads the kernels now.

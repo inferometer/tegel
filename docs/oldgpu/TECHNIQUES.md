@@ -1362,6 +1362,10 @@ has the same bits beside any others, in any block and on any card of a run.
 - **When:** RTX cards, feeds in the prompt arithmetic, matrices whose inputs are a multiple of 256. Not with a GTX card in
   the run. Changes the output.
 - **Where:** `src/models/qwen4exp/backend_ext_bf16_cores.*`.
+- **Two in one launch:** the recurrence's two gate matrices have 32 outputs each, half a tile, and read the same rows. One launch now takes both, a
+  half of the tile each (`prompt_bf16_two()`), with the parts and the order of the sums of a launch for each, so the bits are the same (test).
+  Not timed yet. That one launch serves several matrices is from Basalt-Ampere's `thin_kernel` (`ThinSegs`, ee422fe93, read at v0.12.0-ampere.3,
+  MIT).
 - **Measured:** 512 rows, kernels alone, RTX 2070 SUPER, us in FP32 and on the cores: 32x2048 32 and 19, 256x2048 130
   and 54, 500x2048 220 and 90, 2048x2048 977 and 303; error 2.1e-4 of the rms.
   Outputs: [qwen4-35b-a3b.md](../precision/qwen4-35b-a3b.md).
