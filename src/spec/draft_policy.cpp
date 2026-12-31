@@ -290,7 +290,7 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     // round's speed is at stake). Where a narrower copy pays, only a size that was never measured: the line through two near
     // widths is a poor guess for one far off
     const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
-    const bool guessed = p.lookup ? base_n_[t_full] < kBasePrior + kProbes : unmeasured(t_full);
+    const bool guessed = p.lookup ? timed_ && base_n_[t_full] < kBasePrior + kProbes : unmeasured(t_full);
     if (!shaped_ && t_full > p.t && t_full <= every_ && guessed && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
