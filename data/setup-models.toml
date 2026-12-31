@@ -258,7 +258,7 @@ repo = "ggml-org/Inkling-2-Mini-GGUF"
 revision = "0bdc580634ceac4c4d921f452777bf44228de9af"
 takes = { context-kib = 34, card-mib = 1230, lent-mib = 1000 }
 # card-mib: 68 experts a further chat between one and eight chats on a GTX 1080, 32,768 tokens, fp16
-chats = { most = 8, card-mib = 308 }
+chats = { most = 8, card-mib = 308, measured = "on one 8 GB card with eight chats of up to 5,300 tokens; on two cards no more than four have run" }
 convert = ["--workers", "4"]
 two-cards = "auto"
 context = 1048576

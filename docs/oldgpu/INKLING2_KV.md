@@ -172,4 +172,4 @@ the order threads finish in, so that a chat gives the same logits after a restor
   1080, the two others gave the text they give alone and the closed chat's next request reused its prompt.
 - **Not with** `--kv zha` or `--vision`: the index and a prompt's pictures are one conversation's, and the start refuses
   them with `--max-running` 2 or more.
-- **Not measured yet:** a helper card with several chats, and the speeds on RTX 20 and RTX 30 cards.
+- **Not measured yet:** more than four chats on two cards or more than three with int8, a helper card with several chats, and the speeds on RTX 20 and RTX 30 cards.
