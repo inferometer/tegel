@@ -151,7 +151,7 @@ private:
     static constexpr int kWindow = 8;    ///< rows a decoded feed has at most
 
 public:
-    static constexpr int kMostChats = 4;   ///< conversations side by side (--max-running)
+    static constexpr int kMostChats = 8;   ///< conversations side by side (--max-running)
 
 private:
 

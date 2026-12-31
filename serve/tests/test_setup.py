@@ -381,14 +381,14 @@ def test_several_chats_are_offered_where_the_runtime_writes_them_together():
     assert not any(f["key"] == "max-running" for f in fields("qwen4/UD-IQ4_XS", R3070)[1])
     settings, offered = fields("inkling2/IQ4_NL", R3070)
     field = next(f for f in offered if f["key"] == "max-running")
-    assert (field["value"], field["max"]) == (1, 4) and "0.6 GB" in field["label"]
+    assert (field["value"], field["max"]) == (1, 8) and "0.6 GB" in field["label"]
     assert "measured" not in field["label"]
     nemo = next(f for f in fields("nemochonk/UD-Q4_K_XL", R3070, R2070)[1] if f["key"] == "max-running")   # a figure of one case says which
-    assert nemo["max"] == 4 and "0.1 GB" in nemo["label"] and "measured on two 8 GB cards" in nemo["label"]
+    assert nemo["max"] == 8 and "0.1 GB" in nemo["label"] and "measured on two 8 GB cards" in nemo["label"]
     assert "max-running" not in table.changed(settings, offered, {"max-running": 1})
     assert table.changed(settings, offered, {"max-running": 3})["max-running"] == 3
     with pytest.raises(ValueError):
-        table.changed(settings, offered, {"max-running": 5})
+        table.changed(settings, offered, {"max-running": 9})
 
 
 def test_further_chats_count_as_card_memory():

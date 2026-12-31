@@ -76,8 +76,8 @@ a GTX 10 card.
     drafter's 2.4 ms. The split, and a helper with FP16 K/V, were run too: the texts are
     the same there, but no table is given, since other work on the PC may have run beside them. As an indication, code and the story
     gained as here or more, and chat came out between 2 % slower and 4 % faster.
-- **Several chats at once:** one request runs at a time unless `--max-running N` (2 to 4, with `--serve`) asks for more; a
-  larger N runs 4, with a warning. Each
+- **Several chats at once:** one request runs at a time unless `--max-running N` (2 to 8, with `--serve`) asks for more; a
+  larger N runs 8, with a warning. Each
   chat then has its own recurrent state on the cards (30 MiB), and as much is kept free for its checkpoint; the start line says
   the size. Each chat's K/V grows with it, and all of them together have one context's room on the cards: past that a chat that
   is not running waits in RAM. Chats that write at the same time go through the blocks together, a token of each a pass: the

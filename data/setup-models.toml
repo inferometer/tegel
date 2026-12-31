@@ -204,7 +204,7 @@ licence = "mistral-5-ecosystem-open-weight-license"
 takes = { context-kib = 9, card-mib = 1280, lent-mib = 1380 }
 # card-mib: measured for the second chat on an RTX 3070 with an RTX 2070 SUPER, layers divided, 32,768 tokens, fp8. It holds for that
 # case only: one card, other contexts and a third or fourth chat are not measured.
-chats = { most = 4, card-mib = 124, measured = "on two 8 GB cards with chats of up to 32,768 tokens" }
+chats = { most = 8, card-mib = 124, measured = "on two 8 GB cards with chats of up to 32,768 tokens" }
 disk = { state-mib = 14 }
 convert = []
 two-cards = "auto"
@@ -255,7 +255,7 @@ gguf = ["inkling2_loop", 2304, 24]
 repo = "ggml-org/Inkling-2-Mini-GGUF"
 revision = "0bdc580634ceac4c4d921f452777bf44228de9af"
 takes = { context-kib = 34, card-mib = 1230, lent-mib = 1000 }
-chats = { most = 4, card-mib = 584 }
+chats = { most = 8, card-mib = 584 }
 convert = ["--workers", "4"]
 two-cards = "auto"
 context = 1048576
