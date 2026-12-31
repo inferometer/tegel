@@ -1697,7 +1697,8 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   follow a checkpoint, and asks for every piece that changed whether it was announced. Nemotron passes on a GTX 1080 (`--spec 4`, context
   36,864): 46 pieces, all of them asked for after a token, a window and a cut copy. A pass over several chats announces the state of each of
   them, not of the current one alone; with `--max-running 2` the test runs such a pass. Qwen4-35B-A3B UD-IQ4_XS passes on a GTX 1080, all 41
-  pieces, and fails there without that. For the block drafter's context `oldgpu_dflash2_test` does the same without a model.
+  pieces, and fails there without that. Inkling 2 Mini IQ4_NL passes there too (9ecc3e190), with two checkpoints inside a read of 18,000 tokens;
+  before, the test's read fitted one chunk and took none. For the block drafter's context `oldgpu_dflash2_test` does the same without a model.
 - **Muse** keeps the buffer: it is dense and lies on the card whole.
 
 ## Drafting

@@ -135,7 +135,8 @@ the order threads finish in, so that a chat gives the same logits after a restor
   layers, `--max-running 2`): two chats of two turns, all four answers and the logits of all 184 decoded rows those of
   the same chats alone. On the GTX 1080 with `--max-running 8 --max-context 32768` and fp16 (commit 5578ed818): eight chats of two turns
   each, prompts of 122 to 5,325 tokens, 24 written: all 384 decoded rows had the logits of the same chats one after the other without the
-  flag. One chat without the flag, 2,048 tokens read and 32 written, has the same logits on either card
+  flag. There with two and with four chats (commit 9ecc3e190, prompts of 299 to 4,314 tokens, 32 written): every text, thoughts included,
+  and all 116 and 232 decoded rows as alone, and each second turn went on from its chat's checkpoint. One chat without the flag, 2,048 tokens read and 32 written, has the same logits on either card
   alone and with the layers divided over both.
 - **Memory:** every further chat takes room from the experts at the start, for its rings, its convolution inputs and the
   first 2,048 positions of its caches. On that GTX 1080 at 32,768 tokens of context, fp16 (commit 5578ed818): 1,271 of the 3,072 experts in
@@ -165,7 +166,8 @@ the order threads finish in, so that a chat gives the same logits after a restor
   last places; a growth past that is refused before anything moves (the tier's test). The server then moves idle chats
   to RAM, or lets a chat wait for another's window, and a chat that left the card gives back all but its first 2,048
   positions at once. Checked on that GTX 1080 with `--max-context 8192` and three chats that grew to 4,526, 5,673 and
-  5,780 tokens: every turn was answered and reused its chat's start, nothing was refused. Chats that together pass the
+  5,780 tokens: every turn was answered and reused its chat's start, nothing was refused. Later (commit 9ecc3e190) with three chats of
+  3,818 to 4,386 tokens in the same room: they took turns through RAM, and all six texts and 174 decoded rows were those of each chat alone. Chats that together pass the
   room swap through RAM every few tokens, which is slow; it was not timed. Where every expert fits beside one whole K/V
   but not beside N, the chats still share that one context's room, and the memory beside the experts stays unused.
 - **A chat that its client closes** while others write leaves them as they are: checked with three chats on that GTX
