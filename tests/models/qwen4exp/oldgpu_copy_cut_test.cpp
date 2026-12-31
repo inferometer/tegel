@@ -58,7 +58,7 @@ std::vector<float> after(basalt::model::Conversation& c, const std::vector<int32
 
 namespace basalt::models::qwen4exp::oldgpu {
 
-int serve(Options&, core::ModelFile&, const core::ModelGeometry&, model::Conversation& c) {
+int serve(Options&, core::ModelFile&, const core::ModelGeometry&, model::Conversation& c, model::ConversationSlots&, int) {
     g_served = true;
     check(c.lookup_held() && c.lookup_rows() >= 200, "the runtime reads copy windows");
     std::vector<int32_t> tokens(1500);

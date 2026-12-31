@@ -585,6 +585,8 @@ inline constexpr uint64_t qsa_attn_scratch_bytes(int64_t rows, const QsaShape& s
     return (static_cast<uint64_t>(rows * s.n_head * tiles * qsa_attn_record(s.head_dim)) * 4ull + 255ull) & ~255ull;
 }
 
+/// A prompt call without `attn` and `attn_gated` appends the rows' K/V and computes nothing else: it takes new_k, new_v, the pools,
+/// steps and rows, and needs no q, ids, cap or scratch. The pools are then those of the full call, bit for bit.
 struct QsaAttnArgs {
     const float* q = nullptr;           ///< device [rows][n_head][head_dim] FP32 (query half, normed+rotated)
     const float* q_full = nullptr;      ///< optional device [rows][n_head][2*head_dim] (for gate; null if ungated)

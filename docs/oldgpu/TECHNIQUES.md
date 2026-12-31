@@ -66,7 +66,7 @@ The last two are dense: they have no experts.
 | [43 A chunk's rows rounded once for its experts](#43-a-chunks-rows-rounded-once-for-its-experts) | yes | yes | **COULD** | **COULD** | **COULD** | - | - |
 | [44 Experts of a few tokens in several queues](#44-experts-of-a-few-tokens-in-several-queues) | yes | yes (f) | **COULD** | **COULD** | **COULD** | - | - |
 | [46 Written tokens with inputs in 16 bits](#46-written-tokens-with-inputs-in-16-bits) (option) | yes | yes (t) | **COULD** | **COULD** | **COULD** | - | - |
-| [47 A prompt's last layer stops at the keys and values](#47-a-prompts-last-layer-stops-at-the-keys-and-values) | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** | yes | yes |
+| [47 A prompt's last layer stops at the keys and values](#47-a-prompts-last-layer-stops-at-the-keys-and-values) | yes | yes | **COULD** | **COULD** | **COULD** | yes | yes |
 | [49 Checkpoints that leave from where the state lies](#49-checkpoints-that-leave-from-where-the-state-lies) | yes | yes | yes | yes | yes | yes | **COULD** |
 | [48 An invalid number ends the run](#48-an-invalid-number-ends-the-run) | yes | yes | yes | yes | yes | yes | yes |
 | [44 One attention kernel on tensor cores for wide heads, written rows in two terms](#44-one-attention-kernel-on-tensor-cores-for-wide-heads-written-rows-in-two-terms) (RTX) | (n) | (n) | (n) | (n) | (n) | (n) | (r) |
@@ -246,6 +246,11 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 - **The ring as a parameter:** the lent memory is the owner's buffers, then the ring's parts beside the side's own, then the side's
   buffers (`ExpertSide::loan()`). `ready()` takes the number of those parts a chunk wants; with fewer its loan begins later, the owner's
   rows lying up against the parts it has. The default is all of them: see "Tried, no gain".
+- **Places filled beside the launches (Qwen4, Flash-Next):** a long chunk's uploaded expert that is hot enough is copied into a place of
+  the tier, and in the launches' own queue the card ran no kernel meanwhile: 2,091 copies, 3.44 GiB and 0.0022 ms a token in a read of
+  8,192 tokens on an RTX 3070 (a trace of 28 December). The copies now go through a side queue, behind the launches that may still read the
+  expert that leaves the place. The runtime's queue waits for them at the chunk's end, as nothing reads a new place before.
+  Same bits and the same places. Where: `kPlaceQueue` in Qwen4's runtime. Speed: measured only together with two other changes, see 47.
 - **Check the profile first:** without the recorded start profile the same change gave Inkling 1.8 % (the extra places took experts that are
   rarely used). A program copied out of its tree finds no profile: pass `--expert-profile`.
 
@@ -1040,6 +1045,13 @@ has the same bits beside any others, in any block and on any card of a run.
   ab6fe2ca8): 3,947 and 3,933 to 4,067 and 4,046 at 8,192 tokens (+3.0 %), 3,754 and 3,772 to 3,882 and 3,906 at 16,384 (+3.5 %). With an RTX 2070
   SUPER beside it, layers split, 8,192 tokens: 4,604 to 4,724 and 4,721 (+2.6 %; a second run before had other expert places and read 4,447). RTX 3060
   at 100 W, four each (b9dbe03a7): 2,369 to 2,439 (+2.9 %) and 2,256 to 2,322 (+3.0 %).
+- **The first launch before the sums' tables (Qwen4, Flash-Next):** when a layer's routes arrive, the host sorts the rows by expert, plans the
+  launches and writes their tables, counts the uses for the tier and writes the tables of the sums. No launch reads the last two: the counts
+  are needed before the first expert takes a place, the tables before the first sum. A long chunk does each of them there, beside the launches
+  already under way. In a trace of 28 December (RTX 3070, 8,192 tokens) the card waited 441 us a layer for the host at this point; the
+  rounding above has since filled a part of that. Not where a second card or the CPU computes some of the layer's experts, as the counts decide
+  which. Same bits and the same places. Where: `uses_due` and `sums_due` in Qwen4's runtime. Speed: measured only together with two
+  other changes, see 47. Basalt-Ampere has no such wait, as it groups a chunk's rows by expert on the card (`moe_fused.cu`).
 - **The shared experts (NemoChonk, Nemotron, Inkling):** `RowExperts` rounded a row for every pair it is in, eight times a visit for
   Inkling. A side with at least two pairs a row now names the rows (`Launch::rows` in `src/oldgpu/expert_product.hpp`), the product
   rounds them once a layer, and a launch copies its pairs' rows from there. A first product on FP16 rows and an up product of another
@@ -1566,10 +1578,22 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   `kKnowsUnread`). Its last layer is one of its five full layers, whose attention costs most at depth, so more than one layer's share falls
   away; the router and the experts of the layer are skipped too. GTX 1080, 4,096 and 16,384 tokens read and 48 written: the logits of all
   written rows have the hash they had. Its written tokens before and after: [GEMMA4.md](GEMMA4.md#measured).
+- **Qwen4 and Flash-Next too.** Their last layer is sparse attention. In a long chunk it computes its input, the keys, the values and the
+  indexer's keys, and appends them: no query, no choice of blocks, no attention, no router, shared expert or experts, and none of the
+  layer's experts is sent. The layer runs whole with the model's own draft layer, which reads the residual behind it, and with the K/V in
+  RAM. A block drafter reads the inputs of layers, so it loses nothing. On two cards the first tells the second. Where: `Unread` in
+  `src/models/qwen4exp/oldgpu_unread.hpp`, `ends_at_cells()` in the runtime, and `QsaAttnArgs` without outputs.
+  A prompt's rows no longer count as uses of the last layer's experts: a prompt brings none of them to the card, and other layers' may take
+  their places.
+  `qwen4exp_unread_test`, which needs a model, compares the bits of the state, the K/V and every later row: the same on a GTX 1080 at 65 to
+  32,000 tokens, and up to 9,000 with the K/V in INT8, with either drafter, with two chats and after stopped reads.
+  Speed on the GTX 1080, Qwen4 35B-A3B UD-IQ4_XS, K/V in FP16, no drafter, before / after / after / before (99398d290, 54ea23814), together
+  with the places filled beside the launches (5) and the first launch before the sums' tables (43): at 4,096 tokens 1,161 / 1,203 / 1,201 /
+  1,162 tok/s (+3.5 %), at 16,384 1,092 / 1,133 / 1,134 / 1,093 (+3.8 %), at 32,000 1,027 / 1,070 / 1,069 / 1,027 (+4.1 %). The first 25 written
+  tokens took as long as before within 1 %, with at most one in a hundred of their experts fewer on the card. RTX cards: not measured yet.
 - **Not yet in the other models.** All of them read prompts through the same session, so the call reaches them. What each needs: with
   experts the last layer's MLP is skipped too, which changes the layer's heat counts and so the expert placement, to be measured on the
-  first written tokens; Qwen4 and Flash-Next need the indexer's rows and cannot with MTP; Nemotron's last block keeps its scan state;
-  Inkling keeps the tail rows of two conv states.
+  first written tokens; Nemotron's last block keeps its scan state; Inkling keeps the tail rows of two conv states.
 
 ### 35 Small tables on the card, not in host memory
 - **What:** the tables a product's kernels index with (row numbers, bounds, expert pointers, flags) are written by the host for every launch.
