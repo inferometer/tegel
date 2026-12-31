@@ -352,9 +352,13 @@ RTX 3060's too.
 
 ## Several conversations
 
-With `--max-running N` (N from 2 to 8; 1, or leaving it out, is the single conversation as before) the server admits N requests
-and runs them in turns: each written token of an active conversation passes the model in its turn, one token a pass. This is
-timesliced decoding, not a fused multi-slot pass; prompts still read one at a time.
+With `--max-running N` (N from 2 to 8; 1, or leaving it out, is the single conversation as before) the server admits N requests.
+On one card, when several conversations write together, one written token of each active conversation (one row per slot) runs in
+one fused forward pass: the dense projections (qkv/z/ab/out, attention q/k/v/o), the shared expert, the router and the routed
+experts read the weights once and compute all rows together in the exact few-row arithmetic of decoded rows. The GDN scan
+(inputs, history, recurrence, close) and attention store/queries/attend still loop over the rows, each using its own
+conversation's recurrent state and K/V cells at its own position; no batched mixer kernel is claimed. With two cards the written
+pass falls back to the earlier timesliced loop (one conversation's token after another). Prompts still read one at a time.
 
 Each conversation has its own recurrent state (the gated delta-net state and history) and its own `PooledKv` K/V. The first
 2,048 positions of every conversation's K/V are backed at start, and further growth runs through the experts' tier with the
@@ -366,8 +370,10 @@ Slot 0's allocations and the single-conversation code path are unchanged.
 
 Checked on an RTX 2070 (8 GB) with UD-IQ2_M, context 8,192, `--kv fp16`, eight conversations of 44 to 1,152 prompt tokens and 8
 written tokens each, `--spec 0`: all 8 turns' texts and all 64 decoded rows' logit hashes were the same alone and concurrently
-(the start placed about 3,900 experts on the card against about 5,500 for one). With the default drafter the same 8 texts were equal and
-the 64 plain rows' hashes equal. Speed with several conversations has not been measured.
+(the start placed about 3,900 experts on the card against about 5,500 for one). The same gate was repeated with the fused pass
+enabled (`fused written pass: 8 conversation rows in one forward`): all 8 texts and all 64 decoded rows' hashes were again
+identical, including a two-conversation case with a 2,512-token prompt crossing the first K/V step. With the default drafter the
+same 8 texts were equal and the 64 plain rows' hashes equal. Speed with several conversations has not been measured.
 
 ## Checked
 

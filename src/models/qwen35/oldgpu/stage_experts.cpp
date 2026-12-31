@@ -249,6 +249,18 @@ bool Stage::holds_all(const Setup& s, uint64_t free, bool& all, uint64_t& bytes,
 
 basalt::oldgpu::ExpertTally Stage::tally() const { return moe() ? basalt::oldgpu::tally_of(experts_) : basalt::oldgpu::ExpertTally{}; }
 
+bool Stage::hold_kv_slot(int slot, int64_t positions, bool give_back, bool& refused, std::string& err, bool left) {
+    refused = false;
+    if (!grows_) return true;
+    if (slot < 0 || (slot != 0 && slot >= static_cast<int>(chats_.size()))) return err = "no such conversation's K/V", false;
+    const core::OnDevice on(s_.device);
+    if (!drain(err)) return false;
+    core::PooledKv& kv = slot == 0 ? kv_ : chats_[static_cast<size_t>(slot)]->kv;
+    if (experts_.hold_kv(positions, give_back, refused, err, &kv, left)) return true;
+    if (refused) err = "the K/V could not grow to " + std::to_string(positions) + " tokens on card " + std::to_string(s_.device) + ": " + err;
+    return false;
+}
+
 bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, bool left) {
     refused = false;
     if (!grows_) return true;

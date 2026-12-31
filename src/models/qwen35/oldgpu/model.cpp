@@ -225,8 +225,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                           s.mtp && s.last == pack_.geo.n_layers ? ", the drafter" : "");
     }
     if (chats > 1)
-        basalt::log::info("basalt qwen35", "%d conversations: each has its own recurrent state and K/V; %s; written tokens run one conversation after another, one token a pass%s",
+        basalt::log::info("basalt qwen35", "%d conversations: each has its own recurrent state and K/V; %s; %s%s",
                           chats, moe ? "the K/V share one context's room" : "each conversation's K/V takes the full context on its card",
+                          stages_.size() <= 1 ? "while several write, one row each runs in one fused forward (projections, MLP, router and routed experts shared; GDN scan and attention per row on its own state and K/V)"
+                                              : "while several write, tokens run one conversation after another in turns (a fused pass needs one card)",
                           req.draft && req.spec > 1 ? ", and drafters and multi-token windows are off" : "");
     if (split()) {
         if (!behind_.open(static_cast<size_t>(chunk_) * row * (mtp_ ? 2 : 1), [this](const float* in, int rows, int64_t pos, std::string& err) { return read(in, rows, pos, err); }, err_))
@@ -256,6 +258,7 @@ model::Result Model::attach(const model::LoadRequest& req, std::vector<std::uniq
         return {};
     }
     chats_.assign(static_cast<size_t>(req.sessions), Chat{});
+    slot_row_.assign(static_cast<size_t>(req.sessions), -1);
     for (int i = 0; i < req.sessions; ++i) {
         slots_.push_back(model::conversation_slot(*this, *this, i));
         sessions.push_back(model::make_slot_session(*slots_.back(), *this, i, kv_name()));
@@ -282,6 +285,90 @@ bool Model::select(int slot) {
     for (int i = 0; i < kLookup; ++i) window_tokens_[i] = to.window_tokens[i], best_[i] = to.best[i];
     side_.drop();
     chat_ = slot;
+    return true;
+}
+
+bool Model::feed_slots(std::span<const model::SlotRows> rows) {
+    err_.clear();
+    if (chats_.empty()) return err_ = "this start feeds one conversation at a time", false;
+    if (split()) return err_ = "fused written passes need one card", false;
+    if (rows.empty() || rows.size() > chats_.size()) return err_ = "a fused feed outside its conversations", false;
+    if (side_.on()) side_.drop();   // the side queues' trial counts single rows; a fused row pass runs the flags as set
+    // the current conversation's fields join the table, so every slot is read and written there
+    {
+        Chat& from = chats_[static_cast<size_t>(chat_)];
+        from.pos = pos_, from.read_to = read_to_, from.written = written_, from.fed_pos = fed_pos_;
+        from.fed_rows = fed_rows_, from.refused = refused_, from.no_logits = no_logits_, from.fed_prompt = fed_prompt_, from.draft_told = draft_told_;
+        from.how = how_;
+        for (int i = 0; i < 2; ++i) from.unread[i] = unread_[i];
+        for (int i = 0; i < kLookup; ++i) from.window_tokens[i] = window_tokens_[i], from.best[i] = best_[i];
+    }
+    struct Pending {
+        int slot = 0;
+        int64_t pos = 0, positions = 0;
+        bool give_back = false;
+        int32_t token = 0;
+    };
+    std::vector<unsigned char> seen(chats_.size(), 0);
+    std::vector<Pending> pending;
+    std::vector<int32_t> tokens;
+    std::vector<SlotRow> at;
+    pending.reserve(rows.size()), tokens.resize(rows.size()), at.resize(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const model::SlotRows& r = rows[i];
+        if (r.n != 1 || r.tokens == nullptr) return err_ = "a fused feed takes one written token of a conversation", false;
+        if (r.slot < 0 || r.slot >= static_cast<int>(chats_.size()) || seen[static_cast<size_t>(r.slot)])
+            return err_ = "a row of a fused feed outside its conversations, or twice", false;
+        seen[static_cast<size_t>(r.slot)] = 1;
+        Chat& c = chats_[static_cast<size_t>(r.slot)];
+        if (c.pos + 1 > context_) return err_ = "a feed outside the context", false;
+        const basalt::oldgpu::FeedRoom room = basalt::oldgpu::feed_room(c.pos, 1, false, context_, c.read_to, c.written);
+        tokens[i] = r.tokens[0];
+        at[i] = SlotRow{r.slot, c.pos};
+        pending.push_back({r.slot, c.pos, room.positions, room.give_back, r.tokens[0]});
+    }
+    // room in every row's K/V before anything of the pass is computed
+    if (!settle()) return false;
+    for (const Pending& p : pending) {
+        bool moves = false;
+        for (const auto& s : stages_) moves = moves || s->moves_kv_slot(p.slot, p.positions, p.give_back);
+        if (!moves) continue;
+        bool refused = false;
+        for (const auto& s : stages_) {
+            if (!s->moves_kv_slot(p.slot, p.positions, p.give_back)) continue;
+            if (!settle() || !s->hold_kv_slot(p.slot, p.positions, p.give_back, refused, err_)) {
+                chats_[static_cast<size_t>(p.slot)].refused = refused;
+                if (p.slot == chat_) refused_ = refused;
+                return false;
+            }
+        }
+    }
+    if (!fused_logged_) {
+        fused_logged_ = true;
+        basalt::log::info("basalt qwen35", "fused written pass: %zu conversation rows in one forward (projections, MLP, router and routed experts shared; GDN scan and attention per row on its conversation's state and K/V)",
+                          rows.size());
+    }
+    Stage& s = *stages_.front();
+    if (!s.drain(err_) || !embed(tokens.data(), static_cast<int>(tokens.size()), rows_h_)) return false;
+    if (!s.take(rows_h_, static_cast<int>(tokens.size()), err_) || !s.forward_slots(static_cast<int>(tokens.size()), at.data(), err_)) return false;
+    std::vector<int32_t> best(rows.size());
+    if (!last().heads(best.data(), err_)) return false;
+    for (size_t i = 0; i < pending.size(); ++i) {
+        const Pending& p = pending[i];
+        Chat& c = chats_[static_cast<size_t>(p.slot)];
+        c.pos = p.pos + 1, c.fed_pos = p.pos, c.fed_rows = 1, c.fed_prompt = false, c.no_logits = false;
+        c.refused = false;
+        c.unread[0] = c.unread[1] = false;
+        c.window_tokens[0] = p.token;
+        c.best[0] = best[i];
+        slot_row_[static_cast<size_t>(p.slot)] = static_cast<int>(i);
+    }
+    const Chat& back = chats_[static_cast<size_t>(chat_)];
+    pos_ = back.pos, read_to_ = back.read_to, written_ = back.written, fed_pos_ = back.fed_pos;
+    fed_rows_ = back.fed_rows, refused_ = back.refused, no_logits_ = back.no_logits, fed_prompt_ = back.fed_prompt, draft_told_ = back.draft_told;
+    how_ = back.how;
+    for (int i = 0; i < 2; ++i) unread_[i] = back.unread[i];
+    for (int i = 0; i < kLookup; ++i) window_tokens_[i] = back.window_tokens[i], best_[i] = back.best[i];
     return true;
 }
 
@@ -359,6 +446,7 @@ bool Model::reset() {
     std::string dropped;   // a failed prompt's state goes with it
     if (split()) (void) behind_.settle(dropped);
     err_.clear();
+    if (!slot_row_.empty()) std::fill(slot_row_.begin(), slot_row_.end(), -1);
     pos_ = 0, fed_rows_ = 0, read_to_ = written_ = 0;
     for (const auto& s : stages_)
         if (!s->reset(err_)) return false;
@@ -460,6 +548,8 @@ bool Model::catch_up(int32_t token) {
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     err_.clear();
+    if (chat_ < static_cast<int>(slot_row_.size())) slot_row_[static_cast<size_t>(chat_)] = -1;   // its next logits are this feed's row 0
+
     if (n < 1 || n > (prompt ? chunk_ : lookup_) || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     side_.drop();
     if (!prompt && !settle()) return false;
@@ -519,7 +609,8 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
 bool Model::logits(int row, std::vector<float>& out) {
     if (row < 0 || row >= fed_rows_) return err_ = "logits of a row that was not fed", false;
     out.resize(static_cast<size_t>(pack_.geo.n_vocab));
-    return last().logits(row, fed_prompt_, out.data(), err_);
+    const int phys = chat_ < static_cast<int>(slot_row_.size()) && slot_row_[static_cast<size_t>(chat_)] >= 0 ? slot_row_[static_cast<size_t>(chat_)] + row : row;
+    return last().logits(phys, fed_prompt_, out.data(), err_);
 }
 
 bool Model::likeliest(int row, int32_t& token) {
