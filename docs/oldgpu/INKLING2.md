@@ -154,6 +154,18 @@ On a page of their own: [INKLING2_KV.md](INKLING2_KV.md).
   512 rows, before and after: a window layer 4.68 to 3.69 ms on a GTX 1080, 4.15 to 3.01 ms on an RTX 2070 SUPER and 2.04 to 1.66 ms on an
   RTX 3070; a full layer over 8,000 keys 30.0 to 25.7 ms, 26.6 to 21.2 ms and 13.3 to 11.8 ms. On the GTX 1080 a cold prompt of 8,190
   tokens (`--max-context 16384`) was read in 14.5 and 14.4 s against 15.6 and 15.4 s before (567 against 529 tok/s), the same logits.
+- The same kernel gives a warp rows of its own and scores three tiles of keys at once, since commit 108daf1df, with the same bits: a read of
+  shared memory serves three or four sums where it served one ([how](TECHNIQUES.md#27-ask-for-several-cache-cells-before-the-first-is-used)).
+  The kernel alone on a GTX 1080, 512 rows: a window layer 3.63 to 2.31 ms, a full layer over 8,000 keys 25.3 to 16.0 ms, over 32,000 keys
+  97.3 to 61.2 ms. A cold prompt there (PCIe 3.0 x8, 180 W, Ryzen 5 2600, IQ4_NL, FP16 K/V, `--max-context 36864`, 1,154 of 3,072 experts
+  in VRAM, 16 tokens written, da1864799 against 108daf1df, old new new old, the same logits):
+
+  | Prompt | Before, ms | After, ms | tok/s |
+  |---|---|---|---|
+  | 4,095 | 6,394 and 6,386 | 5,876 and 5,938 | 641 to 693 |
+  | 16,383 | 29,828 and 29,676 | 25,811 and 25,605 | 551 to 637 |
+  | 32,639 | 72,184 and 72,413 | 59,685 and 59,660 | 451 to 547 |
+
 - A long chunk's expert products read their small tables (bounds, rows, expert pointers) on the card, since commit f5190d70e, with the same
   bits. They lay in page-locked host memory, and on the GTX 1080 rounding 2,560 rows by row numbers kept there took 1.36 ms against
   0.13 ms with the numbers on the card. Every launch of every layer paid that.

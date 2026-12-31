@@ -562,6 +562,15 @@ int main() {
         std::printf("  %s %-52s %016llx\n", chunk_bits_int8 == kChunkBitsInt8 ? "ok  " : "FAIL", "prompt attention over int8 cells, the bits", static_cast<unsigned long long>(chunk_bits_int8));
         chunk_bits_int8 = kNoBits;
         for (const bool taps : {false, true}) test_store(taps, Kv::Int8);
+        // where a step of keys meets an edge: a window that opens in a later tile of its step, a ring's end within a step, a last step
+        // of one tile or of one key, the bias's extent within a step; both kinds of cells
+        for (const auto& [pos, rows, window] : {std::tuple(1055, 70, 1024), std::tuple(1521, 33, 1024), std::tuple(3040, 130, 1024), std::tuple(31, 34, 0), std::tuple(1024, 65, 0), std::tuple(4128, 97, 0)})
+            test_attend(pos, rows, window), test_attend(pos, rows, window, Kv::Int8);
+        const uint64_t edge_bits = (chunk_bits ^ chunk_bits_int8) * 0x100000001b3ull;
+        constexpr uint64_t kEdgeBits = 0x92d1c39049044967;
+        failures += edge_bits != kEdgeBits;
+        std::printf("  %s %-52s %016llx\n", edge_bits == kEdgeBits ? "ok  " : "FAIL", "prompt attention, the bits at the edges", static_cast<unsigned long long>(edge_bits));
+        chunk_bits = chunk_bits_int8 = kNoBits;
     }
     std::printf("%s\n", failures == 0 ? "all ok" : (std::to_string(failures) + " checks FAILED").c_str());
     return failures == 0 ? 0 : 1;
