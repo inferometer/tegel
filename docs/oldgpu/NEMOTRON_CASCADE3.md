@@ -146,6 +146,26 @@ one start each in the order old, new, new, old, the same text in all four:
 Of the experts that a written token uses, 46 to 55 % were on the card before, 69 to 78 % now. The memory in use moved by 2 MiB between the
 load and the end of these runs, so the program takes nothing of the 300 MiB; 285 were free. RTX cards have the same settings and have not been timed with them.
 
+A server also checks copies of earlier text in windows of up to 16 rows (`--spec 4`, its default). The same card, 400 tokens written, `--spec 4`,
+the same text in all runs, two runs of each program:
+
+| Reply | da1864799 | 3ffc6242d |
+|---|---|---|
+| a file written again word for word | 10.6 and 10.6 ms a token | 9.9 and 9.9 |
+| the file with eight names changed: a third of the copied rows are refused | 16.4 (one run) | 15.6 and 15.6 |
+| 40 invented records as JSON: half of them are refused | 20.5 (one run) | 18.0 and 17.9 |
+| a story, no copies | 22.7 and 22.1 | 19.0 and 18.9 |
+
+- The rows of a window that are refused count as uses of their experts, and that costs nothing: counting only the rows that stay, when they are
+  known, made the first reply 4 % and the second 2 % slower and left the other two as they were. Closed.
+- With the short memory alone the first reply took 11.8 ms a token, 11 % more than before. Its windows stayed narrow (317 copied tokens in 83 windows, before
+  369 in 31): one row had become cheap, five paid, and the price of 16 was a guess from two narrow widths. The drafting policy now tries a copy's full width while
+  that width has never been timed, also when a narrower one pays ([TECHNIQUES.md](TECHNIQUES.md#22-lookup-drafting)).
+
+Where a written token's time goes (a trace on the same card, half-life 24, 128 tokens after 2,001; a trace is no speed): of 19.8 ms the
+card computes 14.7, of which the Q8_0 matrices take 8.7 and the experts on the card 2.3. It stands still for 5.2, of which it waits 3.9 for
+the CPU's experts and 0.6 for the first launch after the routes. The link carries 13.9 experts a token beside it, 12.0 ms.
+
 ## Experts by columns on cards without tensor cores
 
 The routed experts (Q4_0) and the shared expert (Q8_0) end in a squared ReLU: 88.8 % and 86.1 % of their hidden values are zero when a token

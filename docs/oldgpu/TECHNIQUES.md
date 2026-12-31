@@ -327,20 +327,20 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   20,239 32.7 to 40.6, after 32,915 30.7 to 38.7; 71 to 75 % of a token's experts were found on the card before, 84 to 86 % now.
   Other models by the same replay: NemoChonk gains nothing over its 80 tokens; Qwen4 and Flash-Next have used 25 since their first
   releases (their own tier).
-- **A short memory (Nemotron, 32 tokens, a prompt's row 0.3):** a GTX 1080 writes 20 % faster, with the smaller reserve and 49 included
-  ([times](NEMOTRON_CASCADE3.md#experts-that-follow-the-reply)). It passes every layer once, so `passes` stays empty. Chosen by the same replay on its own
+- **A short memory (Nemotron, 32 tokens, a prompt's row 0.3):** a token takes a GTX 1080 20 % less time, which is 24 to 26 % more tok/s,
+  with the smaller reserve and 49 included ([times](NEMOTRON_CASCADE3.md#experts-that-follow-the-reply)). It passes every layer once, so `passes` stays empty. Chosen by the same replay on its own
   routing (calculated; two cold reads of 2,001 and 16,203 tokens, two turns, 602 tokens written after them, 874 places; the engine's own count was
-  within one point of hits of it):
+  within one point of hits of it; a missed expert is taken to cost the CPU 130 us, as the two runs' times give it):
 
   | A use counts half after | Experts missed of a token's 138 | Uploads a token |
   |---|---|---|
-  | 300 tokens, 4 at a time, a prompt's row 1.0 (before) | 70.7 | 8.8 |
-  | 300, 24 at a time, 0.3 | 57.3 | 6.1 |
-  | 80 | 43.7 | 6.5 |
-  | 48 | 40.8 | 8.7 |
-  | **32** | 39.2 | 11.1 |
-  | 24 | 39.0 | 14.0 |
-  | 16 | 38.6 | 18.6 |
+  | 300 tokens, 4 at a time, a prompt's row 1.0 (before) | 70.8 | 0.8 |
+  | 300, 24 at a time, 0.3 | 57.4 | 2.3 |
+  | 80 | 43.7 | 5.6 |
+  | 48 | 40.9 | 8.2 |
+  | **32** | 39.3 | 10.8 |
+  | 24 | 39.0 | 13.9 |
+  | 16 | 38.6 | 18.5 |
   | the best there can be, the future known | 16.5 | 12.0 |
 
   32 and not 24, because an upload of 5.6 MB takes 0.86 ms of a PCIe 3.0 x8 link (calculated) and the last 3 save nothing. Experts streamed for
@@ -1633,7 +1633,8 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   It goes by addresses, so a chat switch, a window that changes places with the state before it, and a copy set aside need no rule of their own.
   A checkpoint whose host blocks could not be page-locked is made at once, as before.
 - **Take care:** a write that is not announced spoils a checkpoint without a sign. `leaving_chat_test --model PACK` holds the copies up, runs what can
-  follow a checkpoint, and asks for every piece that changed whether it was announced.
+  follow a checkpoint, and asks for every piece that changed whether it was announced. Nemotron passes on a GTX 1080 (`--spec 4`, context
+  36,864): 46 pieces, all of them asked for after a token, a window and a cut copy.
 - **Muse** keeps the buffer: it is dense and lies on the card whole.
 
 ## Drafting
@@ -1662,6 +1663,11 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   crossing of them whatever its length. RTX 3070 alone, 39 of 52 MLPs in host memory, the server, a file of 2,742 tokens written again, 900 tokens,
   two runs each: 56.5 s to 47.3 s for the request, the same text (31a451e29 against 214b5977c). 624 of the 915 tokens came in whole copied
   windows, 39 of 16 rows before and 20 of 32 after. New text is equal (one card -1.5 %, two cards -0.6 %). The 27B's window has 4 rows.
+- **The full width is timed once, whatever a guess says:** the price of a width not timed yet is a line through two near ones, and where windows of five
+  rows paid, 16 was never tried. A copy likely to hold now takes its full width three times first. Nemotron on a GTX 1080, a file written again:
+  11.8 to 9.9 ms a token (3ffc6242d; [times](NEMOTRON_CASCADE3.md#experts-that-follow-the-reply)). Not where a model states its prices (NemoChonk,
+  Muse, the 27B without its layer drafter) and not where windows are not timed (the Qwen4 models, `--reproducible`). The other models take it too
+  and have not been timed with it.
 - **Every request's copies earn their width** (`WideCopy`, upstream 8d3a3c66b, there for sampled and constrained requests alone): they start at the
   drafted width, double while they hold and halve when a wide one breaks off. It acts where a model's copies may be wider than its drafts and
   are not read as a prompt: NemoChonk, Nemotron, Muse, and the 27B where its few-row kernel runs (`oldgpu_copy_windows_test`).
