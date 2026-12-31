@@ -10,6 +10,7 @@
 #pragma once
 
 #include "model/conversation_session.hpp"
+#include "model/conversation_slots.hpp"
 #include "oldgpu/side_ways.hpp"
 #include "oldgpu/window.hpp"
 
@@ -129,13 +130,44 @@ inline FeedRoom feed_room(int64_t pos, int n, bool prompt, int64_t context, int6
 /// `Second`: the stage behind the first one, as SecondStage<Stage> (second_stage.hpp): open(setup, floats, err), buffer(err),
 /// queue(rows, pos, how), settle(err) and the member `stage`.
 template <class Stage, class Second>
-class StagedOn : public model::Conversation {
+class StagedOn : public model::Conversation, public model::ConversationSlots {
+    struct Chat {
+        int64_t pos = 0;
+        int last_rows = 0, decoded = 0;
+        int64_t read_to = 0, written = 0;
+        bool rounded = false, refused = false;
+    };
 public:
     static_assert(Stage::kFewRows == model::Conversation::kExactRows, "exact and rounded part where the kernels do");
     static constexpr int64_t kLongAnswer = oldgpu::kLongAnswer;
 
     int64_t max_context() const override { return context_; }
     int64_t position() const override { return pos_; }
+    // Several conversations in this runtime: `select` makes one current, after every card's queued work. Slot 0's
+    // allocation and metadata are the single conversation's, unchanged; slots 1.. have their own in the stage.
+    bool select(int slot) override {
+        if (chats_.empty()) {
+            if (slot == 0) return true;
+            err_ = "no such conversation";
+            return false;
+        }
+        if (slot < 0 || slot >= static_cast<int>(chats_.size())) {
+            err_ = "no such conversation";
+            return false;
+        }
+        if (slot == chat_) return true;
+        if (!settle()) return false;   // a second card runs a chunk behind
+        for (Stage* s : stages_)
+            if (!s->drain(err_)) return false;   // nothing of the one before may still be on its queue
+        chats_[static_cast<size_t>(chat_)] = {pos_, last_rows_, decoded_, read_to_, written_, rounded_, refused_};
+        for (Stage* s : stages_) select_stage(*s, slot);
+        const Chat& c = chats_[static_cast<size_t>(slot)];
+        pos_ = c.pos, last_rows_ = c.last_rows, decoded_ = c.decoded, read_to_ = c.read_to, written_ = c.written;
+        rounded_ = c.rounded, refused_ = c.refused;
+        chat_ = slot;
+        side_.drop();   // a step of the one before is not this one's
+        return true;
+    }
     int feed_rows() const override { return chunk_; }
     int window_rows() const override { return window_; }
     const std::string& error() const override { return err_; }
@@ -245,6 +277,13 @@ public:
     }
 
 protected:
+    /// Several conversations: slots 0..n-1. Called once before any slot session is made; n <= 1 leaves the single
+    /// conversation's fields where they were and allocates nothing.
+    void set_chats(int n) {
+        chats_.clear();
+        chat_ = 0;
+        if (n > 1) chats_.assign(static_cast<size_t>(n), Chat{});
+    }
     /// Opens the first stage, and `later` behind it on the second card. `across`: the floats of a chunk's rows as give_rows()
     /// writes them: chunk * width, times the residual streams of a model that has several.
     bool open_stages(const typename Stage::Setup& first, const typename Stage::Setup* later, size_t across, std::string& err) {
@@ -287,6 +326,8 @@ protected:
     std::unique_ptr<Second> second_;
     std::vector<Stage*> stages_;
     // the conversation
+    int chat_ = 0;                      ///< the current slot; `chats_` empty: this runtime has one conversation
+    std::vector<Chat> chats_;           ///< by slot, with several
     int64_t pos_ = 0;
     int last_rows_ = 0;
     int decoded_ = 0;                    ///< rows of the last feed, if it decoded them
@@ -297,6 +338,10 @@ protected:
     std::string err_;
 
 private:
+    /// Gives the stage chat `slot`, where its Stage has several (gemma4's); a host stage in tests has one.
+    static void select_stage(Stage& s, int slot) {
+        if constexpr (requires { s.select(slot); }) s.select(slot);
+    }
     /// Experts that took places on the cards so far, where the stages' tiers count them.
     int64_t arrivals() const {
         int64_t n = 0;

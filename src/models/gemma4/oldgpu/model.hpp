@@ -19,6 +19,7 @@ namespace basalt::models::gemma4::oldgpu {
 
 class Model final : public model::LoadedModel, private basalt::oldgpu::Staged<Stage> {
 public:
+    static constexpr int kMostChats = 8;   ///< conversations side by side (--max-running)
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return context_; }
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
@@ -59,6 +60,7 @@ private:
     Pack pack_;
     model::ModelDesc desc_;
     platform::MappedFile map_;
+    std::vector<std::unique_ptr<model::Conversation>> views_;   ///< with several chats: each slot's view of this
 };
 
 }  // namespace basalt::models::gemma4::oldgpu
