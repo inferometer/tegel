@@ -28,6 +28,9 @@ int64_t places_in(const core::ExpertCache& tier, int64_t mapped);
 /// One move, with no work on the card that reads the tier's last places or the K/V.
 struct KvMove {
     int64_t want = 0;                             ///< kv_step()'s
+    /// The tier's bytes that several conversations' K/Vs leave alone, so that together they have one whole context's room; as it is
+    /// here for one. The tier's own check is no such limit: past its last lendable page the K/V takes new memory of the card.
+    int64_t floor = INT64_MIN;
     std::function<void(int64_t)> lend;            ///< the places from this one on have no expert any more
     cudaStream_t stream = nullptr;
     const char* log = "basalt";

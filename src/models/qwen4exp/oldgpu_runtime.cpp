@@ -2698,6 +2698,7 @@ bool OldGpuQwen4Runtime::ready_cells(int64_t positions, bool give_back, bool lef
     end_region();
     basalt::oldgpu::KvMove m;
     m.want = basalt::oldgpu::kv_step(positions, kv_cells_);
+    if (!chats_.empty()) m.floor = kv_floor_;
     refused_ = false;
     if (!basalt::oldgpu::kv_moves(kv_, tier_, m.want, give_back) && !(left && tier_.segmented() && kv_.backed() > m.want)) return true;
     if (!end_loan() || !drain() || (tier_.valid() && !uploads_.collect(true, err_))) return false;
