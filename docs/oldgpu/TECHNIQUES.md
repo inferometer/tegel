@@ -1045,6 +1045,13 @@ has the same bits beside any others, in any block and on any card of a run.
   ab6fe2ca8): 3,947 and 3,933 to 4,067 and 4,046 at 8,192 tokens (+3.0 %), 3,754 and 3,772 to 3,882 and 3,906 at 16,384 (+3.5 %). With an RTX 2070
   SUPER beside it, layers split, 8,192 tokens: 4,604 to 4,724 and 4,721 (+2.6 %; a second run before had other expert places and read 4,447). RTX 3060
   at 100 W, four each (b9dbe03a7): 2,369 to 2,439 (+2.9 %) and 2,256 to 2,322 (+3.0 %).
+- **The first launch before the sums' tables (Qwen4, Flash-Next):** when a layer's routes arrive, the host sorts the rows by expert, plans the
+  launches and writes their tables, counts the uses for the tier and writes the tables of the sums. No launch reads the last two: the counts
+  are needed before the first expert takes a place, the tables before the first sum. A long chunk does each of them there, beside the launches
+  already under way. In a trace of 28 December (RTX 3070, 8,192 tokens) the card waited 441 us a layer for the host at this point; the
+  rounding above has since filled a part of that. Not where a second card or the CPU computes some of the layer's experts, as the counts decide
+  which. Same bits and the same places. Where: `uses_due` and `sums_due` in Qwen4's runtime. Speed: not measured yet. Basalt-Ampere has no such
+  wait, as it groups a chunk's rows by expert on the card (`moe_fused.cu`).
 - **The shared experts (NemoChonk, Nemotron, Inkling):** `RowExperts` rounded a row for every pair it is in, eight times a visit for
   Inkling. A side with at least two pairs a row now names the rows (`Launch::rows` in `src/oldgpu/expert_product.hpp`), the product
   rounds them once a layer, and a launch copies its pairs' rows from there. A first product on FP16 rows and an up product of another

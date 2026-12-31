@@ -554,7 +554,10 @@ private:
     /// The bytes between experts of a layer in the helper's memory: whole blocks of both formats, the zeros behind an expert included.
     uint64_t help_stride(int64_t li) const;
     prefill::PeerShare::Layer help_layer(int64_t li) const;
-    bool run_card_experts(LayerRuntime& L, const int32_t* ids, const float* weights, int rows, int top_k, bool stream_misses, int& n_items);
+    /// `by_expert`: the slots of the routing, row * top_k + rank, that name each expert. `uses`: CardItems::uses_due, or null when
+    /// they are counted already.
+    bool run_card_experts(LayerRuntime& L, const std::vector<std::vector<int32_t>>& by_expert, const int32_t* uses, const float* weights,
+                          int rows, int top_k, bool stream_misses, int& n_items);
     /// The (expert, row) pairs the card runs of a layer, in launches, and the rows' sums over them.
     struct CardItems {
         struct Call {
@@ -589,6 +592,10 @@ private:
         bool prompt = false;   // in the prompt arithmetic's products
         bool fp8 = false;      // which take a table of parts too
         std::vector<int32_t> item_of;   // by slot
+        // What the host owes a long chunk that the first launches do not need, so that the card starts before it is done: the routed
+        // experts, whose uses count before one of them takes a place, and their weights, whose tables the first sum reads.
+        const int32_t* uses_due = nullptr;
+        const float* sums_due = nullptr;
         // The helper's experts: those sent ahead, of which it runs the first help_kept, then the ones named after the routing.  Its items follow the card's.
         std::vector<int32_t> help;
         size_t help_sent = 0, help_kept = 0;
@@ -603,7 +610,9 @@ private:
     void fill_items(int64_t li, int top_k, CardItems& c);
     void fill_sums(const float* weights, int rows, int top_k, CardItems& c);
     bool send_items(int64_t li, int rows, const CardItems& c);
-    bool launch_calls(LayerRuntime& L, int rows, const CardItems& c);
+    bool send_sums(int rows, const CardItems& c);
+    bool launch_calls(LayerRuntime& L, int rows, CardItems& c);
+    void count_uses(int64_t li, const int32_t* ids, int rows);
     bool host_covers(int64_t li) const;
     int64_t host_rows() const;
     void share_host(const std::vector<std::vector<int32_t>>& by_expert, const basalt::oldgpu::HostShare::Layer& l, int rows, CardItems& c);
@@ -4645,12 +4654,11 @@ bool OldGpuQwen4Runtime::read_on() {
 /// named by its routed slot in h_route_src_; a long one's adds the outputs to d_block_out_, a row's in its experts'
 /// ascending order, so the sums do not depend on which are resident.  When d_card_slots_ holds all of a chunk's outputs the
 /// residents run first, beside the uploads, then the experts read ahead; else all run in ascending order and add whenever it is full.
-bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, const float* weights, int rows, int top_k, bool stream_misses,
-                                          int& n_items) {
+bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const std::vector<std::vector<int32_t>>& by_expert, const int32_t* uses,
+                                          const float* weights, int rows, int top_k, bool stream_misses, int& n_items) {
     const int64_t li = &L - layers_.data();
-    std::vector<std::vector<int32_t>> by_expert(static_cast<size_t>(gm_.n_expert));
-    for (int32_t i = 0; i < rows * top_k; ++i) by_expert[static_cast<size_t>(ids[i])].push_back(i);
     CardItems c;
+    c.uses_due = uses;
     const bool help = helps(li) && (stream_misses || !help_ahead_.empty());   // what was sent ahead is taken back even when every expert is resident
     if (help) choose_help(li, by_expert, rows, c);
     if (!plan_calls(li, by_expert, rows, stream_misses, c)) return false;
@@ -4662,7 +4670,12 @@ bool OldGpuQwen4Runtime::run_card_experts(LayerRuntime& L, const int32_t* ids, c
     fill_items(li, top_k, c);
     if (help && !launch_help(li, by_expert, rows, top_k, c)) return false;
     add_host(li, by_expert, top_k, c);
-    if (long_) fill_sums(weights, rows, top_k, c);
+    if (uses != nullptr) {
+        c.sums_due = weights;
+    } else if (long_) {
+        fill_sums(weights, rows, top_k, c);
+        if (!send_sums(rows, c)) return false;
+    }
     return send_items(li, rows, c) && launch_calls(L, rows, c);
 }
 
@@ -5072,16 +5085,19 @@ void OldGpuQwen4Runtime::fill_sums(const float* weights, int rows, int top_k, Ca
     }
 }
 
+bool OldGpuQwen4Runtime::send_sums(int rows, const CardItems& c) {
+    const size_t items = static_cast<size_t>(c.n_items + c.help_items + c.host_items);
+    return send_table(d_route_src_, h_route_src_, items * sizeof(int32_t), rows, "expert outputs by row") &&
+           send_table(d_route_w_, h_route_w_, items * sizeof(float), rows, "routing weights by row") &&
+           send_table(d_sum_rows_, h_sum_rows_, static_cast<size_t>(c.n_sums) * sizeof(int32_t), rows, "rows with expert outputs") &&
+           send_table(d_sum_bounds_, h_sum_bounds_, (static_cast<size_t>(c.n_sums) + c.sums.size()) * sizeof(int32_t), rows, "outputs of each row");
+}
+
+/// The launches' tables on their way to the card; a short feed's rows name their items in the routing's order.
 bool OldGpuQwen4Runtime::send_items(int64_t li, int rows, const CardItems& c) {
-    if (!long_) {
+    if (!long_)
         for (const CardItems::Span& s : c.spans)
             for (int i = 0; i < s.count; ++i) h_route_src_[s.slots[i]] = c.item_of[static_cast<size_t>(s.slots[i])];
-    } else if (!send_table(d_route_src_, h_route_src_, static_cast<size_t>(c.n_items + c.help_items + c.host_items) * sizeof(int32_t), rows, "expert outputs by row") ||
-               !send_table(d_route_w_, h_route_w_, static_cast<size_t>(c.n_items + c.help_items + c.host_items) * sizeof(float), rows, "routing weights by row") ||
-               !send_table(d_sum_rows_, h_sum_rows_, static_cast<size_t>(c.n_sums) * sizeof(int32_t), rows, "rows with expert outputs") ||
-               !send_table(d_sum_bounds_, h_sum_bounds_, (static_cast<size_t>(c.n_sums) + c.sums.size()) * sizeof(int32_t), rows, "outputs of each row")) {
-        return false;
-    }
     if (c.prompt && c.n_items > 0) {
         const size_t bytes = static_cast<size_t>(c.calls.back().span + c.calls.back().n_spans) * sizeof(void*);
         if (!send_table(d_item_rows_, h_item_rows_, static_cast<size_t>(c.n_items) * sizeof(int32_t), rows, "expert item rows") ||
@@ -5097,8 +5113,17 @@ bool OldGpuQwen4Runtime::send_items(int64_t li, int rows, const CardItems& c) {
     return true;
 }
 
+/// The chunk's uses of a layer's experts, a row at a time as heat adds up.
+void OldGpuQwen4Runtime::count_uses(int64_t li, const int32_t* ids, int rows) {
+    const int top_k = static_cast<int>(gm_.n_expert_used);
+    for (int r = 0; tier_.valid() && r < rows; ++r) {
+        const double w = heat_.use_weight(r, rows) * (long_ ? kPromptHeat : 1.0);
+        for (int k = 0; k < top_k; ++k) heat_.use(li, ids[r * top_k + k], w);
+    }
+}
+
 /// Uploads what is not on the card and runs the launches; each sum follows its last one.
-bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems& c) {
+bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, CardItems& c) {
     const int64_t li = &L - layers_.data();
     const bool add = long_;
     const size_t parts = static_cast<size_t>(layer_parts_);
@@ -5125,7 +5150,14 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems
         host_took_.card_us += took.card_us;
         return queued(cudaStreamWaitEvent(stream_, host_.done(), 0), "experts on the CPU");
     };
+    const auto uses_counted = [&] {
+        if (const int32_t* const ids = std::exchange(c.uses_due, nullptr); ids != nullptr) count_uses(li, ids, rows);
+    };
     const auto add_up = [&] {
+        if (const float* const weights = std::exchange(c.sums_due, nullptr); weights != nullptr) {
+            fill_sums(weights, rows, static_cast<int>(gm_.n_expert_used), c);
+            if (!send_sums(rows, c)) return false;
+        }
         if (c.host_items > 0 && !host_joins()) return false;
         if (c.help_items > 0 && !help_->join(stream_, err_)) return false;
         backend_ext::RoutedAddArgs aa;
@@ -5183,6 +5215,7 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems
             return false;
         if (summed && !add_up()) return false;
         if (call.batch == 0 || (ci + 1 < c.calls.size() && c.calls[ci + 1].batch == call.batch)) continue;
+        uses_counted();
         // An uploaded expert hot enough for the tier moves there from the buffer, its zeros too: the place may be larger. A long
         // chunk's go behind the launches so far, which may read the place given up, and the later ones run beside them: none reads
         // the new expert there before the chunk ends, where the runtime's queue waits for them (run_stage). The part is free after
@@ -5199,6 +5232,7 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems
         if (!queued(cudaEventRecord(use_done_[part], moves), "expert use event")) return false;
         last_use_ = static_cast<int>(part);
     }
+    uses_counted();
     return !add || sum == c.sums.size() || add_up();   // every expert of the layer may have been the helper's
 }
 
@@ -5335,18 +5369,17 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
     // The card runs the experts it holds and, when enough rows share the others, those too; the CPU runs the rest at
     // the same time.
     const int64_t li = &L - layers_.data();
-    std::vector<uint8_t> seen(static_cast<size_t>(n_expert), 0);
+    std::vector<std::vector<int32_t>> by_expert(static_cast<size_t>(n_expert));
+    for (size_t i = 0; i < n_slots; ++i) by_expert[static_cast<size_t>(ids[i])].push_back(static_cast<int32_t>(i));
     size_t miss_slots = 0, misses = 0;
     std::vector<int32_t> from_file;
-    for (size_t i = 0; i < n_slots; ++i) {
-        h_route_w_[i] = weights[i];
-        h_route_src_[i] = -1;
-        if (on_card(li, ids[i])) continue;
-        ++miss_slots;
-        if (std::exchange(seen[static_cast<size_t>(ids[i])], uint8_t{1}) != 0) continue;
+    for (int32_t x = 0; x < static_cast<int32_t>(n_expert); ++x) {
+        const size_t n = by_expert[static_cast<size_t>(x)].size();
+        if (n == 0 || on_card(li, x)) continue;
+        miss_slots += n;
         ++misses;
-        if (!in_ram(li, ids[i])) from_file.push_back(ids[i]);
-        if (tier_.valid()) cpu_misses_.emplace_back(static_cast<int32_t>(li), ids[i]);
+        if (!in_ram(li, x)) from_file.push_back(x);
+        if (tier_.valid()) cpu_misses_.emplace_back(static_cast<int32_t>(li), x);
     }
     const bool stream_misses = misses > 0 && (!cpu_rows || miss_slots >= kStreamRows * misses);
     if (stream_misses && tier_.valid()) cpu_misses_.resize(cpu_misses_.size() - misses);
@@ -5354,18 +5387,19 @@ bool OldGpuQwen4Runtime::run_moe_layer(LayerRuntime& L, int rows, bool prompt) {
     if (stream_misses && !ram_whole_) {   // the drive reads no more that no row needs
         std::vector<size_t> needed;
         for (const int32_t x : from_file) needed.push_back(expert_key(li, x));
-        std::sort(needed.begin(), needed.end());
         file_.only(expert_key(li, 0), expert_key(li + 1, 0), needed);
     }
-    if (tier_.valid())
-        for (int r = 0; r < rows; ++r) {
-            const double w = heat_.use_weight(r, rows) * (cpu_rows ? 1.0 : kPromptHeat);
-            for (int k = 0; k < top_k; ++k) heat_.use(li, ids[static_cast<size_t>(r * top_k + k)], w);
-        }
-    // streamed experts enter the tier on this stream, so the places on their way are settled first
+    // where a helper or the CPU computes some of a long chunk's experts, the tier's next residents have a say in whose they are
+    const bool later = !cpu_rows && !helps(li) && !(one_sum(rows) && host_covers(li));
+    if (!later) count_uses(li, ids.data(), rows);
+    // streamed experts enter the tier by copies on the card, so the places on their way are settled first
     if (stream_misses && !uploads_.collect(true, err_)) return false;
     int n_items = 0;
-    if (!run_card_experts(L, ids.data(), weights.data(), rows, top_k, stream_misses, n_items)) return false;
+    if (cpu_rows) {
+        std::copy(weights.begin(), weights.end(), h_route_w_);
+        std::fill_n(h_route_src_, n_slots, -1);
+    }
+    if (!run_card_experts(L, by_expert, later ? ids.data() : nullptr, weights.data(), rows, top_k, stream_misses, n_items)) return false;
     routed_ += static_cast<int64_t>(n_slots);
     routed_card_ += n_items;
     if (!cpu_rows) return mark(kStageExperts);
