@@ -327,6 +327,19 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
     ck(cudaGetLastError(), "quantize");
 }
 
+bool quantize_swiglu(const float* gate, const float* up, void* xq, int t, int64_t rows, int64_t cols, void* stream) {
+    if (t == kMxfp8 || !swiglu_quantize_mmq_q8_1_cuda(gate, up, xq, tile_type(t), cols, pad512(cols), rows, (cudaStream_t) stream)) return false;
+    ck(cudaGetLastError(), "quantize_swiglu");
+    return true;
+}
+
+bool quantize_gated_norm(const float* y, const float* z, const float* norm_w, void* xq, int t, int64_t rows, int64_t heads, bool gate_silu, float eps,
+                         void* stream) {
+    if (t == kMxfp8 || heads % 4 != 0 || !gated_norm_quantize_mmq_q8_1_cuda(y, z, norm_w, xq, tile_type(t), rows, heads, gate_silu, eps, (cudaStream_t) stream)) return false;
+    ck(cudaGetLastError(), "quantize_gated_norm");
+    return true;
+}
+
 Context::Context() {
     int dev = 0;
     cudaGetDevice(&dev);

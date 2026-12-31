@@ -27,6 +27,11 @@ namespace mx = backend::mx;
 using backend::QuantFormat;
 using backend::Result;
 
+/// The reads whose weights Products::hc_half holds: a layer's two, which take turns in the pieces of a chunk.
+constexpr int kHcReads = 2;
+/// Room for a read of the 35B-A3B, whose matrices are Q8_0 and Q6_K: 8.5 MB.
+constexpr int64_t kHcHalves = hc_chunk_halves(4, 2048, 256);
+
 /// What the products need on one device.
 struct Products {
     std::unique_ptr<mmq::Context> context;
@@ -39,11 +44,15 @@ struct Products {
     bool gdn_chunks = false;       ///< size.gdn_chunks on a card with FP16 tensor cores, when no card of the run lacks them
     bool hc_cores = false;         ///< size.hc_cores likewise
     bool hc_tall = false;          ///< hc_tall_tiles() of the card
+    uint16_t* hc_half = nullptr;   ///< kHcReads reads' weights in FP16, kHcHalves each; null where no read takes them
+    std::array<std::array<const uint8_t*, 3>, kHcReads> hc_held{};   ///< down, inject and up of each
+    int hc_last = 0;               ///< the read used last
+    cudaStream_t hc_stream = nullptr;  ///< where they were decoded: another stream takes the weights as they lie
     /// size.bf16_cores likewise, where `low` holds a BF16 product's partial sums: 8-bit rows leave it to them
     bool bf16_cores = false;
 
     ~Products() {
-        for (void* p : {activations, static_cast<void*>(spans), static_cast<void*>(identity)})
+        for (void* p : {activations, static_cast<void*>(spans), static_cast<void*>(identity), static_cast<void*>(hc_half)})
             if (p != nullptr) (void) cudaFree(p);
     }
 };
@@ -87,6 +96,10 @@ void load_prompt(const Products& p) {
         // the activations' rounding, by one row of what the buffer holds
         const float* x = reinterpret_cast<const float*>(static_cast<const char*>(p.low) + p.activation_bytes / 2);
         mmq::quantize(x, nullptr, p.activations, type, 256, 256, 1, nullptr, wide ? p.low : nullptr);
+        if (!experts && !wide) {
+            mmq::quantize_swiglu(x, x, p.activations, type, 1, 256, nullptr);
+            mmq::quantize_gated_norm(x, x, x, p.activations, type, 1, 4, true, 0.0f, nullptr);
+        }
         if (experts) mmq::gather_q8(p.activations, 1, p.identity, p.low, 1, 256, nullptr);
         if (experts) mmq::swiglu_clamped_quantize(x, x, p.activations, type, 1, 256, 0.0f, nullptr, nullptr, true);
     };
@@ -140,7 +153,11 @@ Result prompt_products_op(backend::Device&, const PromptProductsArgs& args) {
     if (e == cudaSuccess) e = cudaMemcpy(p->spans, spans.data(), spans.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     if (e == cudaSuccess) e = cudaMemcpy(p->identity, identity.data(), identity.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     if (e != cudaSuccess) return failed(e, "prompt products");
-    if (p->hc_cores && (e = load_hc_chunk(p->hc_tall = hc_tall_tiles(major))) != cudaSuccess) return failed(e, "prompt products");
+    const auto has = [&](QuantFormat f, int64_t rows) { return args.matrices.empty() || std::ranges::find(args.matrices, std::pair(f, rows)) != args.matrices.end(); };
+    if (p->hc_cores && hc_half_tiles(major) && args.rows >= kHcHalfRows && has(QuantFormat::Q8_0, 256) && has(QuantFormat::Q6_K, 4 * 2048))
+        e = cudaMalloc(reinterpret_cast<void**>(&p->hc_half), kHcReads * kHcHalves * sizeof(uint16_t));
+    if (e == cudaSuccess && p->hc_cores) e = load_hc_chunk(p->hc_tall = hc_tall_tiles(major), p->hc_half != nullptr);
+    if (e != cudaSuccess) return failed(e, "prompt products");
     p->context = std::make_unique<mmq::Context>();
     if (!args.matrices.empty()) load_prompt(*p);
     here = std::move(p);
@@ -171,6 +188,24 @@ bool prompt_hc_tall() {
     return p != nullptr && p->hc_tall;
 }
 
+const uint16_t* prompt_hc_half(cudaStream_t stream, const uint8_t* down, const uint8_t* inject, const uint8_t* up, int64_t hc, int64_t n_embd, int64_t lr,
+                               int64_t rows) {
+    Products* p = prompt_arithmetic() ? products_here() : nullptr;
+    if (p == nullptr || p->hc_half == nullptr || rows < kHcHalfRows || hc_chunk_halves(hc, n_embd, lr) > kHcHalves) return nullptr;
+    if (p->hc_stream == nullptr) p->hc_stream = stream;
+    if (p->hc_stream != stream) return nullptr;
+    const std::array<const uint8_t*, 3> read{down, inject, up};
+    const auto held = std::ranges::find(p->hc_held, read);
+    const bool ready = held != p->hc_held.end();
+    p->hc_last = ready ? static_cast<int>(held - p->hc_held.begin()) : (p->hc_last + 1) % kHcReads;
+    uint16_t* const half = p->hc_half + p->hc_last * kHcHalves;
+    if (!ready) {
+        p->hc_held[static_cast<size_t>(p->hc_last)] = read;
+        hc_chunk_decode(stream, down, inject, up, half, static_cast<int>(hc), static_cast<int>(n_embd), static_cast<int>(lr));
+    }
+    return half;
+}
+
 bool prompt_bf16_cores(const detail::MatView& w, const float* x, int64_t rows) {
     const Products* p = prompt_arithmetic() ? products_here() : nullptr;
     return p != nullptr && p->bf16_cores && w.fmt == QuantFormat::BF16 && rows <= p->size.rows && bf16_cores_covers(w.rows, w.cols) &&
@@ -180,6 +215,13 @@ bool prompt_bf16_cores(const detail::MatView& w, const float* x, int64_t rows) {
 void prompt_bf16_product(cudaStream_t stream, const detail::MatView& w, const float* x, float* out, int64_t rows) {
     bf16_cores_product(stream, {reinterpret_cast<const uint16_t*>(w.data), x, out, static_cast<float*>(products_here()->low), static_cast<int>(rows),
                                 static_cast<int>(w.rows), static_cast<int>(w.cols)});
+}
+
+bool prompt_bf16_two(cudaStream_t stream, const detail::MatView& w, const detail::MatView& w2, const float* x, float* out, float* out2, int64_t rows) {
+    if (!prompt_bf16_cores(w, x, rows) || !prompt_bf16_cores(w2, x, rows) || w.rows != w2.rows || w.cols != w2.cols || !bf16_cores_two_fit(w.rows, w.cols)) return false;
+    bf16_cores_product(stream, {reinterpret_cast<const uint16_t*>(w.data), x, out, static_cast<float*>(products_here()->low), static_cast<int>(rows),
+                                static_cast<int>(w.rows), static_cast<int>(w.cols), reinterpret_cast<const uint16_t*>(w2.data), out2});
+    return true;
 }
 
 bool prompt_covers(const detail::MatView& w, int64_t rows) {
@@ -201,10 +243,25 @@ Result prompt_product(cudaStream_t stream, const detail::MatView& w, const float
                       const detail::MatView* before) {
     Products& p = *products_here();
     const int type = static_cast<int>(w.fmt);
-    // the activations' layout goes by the weights' format
-    void* low = p.size.dense8 ? nullptr : p.low;
-    const bool kept = before != nullptr && prompt_covers(*before, rows) && before->fmt == w.fmt && before->cols == w.cols;
-    if (!kept) mmq::quantize(x, nullptr, p.activations, type, w.cols, w.cols, rows, stream, low);
+    // the activations' layout goes by the weights' format, and formats of one layout round alike
+    const bool kept = before != nullptr && prompt_covers(*before, rows) && before->cols == w.cols && mmq::activation_layout(static_cast<int>(before->fmt)) == mmq::activation_layout(type);
+    if (!kept) mmq::quantize(x, nullptr, p.activations, type, w.cols, w.cols, rows, stream, p.size.dense8 ? nullptr : p.low);
+    return prompt_rounded_product(stream, w, out, rows);
+}
+
+bool prompt_round_gdn(cudaStream_t stream, const detail::MatView& w, const float* y, const float* z, const float* norm_w, int64_t rows, bool gate_silu, float eps) {
+    const Products* p = prompt_covers(w, rows) ? products_here() : nullptr;
+    return p != nullptr && p->size.dense8 && mmq::quantize_gated_norm(y, z, norm_w, p->activations, static_cast<int>(w.fmt), rows, w.cols / 128, gate_silu, eps, stream);
+}
+
+bool prompt_round_swiglu(cudaStream_t stream, const detail::MatView& w, const float* gate, const float* up, int64_t rows) {
+    const Products* p = prompt_covers(w, rows) ? products_here() : nullptr;
+    return p != nullptr && p->size.dense8 && mmq::quantize_swiglu(gate, up, p->activations, static_cast<int>(w.fmt), rows, w.cols, stream);
+}
+
+Result prompt_rounded_product(cudaStream_t stream, const detail::MatView& w, float* out, int64_t rows) {
+    Products& p = *products_here();
+    const int type = static_cast<int>(w.fmt);
     mmq::Product m;
     m.w = w.data;
     m.type = type;
@@ -213,7 +270,7 @@ Result prompt_product(cudaStream_t stream, const detail::MatView& w, const float
     m.expert_bytes = static_cast<size_t>(w.rows * w.row_bytes);
     m.n = 1;
     m.xq = p.activations;
-    m.xq_low = low;
+    m.xq_low = p.size.dense8 ? nullptr : p.low;
     m.bounds = p.spans + 2 * rows;
     m.ids = p.identity;
     m.total_rows = m.max_rows = rows;

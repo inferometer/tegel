@@ -1296,6 +1296,17 @@ has the same bits beside any others, in any block and on any card of a run.
   arithmetic of the kernels it replaces, so the bits are the same. Measured, RTX 3070, 8,192 tokens, synced stages: GDN 0.058 to
   0.052 ms a token, the read 3,241 to 3,279 and 3,304 tok/s. The row form of GTX cards keeps its passes: it reads the projections
   while it writes its output, so there is no second buffer for convolved rows.
+- **Rows rounded once:** the matrices of q, k, v and of the gate read the same rows, and so do the shared expert's gate and up matrices. The
+  second product now takes the codes the first one's rows were rounded to, where both formats round alike. Every card, same bits (tests: each
+  product on its own). Not timed yet.
+- **Last step straight into codes:** a GDN layer norms its output rows, multiplies them by the gate and hands them to the last matrix, whose
+  product rounds them to 8 bits. The step wrote them in FP32 and the rounding read them again. One kernel now does both
+  (`mmq::quantize_gated_norm()`), and another the shared expert's SwiGLU (`mmq::quantize_swiglu()`); they share the rounding with `quantize()`
+  (`src/prefill/mmq/rounding.cuh`). Every card, where a prompt's dense rows have 8 bits; not for Q2_K, whose groups have 64 values. Same bytes, also
+  for groups with an infinite value, a NaN or subnormal values (tests). GTX 1080, kernels alone, 2,048 rows, us, two launches and one: GDN
+  563 to 565 and 326 to 350, shared expert 77 and 41. In the engine, with the rows rounded once: GTX 1080 (PCIe x8), 35B-A3B UD-IQ4_XS, K/V 16 bits, no
+  drafter, `--max-context 36864`, 9,000 tokens read cold, old new new old, 8e1afdd10 and 8d79ab621: 1,088, 1,095, 1,096 and 1,086 tok/s; the
+  same logits, also after 64, 700 and 4,000 tokens. RTX cards: not timed yet.
 - **The 27B** reads prompts with it too (`src/models/qwen35/oldgpu/stage.cpp`; its buffers hold the history by row and the two
   gates in one row, which the kernel's arguments name), on runs whose cards all have FP16 tensor cores. Kernels alone, its layer
   of 512 rows on an RTX A4000 at 140 W: 224.9 us in chunks against 185.7 (inputs) + 585.5 (scan) of the row form. In the engine
@@ -1323,6 +1334,14 @@ has the same bits beside any others, in any block and on any card of a run.
   (`hc_tall_tiles()`); RTX 30 keeps 128. Same bits. The norm and both products alone, 2,048 rows, us, before, with the injection along, and with tall
   tiles too: RTX 2070 SUPER 1,901 to 2,206, 1,816 to 1,825, 1,670 to 1,711; RTX 3070 1,253 to 1,344, 1,240 to 1,270, 1,324 to 1,423; RTX 3060 at 100 W
   2,004 to 2,015, 1,974, 1,937 (there only the first product's tile was tall).
+- **Weights decoded once (RTX 30):** every tile decodes the weights it multiplies, so a piece of 2,048 rows does it 16 times and a chunk of
+  8,192 rows 64 times. In a piece of more than 512 rows RTX 30 now decodes a read's matrices once for the whole chunk, to the same FP16 values,
+  and its tiles only copy them (`cp.async`, three steps in flight): 64 rows by 64 outputs over all inputs for the first product, 128 rows by 32
+  columns of the four streams for the second. The sums are those of the other tiles, a segment of 1,024 inputs at a time and added in order, so
+  the bits are the same; tests compare both. A layer's two reads are held, 16.9 MB of VRAM, which is the room of about ten of the 35B-A3B's
+  experts at 4 bits (calculated). RTX 20 has no `cp.async` and keeps its tall tiles; BF16 matrices keep theirs. **Not timed yet.** The tiles are
+  those of Basalt-Ampere's `thin_kernel` (`src/models/qwen4exp/prefill/gemm.cu`, 36faa99ea) and `gr_up_mix_kernel` (`kernels_body_hc.inc`,
+  10f338cc0), read at v0.12.0-ampere.3, MIT; written new for FP16 weights and for the sums of `m16n8k8`, which `m16n8k16` rounds otherwise.
 - **Without tensor cores** (GTX cards) the two matrices of few outputs lie one behind the other in VRAM, and one launch of 13's product reads
   both (`resolve_joined()`, `prompt_hc_in_one()`). The injection's four outputs had a launch of their own: 131 us on a GTX 1080 however few the
   rows, 80 times a chunk; the one launch takes 141 at 40 new tokens, the matrix before it alone 135. Same bits. GTX 1080 (PCIe 3.0 x8), UD-IQ4_XS,
@@ -1345,6 +1364,10 @@ has the same bits beside any others, in any block and on any card of a run.
 - **When:** RTX cards, feeds in the prompt arithmetic, matrices whose inputs are a multiple of 256. Not with a GTX card in
   the run. Changes the output.
 - **Where:** `src/models/qwen4exp/backend_ext_bf16_cores.*`.
+- **Two in one launch:** the recurrence's two gate matrices have 32 outputs each, half a tile, and read the same rows. One launch now takes both, a
+  half of the tile each (`prompt_bf16_two()`), with the parts and the order of the sums of a launch for each, so the bits are the same (test).
+  Not timed yet. That one launch serves several matrices is from Basalt-Ampere's `thin_kernel` (`ThinSegs`, ee422fe93, read at v0.12.0-ampere.3,
+  MIT).
 - **Measured:** 512 rows, kernels alone, RTX 2070 SUPER, us in FP32 and on the cores: 32x2048 32 and 19, 256x2048 130
   and 54, 500x2048 220 and 90, 2048x2048 977 and 303; error 2.1e-4 of the rms.
   Outputs: [qwen4-35b-a3b.md](../precision/qwen4-35b-a3b.md).

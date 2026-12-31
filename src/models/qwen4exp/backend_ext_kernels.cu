@@ -337,8 +337,9 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
     if (Result r = launch_check("hc_read norm"); !r.ok()) return r;
     if (cores) {
         const bool injects = has_inject && args.inject_out != nullptr;
+        const uint16_t* half = bf16 ? nullptr : cuda::prompt_hc_half(stream, down.data, has_inject ? inject.data : nullptr, up.data, hc, N, LR, rows);
         cuda::hc_chunk_products(stream, {down.data, injects ? inject.data : nullptr, up.data, na.half, args.lo, injects ? args.inject_out : nullptr, args.mixed, upv,
-                                         static_cast<int>(rows), static_cast<int>(hc), static_cast<int>(N), static_cast<int>(LR), cuda::prompt_hc_tall(), bf16});
+                                         static_cast<int>(rows), static_cast<int>(hc), static_cast<int>(N), static_cast<int>(LR), cuda::prompt_hc_tall(), bf16, half});
         return launch_check("hc_read on the cores");
     }
     if (has_inject && args.inject_out != nullptr && cuda::prompt_hc_in_one(down, inject, rows)) {
@@ -559,13 +560,14 @@ Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
     float* alpha_buf = y_buf + rows * V;
     float* beta_buf = alpha_buf + rows * HV;
     if (Result r = cuda::gemm(stream, qkv, args.x, qkv_buf, rows, "gdn qkv"); !r.ok()) return r;
-    if (Result r = cuda::gemm(stream, gate, args.x, z_buf, rows, "gdn gate"); !r.ok()) return r;
-    if (Result r = cuda::gemm(stream, alpha, args.x, alpha_buf, rows, "gdn alpha"); !r.ok()) return r;
-    if (Result r = cuda::gemm(stream, beta, args.x, beta_buf, rows, "gdn beta"); !r.ok()) return r;
-    unsigned conv_blocks = 0, norm_blocks = 0, close_blocks = 0;
+    if (Result r = cuda::gemm(stream, gate, args.x, z_buf, rows, "gdn gate", &qkv); !r.ok()) return r;
+    if (!cuda::prompt_bf16_two(stream, alpha, beta, args.x, alpha_buf, beta_buf, rows)) {
+        if (Result r = cuda::gemm(stream, alpha, args.x, alpha_buf, rows, "gdn alpha"); !r.ok()) return r;
+        if (Result r = cuda::gemm(stream, beta, args.x, beta_buf, rows, "gdn beta"); !r.ok()) return r;
+    }
+    unsigned conv_blocks = 0, norm_blocks = 0;
     if (!grid_blocks(C, kThreads, conv_blocks, e, "gdn conv")) return e;
     if (!grid_blocks(rows * 2 * HK, kWarps, norm_blocks, e, "gdn norm")) return e;
-    if (!grid_blocks(rows * HV, kWarps, close_blocks, e, "gdn close")) return e;
     if (cuda::prompt_gdn_chunks() && basalt::oldgpu::gdn_chunk_covers(static_cast<int>(S), static_cast<int>(HK), static_cast<int>(HV)) && K == 4) {
         static_assert(gdn_scratch_bytes(16, 64 * 128, 32, 128) - gdn_scratch_bytes(0, 64 * 128, 32, 128) ==
                           16 * (64 * 128 + 2 * 32 * 128 + 2 * 32) * 4 + basalt::oldgpu::gdn_chunk_bytes(16, 16, 32),
@@ -582,10 +584,10 @@ Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
         const dim3 grid(static_cast<unsigned>(kGdnState / kGdnColumns), static_cast<unsigned>(HV));
         gdn_recurrence_kernel<kGdnState><<<grid, kGdnColumns, 0, stream>>>(ra);
     }
-    gdn_close_kernel<<<close_blocks, kThreads, 0, stream>>>(y_buf, z_buf, plan.norm_w, S, rows * HV, plan.gate_silu,
-                                                            plan.eps);
+    const bool rounded = cuda::prompt_round_gdn(stream, out, y_buf, z_buf, plan.norm_w, rows, plan.gate_silu, plan.eps);
+    if (!rounded) cuda::gdn_close(stream, y_buf, z_buf, plan.norm_w, rows * HV, plan.gate_silu, plan.eps);
     if (Result r = launch_check("gdn"); !r.ok()) return r;
-    return cuda::gemm(stream, out, y_buf, args.out, rows, "gdn out");
+    return rounded ? cuda::prompt_rounded_product(stream, out, args.out, rows) : cuda::gemm(stream, out, y_buf, args.out, rows, "gdn out");
 }
 
 Result gdn_step_op(backend::Device& d, const GdnPlan& plan, const GdnArgs& args) { return gdn_forward(d, plan, args); }
@@ -801,14 +803,14 @@ Result shared_expert_gated_op(backend::Device&, const SharedExpertGatedPlan& pla
     float* h = static_cast<float*>(args.scratch.data);
     float* u = h + rows * F;
     float* g = args.gate != nullptr ? args.gate : u + rows * F;
-    unsigned act_blocks = 0, out_blocks = 0;
-    if (!grid_blocks(rows * F, kThreads, act_blocks, e, "shared_expert_gated")) return e;
+    unsigned out_blocks = 0;
     if (!grid_blocks(rows * N, kThreads, out_blocks, e, "shared_expert_gated")) return e;
     if (Result r = cuda::gemm(stream, gate, args.x, h, rows, "shared gate"); !r.ok()) return r;
-    if (Result r = cuda::gemm(stream, up, args.x, u, rows, "shared up"); !r.ok()) return r;
+    if (Result r = cuda::gemm(stream, up, args.x, u, rows, "shared up", &gate); !r.ok()) return r;
     if (Result r = cuda::gemm(stream, gv, args.x, g, rows, "shared gate_vec"); !r.ok()) return r;
-    swiglu_kernel<<<act_blocks, kThreads, 0, stream>>>(h, u, rows * F);
-    if (Result r = cuda::gemm(stream, down, h, args.out, rows, "shared down"); !r.ok()) return r;
+    const bool rounded = cuda::prompt_round_swiglu(stream, down, h, u, rows);
+    if (!rounded) cuda::swiglu(stream, h, u, rows * F);
+    if (Result r = rounded ? cuda::prompt_rounded_product(stream, down, args.out, rows) : cuda::gemm(stream, down, h, args.out, rows, "shared down"); !r.ok()) return r;
     if (args.gate == nullptr) row_gate_kernel<<<out_blocks, kThreads, 0, stream>>>(args.out, g, N, rows * N);
     return launch_check("shared_expert_gated");
 }
@@ -1057,6 +1059,14 @@ const Ops& portable_ops() {
 
 Result fetch_table(cudaStream_t stream, void* dst, const void* host, size_t bytes) {
     return fetch_table_words(stream, static_cast<uint32_t*>(dst), static_cast<const uint32_t*>(host), static_cast<int64_t>(bytes / 4));
+}
+
+void gdn_close(cudaStream_t stream, float* y, const float* z, const float* norm_w, int64_t heads, bool gate_silu, float eps) {
+    gdn_close_kernel<<<static_cast<unsigned>((heads + kWarps - 1) / kWarps), kThreads, 0, stream>>>(y, z, norm_w, kGdnState, heads, gate_silu, eps);
+}
+
+void swiglu(cudaStream_t stream, float* gate, const float* up, int64_t total) {
+    swiglu_kernel<<<static_cast<unsigned>((total + kThreads - 1) / kThreads), kThreads, 0, stream>>>(gate, up, total);
 }
 
 const Ops& phase1_ops() { return portable_ops(); }

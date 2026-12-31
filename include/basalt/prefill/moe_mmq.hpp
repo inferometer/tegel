@@ -50,6 +50,15 @@ int activation_layout(int ggml_type);
 void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows,
               void* stream, void* xq_low = nullptr, bool relu2 = false);
 
+/// Rows that a stage computes, straight into the 8-bit codes quantize() makes of them: the same bytes, without a pass through
+/// memory in FP32. False, and nothing launched, for the types whose rows these kernels do not round (Q2_K, MXFP8).
+/// silu(gate) * up of [rows][cols] each, cols a multiple of 4:
+bool quantize_swiglu(const float* gate, const float* up, void* xq, int ggml_type, int64_t rows, int64_t cols, void* stream);
+/// y of [rows][heads][128]: a head over the root of its mean square, times norm_w [128], times silu(z) or sigmoid(z); false too
+/// where `heads` is no multiple of 4:
+bool quantize_gated_norm(const float* y, const float* z, const float* norm_w, void* xq, int ggml_type, int64_t rows, int64_t heads,
+                         bool gate_silu, float eps, void* stream);
+
 /// Rows ids[0..rows) of `xq` (`src_rows` rows quantized for MMQ, `cols` values each) into `dst` as `rows` rows: the same
 /// bytes `quantize` writes when given those ids.
 void gather_q8(const void* xq, int64_t src_rows, const int32_t* ids, void* dst, int64_t rows, int64_t cols, void* stream);
