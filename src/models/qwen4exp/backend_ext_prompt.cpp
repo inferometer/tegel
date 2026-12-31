@@ -46,8 +46,8 @@ struct Products {
     bool hc_tall = false;          ///< hc_tall_tiles() of the card
     uint16_t* hc_half = nullptr;   ///< kHcReads reads' weights in FP16, kHcHalves each; null where no read takes them
     std::array<std::array<const uint8_t*, 3>, kHcReads> hc_held{};   ///< down, inject and up of each
-    int hc_last = 0;                 ///< the read used last
-    cudaStream_t hc_stream = nullptr;   ///< where they were decoded: another stream takes the weights as they lie
+    int hc_last = 0;               ///< the read used last
+    cudaStream_t hc_stream = nullptr;  ///< where they were decoded: another stream takes the weights as they lie
     /// size.bf16_cores likewise, where `low` holds a BF16 product's partial sums: 8-bit rows leave it to them
     bool bf16_cores = false;
 
