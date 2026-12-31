@@ -5,6 +5,7 @@
 
 #include "backend/common/weight_memory.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/leaving_state.hpp"
 #include "models/nemotronh/oldgpu/kernels.hpp"
 #include "models/nemotronh/pack.hpp"
 #include "oldgpu/dense.hpp"
@@ -28,6 +29,7 @@ using basalt::oldgpu::Dense, basalt::oldgpu::HeadPart, basalt::oldgpu::Matrix, b
 class Stage {
 public:
     static constexpr int kPiece = Dense::kPiece;   ///< rows a mixer or the shared expert takes at once; a longer chunk's rows lie in memory the experts lend
+    static constexpr int kLongPiece = 4 * kPiece;  ///< in such a chunk, but for attention: the products' last round of tiles leaves less of a card idle
     static constexpr int kFewRows = 64;    ///< a prompt of at most this many has the bits of single rows
     /// Decoded rows, or those of a prompt of up to kFewRows tokens or of more, whichever part of it they are.
     enum class Rows { decoded, prompt, long_prompt };
@@ -42,7 +44,8 @@ public:
         int64_t head_rows = 0;             ///< of the output matrix, the first ones; 0: all
         uint64_t keep_free = 0;
         int ring = 0;                      ///< parts of the experts' upload ring at most, as RoutedExperts::Setup::ring
-        bool lends = false;                ///< chunks over kPiece rows borrow places of experts, on a card with room for both (Model::lay)
+        int lent_piece = 0;                ///< above 0: chunks over kPiece rows borrow places of experts, on a card with room for both (Model::lay), and a mixer takes so many of their rows at once
+        bool lends() const { return lent_piece > 0; }
         double cpu_share = -1.0;           ///< RoutedExperts::Setup's
         bool half_cores = false;           ///< every card of the run has FP16 tensor cores, for a long prompt's attention and MXFP8 experts
         int least_cc = 0;                  ///< the lowest compute capability of the run's cards, which decides a long prompt's products
@@ -54,13 +57,12 @@ public:
     /// See Conversation::stop_when.
     void stop_when(const std::function<bool()>& stop) { stop_.when(stop); }
     bool open(const Setup& s, std::string& err);
-    /// Device bytes that open() takes, without the resident experts, with Setup::lends what long chunks borrow as well: load() and buffers() with a count in the place of the memory.
+    /// Device bytes that open() takes, without the resident experts, with Setup::lends() what long chunks borrow as well: load() and buffers() with a count in the place of the memory.
     struct Need {
         uint64_t weights = 0, kv = 0, buffers = 0;
-        uint64_t later = 0;                ///< what the server takes afterwards
         int64_t experts = 0;               ///< of the stage's layers
         uint64_t expert_bytes = 0;         ///< theirs in the pack
-        uint64_t all() const { return weights + kv + buffers + later; }
+        uint64_t all() const { return weights + kv + buffers; }
     };
     static bool need(const Setup& s, Need& n, std::string& err);
     /// The experts that fill() finds room for in `left` bytes beside a Need and keep_free, and their bytes there.
@@ -88,6 +90,7 @@ public:
     static HeadPart::Head output_matrix(const Pack& p, const uint8_t* file, int window);
 
     void running_state(std::vector<core::DeviceRegion>& r) const { state_regions(scan_, history_, n_mamba_, shape_, r); }
+    core::LeavingState* leaving() const { return &leaving_; }
     /// The states of `n` Mamba layers in a row, layer by layer: a saved chat's bytes do not depend on where the cards divide the layers.
     static void state_regions(float* scan, float* history, int n, const MambaShape& shape, std::vector<core::DeviceRegion>& r);
     cudaStream_t stream() const { return stream_; }
@@ -127,7 +130,8 @@ private:
     struct ChunkRows {
         float *x = nullptr, *h = nullptr, *upd = nullptr, *routed = nullptr, *weights = nullptr, *pairs = nullptr, *rlog = nullptr;
         int32_t* ids = nullptr;
-        int rows = 0;
+        float *proj = nullptr, *in = nullptr, *steps = nullptr, *mix = nullptr;   ///< a piece's
+        int rows = 0, piece = 0;
         uint64_t bytes = 0;
     };
     /// The buffers of `rows` rows of a chunk from `at` on.
@@ -188,9 +192,17 @@ private:
     float *x_ = nullptr, *h_ = nullptr, *upd_ = nullptr, *routed_ = nullptr;
     float *weights_ = nullptr, *pairs_ = nullptr, *rlog_ = nullptr;
     int32_t* ids_ = nullptr;
-    // a piece's rows
+    // a piece's rows: the stage's own, or lent beside a chunk's
+    int piece_ = kPiece;
     float *proj_ = nullptr, *in_ = nullptr, *steps_ = nullptr, *mix_ = nullptr;
+    float *own_proj_ = nullptr, *own_in_ = nullptr, *own_steps_ = nullptr, *own_mix_ = nullptr;
+    struct PieceWidth {
+        size_t proj, in, steps, mix;
+    };
+    /// The floats of a row in them.
+    PieceWidth piece_width() const;
     void* parts_ = nullptr;
+    int attend_piece_ = kPiece;                    ///< rows of a long prompt an attention layer takes at once
     int attend_rows_ = 1;                          ///< rows whose parts the scratch holds over the whole context
     float* logits_ = nullptr;
     basalt::oldgpu::RowList list_;
@@ -198,6 +210,7 @@ private:
     float *emb_h_ = nullptr, *h_h_ = nullptr, *pairs_h_ = nullptr, *logits_h_ = nullptr, *normed_h_ = nullptr;
     int32_t* ids_h_ = nullptr;
     uint8_t* off_h_ = nullptr;
+    mutable core::LeavingState leaving_;   ///< running_state()'s way to the host
 };
 
 }  // namespace basalt::models::nemotronh::oldgpu

@@ -1,9 +1,9 @@
 // tests/oldgpu/types_bench.cu - the speed of each quantized type's products on one card: a few rows (oldgpu::row_product)
 // and a prompt's tiles (prefill::mmq), over enough copies of a matrix to miss every cache.
 //
-//     types_bench [OUTxIN] [bytes] [type ...]   a line a type; GB/s are of packed weights.  A prompt's tiles also give the
+//     types_bench [OUTxIN] [rows N] [bytes] [type ...]   a line a type; GB/s are of packed weights.  A prompt's tiles also give the
 //                                       bits of their result and how far its first 16 rows are from the FP32 rows'
-//                                       (relative, a row).  bytes: the tiles as --prompt-weights bytes takes them
+//                                       (relative, a row).  rows: a prompt's (512 without it).  bytes: the tiles as --prompt-weights bytes takes them
 #include "oldgpu/row_product.hpp"
 
 #include "basalt/core/prompt_weights.hpp"
@@ -12,6 +12,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -57,7 +58,6 @@ double ms_of(int reps, const std::function<void()>& f) {
     return best;
 }
 
-constexpr int kPrompt = 512;
 constexpr size_t kRoom = size_t{256} << 20;
 
 }  // namespace
@@ -65,6 +65,8 @@ constexpr size_t kRoom = size_t{256} << 20;
 int main(int argc, char** argv) {
     int kOut = 4096, kIn = 4096;   // or the first argument's, OUTxIN
     if (argc > 1 && std::sscanf(argv[1], "%dx%d", &kOut, &kIn) == 2) --argc, ++argv;
+    int kPrompt = 512;
+    if (argc > 2 && std::strcmp(argv[1], "rows") == 0) kPrompt = std::max(std::atoi(argv[2]), 16), argc -= 2, argv += 2;
     if (argc > 1 && std::strcmp(argv[1], "bytes") == 0) basalt::core::prompt_weights::bytes() = true, --argc, ++argv;
     cudaDeviceProp card;
     if (cudaGetDeviceProperties(&card, 0) != cudaSuccess) return std::printf("no CUDA device: skipped\n"), 77;
@@ -72,13 +74,13 @@ int main(int argc, char** argv) {
     float *x = nullptr, *y = nullptr;
     void *codes = nullptr, *low = nullptr;
     int32_t *ids = nullptr, *bounds = nullptr;
-    ck(cudaMalloc(&w, kRoom)), ck(cudaMalloc(&x, size_t{kPrompt} * kIn * 4)), ck(cudaMalloc(&y, size_t{kPrompt} * kOut * 4));
+    ck(cudaMalloc(&w, kRoom)), ck(cudaMalloc(&x, static_cast<size_t>(kPrompt) * kIn * 4)), ck(cudaMalloc(&y, static_cast<size_t>(kPrompt) * kOut * 4));
     ck(cudaMalloc(&codes, mmq::q8_bytes(kPrompt, kIn))), ck(cudaMalloc(&low, mmq::q8_bytes(kPrompt, kIn)));
-    ck(cudaMalloc(&ids, kPrompt * 4)), ck(cudaMalloc(&bounds, 8));
+    ck(cudaMalloc(&ids, static_cast<size_t>(kPrompt) * 4)), ck(cudaMalloc(&bounds, 8));
     const int32_t span[2] = {0, kPrompt};
     ck(cudaMemcpy(bounds, span, 8, cudaMemcpyHostToDevice));
     mmq::iota(ids, kPrompt, nullptr);
-    std::vector<float> hx(size_t{kPrompt} * kIn);
+    std::vector<float> hx(static_cast<size_t>(kPrompt) * kIn);
     std::mt19937 rng(3);
     std::normal_distribution<float> normal(0.0f, 1.0f);
     for (float& v : hx) v = normal(rng);
@@ -128,7 +130,7 @@ int main(int argc, char** argv) {
                     for (int c = 0; c < some; ++c) p.w = w + c * step, context.run(p, nullptr);
                 }) / some;
                 p.w = w, context.run(p, nullptr);
-                std::vector<uint32_t> got(size_t{kPrompt} * kOut);
+                std::vector<uint32_t> got(static_cast<size_t>(kPrompt) * kOut);
                 ck(cudaMemcpy(got.data(), y, got.size() * 4, cudaMemcpyDeviceToHost));
                 uint32_t sum = 2166136261u;
                 for (const uint32_t v : got) sum = (sum ^ v) * 16777619u;

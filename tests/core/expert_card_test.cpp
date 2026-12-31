@@ -162,6 +162,21 @@ int main() {
     check(ok, "a part of small experts leaves nothing of the large ones before it, on the card or in host memory");
     two.close();
 
+    {   // uploads beside decoded tokens: more loose experts at once than there are staged blobs, between two that go straight
+        ExpertCard beside;
+        std::vector<ExpertCard::Resident> first;
+        for (int e = 0; e < 4; ++e) first.push_back({loose.data() + (size_t) e * kBlob, {kBlob, 0}});
+        ok = beside.open({device, s, kBlob, kParts, kPart}, err) && beside.fill(first, 1, kExperts, err);
+        for (int round = 0; ok && round < 2; ++round) {
+            const auto from = [&](int p) { return 40 + 4 * round + p; };
+            for (int p = 0; p < 4; ++p) beside.upload(p, (p % 3 == 0 ? pinned : loose.data()) + (size_t) from(p) * kBlob, {kBlob, 0}, p % 3 == 0);
+            ok = beside.uploads().collect(true, err);
+            for (int p = 0; p < 4; ++p) ok &= same(beside.place(p), from(p));
+        }
+        check(ok, "locked experts go straight to their places, others through the staged blobs");
+        beside.close();
+    }
+
     // RAM has a form of its own: a part's experts from there and from the file end up alike, those that leave go back in it
     const SwappedHalves form(kBlob);
     const ExpertCard::Size swapped{kBlob, 0, &form};

@@ -254,6 +254,15 @@ static constexpr size_t mmq_arch_smem = MMQ_SMEM_BEFORE_VOLTA;
 static constexpr size_t mmq_arch_smem = SIZE_MAX;
 #endif
 
+// The tiles mmq_dp4a::q8_wide_tile takes: it holds all rows of y at once (sm_60 keeps 16-bit codes whole instead).
+static constexpr __device__ bool mmq_q8_wide(ggml_type type, int J, bool wide) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
+    return type == GGML_TYPE_Q8_0 && wide && J == 64;
+#else
+    return false;
+#endif
+}
+
 template<ggml_type type, int J, bool fallback>
 static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
             const float * __restrict__ sum, const int * __restrict__ ids_dst, float * __restrict__ dst,
@@ -471,6 +480,14 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     extern __shared__ int data_mul_mat_q[];
     int * tile_y = data_mul_mat_q + J;
+    if constexpr (mmq_q8_wide(type, J, wide)) {   // no old-GPU build splits a tile: no fixup
+        float sum[J*I / (nwarps*warp_size)] = {0.0f};
+        mmq_dp4a::q8_wide_tile<J, fallback>((const block_q8_0 *) x + offset_x, stride_row_x, y + offset_y, y_low + offset_y,
+                                            ncols_y * (int) (sizeof(block_q8_1_mmq) / sizeof(int)), tile_y, sum, tile_x_max_i, kb0_start, kb0_stop);
+        mmq_dp4a::write_back<type, J, fallback>(sum, ids_dst, dst + offset_dst, stride_col_dst, tile_x_max_i, tile_y_max_j);
+        return;
+    }
+
     constexpr int ny = mmq_held_ints(config, wide, mmq_arch_smem);
     int * tile_x = tile_y + (wide ? 2 : 1) * ny;
 

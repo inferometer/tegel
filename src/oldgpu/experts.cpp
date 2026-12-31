@@ -9,6 +9,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/memory.hpp"
 #include "oldgpu/card_rates.hpp"
+#include "oldgpu/expert_room.hpp"
 #include "oldgpu/growing_kv.hpp"
 
 #include <algorithm>
@@ -69,14 +70,30 @@ std::vector<ExpertSide::Setup> RoutedExperts::sides_of(const Setup& s) {
     return sides;
 }
 
+/// A place is as large as the expert it starts with and takes others of that size.
+static int64_t place_bytes(const ExpertLayer& l) { return static_cast<int64_t>((l.bytes + l.tail + 255) / 256 * 256); }
+static int64_t largest_place(const RoutedExperts::Setup& s) {
+    int64_t n = 0;
+    if (s.model != nullptr)
+        for (const ExpertLayer& l : s.model->shape().layers) n = std::max(n, place_bytes(l));
+    return n;
+}
+
 uint64_t RoutedExperts::bytes(const Setup& s, size_t i) {
     const std::vector<ExpertSide::Setup> sides = sides_of(s);
-    return (i < sides.size() ? ExpertSide::bytes(sides[i]) : 0) + borrowed(s, i);
+    // what fill() asks for; the model counts the K/V, which grows into the main card's places
+    const int64_t lent = static_cast<int64_t>(borrowed(s, i)), spare = s.model != nullptr && (i == 0 || lent > 0) ? kPlacesSpare + largest_place(s) : 0;
+    return (i < sides.size() ? ExpertSide::bytes(sides[i]) : 0) + static_cast<uint64_t>(lent + spare);
 }
 
 uint64_t RoutedExperts::borrowed(const Setup& s, size_t i) {
     const std::vector<ExpertSide::Setup> sides = sides_of(s);
     const uint64_t n = (i == 0 ? s.lent_bytes : 0) + (i < sides.size() ? ExpertSide::lent_bytes(sides[i]) : 0);
+    return n > 0 ? n + kLentGap : 0;
+}
+
+uint64_t RoutedExperts::lent_on(size_t i) const {
+    const uint64_t n = (i == 0 ? s_.lent_bytes : 0) + (i < sides_.size() ? sides_[i]->lent_bytes() : 0);
     return n > 0 ? n + kLentGap : 0;
 }
 
@@ -107,9 +124,6 @@ uint8_t* RoutedExperts::set_apart(int device, uint64_t bytes, std::string& err) 
     return static_cast<uint8_t*>(p);
 }
 
-/// A place is as large as the expert it starts with and takes others of that size.
-static int64_t place_bytes(const ExpertLayer& l) { return static_cast<int64_t>((l.bytes + l.tail + 255) / 256 * 256); }
-
 void RoutedExperts::places(const Setup& s, int64_t first, int64_t room, int64_t& n, uint64_t& bytes) {
     n = 0, bytes = 0;
     if (s.model == nullptr) return;
@@ -131,13 +145,14 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
         return s_.kv->back(s_.kv_positions, *s_.kv_pool, s_.stream, refused, err);
     };
     if (n_layers_ == 0) return whole_kv() && (borrowed(s_, 0) == 0 || (lent_at_ = set_apart(s_.device, borrowed(s_, 0), err)) != nullptr);
-    const auto place = [&](int layer) { return place_bytes(layout(layer)); };
-    std::vector<int64_t> sizes;
-    for (int l = 0; l < n_layers_; ++l) sizes.push_back(place(l));
-    std::sort(sizes.begin(), sizes.end());
-    sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
-    std::vector<int32_t> layer_size;
-    for (int l = 0; l < n_layers_; ++l) layer_size.push_back(static_cast<int32_t>(std::lower_bound(sizes.begin(), sizes.end(), place(l)) - sizes.begin()));
+    // experts take places of their own size, and of layers that a token passes as often
+    const auto kind = [&](int l) { return std::pair(place_bytes(layout(l)), s_.passes.empty() ? 1 : s_.passes[static_cast<size_t>(l)]); };
+    std::vector<std::pair<int64_t, int>> kinds;
+    for (int l = 0; l < n_layers_; ++l) kinds.push_back(kind(l));
+    std::sort(kinds.begin(), kinds.end());
+    kinds.erase(std::unique(kinds.begin(), kinds.end()), kinds.end());
+    std::vector<int32_t> layer_kind;
+    for (int l = 0; l < n_layers_; ++l) layer_kind.push_back(static_cast<int32_t>(std::lower_bound(kinds.begin(), kinds.end(), kind(l)) - kinds.begin()));
     // the places from `first` on that `bytes` hold: the one behind them, and what they take
     const auto places_of = [&](int64_t first, int64_t bytes) {
         int64_t n = 0;
@@ -153,38 +168,40 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
         left = room > kept ? static_cast<int64_t>(room - kept) : 0;
         return true;
     };
-    // what the K/V takes from the main card's places as it grows: nothing where it has room beside every expert, or where
-    // they are too few for it and a long chunk's buffers
-    int64_t later = s_.kv != nullptr ? static_cast<int64_t>(s_.kv->growth(s_.kv_positions)) : 0;
-    if (later > 0) {
-        int64_t left = 0;
-        if (!left_on(0, left)) return false;
-        const int64_t n = places_of(0, left).second;
-        int64_t every_kv = later;   // each conversation's K/V whole: only where all of them have room beside every expert
-        for (const core::PooledKv* more : s_.more_kv) every_kv += static_cast<int64_t>(more->growth(s_.kv_positions));
-        if (n + every_kv <= left || n < later + static_cast<int64_t>(borrowed(s_, 0)) + kTailSpare + sizes.back()) {
-            if (every_kv > left && !s_.more_kv.empty())
-                return err = "card " + std::to_string(s_.device) + " lacks " + std::to_string((every_kv - left + (1 << 20) - 1) >> 20) + " MiB for the whole K/V of " +
-                             std::to_string(1 + s_.more_kv.size()) + " conversations, and its experts' places are too few to lend it: fewer conversations or a shorter context fit", false;
-            if (every_kv > left)   // one conversation starts as it always did: its K/V takes what is missing from the reserve
-                basalt::log::warn(s_.log, "card %d: the K/V of the whole context takes %lld MiB of the VRAM reserve, and no expert has a place there: a shorter context leaves the reserve whole",
-                                  s_.device, static_cast<long long>((every_kv - left + (1 << 20) - 1) >> 20));
-            if (!whole_kv()) return false;
-            later = 0;
-        }
-    }
+    int64_t later = 0;         // what the K/V takes from the main card's places as it grows
     std::vector<bool> apart;   // by side: long chunks have memory of their own there
     for (size_t i = 0; i < sides_.size(); ++i) {
-        int64_t left = 0;
-        if (!left_on(i, left)) return false;
-        const int64_t need = static_cast<int64_t>(borrowed(s_, i)), first = slots_;
-        sides_[i]->first = static_cast<int32_t>(first);
-        const auto [end, n] = places_of(first, left);
-        // too few places to borrow, or no need to
-        apart.push_back(need > 0 && (n < need || left - n >= need) && !(i == 0 && later > 0));
-        slots_ = apart.back() ? places_of(first, left - need).first : end;
+        ExpertSide& side = *sides_[i];
+        const int64_t first = slots_;
+        side.first = static_cast<int32_t>(first);
+        RoomAsk ask;
+        if (!left_on(i, ask.left)) return false;
+        ask.reserve = static_cast<int64_t>(keep_free);
+        ask.experts = places_of(first, INT64_MAX).second, ask.place = largest_place(s_);
+        if (i == 0 && s_.kv != nullptr) {
+            ask.growth = ask.every = static_cast<int64_t>(s_.kv->growth(s_.kv_positions));
+            for (const core::PooledKv* more : s_.more_kv) ask.every += static_cast<int64_t>(more->growth(s_.kv_positions));
+        }
+        ask.lent = static_cast<int64_t>(lent_on(i)), ask.part = static_cast<int64_t>(side.ring_part());
+        ask.ring = side.ring(), ask.least_ring = std::min(ask.ring, kLeastRing);
+        const Room room = deal_room(ask);
+        const auto in_mib = [](int64_t bytes) { return static_cast<long long>((bytes + (1 << 20) - 1) >> 20); };
+        if (room.reserve > 0 && !s_.more_kv.empty() && i == 0 && ask.growth + room.lent > ask.left)
+            return err = "card " + std::to_string(s_.device) + " lacks " + std::to_string(in_mib(room.reserve)) + " MiB for the K/V of " + std::to_string(1 + s_.more_kv.size()) +
+                         " conversations and a long prompt's buffers: fewer conversations or a shorter context fit", false;
+        if (room.ring < ask.ring)
+            basalt::log::info(s_.log, "card %d lacks %lld MiB for the K/V of the whole context, a long prompt's buffers and an upload ring of %d parts: the ring gets %d", side.device(),
+                              in_mib(room.missing), ask.ring, room.ring);
+        if (room.reserve > 0)
+            basalt::log::warn(s_.log, "card %d lacks %lld MiB for the K/V of the whole context and a long prompt's buffers, and takes them of the VRAM reserve: a shorter context leaves it whole",
+                              side.device(), in_mib(room.reserve));
+        side.shorten(room.ring);
+        if (i == 0) later = room.growth;
+        if (i == 0 && later == 0 && !whole_kv()) return false;
+        apart.push_back(room.apart);
+        slots_ = places_of(first, room.places).first;
     }
-    heat_.open(n_layers_, n_expert_, slots_, s_.ranked, layer_size, s_.half_life, sides_.size() > 1 ? sides_[1]->first : core::ExpertHeat::kNone, true);
+    heat_.open(n_layers_, n_expert_, slots_, s_.ranked, layer_kind, s_.half_life, sides_.size() > 1 ? sides_[1]->first : core::ExpertHeat::kNone, true);
     for (int64_t i = 0; i < slots_; ++i) owner_.push_back(key(s_.ranked[static_cast<size_t>(i)].first, s_.ranked[static_cast<size_t>(i)].second));
     std::vector<uint64_t> expert_bytes;
     for (int l = 0; l < n_layers_; ++l) expert_bytes.push_back(size(l).bytes);
@@ -205,7 +222,7 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
         if (!side.card.fill(from, n_layers_, n_expert_, err, tail)) return false;
         const int32_t end = static_cast<int32_t>(tail > 0 ? places_in(side.card.cache(), side.card.cache().mapped_bytes() - tail) : side.card.places());
         if (tail > 0) taken_most_ = side.card.places() - end, side.lent_from = side.lent_to = side.first + end;
-        if (const int64_t need = static_cast<int64_t>(borrowed(s_, i)); need > 0) {
+        if (const int64_t need = static_cast<int64_t>(lent_on(i)); need > 0) {
             uint8_t* at = nullptr;
             if (apart[i]) {
                 if ((at = set_apart(side.device(), static_cast<uint64_t>(need), err)) == nullptr) return false;
@@ -356,7 +373,7 @@ void RoutedExperts::to_ram_forms() {
 
 bool RoutedExperts::hold(std::string& err) {
     RamExperts::Setup r;
-    r.file = s_.file, r.n_expert = n_expert_, r.spares = static_cast<int>(ExpertCard::kUploads) * static_cast<int>(sides_.size());
+    r.file = s_.file, r.n_expert = n_expert_, r.spares = ExpertCard::kLeaving * static_cast<int>(sides_.size());
     for (int l = 0; l < n_layers_; ++l) r.at.push_back(layout(l).file_at), r.bytes.push_back(layout(l).bytes);
     // the experts in places that may be lent and those off the cards, then copies of the other residents, those that will leave first before the rest
     uint64_t want = 0, residents = 0;
@@ -734,7 +751,7 @@ bool RoutedExperts::run(const Call& c, std::string& err) {
     const bool counted = !uncounted_;
     if (counted) lookups_ += pairs;
     for (int r = 0; counted && r < c.rows; ++r) {
-        const double w = heat_.use_weight(r) * (c.prompt ? s_.prompt_use : 1.0);
+        const double w = heat_.use_weight(r, c.rows) * (c.prompt ? s_.prompt_use : 1.0);
         for (int j = 0; j < k_; ++j) heat_.use(c.layer, c.ids[r * k_ + j], w);
     }
     for (Group& g : all) {

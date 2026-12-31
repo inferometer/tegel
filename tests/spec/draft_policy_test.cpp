@@ -502,6 +502,18 @@ int run_draft_policy_test() {
         check(again.choose_window(nullptr, 0, 3, 3).t == 4, "a file written again after a file starts with full windows");
     }
     {
+        // the fifth row cost much, so the line through four rows and five prices sixteen at half as much again as they cost
+        DraftPolicy p(16);
+        for (int i = 0; i < 3; ++i) p.observe_cost(1, 18.0), p.observe_cost(4, 45.0), p.observe_cost(5, 58.0);
+        int wide = 0;
+        for (int i = 0; i < 40; ++i) {
+            const DraftPolicy::Pick k = p.choose_window(nullptr, 0, 15, 40);
+            wide += k.t == 16;
+            p.observe(k.lookup, k.t, k.t - 1, 40, k.t == 1 ? 18.0 : k.t <= 4 ? 9.0 * (k.t + 1) : k.t == 5 ? 58.0 : 50.0 + 5.0 * k.t);
+        }
+        check(wide > 30, "a copy that holds takes its full width although a narrower one pays too and the guess is dear");
+    }
+    {
         constexpr double kPays[9] = {0, 12.9, 16.7, 20.4, 24.0, 31.6, 33.9, 36.1, 37.3}, kDear[9] = {0, 22.0, 34.0, 46.0, 58.0, 100.0, 112.0, 122.0, 130.0};
         // a copy of 4,000 tokens whose drafts hold with chance q: its time, and in `seen` the windows by width
         const auto copy = [](int cap, const double (&ms)[9], double q, int (&seen)[9]) {

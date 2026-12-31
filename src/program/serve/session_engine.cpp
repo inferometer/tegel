@@ -1,5 +1,5 @@
 // src/program/serve/session_engine.cpp - the session server's start: its model and slots, the info lines, the memory
-// commands, and run_session.
+// commands.
 #include "session_runtime.hpp"
 
 namespace basalt::program::serve {
@@ -233,17 +233,6 @@ void SessionRuntime::sleep_command(bool down, std::string& e, std::string& reply
         return;
     }
     model_reply(-1, slots, &reply);
-}
-
-int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
-                basalt::model::Started& started) {
-    basalt::core::progress_at("starting the session");
-    std::string err;
-    SessionRuntime runtime(o, file, err, started);
-    const basalt::core::GpuLeftRunningExit left_running;
-    runtime.pre_ = adapter.pretokenizer();
-    runtime.pres_ = adapter.pretokenizers();
-    return runtime.execute();
 }
 
 }  // namespace basalt::program::serve

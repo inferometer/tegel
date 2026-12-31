@@ -370,7 +370,7 @@ basalt::oldgpu::Dflash2::Setup Model::drafter(const Stage* last) {
         return false;
     };
     if (last == nullptr) return d;
-    d.device = last->device(), d.stream = last->stream(), d.head = &last->head_matrix();
+    d.device = last->device(), d.stream = last->stream(), d.leaving = last->leaving(), d.head = &last->head_matrix();
     for (const int layer : block_.target_layers) d.crossing += layer < last->first();
     return d;
 }
@@ -552,11 +552,11 @@ void Model::restored_head(const uint8_t* head) {
 
 void Model::running_state(core::RunningState& s) const {
     stages_.front()->running_state(s.regions);
-    s.stream = stages_.front()->stream();
+    s.stream = stages_.front()->stream(), s.leaving = stages_.front()->leaving();
     if (split()) {
         last().running_state(s.peer_regions);
         s.peer_stream = last().stream();
-        s.peer_device = last().device();
+        s.peer_device = last().device(), s.peer_leaving = last().leaving();
     }
     // the drafter's behind all layers', so that a saved state has the same bytes wherever the cards divide the layers
     if (drafter_) drafter_->rings(split() ? s.peer_regions : s.regions);

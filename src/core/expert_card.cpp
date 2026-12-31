@@ -216,9 +216,9 @@ bool ExpertCard::turn(const std::vector<int32_t>& places, const Size& size, bool
     }
     return true;
 }
-void ExpertCard::upload(int32_t p, const uint8_t* blob, const Size& size, bool blob_ram_form, const LeavingExpert& leaving) {
-    uploads_.start(p, place(p), blob, size, leaving, ram_form(p));
-    in_ram_form_[static_cast<size_t>(p)] = size.form != nullptr && blob_ram_form;
+void ExpertCard::upload(int32_t p, const uint8_t* blob, const Size& size, bool in_ram, const LeavingExpert& leaving) {
+    uploads_.start(p, place(p), blob, size, leaving, ram_form(p), in_ram);
+    in_ram_form_[static_cast<size_t>(p)] = size.form != nullptr && in_ram;
 }
 bool ExpertCard::settled(std::string& err) { return good(cudaStreamSynchronize(stay_), "the experts' places", err); }
 
