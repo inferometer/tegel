@@ -8,6 +8,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "oldgpu/chunk_buffers.hpp"
 #include "oldgpu/routing.hpp"
+#include "oldgpu/rows.hpp"
 #include "oldgpu/token_rows.hpp"
 #include "oldgpu/window.hpp"
 
@@ -429,7 +430,11 @@ bool Stage::moe(const Layer& l, int rows, Rows how, std::string& err) {
     c.layer = l.state, c.rows = rows, c.prompt = prompt, c.rounded = cores;
     c.ids = ids_h_, c.x = h_, c.host_x = h_h_, c.out = pairs_, c.host_out = pairs_h_, c.off = off_h_;
     if (!experts_.run(c, err)) return false;
-    basalt::oldgpu::combine_pairs(pairs_, pairs_h_, off_h_, weights_, rows, g_.n_used, g_.n_embd, routed_, stream_);
+    // every block of the sum asks where its row's pairs are: for many rows that is asked on the card, where no block waits for the link
+    const bool many = rows > kFewRows;
+    uint8_t* off = reinterpret_cast<uint8_t*>(ids_);   // the routes are on the host by now
+    if (many) basalt::oldgpu::fetch(off_h_, off, (R * k + 3) / 4 * 4, stream_);
+    basalt::oldgpu::combine_pairs(pairs_, pairs_h_, many ? off : off_h_, weights_, rows, g_.n_used, g_.n_embd, routed_, stream_);
     return true;
 }
 
