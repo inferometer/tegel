@@ -291,6 +291,11 @@ if(BUILD_TESTING)
   add_executable(qwen4exp_oldgpu_table_check_test tests/models/qwen4exp/oldgpu_table_check_test.cpp)
   target_include_directories(qwen4exp_oldgpu_table_check_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME qwen4exp_oldgpu_table_check_test COMMAND qwen4exp_oldgpu_table_check_test)
+  # when a prompt chunk's rows leave the last layer at the keys and values (host only)
+  add_executable(qwen4exp_oldgpu_unread_rule_test tests/models/qwen4exp/oldgpu_unread_rule_test.cpp)
+  target_include_directories(qwen4exp_oldgpu_unread_rule_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_oldgpu_unread_rule_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_oldgpu_unread_rule_test COMMAND qwen4exp_oldgpu_unread_rule_test)
   # host scalar reference for every implemented Qwen4 extension op (CPU-only; links the arch registries only in
   # old-GPU profiles, where backend_ext.cpp registers the Phase 1 CUDA table)
   add_executable(qwen4exp_backend_ext_host_test tests/models/qwen4exp/backend_ext_host_test.cpp
@@ -338,6 +343,15 @@ if(BUILD_TESTING)
     list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_oldgpu_history_test)
     basalt_gpu_test(NAME qwen4exp_oldgpu_history_test COMMAND qwen4exp_oldgpu_history_test)
     set_tests_properties(qwen4exp_oldgpu_history_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    # a prompt's K/V appended alone against the append of the full attention and the host's
+    add_executable(qwen4exp_oldgpu_append_test tests/models/qwen4exp/oldgpu_append_test.cpp src/models/qwen4exp/backend_ext.cpp
+      src/models/qwen4exp/backend_ext_host.cpp src/models/qwen4exp/backend_ext_qsa_host.cpp)
+    target_include_directories(qwen4exp_oldgpu_append_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+    target_link_libraries(qwen4exp_oldgpu_append_test PRIVATE basalt_backend_common warnings model_qwen4exp_oldgpu_ext)
+    list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_oldgpu_append_test)
+    basalt_gpu_test(NAME qwen4exp_oldgpu_append_test COMMAND qwen4exp_oldgpu_append_test)
+    set_tests_properties(qwen4exp_oldgpu_append_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # host scalar reference tests for the Phase 2 QSA extension ops (indexer append/pool, block top-k, paged
   # F16/INT8 attention, prompt/decode parity, refusals) - CPU-only, no arch libs or CUDA kernels needed

@@ -66,7 +66,7 @@ The last two are dense: they have no experts.
 | [43 A chunk's rows rounded once for its experts](#43-a-chunks-rows-rounded-once-for-its-experts) | yes | yes | **COULD** | **COULD** | **COULD** | - | - |
 | [44 Experts of a few tokens in several queues](#44-experts-of-a-few-tokens-in-several-queues) | yes | yes (f) | **COULD** | **COULD** | **COULD** | - | - |
 | [46 Written tokens with inputs in 16 bits](#46-written-tokens-with-inputs-in-16-bits) (option) | yes | yes (t) | **COULD** | **COULD** | **COULD** | - | - |
-| [47 A prompt's last layer stops at the keys and values](#47-a-prompts-last-layer-stops-at-the-keys-and-values) | **COULD** | **COULD** | **COULD** | **COULD** | **COULD** | yes | yes |
+| [47 A prompt's last layer stops at the keys and values](#47-a-prompts-last-layer-stops-at-the-keys-and-values) | yes | yes | **COULD** | **COULD** | **COULD** | yes | yes |
 | [49 Checkpoints that leave from where the state lies](#49-checkpoints-that-leave-from-where-the-state-lies) | yes | yes | yes | yes | yes | yes | **COULD** |
 | [48 An invalid number ends the run](#48-an-invalid-number-ends-the-run) | yes | yes | yes | yes | yes | yes | yes |
 | [44 One attention kernel on tensor cores for wide heads, written rows in two terms](#44-one-attention-kernel-on-tensor-cores-for-wide-heads-written-rows-in-two-terms) (RTX) | (n) | (n) | (n) | (n) | (n) | (n) | (r) |
@@ -1543,10 +1543,17 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
   `kKnowsUnread`). Its last layer is one of its five full layers, whose attention costs most at depth, so more than one layer's share falls
   away; the router and the experts of the layer are skipped too. GTX 1080, 4,096 and 16,384 tokens read and 48 written: the logits of all
   written rows have the hash they had. Its written tokens before and after: [GEMMA4.md](GEMMA4.md#measured).
+- **Qwen4 and Flash-Next too.** Their last layer is sparse attention. In a long chunk it computes its input, the keys, the values and the
+  indexer's keys, and appends them: no query, no choice of blocks, no attention, no router, shared expert or experts, and none of the
+  layer's experts is sent. The layer runs whole with the model's own draft layer, which reads the residual behind it, and with the K/V in
+  RAM. A block drafter reads the inputs of layers, so it loses nothing. On two cards the first tells the second. Where: `Unread` in
+  `src/models/qwen4exp/oldgpu_unread.hpp`, `ends_at_cells()` in the runtime, and `QsaAttnArgs` without outputs.
+  A prompt's rows no longer count as uses of the last layer's experts, so its places keep the experts they have while a prompt is read.
+  The bits of the state, the K/V and every later row are compared by `qwen4exp_unread_test`, which needs a model. Speed: not measured yet,
+  neither the read nor the first written tokens, whose experts in that layer may be others than before.
 - **Not yet in the other models.** All of them read prompts through the same session, so the call reaches them. What each needs: with
   experts the last layer's MLP is skipped too, which changes the layer's heat counts and so the expert placement, to be measured on the
-  first written tokens; Qwen4 and Flash-Next need the indexer's rows and cannot with MTP; Nemotron's last block keeps its scan state;
-  Inkling keeps the tail rows of two conv states.
+  first written tokens; Nemotron's last block keeps its scan state; Inkling keeps the tail rows of two conv states.
 
 ### 35 Small tables on the card, not in host memory
 - **What:** the tables a product's kernels index with (row numbers, bounds, expert pointers, flags) are written by the host for every launch.

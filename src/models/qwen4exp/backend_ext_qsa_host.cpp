@@ -404,7 +404,7 @@ struct AttnView {
     }
 };
 
-Result qsa_attention_impl(const std::string& who, const QsaAttnPlan& plan, const QsaAttnArgs& a) {
+Result qsa_attention_impl(const std::string& who, const QsaAttnPlan& plan, const QsaAttnArgs& a, bool prompt) {
     if (a.rows < 0) return fail(who + ": negative rows");
     std::string why;
     if (plan.kv_mode != QsaKvMode::F16 && plan.kv_mode != QsaKvMode::INT8)
@@ -418,9 +418,10 @@ Result qsa_attention_impl(const std::string& who, const QsaAttnPlan& plan, const
     if (a.attn_gated != nullptr && a.q_full == nullptr)
         return fail(who + ": attn_gated requested but q_full gate is null");
     if (a.rows == 0) return {};
-    if (a.cap <= 0) return fail(who + ": cap must be positive");
-    if (a.q == nullptr || a.new_k == nullptr || a.new_v == nullptr || a.ids == nullptr || a.steps == nullptr ||
-        a.attn == nullptr || a.pools.page_table == nullptr)
+    const bool appends = prompt && a.attn == nullptr && a.attn_gated == nullptr;   // the rows' K/V alone
+    if (!appends && a.cap <= 0) return fail(who + ": cap must be positive");
+    if (a.new_k == nullptr || a.new_v == nullptr || a.steps == nullptr || a.pools.page_table == nullptr ||
+        (!appends && (a.q == nullptr || a.ids == nullptr || a.attn == nullptr)))
         return fail(who + ": null q/new_k/new_v/ids/steps/attn/page_table");
     if (plan.kv_mode == QsaKvMode::F16) {
         if (a.pools.k_pool == nullptr || a.pools.v_pool == nullptr)
@@ -446,30 +447,30 @@ Result qsa_attention_impl(const std::string& who, const QsaAttnPlan& plan, const
     for (int64_t r = 0; r < a.rows; ++r) {
         const int32_t* st = a.steps + r * kQsaStepCount;
         const int64_t width = st[kQsaStepWidth];
-        if (width < 0 || width > a.cap)
+        if (width < 0 || (!appends && width > a.cap))
             return fail(who + ": row width out of range [0, cap]");
         widths[static_cast<size_t>(r)] = width;
         if (width > 0) {
             if (st[kQsaStepPos] < 0) return fail(who + ": active row has negative step position");
-            for (int64_t j = 0; j < width; ++j) {
+            for (int64_t j = 0; !appends && j < width; ++j) {
                 if (a.ids[r * a.cap + j] < 0)
                     return fail(who + ": negative selected cell id");
             }
         }
     }
     for (int64_t r = 0; r < a.rows; ++r) view.append_row(r, widths[static_cast<size_t>(r)]);
-    view.attend(who);
+    if (!appends) view.attend(who);
     return {};
 }
 
 }  // namespace
 
 Result qsa_decode_attn(const QsaAttnPlan& plan, const QsaAttnArgs& args) {
-    return qsa_attention_impl("qwen4exp host qsa_decode_attn", plan, args);
+    return qsa_attention_impl("qwen4exp host qsa_decode_attn", plan, args, false);
 }
 
 Result qsa_prompt_attn(const QsaAttnPlan& plan, const QsaAttnArgs& args) {
-    return qsa_attention_impl("qwen4exp host qsa_prompt_attn", plan, args);
+    return qsa_attention_impl("qwen4exp host qsa_prompt_attn", plan, args, true);
 }
 
 }  // namespace basalt::models::qwen4exp::backend_ext::host

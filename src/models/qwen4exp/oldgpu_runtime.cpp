@@ -41,6 +41,7 @@
 #include "models/qwen4exp/oldgpu_prompt_rows.hpp"
 #include "models/qwen4exp/oldgpu_session.hpp"
 #include "models/qwen4exp/oldgpu_table_check.hpp"
+#include "models/qwen4exp/oldgpu_unread.hpp"
 #include "models/qwen4exp/oldgpu_windows.hpp"
 #include "oldgpu/block_pack.hpp"
 #include "oldgpu/block_span.hpp"
@@ -268,6 +269,7 @@ public:
     bool hold(int64_t positions) override;
     bool refused() const override { return refused_; }
     void trim(int64_t positions) override;
+    void no_logits() override { unread_.ask(); }
     bool feed(const int32_t* tokens, int n, bool prompt) override;
     bool settle() override;
     void stop_when(std::function<bool()> stop) override {
@@ -1121,6 +1123,10 @@ private:
     bool embed_row(int32_t token, float* to, std::string& err) const;
     bool run_layer(int li, int rows, bool prompt);
     bool run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, int64_t chunk, bool prompt);
+    Unread unread_;   // of the last feed's rows on this card
+    LastLayer last_layer() const { return {layers_[static_cast<size_t>(gm_.n_layers) - 1].is_qsa, mtp_ != nullptr, history_.on()}; }
+    /// Whether the chunk's rows leave this layer at its keys and values: nobody reads what comes after them.
+    bool ends_at_cells(int64_t li) const { return unread_.rows() && li + 1 == gm_.n_layers; }
     bool append_index(LayerRuntime& L, const QsaIndexerBuffers& to, const float* raw, int64_t r0, int rows, bool chunk);
     /// A routed chunk's rows left to the host that come with their logits: a row in 2,000 of real text is left, room for one in 64.
     static int64_t spill_rows(int64_t rows) { return std::max<int64_t>(16, rows / 64); }
@@ -3529,6 +3535,7 @@ bool OldGpuQwen4Runtime::hand_on(int rows, int64_t pos0, bool prompt, bool aside
     n.pics_ = pics_;
     n.tap_slot_ = tap_slot_;
     n.long_ = false;
+    n.unread_.from(unread_);
     n.beside_ = [this, rows] {
         const core::OnDevice on(dev_index_);
         if (layers_ended(rows)) return true;
@@ -3565,6 +3572,7 @@ bool OldGpuQwen4Runtime::hand_over(int rows, int64_t pos0, bool prompt, bool asi
     n.pics_ = pics_;
     n.tap_slot_ = tap_slot_;
     n.long_ = long_;
+    n.unread_.from(unread_);
     if (!long_ || n.helped_) {   // the CPU experts serve one card at a time, and a chunk that is helped has both
         if (n.take_over(rows, pos0, prompt)) return true;
         err_ = n.err_;
@@ -3725,6 +3733,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
     LayerRuntime& L = layers_[static_cast<size_t>(li)];
     const auto stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
     const backend::Scratch scratch{d_scratch_, scratch_bytes_};
+    const bool ends = ends_at_cells(li);   // then nothing behind the keys and values runs, and none of its experts is sent
 
     const int64_t N = gm_.n_embd, hc = gm_.hc, D = hc * N;
     const auto hc_write = [&](const float* inject, int64_t r0, int n, const char* what) {
@@ -3739,10 +3748,10 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
         return check_result(ext_.hc_write(device_, wa), what) && mark(kStageHc);
     };
 
-    if (rows >= kReadAheadRows && !read_ahead(li, rows)) return false;
+    if (!ends && rows >= kReadAheadRows && !read_ahead(li, rows)) return false;
     // the attention half, a piece of the chunk at a time
     for (int64_t r0 = 0; r0 < rows; r0 += piece_now_) {
-        if (!read_on()) return false;
+        if (!ends && !read_on()) return false;
         const int n = static_cast<int>(std::min(piece_now_, rows - r0));
         // PLE updates the residual stack in place before its layer's HC read
         if (has_ple_ && li == gm_.ple_layer) {
@@ -3780,11 +3789,13 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
             if (!check_result(r, "gdn")) return false;
             if (!mark(kStageGdn)) return false;
         }
+        if (ends) continue;
         if (!hc_read(d_R_ + r0 * D, L.hc_ffn, d_mixed_ + r0 * N, d_hc_inject2_ + r0 * hc, n, "hc_read ffn", d_block_out_ + r0 * N,
                      d_hc_inject_ + r0 * hc))
             return false;
     }
 
+    if (ends) return pending_inject_ = nullptr, true;
     if (!run_moe_layer(L, rows, prompt)) return false;
     // the next read takes this write along, unless something else reads the residual first
     const bool read_next = li + 1 < hi_ && !(has_ple_ && li + 1 == gm_.ple_layer);
@@ -3809,7 +3820,8 @@ bool OldGpuQwen4Runtime::append_index(LayerRuntime& L, const QsaIndexerBuffers& 
     return check_result(ext_.qsa_index_append(device_, L.qsa_idx_plan, ia), "qsa index append");
 }
 
-/// The attention of the `rows` rows from r0 on of a chunk that has `chunk` rows.
+/// The attention of the `rows` rows from r0 on of a chunk that has `chunk` rows, or where they end at the cells the keys and values
+/// alone, which later tokens read.
 bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, int64_t chunk, bool prompt) {
     const auto stream = backend::Stream::from_native(reinterpret_cast<void*>(stream_));
     const backend::Scratch scratch{d_scratch_, scratch_bytes_};
@@ -3827,6 +3839,7 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, in
         la.stream = stream;
         return check_result(ext_.linear(device_, plan, la), what);
     };
+    const bool ends = ends_at_cells(&L - layers_.data());
     const float* x = d_mixed_ + r0 * gm_.n_embd;
     float* idx_raw = d_idx_raw_;
     if (window_open_) {
@@ -3842,21 +3855,33 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, in
                                              product(L.qsa_idx_q_plan.weight, x, d_q_idx_, rows)};
         const int first = fine(p[0]);
         if ((first != 0 && !fine_product(p[0], "qsa attn_q")) || !row_products(p + first, static_cast<int>(std::size(p)) - first, "qsa inputs")) return false;
-    } else if (!linear(L.qsa_q_plan, x, d_q_full_, "qsa attn_q") || !linear(L.qsa_k_plan, x, d_kcur_, "qsa attn_k") ||
+    } else if ((!ends && !linear(L.qsa_q_plan, x, d_q_full_, "qsa attn_q")) || !linear(L.qsa_k_plan, x, d_kcur_, "qsa attn_k") ||
                !linear(L.qsa_v_plan, x, d_vcur_, "qsa attn_v") || !linear(L.qsa_idx_k_plan, x, d_idx_raw_, "qsa indexer.k_proj") ||
-               !linear(L.qsa_idx_q_plan, x, d_q_idx_, "qsa indexer.q_proj")) {
+               (!ends && !linear(L.qsa_idx_q_plan, x, d_q_idx_, "qsa indexer.q_proj"))) {
         return false;
     }
 
-    if (!norm_rope({{d_kcur_, hd, L.qsa_k_norm, d_pos_k_ + r0 * n_kv, d_kcur_, static_cast<int>(rows * n_kv), static_cast<int>(hd)},
-                    {d_q_full_, 2 * hd, L.qsa_q_norm, d_pos_q_ + r0 * n_head, d_qcur_, static_cast<int>(rows * n_head), static_cast<int>(hd)},
-                    {d_q_idx_, idim, L.qsa_iq_norm, d_pos_idx_ + r0 * idx_heads, d_q_idx_, static_cast<int>(rows * idx_heads), static_cast<int>(idim)}},
-                   "qsa heads"))
+    const backend_ext::NormRopeSet keys{d_kcur_, hd, L.qsa_k_norm, d_pos_k_ + r0 * n_kv, d_kcur_, static_cast<int>(rows * n_kv), static_cast<int>(hd)};
+    if (!(ends ? norm_rope({keys}, "qsa keys")
+               : norm_rope({keys,
+                            {d_q_full_, 2 * hd, L.qsa_q_norm, d_pos_q_ + r0 * n_head, d_qcur_, static_cast<int>(rows * n_head), static_cast<int>(hd)},
+                            {d_q_idx_, idim, L.qsa_iq_norm, d_pos_idx_ + r0 * idx_heads, d_q_idx_, static_cast<int>(rows * idx_heads), static_cast<int>(idim)}},
+                           "qsa heads")))
         return false;
 
     // indexer key append/pooling
     for (int r = 0; r < rows; r += of_one_chat(rows))
         if (!append_index(L, index_of(r, L), idx_raw + r * idim, r0 + r, of_one_chat(rows), prompt)) return false;
+    if (ends) {
+        backend_ext::QsaAttnArgs aa;
+        aa.new_k = d_kcur_;
+        aa.new_v = d_vcur_;
+        aa.pools = kv_of(0, L);
+        aa.steps = d_steps_ + r0 * backend_ext::kQsaStepCount;
+        aa.rows = rows;
+        aa.stream = stream;
+        return check_result(ext_.qsa_prompt_attn(device_, L.qsa_attn_plan, aa), "qsa keys and values");
+    }
     // block selection
     const int64_t most = std::min<int64_t>(select_rows_, of_one_chat(rows));
     for (int64_t from = 0; from < rows; from += most) {
@@ -4435,7 +4460,7 @@ bool OldGpuQwen4Runtime::open_file() {
 
 /// `file_` reads these experts of a layer next, those that only the file has.
 void OldGpuQwen4Runtime::announce(int64_t li, const std::vector<int32_t>& experts) {
-    if (ram_whole_ || li <= announced_ || li >= hi_) return;
+    if (ram_whole_ || li <= announced_ || li >= hi_ || ends_at_cells(li)) return;
     announced_ = li;
     std::vector<basalt::oldgpu::FileStream::Want> wants;
     for (const int32_t e : experts)
@@ -5415,6 +5440,7 @@ bool OldGpuQwen4Runtime::set_rows_by(int done, int rows) {
 
 /// The logits after row `row` of the last chunk, and its likeliest token: a decoded window's rows all at once.
 bool OldGpuQwen4Runtime::compute_logits(int row) {
+    if (unread_.rows()) return err_ = "logits of a prompt's rows that were read without them", false;
     if (row >= logits_from_ && row < logits_from_ + logits_rows_) return true;
     if (row < 0 || row >= last_rows_) {
         err_ = "internal: no such row for the head";
@@ -6507,6 +6533,7 @@ int OldGpuQwen4Runtime::next_rows(int64_t left) const {
 
 bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     const core::OnDevice on(dev_index_);
+    const bool unasked = unread_.take();
     const bool copy = !prompt && (again_ || n > kRowTokens);
     if (!cutting_ && !again_) cut_rows_ = 0;
     if (copy) {
@@ -6522,6 +6549,7 @@ bool OldGpuQwen4Runtime::feed(const int32_t* tokens, int n, bool prompt) {
     }
     const bool read = prompt || copy;
     long_ = read && (rounded_ || n > kCpuRows);
+    unread_.begin(unasked, prompt && long_, (next_ != nullptr ? *next_ : *this).last_layer());
     if (read_from_ < 0) read_from_ = position_;
     read_to_ = read ? std::max(position_ + n, std::min<int64_t>(read_from_ + reading_, o_.max_context)) : 0;
     written_ = prompt ? 0 : written_ + n;
@@ -6619,7 +6647,7 @@ bool OldGpuQwen4Runtime::feed_slots(std::span<const model::SlotRows> rows) {
         tokens.push_back(row.tokens[0]);
     }
     for (OldGpuQwen4Runtime* r = this; r != nullptr; r = r->next_.get()) {
-        r->together_ = pass, r->fed_chat_ = -1, r->fed_slots_.clear();
+        r->together_ = pass, r->fed_chat_ = -1, r->fed_slots_.clear(), (void) r->unread_.take();
         for (const ChatRow& row : pass) r->fed_slots_.push_back(row.slot);
         r->last_rows_ = n, r->rows_at_ = 0, r->helped_ = false;
     }
