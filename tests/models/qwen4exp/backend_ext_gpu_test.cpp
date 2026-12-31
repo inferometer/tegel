@@ -1801,6 +1801,10 @@ void test_prompt_stages(QuantFormat first, QuantFormat second, QuantFormat last,
         run(ops->gdn_chunk(*device, p, a), "gdn of a prompt");
         const float* const z = scr + static_cast<size_t>(rows) * C;
         bits(name + ", gdn gate", fetch(z, static_cast<size_t>(rows) * V), alone(*gate, x));
+        // with 8-bit codes the last step writes them in place of its FP32 rows, so the scratch still has what it read
+        float* const y = dev(fetch(z + static_cast<size_t>(rows) * V, static_cast<size_t>(rows) * V));
+        if (coarse) ext::cuda::gdn_close(stream, y, z, p.norm_w, static_cast<int64_t>(rows) * HV, p.gate_silu, p.eps);
+        bits(name + ", gdn out", fetch(a.out, static_cast<size_t>(rows) * N), alone(*out, y));
     }
     {
         const auto gate = mat(first, F, N), up = mat(second, F, N), down = mat(last, N, F), gv = mat(QuantFormat::BF16, 1, N);
@@ -1813,9 +1817,95 @@ void test_prompt_stages(QuantFormat first, QuantFormat second, QuantFormat last,
         run(ops->shared_expert_gated(*device, p, a), "shared expert of a prompt");
         const float* const u = scr + static_cast<size_t>(rows) * F;
         bits(name + ", shared up", fetch(u, static_cast<size_t>(rows) * F), alone(*up, x));
+        float* const h = dev(fetch(scr, static_cast<size_t>(rows) * F));
+        if (coarse) ext::cuda::swiglu(stream, h, u, static_cast<int64_t>(rows) * F);
+        bits(name + ", shared down", fetch(a.out, static_cast<size_t>(rows) * N), alone(*down, h));
     }
     ext::cuda::prompt_arithmetic(false);
     free_all();
+}
+
+/// The rows two stages round as they compute them, against the stage in FP32 and quantize() behind it: the same bytes.  Groups
+/// of zeros, of an infinite value, of a NaN, and of values so small or so large that their scale leaves FP32's or FP16's range.
+/// `timed`: at a long piece's size, with the times and the bytes' hashes.
+void test_rounded_in_place(bool timed) {
+    namespace mmq = basalt::prefill::mmq;
+    constexpr int kHeads = 32, kHead = 128;
+    inputs_of("rounded in place");
+    const float norm_eps = 1e-6f;
+    const auto bytes = [](const void* p, size_t n) {
+        std::vector<float> v(n / 4);
+        cu(cudaMemcpy(v.data(), p, n, cudaMemcpyDeviceToHost), "readback");
+        return v;
+    };
+    const auto compare_bytes = [&](const std::string& what, size_t n, void* apart, void* joined, const std::function<void()>& two, const std::function<bool()>& one) {
+        for (void* p : {apart, joined}) cu(cudaMemset(p, 0x55, n), "fill");
+        two();
+        check(one(), what + " is rounded in place");
+        cu(cudaStreamSynchronize(stream), what.c_str());
+        const std::vector<float> a = bytes(apart, n), b = bytes(joined, n);
+        check(std::memcmp(a.data(), b.data(), n) == 0, what + ": the bytes of two launches");
+        if (!timed) return;
+        const double before = micros(two, 100), now = micros([&] { (void) one(); }, 100);
+        std::printf("  bench %s: %8.1f us in two launches, %8.1f us in one, bytes %016llx %016llx\n", what.c_str(), before, now, static_cast<unsigned long long>(hash_of({a})),
+                    static_cast<unsigned long long>(hash_of({b})));
+    };
+    /// values of a normal distribution; where not timed, every third group of 32 is an odd one
+    const auto values = [&](size_t n) {
+        std::vector<float> v = randn(n);
+        const float odd[] = {0.0f, -84.0f, -86.5f, -88.0f, -95.0f, -200.0f, 1e6f, 3e7f, 1e12f, 1e-20f, 1e-37f, 1e-42f};
+        if (!timed)
+            for (size_t g = 0; g + 32 <= n; g += 96) {
+                const size_t kind = rng() % (std::size(odd) + 3);
+                if (kind < std::size(odd))
+                    for (size_t i = g; i < g + 32; ++i) v[i] = odd[kind] * (1.0f + 0.01f * static_cast<float>(i - g));
+                else v[g + rng() % 32] = kind == std::size(odd) ? INFINITY : kind == std::size(odd) + 1 ? -INFINITY : NAN;
+            }
+        return v;
+    };
+    for (const QuantFormat f : {QuantFormat::Q8_0, QuantFormat::Q5_K})   // scales alone, and with sums
+        for (const int rows : timed ? std::vector<int>{2048} : std::vector<int>{1, 3, 130}) {
+            const int type = static_cast<int>(f);
+            const std::string size = std::string(" ") + backend::quant_format_name(f) + ", " + std::to_string(rows) + " rows";
+            for (const bool silu : {true, false}) {
+                const size_t n = static_cast<size_t>(rows) * kHeads * kHead, packed = mmq::q8_bytes(rows, kHeads * kHead);
+                const std::vector<float> y = values(n);
+                float *const from = dev(y), *const closed = dev(y);
+                const float *const z = dev(values(n)), *const norm = dev(randn(kHead));
+                void *const apart = dev_zero<uint8_t>(packed), *const joined = dev_zero<uint8_t>(packed);
+                compare_bytes("rounded gdn close" + std::string(silu ? ", silu" : ", sigmoid") + size, packed, apart, joined,
+                              [&] {
+                                  ext::cuda::gdn_close(stream, closed, z, norm, static_cast<int64_t>(rows) * kHeads, silu, norm_eps);
+                                  mmq::quantize(closed, nullptr, apart, type, kHeads * kHead, kHeads * kHead, rows, stream);
+                              },
+                              [&] { return mmq::quantize_gated_norm(from, z, norm, joined, type, rows, kHeads, silu, norm_eps, stream); });
+                free_all();
+            }
+            for (const int F : {512, 768}) {   // the second is no multiple of the codes' 512
+                const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(F), packed = mmq::q8_bytes(rows, F);
+                const std::vector<float> g = values(n);
+                float *const from = dev(g), *const gated = dev(g);
+                const float* const up = dev(values(n));
+                void *const apart = dev_zero<uint8_t>(packed), *const joined = dev_zero<uint8_t>(packed);
+                compare_bytes("rounded swiglu of " + std::to_string(F) + size, packed, apart, joined,
+                              [&] {
+                                  ext::cuda::swiglu(stream, gated, up, static_cast<int64_t>(n));
+                                  mmq::quantize(gated, nullptr, apart, type, F, F, rows, stream);
+                              },
+                              [&] { return mmq::quantize_swiglu(from, up, joined, type, rows, F, stream); });
+                free_all();
+            }
+        }
+    check(!mmq::quantize_swiglu(nullptr, nullptr, nullptr, static_cast<int>(QuantFormat::Q2_K), 1, 512, stream), "Q2_K's groups of 64 values are left to quantize()");
+}
+
+void test_prompt_stages() {
+    for (const bool coarse : {false, true}) {
+        test_prompt_stages(QuantFormat::Q5_K, QuantFormat::Q5_K, QuantFormat::Q5_K, coarse);
+        test_prompt_stages(QuantFormat::IQ4_XS, QuantFormat::Q8_0, QuantFormat::Q6_K, coarse);   // two formats that round alike
+        test_prompt_stages(QuantFormat::Q5_K, QuantFormat::Q8_0, QuantFormat::IQ4_XS, coarse);   // and two that do not
+    }
+    test_rounded_in_place(false);
 }
 
 void test_prompt_products(bool coarse) {
@@ -2952,6 +3042,12 @@ int main(int argc, char** argv) {
                 }
         return 0;
     }
+    if (argc > 2 && std::string(argv[2]) == "prompt-stages") {   // the launches a long piece's dense stages share, then timed
+        test_prompt_stages();
+        for (int i = 0; i < 2; ++i) test_rounded_in_place(true);
+        std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
+        return fails == 0 ? 0 : 1;
+    }
     if (argc > 2 && std::string(argv[2]) == "route-rows") {   // a chunk's routes alone, then their test
         bench_route_rows();
         test_route_rows();
@@ -2983,11 +3079,7 @@ int main(int argc, char** argv) {
     test_hc_chunk_half();
     test_prompt_hc_half();
     test_prompt_bf16_cores();
-    for (const bool coarse : {false, true}) {
-        test_prompt_stages(QuantFormat::Q5_K, QuantFormat::Q5_K, QuantFormat::Q5_K, coarse);
-        test_prompt_stages(QuantFormat::IQ4_XS, QuantFormat::Q8_0, QuantFormat::Q6_K, coarse);   // two formats that round alike
-        test_prompt_stages(QuantFormat::Q5_K, QuantFormat::Q8_0, QuantFormat::IQ4_XS, coarse);   // and two that do not
-    }
+    test_prompt_stages();
     test_prompt_gdn(16, 32);
     test_prompt_gdn(8, 24);
     test_row_products();

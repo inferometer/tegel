@@ -57,6 +57,17 @@ bool prompt_hc_in_one(const detail::MatView& down, const detail::MatView& inject
 backend::Result prompt_product(cudaStream_t stream, const detail::MatView& w, const float* x, float* out, int64_t rows,
                                const detail::MatView* before);
 
+/// The last step of a GDN layer and of the shared expert's rows, straight into the codes of the product with `w`, whose rows they
+/// are: false, and nothing enqueued, where that product takes FP32 rows or codes of another kind.  Else prompt_rounded_product()
+/// has the bits of gemm() after gdn_close() or swiglu().
+bool prompt_round_gdn(cudaStream_t stream, const detail::MatView& w, const float* y, const float* z, const float* norm_w, int64_t rows, bool gate_silu, float eps);
+bool prompt_round_swiglu(cudaStream_t stream, const detail::MatView& w, const float* gate, const float* up, int64_t rows);
+backend::Result prompt_rounded_product(cudaStream_t stream, const detail::MatView& w, float* out, int64_t rows);
+/// The same steps in FP32 (backend_ext_kernels.cu): `heads` heads of 128 values, y = rms_norm(y) * norm_w * silu(z) or sigmoid(z), and
+/// gate = silu(gate) * up of `total` values.
+void gdn_close(cudaStream_t stream, float* y, const float* z, const float* norm_w, int64_t heads, bool gate_silu, float eps);
+void swiglu(cudaStream_t stream, float* gate, const float* up, int64_t total);
+
 /// Whether prompt_experts_op() takes experts of these formats and sizes on a card it is built for. MXFP8 rows need the FP16
 /// tensor cores: `half_cores` where every card of the run has them (core::devices_tensor_cores()).
 bool prompt_experts_cover(const RoutedExpertsPlan& plan, bool half_cores);

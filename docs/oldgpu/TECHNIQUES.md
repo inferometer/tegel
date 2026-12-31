@@ -1299,6 +1299,12 @@ has the same bits beside any others, in any block and on any card of a run.
 - **Rows rounded once:** the matrices of q, k, v and of the gate read the same rows, and so do the shared expert's gate and up matrices. The
   second product now takes the codes the first one's rows were rounded to, where both formats round alike. Every card, same bits (tests: each
   product on its own). Not timed yet.
+- **Last step straight into codes:** a GDN layer norms its output rows, multiplies them by the gate and hands them to the last matrix, whose
+  product rounds them to 8 bits. The step wrote them in FP32 and the rounding read them again. One kernel now does both
+  (`mmq::quantize_gated_norm()`), and another the shared expert's SwiGLU (`mmq::quantize_swiglu()`); they share the rounding with `quantize()`
+  (`src/prefill/mmq/rounding.cuh`). Every card, where a prompt's dense rows have 8 bits; not for Q2_K, whose groups have 64 values. Same bytes, also
+  for groups with an infinite value, a NaN or subnormal values (tests). GTX 1080, kernels alone, 2,048 rows, us, two launches and one: GDN
+  563 to 565 and 326 to 348, shared expert 77 and 41. RTX cards: not timed yet.
 - **The 27B** reads prompts with it too (`src/models/qwen35/oldgpu/stage.cpp`; its buffers hold the history by row and the two
   gates in one row, which the kernel's arguments name), on runs whose cards all have FP16 tensor cores. Kernels alone, its layer
   of 512 rows on an RTX A4000 at 140 W: 224.9 us in chunks against 185.7 (inputs) + 585.5 (scan) of the row form. In the engine

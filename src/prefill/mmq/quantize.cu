@@ -3,17 +3,11 @@
 // llama.cpp commit 3cf03257f219afbe7334045ff7c6a06ac68c627d (https://github.com/ggml-org/llama.cpp),
 // ggml/src/ggml-cuda/quantize.cu.  Copyright (c) 2023-2026 The ggml authors.  MIT licence: see THIRD_PARTY_LICENSES.
 #include "quantize.cuh"
-#include "basalt/kernels/q8_1_finite.hpp"
+#include "rounding.cuh"
 #include <cstdint>
 #include <type_traits>
 
-using basalt::kernels::kNoNumber;
 using basalt::kernels::magnitude_bits;
-
-static __device__ __forceinline__ signed char mmq_q8_clamp(const float v) {
-    const float r = roundf(v);
-    return (signed char) (r > 127.0f ? 127.0f : r < -127.0f ? -127.0f : isnan(r) ? 0.0f : r);
-}
 
 // v rounded to 16 bits as 256 high + low, high rounded to nearest.
 static __device__ __forceinline__ void mmq_q16(const float v, signed char & high, signed char & low) {
@@ -76,21 +70,10 @@ static __global__ void quantize_mmq_q8_1(
     for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
         most = max(most, __shfl_xor_sync(0xFFFFFFFF, most, offset, WARP_SIZE));
     }
-    const float amax = __uint_as_float(most);
 
-    float d = 0.0f;
+    float d, d_inv;
     char4 q = make_char4(0, 0, 0, 0), low = make_char4(0, 0, 0, 0);
-    if (most >= kNoNumber) {
-        d = __uint_as_float(0x7fc00000u);   // a group with an infinite value or a NaN: its products are NaN, not a number that looks right
-    } else if (amax > 0.0f) {
-        float d_inv = 127.0f / amax;
-        d = 1.0f / d_inv;
-        if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-            if (d > basalt::kernels::kHalfMax) {
-                d = basalt::kernels::kHalfMax;
-                d_inv = 1.0f / d;
-            }
-        }
+    if (mmq_group_scale<ds_layout, true>(most, d, d_inv)) {
         if constexpr (kWide) {
             if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) d = __half2float(__float2half(d));
             const float to_code = d > 0.0f ? 256.0f / d : 0.0f;
@@ -99,10 +82,10 @@ static __global__ void quantize_mmq_q8_1(
             mmq_q16(xi.z * to_code, q.z, low.z);
             mmq_q16(xi.w * to_code, q.w, low.w);
         } else {
-            q.x = mmq_q8_clamp(xi.x * d_inv);
-            q.y = mmq_q8_clamp(xi.y * d_inv);
-            q.z = mmq_q8_clamp(xi.z * d_inv);
-            q.w = mmq_q8_clamp(xi.w * d_inv);
+            q.x = mmq_code<true>(xi.x, d_inv);
+            q.y = mmq_code<true>(xi.y, d_inv);
+            q.z = mmq_code<true>(xi.z, d_inv);
+            q.w = mmq_code<true>(xi.w, d_inv);
         }
     }
 
@@ -135,7 +118,7 @@ static __global__ void quantize_mmq_q8_1(
         }
     }
 
-    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
+    if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
         if (iqs % 16 == 0 && iqs < 96) {
             y[ib].d2s6[2 + iqs/16] = __float2half(basalt::kernels::q8_1_finite(sum));
             if (iqs % 64 == 0) {
@@ -143,11 +126,7 @@ static __global__ void quantize_mmq_q8_1(
             }
         }
     } else if (iqs % 32 == 0) {
-        if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-            y[ib].ds4[iqs/32] = basalt::kernels::q8_1_ds(d, sum);
-        } else {
-            y[ib].d4[iqs/32]  = d;
-        }
+        mmq_store_scale<ds_layout>(y[ib], iqs/32, d, sum);
     }
 }
 
@@ -244,25 +223,14 @@ static __global__ void swiglu_clamped_quantize_mmq_q8_1(
     for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
         most = max(most, __shfl_xor_sync(0xFFFFFFFF, most, offset, WARP_SIZE));
     }
-    const float amax = __uint_as_float(most);
 
-    float d = 0.0f;
+    float d, d_inv;
     char4 q = make_char4(0, 0, 0, 0);
-    if (most >= kNoNumber) {
-        d = __uint_as_float(0x7fc00000u);   // a group with an infinite value or a NaN: its products are NaN, not a number that looks right
-    } else if (amax > 0.0f) {
-        float d_inv = 127.0f / amax;
-        d = 1.0f / d_inv;
-        if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-            if (d > basalt::kernels::kHalfMax) {
-                d = basalt::kernels::kHalfMax;
-                d_inv = 1.0f / d;
-            }
-        }
-        q.x = mmq_q8_clamp(xi.x * d_inv);
-        q.y = mmq_q8_clamp(xi.y * d_inv);
-        q.z = mmq_q8_clamp(xi.z * d_inv);
-        q.w = mmq_q8_clamp(xi.w * d_inv);
+    if (mmq_group_scale<ds_layout, true>(most, d, d_inv)) {
+        q.x = mmq_code<true>(xi.x, d_inv);
+        q.y = mmq_code<true>(xi.y, d_inv);
+        q.z = mmq_code<true>(xi.z, d_inv);
+        q.w = mmq_code<true>(xi.w, d_inv);
     }
 
     float sum = 0.0f;
@@ -291,11 +259,7 @@ static __global__ void swiglu_clamped_quantize_mmq_q8_1(
             }
         }
     } else if (iqs % 32 == 0) {
-        if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-            y[ib].ds4[iqs / 32] = basalt::kernels::q8_1_ds(d, sum);
-        } else {
-            y[ib].d4[iqs / 32]  = d;
-        }
+        mmq_store_scale<ds_layout>(y[ib], iqs / 32, d, sum);
     }
 }
 
