@@ -46,9 +46,7 @@ public:
         else return false;
         return true;
     }
-    std::vector<model::Flag> unread_flags() const override {   // one conversation at a time
-        return {model::Flag::max_running, model::Flag::resident_budget_gib, model::Flag::draft_vocab};
-    }
+    std::vector<model::Flag> unread_flags() const override { return {model::Flag::resident_budget_gib, model::Flag::draft_vocab}; }
 #else
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Gemma4Model>(); }
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { gemma4::plan_memory(ask, out); }
@@ -94,7 +92,7 @@ public:
 #if defined(BASALT_TEGEL_OLDGPU)
     // peer: the second card holds and computes experts; split: it runs the later layers; auto: by what fits (oldgpu/lay.hpp)
     program::GpuModes gpu_modes() const override { return {2, 2, 0, true, false, true}; }
-    int max_slots() const override { return 1; }
+    int max_slots() const override { return oldgpu::Model::kMostChats; }
     // one conversation, read on the engine's own thread: kernels load on first use
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     model::KvFormats kv_formats() const override { return {{"fp16"}}; }

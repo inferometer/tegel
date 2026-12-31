@@ -65,6 +65,7 @@ public:
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
         int window = 1;                    ///< rows a decoded forward has at most
+        int chats = 1;                     ///< conversations side by side (--max-running); slot 0 is the single conversation's
         uint64_t keep_free = 0;
         int ring = 0;                      ///< RoutedExperts::Setup::ring
         double cpu_share = -1.0;           ///< RoutedExperts::Setup::cpu_share
@@ -122,11 +123,25 @@ public:
     void running_state(std::vector<core::DeviceRegion>& r) const;
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
-    uint64_t kv_bytes() const { return ring_bytes_ + (kv_.empty() ? whole_kv_bytes_ : kv_.cell_backing()); }
+    /// All the conversations' K/V on the card: the rings each, and the full layers' cells of every slot.
+    uint64_t kv_bytes() const {
+        const size_t chats = std::max<size_t>(1, chats_.size());
+        uint64_t n = ring_bytes_ * chats;
+        if (kv_.empty()) return n + whole_kv_bytes_ * chats;
+        n += kv_.cell_backing();
+        for (size_t i = 1; i < chats_.size(); ++i) n += chats_[i]->kv.cell_backing();
+        return n;
+    }
     basalt::oldgpu::ExpertTally tally() const { return n_moe_ > 0 ? basalt::oldgpu::tally_of(experts_) : basalt::oldgpu::ExpertTally{}; }
-    bool moves_kv(int64_t positions, bool give_back) const { return !kv_.empty() && experts_.moves_kv(positions, give_back); }
+    bool moves_kv(int64_t positions, bool give_back) const {
+        const core::PooledKv* kv = cur_kv();
+        return kv != nullptr && !kv->empty() && experts_.moves_kv(positions, give_back, kv);
+    }
     bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err);
     bool copy_cells(void* to, const void* from, size_t bytes, bool to_host) const;
+    /// The stage works on conversation `chat` from here on: its rings and full layers' cells, and what its last forward
+    /// left for logits and keep(). Nothing is copied; slot 0's fields stay the stage's own.
+    void select(int chat);
 
     int layers() const { return s_.last - s_.first; }
     int chunk() const { return s_.chunk; }
@@ -202,12 +217,22 @@ private:
     RoutedExperts experts_;
 
     // the conversation
+    struct Chat {
+        std::vector<Cells> layers;         ///< each layer's cells (a window layer's ring, a full layer's cache)
+        core::PooledKv kv;                 ///< its own full layers' cells where they grow into the experts' places
+        int decoded = 0, logit_first = 0, logit_rows = 0;
+    };
     core::SharedKvPool kv_pool_;
-    core::PooledKv kv_;                    ///< the full layers' cells, which take the experts' last places as they grow
+    core::PooledKv kv_;                    ///< slot 0's full layers' cells, which take the experts' last places as they grow
+    std::vector<std::unique_ptr<Chat>> chats_;   ///< slots 0..n-1 with several; slot 0's live state is below
+    int chat_ = 0;                         ///< the conversation the fields below hold
     int64_t kv_positions_ = 0;
     uint64_t ring_bytes_ = 0, whole_kv_bytes_ = 0, counted_kv_ = 0, counted_kv_start_ = 0;
     int decoded_ = 0;                      ///< rows of the last forward, if it decoded them
     int logit_first_ = 0, logit_rows_ = 0; ///< the rows of the last forward whose logits logits_ holds
+    /// The current conversation's full layers' pooled cells, null where the stage's K/V does not grow.
+    core::PooledKv* cur_kv() { return chat_ == 0 ? &kv_ : &chats_[static_cast<size_t>(chat_)]->kv; }
+    const core::PooledKv* cur_kv() const { return chat_ == 0 ? &kv_ : &chats_[static_cast<size_t>(chat_)]->kv; }
 
     // a chunk's rows (use_rows): the stage's own, or lent by the experts for chunks over kPiece rows
     uint8_t* own_rows_ = nullptr;

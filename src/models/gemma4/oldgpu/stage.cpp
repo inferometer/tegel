@@ -160,38 +160,65 @@ bool Stage::buffers(std::string& err) {
     if (window && !rope(g_.hd_swa, g_.hd_swa / 2, g_.rope_base_swa, rope_window_, err)) return false;
     if (full && !rope(g_.hd_full, static_cast<int>(g_.partial_rotary * static_cast<float>(g_.hd_full) / 2.0f), g_.rope_base, rope_full_, err)) return false;
     const bool grows = n_moe_ > 0;   // the full layers' cells take the experts' last places as the conversation grows
-    for (Layer& l : layers_) {
+    const int nchats = std::max(1, s_.chats);
+    if (nchats > 1) {
+        chats_.resize(static_cast<size_t>(nchats));
+        for (auto& c : chats_) c = std::make_unique<Chat>();
+        for (int c = 0; c < nchats; ++c) chats_[static_cast<size_t>(c)]->layers.resize(layers_.size());
+    }
+    const auto take_full = [&](Cells& kv, core::PooledKv* pool, const LayerShape& sh, size_t cell, bool first, std::string& e) {
+        kv.cap = kv_positions_;
+        for (void** c : {&kv.k, &kv.v}) {
+            if (c == &kv.k && sh.one) continue;
+            const uint64_t bytes = static_cast<uint64_t>(kv_positions_) * cell * 2;
+            if (first) whole_kv_bytes_ += bytes;
+            if (grows && mem_.counting) {
+                const uint64_t at = (static_cast<uint64_t>(std::min(basalt::oldgpu::kKvStep, kv_positions_)) * cell * 2 + kPage - 1) / kPage * kPage;
+                if (first) {
+                    counted_kv_ += (bytes + kPage - 1) / kPage * kPage;
+                    counted_kv_start_ += at;
+                } else {
+                    counted_kv_start_ += at;
+                }
+            } else if (grows) {
+                if ((*c = pool->add(cell * 2, kv_positions_, e)) == nullptr) return false;
+            } else {
+                uint16_t* whole = nullptr;
+                if (!mem_.take(whole, bytes / 2, "the KV cache", e)) return false;
+                *c = whole;
+            }
+        }
+        return true;
+    };
+    for (size_t idx = 0; idx < layers_.size(); ++idx) {
+        Layer& l = layers_[idx];
         const size_t cell = static_cast<size_t>(l.sh.n_kv) * l.sh.hd;
         l.rope = l.sh.window > 0 ? rope_window_ : rope_full_;
         if (l.sh.window > 0) {
             const int64_t cap = l.sh.window + kRingPast;
             if (!mem_.cells(l.kv, cap, cell, err)) return false;
             ring_bytes_ += 4 * static_cast<uint64_t>(cap) * cell;
+            for (int c = 1; c < nchats; ++c)
+                if (!mem_.cells(chats_[static_cast<size_t>(c)]->layers[idx], cap, cell, err)) return false;
             continue;
         }
-        l.kv.cap = kv_positions_;
-        for (void** c : {&l.kv.k, &l.kv.v}) {
-            if (c == &l.kv.k && l.sh.one) continue;
-            const uint64_t bytes = static_cast<uint64_t>(kv_positions_) * cell * 2;
-            whole_kv_bytes_ += bytes;
-            if (grows && mem_.counting) {
-                counted_kv_ += (bytes + kPage - 1) / kPage * kPage;
-                counted_kv_start_ += (static_cast<uint64_t>(std::min(basalt::oldgpu::kKvStep, kv_positions_)) * cell * 2 + kPage - 1) / kPage * kPage;
-            } else if (grows) {
-                if ((*c = kv_.add(cell * 2, kv_positions_, err)) == nullptr) return false;
-            } else {
-                uint16_t* whole = nullptr;
-                if (!mem_.take(whole, bytes / 2, "the KV cache", err)) return false;
-                *c = whole;
-            }
-        }
+        if (!take_full(l.kv, &kv_, l.sh, cell, true, err)) return false;
+        for (int c = 1; c < nchats; ++c)
+            if (!take_full(chats_[static_cast<size_t>(c)]->layers[idx], &chats_[static_cast<size_t>(c)]->kv, l.sh, cell, false, err)) return false;
     }
-    if (!kv_.empty()) {
+    bool any_kv = !kv_.empty();
+    for (int c = 1; c < nchats; ++c) any_kv = any_kv || !chats_[static_cast<size_t>(c)]->kv.empty();
+    if (any_kv) {
         kv_pool_.pool.set_budget(UINT64_MAX);
         std::string none;
         bool refused = false;
         (void) kv_pool_.open_reservoir(none);   // without virtual memory the caches are whole from the start
-        if (!kv_.back(std::min(basalt::oldgpu::kKvStep, kv_positions_), kv_pool_, stream_, refused, err)) return false;
+        const int64_t start = std::min(basalt::oldgpu::kKvStep, kv_positions_);
+        for (int c = 1; c < nchats; ++c) {
+            core::PooledKv& kv = chats_[static_cast<size_t>(c)]->kv;
+            if (!kv.empty() && !kv.back(start, kv_pool_, stream_, refused, err)) return false;
+        }
+        if (!kv_.empty() && !kv_.back(start, kv_pool_, stream_, refused, err)) return false;
     }
     if (!(mem_.take(q_, P * qd, what, err) && mem_.take(qp_, P * qd, what, err) && mem_.take(k_, P * kd, what, err) && mem_.take(v_, P * kd, what, err) &&
           mem_.take(gate_, P * static_cast<size_t>(g_.n_ff), what, err) && mem_.take(up_, P * static_cast<size_t>(g_.n_ff), what, err) &&
@@ -257,7 +284,7 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     e.log = "basalt gemma4";
     e.max_rows = s_.chunk;
     e.ring = s_.ring;
-    e.later_bytes = ring_bytes_;             // the server's own copy of the rings, which a checkpoint leaves by
+    e.later_bytes = ring_bytes_ * static_cast<uint64_t>(std::max(1, s_.chats));   // the server's own copy of the rings, which a checkpoint leaves by
     e.rounds = s_.least_cc >= prefill::mmq::kLeastCc;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
@@ -284,10 +311,11 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     if (!t.buffers(err)) return false;
     RoutedExperts::Setup e;
     if (!t.experts_setup(e, err)) return false;
-    const uint64_t rings = t.ring_bytes_, whole = t.n_moe_ > 0 ? 0 : t.whole_kv_bytes_;   // what take() counted of the K/V
+    const uint64_t chats = static_cast<uint64_t>(std::max(1, s.chats));
+    const uint64_t rings = t.ring_bytes_ * chats, whole = (t.n_moe_ > 0 ? 0 : t.whole_kv_bytes_ * chats);   // what take() counted of the K/V
     n.kv = rings + whole + t.counted_kv_;
     n.kv_start = rings + whole + t.counted_kv_start_;
-    n.kv_token = t.kv_positions_ > 0 ? t.whole_kv_bytes_ / static_cast<uint64_t>(t.kv_positions_) : 0;
+    n.kv_token = t.kv_positions_ > 0 ? t.whole_kv_bytes_ / static_cast<uint64_t>(t.kv_positions_) * (t.n_moe_ > 0 ? 1 : chats) : 0;
     n.buffers = t.mem_.counted() - n.weights - rings - whole + t.mem_.room.bytes() + t.chunk_rows(nullptr, t.lends_ ? kPiece : s.chunk).bytes +
                 2 * backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0);
     n.later = e.later_bytes;
@@ -340,6 +368,8 @@ bool Stage::open(const Setup& s, std::string& err) {
     RoutedExperts::Setup e;
     if (!experts_setup(e, err)) return false;
     if (!kv_.empty()) e.kv = &kv_, e.kv_pool = &kv_pool_, e.kv_positions = kv_positions_;
+    for (size_t c = 1; c < chats_.size(); ++c)
+        if (!chats_[c]->kv.empty()) e.more_kv.push_back(&chats_[c]->kv);
     const int own = lends_ ? kPiece : s_.chunk;
     if (!mem_.take(own_rows_, chunk_rows(nullptr, own).bytes, "the chunk's buffers", err)) return false;
     use_rows(chunk_rows(own_rows_, own));
@@ -373,9 +403,22 @@ std::vector<Stage::FullCells> Stage::full_cells() const {
 
 bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err) {
     const core::OnDevice on(s_.device);
-    if (experts_.hold_kv(positions, give_back, refused, err)) return true;
+    core::PooledKv* kv = cur_kv();
+    if (experts_.hold_kv(positions, give_back, refused, err, kv->empty() ? nullptr : kv)) return true;
     if (refused) err = "the K/V could not grow to " + std::to_string(positions) + " tokens on CUDA" + std::to_string(s_.device) + ": " + err;
     return false;
+}
+
+void Stage::select(int chat) {
+    if (chat == chat_ || chats_.empty()) return;
+    Chat& from = *chats_[static_cast<size_t>(chat_)];
+    Chat& to = *chats_[static_cast<size_t>(chat)];
+    from.decoded = decoded_, from.logit_first = logit_first_, from.logit_rows = logit_rows_;
+    if (from.layers.size() != layers_.size()) from.layers.resize(layers_.size());
+    for (size_t i = 0; i < layers_.size(); ++i) from.layers[i] = layers_[i].kv;
+    decoded_ = to.decoded, logit_first_ = to.logit_first, logit_rows_ = to.logit_rows;
+    for (size_t i = 0; i < layers_.size(); ++i) layers_[i].kv = to.layers[i];
+    chat_ = chat;
 }
 
 bool Stage::copy_cells(void* to, const void* from, size_t bytes, bool to_host) const { return basalt::oldgpu::copy_cells(s_.device, stream_, to, from, bytes, to_host); }

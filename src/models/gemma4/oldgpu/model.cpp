@@ -141,7 +141,9 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
     first.device = devices.front();
     first.last = g.n_layers;
     first.context = context;
-    first.window = std::clamp(req.spec, 1, kWindow);
+    first.chats = std::max(1, req.sessions);
+    // with several conversations each written token runs alone in its turn: no drafted window
+    first.window = req.sessions > 1 ? 1 : std::clamp(req.spec, 1, kWindow);
     first.cpu_share = req.prefill_cpu_share;
     first.keep_free = models::old_gpu_reserve_bytes(req.vram_reserve_given, req.vram_reserve_mib, kReserveMib, platform::gpu_memory_pages());
     first.least_cc = capability(devices.front());
@@ -199,6 +201,7 @@ void Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // what plan() refuses before it lays anything
     if (const std::string why = Stage::refusal(read.pack); !why.empty()) return none(why);
     if (ask.req.vision) return none("this card's runtime reads no images yet");
+    if (ask.req.sessions > kMostChats) return none("at most " + std::to_string(kMostChats) + " conversations at a time");
     if (!ask.kv.empty() && ask.kv != "fp16") return none("this card's runtime keeps its K/V in FP16");
     p.kv = "fp16";
     p.context = ask.context > 0 ? ask.context : default_context(g);
@@ -253,7 +256,7 @@ void Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "gemma4: " + e}; };
     if (req.paths.empty()) return fail("no model path");
-    if (req.sessions > 1) return {model::Status::Refused, "gemma4: one slot only on this card"};
+    if (req.sessions > kMostChats) return {model::Status::Refused, "gemma4: at most " + std::to_string(kMostChats) + " chats at a time on this card"};
     if (req.vision) return {model::Status::NotImplemented, "gemma4: this card's runtime reads no images yet"};
     if (!req.kv.empty() && req.kv != "fp16") return {model::Status::NotImplemented, "gemma4: this card's runtime keeps its K/V in FP16"};
     if (!open_pack(req.paths.front(), pack_, err_)) return fail(err_);
@@ -303,12 +306,24 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                           t->device(), t->layers(), static_cast<long long>(t->experts().slots()), static_cast<long long>(t->experts().total()),
                           static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_),
                           static_cast<double>(t->kv_bytes()) / kGiB, t->chunk(), !t->on_cores() ? "fp32" : req.prompt_attention_fast ? "on tensor cores, a prompt rounded once" : "on tensor cores");
+    if (req.sessions > 1)
+        basalt::log::info("basalt gemma4", "%d conversations: each has its own sliding-window rings and shared full-layer KV room; while several write, each writes a token a pass",
+                          req.sessions);
     return {};
 }
 
-model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+model::Result Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (stages_.empty()) return {model::Status::Error, "gemma4: the model is not planned"};
-    sessions.push_back(model::make_conversation_session(*this, "fp16"));
+    if (req.sessions <= 1) {   // one conversation: the model itself, and nothing ever selects
+        sessions.push_back(model::make_conversation_session(*this, "fp16"));
+        return {};
+    }
+    set_chats(req.sessions);
+    views_.clear();
+    for (int i = 0; i < req.sessions; ++i) {
+        views_.push_back(model::conversation_slot(*this, *this, i));
+        sessions.push_back(model::make_slot_session(*views_.back(), *this, i, "fp16"));
+    }
     return {};
 }
 
