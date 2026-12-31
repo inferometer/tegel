@@ -193,6 +193,7 @@ bool Stage::buffers(std::string& err) {
         uint8_t* p = nullptr;
         if (!take(p, row * static_cast<size_t>(attend_rows_), what, err)) return false;
         parts_ = p;
+        if (!s_.half_cores) attend_piece_ = attend_prompt_fp32_rows(kPiece, g_.n_head_kv, s_.device);
     }
     if (head_.w) {
         const size_t listed = static_cast<size_t>(basalt::oldgpu::top_room(basalt::oldgpu::kMostTop));
@@ -388,6 +389,8 @@ bool Stage::attention(const Layer& l, const float* x, float* out, int rows, int6
     kv_store(key, value, kv, pos0, rows, cells, stream_);
     if (cores && s_.half_cores) {
         attend_prompt(proj_, kv, pos0, rows, cells, mix_, stream_);
+    } else if (cores) {
+        attend_prompt_fp32(proj_, kv, pos0, rows, cells, mix_, stream_);
     } else {
         for (int r = 0; r < rows; r += attend_rows_)
             attend(proj_ + static_cast<size_t>(r) * q, kv, pos0 + r, std::min(attend_rows_, rows - r), cells, parts_, mix_ + static_cast<size_t>(r) * q, stream_);
@@ -450,9 +453,10 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
             if ((prompt && !stop_.go_on(stream_, err)) || !ahead(l.state + 1)) return false;   // before the next experts are sent
             continue;
         }
-        for (int r = 0; r < rows; r += kPiece) {
+        const int piece = l.kind == 'M' ? kPiece : attend_piece_;
+        for (int r = 0; r < rows; r += piece) {
             const size_t at = static_cast<size_t>(r) * E;
-            const int n = std::min(kPiece, rows - r);
+            const int n = std::min(piece, rows - r);
             if (!(l.kind == 'M' ? mamba(l, h_ + at, upd_ + at, n, cores, err) : attention(l, h_ + at, upd_ + at, n, pos0 + r, cores, err))) return false;
         }
         add(x_, upd_, nullptr, values, stream_);

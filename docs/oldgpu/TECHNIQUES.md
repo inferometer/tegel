@@ -585,6 +585,15 @@ has the same bits beside any others, in any block and on any card of a run.
   bits beside any others. In Muse such a change can show: its 8-bit prompt products pass it on, and the last row's logits moved by a KL divergence
   of up to 0.1 at single positions, as they also did between two tile sizes of the new kernel. On average nothing is lost: 72 conversations, 9,216
   rows, both kernels forced on an RTX A4000, KL divergence to the BF16 model 0.11496 against 0.11517, one-sided bound of the difference +0.00007.
+- **Nemotron, whose 16 heads share a key head:** `walk_kernel` in `src/models/nemotronh/oldgpu/attend.cu`. Four rows share the reads of the cells and stay in
+  their block from the first key to the last. A row has two warps: one holds the queries in registers and multiplies a step's 32 keys, the other holds
+  the sums of the values, makes the weights of the step before and adds its values, so nothing is divided over blocks and joined.
+  GTX 1080, kernel alone, 480 rows over 4,096 and 32,768 keys: 16.8 to 5.5 ms and 143 to 47 ms, about 60 % of the FP32 rate; the tile above
+  gives 38 %. Slower there, each against the same kernel without it, 512 rows over 32,768 keys: the softmax in the warp that multiplies the keys (4 %),
+  eight rows with 16 keys a step (5 %), keys or values unpacked to FP32 in shared memory (7 and 4 %), two rows a block (57 %), the loop over the keys
+  unrolled (5 %). Cells that came from the L2 cache every time made it no faster, so it does not wait for memory.
+- **Rows a call:** a GTX 1080 holds 40 such blocks, and 512 rows are 256 blocks: the last round is part empty. 480 rows are six full rounds, 8 % faster
+  a row. `attend_prompt_fp32_rows` works that out from the card's processors.
 
 ### 15 One read of the weights for a few rows
 - **What:** a few rows of a draft window, or of a short turn, are multiplied in one pass over the weights: two to four, in Qwen4 and Flash-Next up to eight.

@@ -192,6 +192,7 @@ private:
     // a piece's rows
     float *proj_ = nullptr, *in_ = nullptr, *steps_ = nullptr, *mix_ = nullptr;
     void* parts_ = nullptr;
+    int attend_piece_ = kPiece;                    ///< rows of a long prompt an attention layer takes at once
     int attend_rows_ = 1;                          ///< rows whose parts the scratch holds over the whole context
     float* logits_ = nullptr;
     basalt::oldgpu::RowList list_;
