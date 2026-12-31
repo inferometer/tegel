@@ -39,8 +39,8 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
 
 ## What runs
 
-- **Text only**, one conversation, K/V in FP16 (the precision the model was trained and released with; `--kv` takes
-  `fp16` alone).
+- **Text only**, one conversation unless `--max-running` asks for more, K/V in FP16 (the precision the model was trained
+  and released with; `--kv` takes `fp16` alone).
 - **Layers.** A window layer keeps a ring of 1,536 positions (window 1,024 and 512 beyond it, a piece of a prompt's
   rows) of keys and values; a full
   layer keeps values only where the model's keys are its values (the 26B and the 31B), and the kernel derives each key
@@ -108,6 +108,15 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
   `on` and `off` skip all of it. Long prompts are not touched.
 - **Windows of drafted tokens** are taken (up to 16 rows, verified in one forward) from the chat's own text
   (`--suffix-draft`); the model's own drafter is not written, so `--spec` is 0 unless given.
+- **Several chats at once** (`--max-running N`, up to 8, with `--serve`). While several write, a token of each goes through the
+  layers in one pass: the attention runs over each chat's own keys and values, every other product once for all rows, and a chat's
+  tokens have the bits they have alone. Prompts are read one at a time. A further chat of the 26B takes 300 MiB for its rings and
+  20 MiB for the first 2,048 positions of its full layers (calculated), which experts give up; past those positions all chats together
+  have the room of one whole context. A chat that leaves the card gives its part back at once; a request that finds too little
+  even then ends with an error. Drafted windows are for a chat that writes alone. Without the flag nothing changes.
+  **This form has not run with a released model yet**, so setup does not offer it: `oldgpu_gemma4_chats_test` runs four chats
+  over a small made-up model with experts in RAM and passes on a GTX 1080. An earlier form gave 2, 4 and 6 chats the same tokens as
+  alone on an RTX 2070 with a context of 8,192. The speed is not measured.
 - **Without `--max-context`** the context is 32,768 tokens; the reserve a card keeps free is 512 MiB (a figure borrowed
   from Inkling 2 Mini on these cards, not measured for Gemma 4).
 

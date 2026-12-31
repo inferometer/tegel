@@ -1,5 +1,5 @@
 // src/models/gemma4/oldgpu/model.hpp - Gemma 4 on cards without FP8 tensor cores: the pack mapped in host memory, a stage of
-// layers a card (stage.hpp), and the one conversation they hold (oldgpu/staged.hpp). One card; two cards with the layers
+// layers a card (stage.hpp), and the conversations they hold, one or several side by side (oldgpu/staged.hpp). One card; two cards with the layers
 // divided (split) or with the second card as the experts' helper (peer), chosen by oldgpu/lay.hpp.
 #pragma once
 
@@ -29,6 +29,7 @@ public:
 
     static constexpr int kChunk = 4096;   ///< a prompt's rows at a time, where the cards have the room
     static constexpr int kWindow = 16;    ///< rows a decoded feed has at most (Stage::kRingPast holds more)
+    static constexpr int kMostChats = 8;  ///< conversations side by side (--max-running)
 
 private:
     /// How the layers lie on the cards: what plan() opens and plan_memory() tells.
@@ -59,6 +60,7 @@ private:
     Pack pack_;
     model::ModelDesc desc_;
     platform::MappedFile map_;
+    std::vector<std::unique_ptr<model::Conversation>> slots_;   ///< with several conversations: each one's view of the model, which its session serves
 };
 
 }  // namespace basalt::models::gemma4::oldgpu

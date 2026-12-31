@@ -1,5 +1,5 @@
 // src/models/gemma4/oldgpu/stage.hpp - a range of Gemma 4's layers on one card without FP8 tensor cores: its weights in the
-// types the pack stores, its part of the conversation (the sliding-window layers' rings, the full layers' cells, which
+// types the pack stores, its part of each conversation (the sliding-window layers' rings, the full layers' cells, which
 // grow into the experts' last places), and the forward over a prompt chunk's rows or a decode window's. One class for the
 // 26B with routed experts and the dense models; stages hand each other the residual rows (oldgpu/staged.hpp).
 //
@@ -37,12 +37,13 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace basalt::models::gemma4::oldgpu {
-using basalt::oldgpu::Dense, basalt::oldgpu::HeadPart, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
+using basalt::oldgpu::ChatRows, basalt::oldgpu::Dense, basalt::oldgpu::HeadPart, basalt::oldgpu::Matrix, basalt::oldgpu::RoutedExperts;
 
 class Stage {
 public:
@@ -68,6 +69,7 @@ public:
         int64_t context = 0;
         int chunk = 0;                     ///< rows a prompt chunk has at most
         int window = 1;                    ///< rows a decoded forward has at most
+        int chats = 1;                     ///< conversations side by side (select)
         uint64_t keep_free = 0;
         int ring = 0;                      ///< RoutedExperts::Setup::ring
         double cpu_share = -1.0;           ///< RoutedExperts::Setup::cpu_share
@@ -110,7 +112,11 @@ public:
     bool embed(const int32_t* tokens, int rows, int64_t pos0, std::string& err);
     bool take_rows(const float* host, int rows, std::string& err);
     bool give_rows(float* host, int rows, std::string& err);
-    bool forward(int rows, int64_t pos0, Rows how, std::string& err);
+    /// `chats`: the rows are written tokens of several conversations, one behind the other, each at its own position (pos0 is
+    /// not read): the attention goes over each one's cells, and every other product is one for all rows.
+    bool forward(int rows, int64_t pos0, Rows how, std::string& err, std::span<const ChatRows> chats = {});
+    /// The stage works on conversation `chat` of Setup::chats from here on: its rings and its full layers' cells.
+    void select(int chat) { chat_ = static_cast<size_t>(chat); }
     bool drain(std::string& err);
     /// The dense MLP of a layer with experts goes into a queue of its own, beside the router and the experts, which need nothing
     /// of it: for a single row (`one`), for the other rows computed one by one (`few`). The sums and their order stay.
@@ -125,29 +131,30 @@ public:
     core::LeavingState* leaving() const { return &leaving_; }
     cudaStream_t stream() const { return stream_; }
     int device() const { return s_.device; }
-    uint64_t kv_bytes() const { return ring_bytes_ + (kv_.empty() ? whole_kv_bytes_ : kv_.cell_backing()); }
+    uint64_t kv_bytes() const;             ///< of all conversations, as backed now
     basalt::oldgpu::ExpertTally tally() const { return n_moe_ > 0 ? basalt::oldgpu::tally_of(experts_) : basalt::oldgpu::ExpertTally{}; }
-    bool moves_kv(int64_t positions, bool give_back) const { return !kv_.empty() && experts_.moves_kv(positions, give_back); }
-    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err);
+    /// The current conversation's room (RoutedExperts::hold_kv, `left` too).
+    bool moves_kv(int64_t positions, bool give_back, bool left = false) const { return !chat().kv.empty() && experts_.moves_kv(positions, give_back, &chat().kv, left); }
+    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, bool left = false);
     bool copy_cells(void* to, const void* from, size_t bytes, bool to_host) const;
 
     int layers() const { return s_.last - s_.first; }
     int chunk() const { return s_.chunk; }
     bool on_cores() const { return cores_; }   ///< the attention runs on FP16 tensor cores
     const RoutedExperts& experts() const { return experts_; }
-    /// The full layers' caches, in layer order: V alone where the keys are the values.
+    /// The current conversation's full layers' caches, in layer order: V alone where the keys are the values.
     struct FullCells {
         void *k = nullptr, *v = nullptr;
         int n_kv = 0, hd = 0;
     };
     std::vector<FullCells> full_cells() const;
-    /// The bytes of the rings: what running_state() gives.
+    /// The bytes of a conversation's rings: what running_state() gives.
     uint64_t ring_bytes() const { return ring_bytes_; }
 
 private:
     struct Layer {
         LayerShape sh;
-        Cells kv;
+        size_t at = 0;                     ///< its index among the stage's layers
         Rope rope;
         Matrix q, k, v, o, gate, up, down;
         /// q, k and v, and gate and up, as one matrix each where they lie one behind the other in one type (as_one); w null: not so
@@ -177,10 +184,11 @@ private:
     /// A stage that counts: what load() and buffers() would take.
     bool count(const Setup& s, std::string& err);
 
-    /// A window layer's keys and values, its part of the running state; of no bytes for a full layer.
-    static std::array<core::DeviceRegion, 2> ring(const Layer& l);
-    /// `cells`: the rows' keys and values alone, and nothing into y_.
-    bool attention(const Layer& l, int rows, int64_t pos0, bool cores, bool cells, std::string& err);
+    /// `cells`: the rows' keys and values alone, and nothing into y_. `chats`: forward()'s.
+    bool attention(const Layer& l, int rows, int64_t pos0, bool cores, bool cells, std::span<const ChatRows> chats, std::string& err);
+    /// A conversation's rows from pos0 on, whose projections are row `at` and the ones after it in q, k and v: their cells into
+    /// `kv`, and without `cells` what they attend to there, over q.
+    void attend_rows(const Layer& l, const Cells& kv, float* q, const float* k, const float* v, int at, int rows, int64_t pos0, bool one_pass, bool cells);
     /// In queue `s`: the caller ties it to the main one.
     bool mlp(const Layer& l, int rows, bool cores, cudaStream_t s, std::string& err);
     /// The router's choices on their way to the host; then, behind them, whatever the caller queues while the host waits.
@@ -207,10 +215,19 @@ private:
     std::unique_ptr<basalt::oldgpu::RowExperts> expert_model_;
     RoutedExperts experts_;
 
-    // the conversation
+    /// A conversation's cells.
+    struct Chat {
+        std::vector<Cells> cells;          ///< by layer: a window layer's ring, a full layer's cells
+        core::PooledKv kv;                 ///< the full layers' cells, where they take the experts' last places as they grow
+    };
+    const Chat& chat() const { return *chats_[chat_]; }
+    /// A window layer's keys and values, its part of a conversation's running state; of no bytes for a full layer.
+    static std::array<core::DeviceRegion, 2> ring(const Layer& l, const Chat& c);
     core::SharedKvPool kv_pool_;
-    core::PooledKv kv_;                    ///< the full layers' cells, which take the experts' last places as they grow
+    std::vector<std::unique_ptr<Chat>> chats_;   ///< Setup::chats of them
+    size_t chat_ = 0;                      ///< the current one (select)
     int64_t kv_positions_ = 0;
+    // of one conversation each
     uint64_t ring_bytes_ = 0, whole_kv_bytes_ = 0, counted_kv_ = 0, counted_kv_start_ = 0;
     int decoded_ = 0;                      ///< rows of the last forward, if it decoded them
     int logit_first_ = 0, logit_rows_ = 0; ///< the rows of the last forward whose logits logits_ holds

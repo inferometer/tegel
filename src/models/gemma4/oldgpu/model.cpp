@@ -41,6 +41,8 @@ std::string gib(uint64_t b) {
     return t;
 }
 
+std::string too_many(int sessions) { return sessions > Model::kMostChats ? "at most " + std::to_string(Model::kMostChats) + " slots on these cards" : ""; }
+
 int capability(int device) {
     cudaDeviceProp p;
     return cudaGetDeviceProperties(&p, device) == cudaSuccess ? p.major * 10 + p.minor : 0;
@@ -139,6 +141,7 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
     first.last = g.n_layers;
     first.context = context;
     first.window = std::clamp(req.spec, 1, kWindow);
+    first.chats = std::max(1, req.sessions);
     first.cpu_share = req.prefill_cpu_share;
     first.keep_free = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : kReserveMib)) << 20;
     first.least_cc = capability(devices.front());
@@ -207,6 +210,7 @@ void Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const Geometry& g = read.pack.geo;
     // what plan() refuses before it lays anything
     if (const std::string why = Stage::refusal(read.pack); !why.empty()) return none(why);
+    if (const std::string why = too_many(ask.req.sessions); !why.empty()) return none(why);
     if (ask.req.vision) return none("this card's runtime reads no images yet");
     if (!ask.kv.empty() && ask.kv != "fp16") return none("this card's runtime keeps its K/V in FP16");
     p.kv = "fp16";
@@ -262,7 +266,7 @@ void Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "gemma4: " + e}; };
     if (req.paths.empty()) return fail("no model path");
-    if (req.sessions > 1) return {model::Status::Refused, "gemma4: one slot only on this card"};
+    if (const std::string why = too_many(req.sessions); !why.empty()) return {model::Status::Refused, "gemma4: " + why};
     if (req.vision) return {model::Status::NotImplemented, "gemma4: this card's runtime reads no images yet"};
     if (!req.kv.empty() && req.kv != "fp16") return {model::Status::NotImplemented, "gemma4: this card's runtime keeps its K/V in FP16"};
     if (!open_pack(req.paths.front(), pack_, err_)) return fail(err_);
@@ -312,12 +316,26 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                           t->device(), t->layers(), static_cast<long long>(t->experts().slots()), static_cast<long long>(t->experts().total()),
                           static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_),
                           static_cast<double>(t->kv_bytes()) / kGiB, t->chunk(), !t->on_cores() ? "fp32" : req.prompt_attention_fast ? "on tensor cores, a prompt rounded once" : "on tensor cores");
+    if (first.chats > 1) {
+        uint64_t rings = 0;
+        for (const Stage* t : stages_) rings += t->ring_bytes();
+        basalt::log::info("basalt gemma4", "%d conversations: sliding windows of %.0f MiB each on the cards, and %s for the other layers' K/V; while several write, each writes a token a pass%s",
+                          first.chats, static_cast<double>(rings) / 1048576.0, g.moe() ? "one context's room together" : "a whole context's room each", window_ > 1 ? ", and the windows of --spec are for one that writes alone" : "");
+    }
     return {};
 }
 
-model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+model::Result Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (stages_.empty()) return {model::Status::Error, "gemma4: the model is not planned"};
-    sessions.push_back(model::make_conversation_session(*this, "fp16"));
+    if (req.sessions <= 1) {   // one conversation: the model itself, and nothing ever selects
+        sessions.push_back(model::make_conversation_session(*this, "fp16"));
+        return {};
+    }
+    open_chats(req.sessions);
+    for (int i = 0; i < req.sessions; ++i) {
+        slots_.push_back(model::conversation_slot(*this, *this, i));
+        sessions.push_back(model::make_slot_session(*slots_.back(), *this, i, "fp16"));
+    }
     return {};
 }
 
