@@ -8,6 +8,7 @@
 
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace basalt::oldgpu {
 namespace {
@@ -160,12 +161,16 @@ __global__ void route_rows_kernel(const float* __restrict__ logits, const float*
 /// token's sum does not wait for one block's threads to go round the row; more rows fill the card with a block each.
 dim3 combine_grid(int rows, int n) { return dim3(static_cast<unsigned>(rows), rows <= kFewRows ? static_cast<unsigned>((n + kThreads - 1) / kThreads) : 1u); }
 
-// the host's rows are read straight over the link; a block has every gridDim.y-th run of kThreads values of its row
+// the host's rows are read straight over the link; a block has every gridDim.y-th run of kThreads values of its row. K: the
+// experts of a row where the kernel knows them, so that their places stay in registers and not on a thread's stack; or 0: k
+template <int K>
 __global__ void combine_kernel(const float* __restrict__ e, const float* __restrict__ host, const uint8_t* __restrict__ off,
                                const float* __restrict__ w, int k, int n, float* __restrict__ out) {
     const size_t r = blockIdx.x;
-    const float* from[kMost];
-    float wj[kMost];
+    if constexpr (K > 0) k = K;
+    const float* from[K > 0 ? K : kMost];
+    float wj[K > 0 ? K : kMost];
+#pragma unroll K > 0 ? K : 1
     for (int j = 0; j < k; ++j) {
         const size_t p = r * k + j;
         from[j] = (off[p] ? host : e) + p * n;
@@ -173,6 +178,7 @@ __global__ void combine_kernel(const float* __restrict__ e, const float* __restr
     }
     for (int i = blockIdx.y * kThreads + threadIdx.x; i < n; i += gridDim.y * kThreads) {
         float s = 0.0f;
+#pragma unroll K > 0 ? K : 1
         for (int j = 0; j < k; ++j) s = fmaf(wj[j], from[j][i], s);
         out[r * n + i] = s;
     }
@@ -220,7 +226,15 @@ void combine_pairs(const float* e, const float* host, const uint8_t* off, const 
                    void* stream) {
     if (rows <= 0) return;
     if (k > kMost) throw std::runtime_error("combine_pairs: too many experts a row");
-    combine_kernel<<<combine_grid(rows, n), kThreads, 0, (cudaStream_t) stream>>>(e, host, off, w, k, n, out);
+    const auto launch = [&](auto count) {
+        combine_kernel<decltype(count)::value><<<combine_grid(rows, n), kThreads, 0, (cudaStream_t) stream>>>(e, host, off, w, k, n, out);
+    };
+    switch (k) {
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 6: launch(std::integral_constant<int, 6>{}); break;
+        case 8: launch(std::integral_constant<int, 8>{}); break;
+        default: launch(std::integral_constant<int, 0>{});
+    }
     check("combine_pairs");
 }
 

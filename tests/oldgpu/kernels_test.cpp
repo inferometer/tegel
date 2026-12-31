@@ -78,8 +78,8 @@ void router(int n, int k) {
     check(chosen && worst < 1e-6, "router, " + std::to_string(k) + " of " + std::to_string(n) + ": choices in order, weights to " + std::to_string(worst));
 }
 
-void pairs_sum() {
-    const int rows = 5, k = 8, width = 2304;
+void pairs_sum(int k) {
+    const int rows = 5, width = 2304;
     const size_t values = static_cast<size_t>(rows) * k * width;
     const std::vector<float> e = normal(values), w = normal(static_cast<size_t>(rows) * k);
     std::vector<uint8_t> off(static_cast<size_t>(rows) * k);
@@ -98,7 +98,7 @@ void pairs_sum() {
     Dev<float> de(card), dw(w), out(want.size());
     Dev<uint8_t> doff(off);
     combine_pairs(de.p, host, doff.p, dw.p, rows, k, width, out.p, nullptr);
-    check(out.host() == want, "pairs on the card and in host memory sum to the host's bits");
+    check(out.host() == want, "pairs on the card and in host memory sum to the host's bits, " + std::to_string(k) + " a row");
     cudaFreeHost(host);
 }
 
@@ -362,7 +362,7 @@ int main() {
         cudaSetDevice(d);
         std::printf("%s (sm_%d%d)\n", p.name, p.major, p.minor);
         router(512, 10), router(128, 6);
-        pairs_sum();
+        for (const int k : {3, 4, 6, 8}) pairs_sum(k);
         rows_from_the_host();
     a_table_from_the_host();
         for (const QuantFormat f : kTypes) {
