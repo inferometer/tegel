@@ -304,8 +304,8 @@ room from the experts, also while one chat writes alone.
 - **Drafts:** with the block drafter or lookup, each chat drafts from its own text, and a chat that writes alone drafts as without the flag.
   Where several write, a round is either every chat's drafted window, one after the other, or one token of each together. The server times
   both for each number of chats and takes the one that gave more tokens a millisecond; from time to time it tries the other again. With
-  `--reproducible`, which goes by no time, it is always the drafted windows. The draft layer as a pack of its own (`--mtp-only`) and
-  `--vision` work with one chat only: the start refuses them with `--max-running` 2 or more.
+  `--reproducible`, which goes by no time, it is always the drafted windows. The draft layer as a pack of its own (`--mtp-only`),
+  `--copy-window` and `--vision` work with one chat only: the start refuses them with `--max-running` 2 or more.
 - **Same output:** the texts, and the logits of every written token, are those of the same chats one after the other without the flag, and
   without drafts. Checked at commit 7e71c0cbb with UD-IQ4_XS and `--kv fp16` on an RTX 3070, an RTX 2070 SUPER, both together and a GTX
   1080: up to 8 chats at once, more chats than slots, chats that begin, end and leave while others write, and chats that wait in RAM

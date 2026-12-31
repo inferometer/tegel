@@ -1820,7 +1820,7 @@ bool OldGpuQwen4Runtime::parse_pack() {
 
 bool OldGpuQwen4Runtime::validate_request() {
     if (o_.batch > 1) {   // several conversations take turns: what only one can have yet is refused by name
-        const char* one = !o_.serve ? "a server (--serve)" : o_.vision ? "no --vision" : nullptr;
+        const char* one = !o_.serve ? "a server (--serve)" : o_.vision ? "no --vision" : o_.copy_window > 0 ? "no --copy-window" : nullptr;
         if (one != nullptr) {
             err_ = "--max-running " + std::to_string(o_.batch) + ": several conversations on this card need " + one + " for now";
             return false;
