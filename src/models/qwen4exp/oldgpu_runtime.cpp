@@ -1029,7 +1029,8 @@ private:
     bool send_table(void* dst, const void* src, size_t bytes, int rows, const char* what);
     bool copy_d2h_async(void* dst, const void* src, size_t bytes, const char* what);
     bool copy_d2h_sync(void* dst, const void* src, size_t bytes, const char* what);
-    bool copy_dev_to_dev_async(void* dst, const void* src, size_t bytes, const char* what);
+    /// In the runtime's queue, or in `in`.
+    bool copy_dev_to_dev_async(void* dst, const void* src, size_t bytes, const char* what, cudaStream_t in = nullptr);
 
     bool check_result(const backend::Result& r, const char* what);
     bool parse_pack();
@@ -1157,6 +1158,8 @@ private:
     basalt::oldgpu::SideUse side_use_;
     basalt::oldgpu::SideQueues side_;   // two for the experts of a few tokens, the last for the shared expert
     static constexpr int kSharedQueue = basalt::oldgpu::SideQueues::kQueues - 1;
+    /// A long chunk, which has no other use for them, copies the experts that take a place in the tier there, beside its launches.
+    static constexpr int kPlaceQueue = 0;
     /// --row-inputs int16: a product with this many outputs or more reads its inputs in 16 bits, for up to kRowTokens tokens; by its
     /// shape and type alone, never by the number of tokens, so that a token's bits are the same in any window.
     static constexpr int kFineFrom = 2048, kFineCols = 8192;
@@ -1222,7 +1225,7 @@ private:
     std::function<bool()> beside_;
     bool run_beside() { return beside_ == nullptr || std::exchange(beside_, nullptr)(); }
     basalt::oldgpu::ReadStop stop_;
-    cudaEvent_t layers_done_ = nullptr;      // the last launch that reads an expert
+    cudaEvent_t layers_done_ = nullptr;      // the last launch that reads an expert, and the last copy of one into the tier
     bool layers_ended(int rows);
     bool set_aside();
 };
@@ -1423,9 +1426,9 @@ bool OldGpuQwen4Runtime::copy_d2h_sync(void* dst, const void* src, size_t bytes,
     return copy_d2h_async(dst, src, bytes, what) && (bytes == 0 || sync_stream(what));
 }
 
-bool OldGpuQwen4Runtime::copy_dev_to_dev_async(void* dst, const void* src, size_t bytes, const char* what) {
+bool OldGpuQwen4Runtime::copy_dev_to_dev_async(void* dst, const void* src, size_t bytes, const char* what, cudaStream_t in) {
     if (bytes == 0) return true;
-    const cudaError_t e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream_);
+    const cudaError_t e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, in != nullptr ? in : stream_);
     if (e != cudaSuccess) {
         err_ = std::string(what) + ": D2D copy failed: " + cuda_text(e);
         return false;
@@ -3447,13 +3450,16 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
     if (helped_) ok = help_->settle(err_) && ok;   // after a failure too: the memory is the other card's again
     if (!ok) {   // a stopped read, too: its copies from this card's host buffers end before the next chunk fills them
         (void) cudaStreamSynchronize(stream_);
+        (void) side_.wait();   // the experts on their way to their places count as there
         cold_.clear(), cpu_misses_.clear();
         aside_next_ = false;   // a later window keeps its state before in the same place
         return false;
     }
     if (window_open_) std::swap(d_gdn_state_all_, d_gdn_state_before_);
     if (few && next_ != nullptr) return row_open(d_R_, rows) && hand_on(rows, pos0, prompt, std::exchange(aside_next_, false));
-    if (const cudaError_t e = cudaEventRecord(layers_done_, stream_); e != cudaSuccess) {
+    cudaError_t e = long_ ? side_.join(stream_, kPlaceQueue) : cudaSuccess;   // launch_calls(): what comes next reads those places
+    if (e == cudaSuccess) e = cudaEventRecord(layers_done_, stream_);
+    if (e != cudaSuccess) {
         err_ = std::string("chunk end: ") + cuda_text(e);
         return false;
     }
@@ -5177,15 +5183,20 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, const CardItems
             return false;
         if (summed && !add_up()) return false;
         if (call.batch == 0 || (ci + 1 < c.calls.size() && c.calls[ci + 1].batch == call.batch)) continue;
-        // an uploaded expert hot enough for the tier moves there from the buffer, its zeros too: the place may be larger
+        // An uploaded expert hot enough for the tier moves there from the buffer, its zeros too: the place may be larger. A long
+        // chunk's go behind the launches so far, which may read the place given up, and the later ones run beside them: none reads
+        // the new expert there before the chunk ends, where the runtime's queue waits for them (run_stage). The part is free after
+        // its copies, and every part's event is in that one queue, so the last part's stands for all.
+        const cudaStream_t moves = add ? side_[kPlaceQueue] : stream_;
+        if (add && !queued(side_.fork(stream_, kPlaceQueue + 1), "expert admission")) return false;
         for (size_t k = 0; tier_.valid() && k < t.experts.size(); ++k) {
             const int32_t slot = heat_.take(li, t.experts[k], {li, one_sum(rows) ? gm_.n_expert : t.experts.back()});
             if (slot == core::ExpertHeat::kNone) continue;
             if (!copy_dev_to_dev_async(tier_.device_slot(slot), stream_place(part, static_cast<size_t>(t.places[k])),
-                                       blob_bytes + expert_tail(li), "expert admission"))
+                                       blob_bytes + expert_tail(li), "expert admission", moves))
                 return false;
         }
-        if (!queued(cudaEventRecord(use_done_[part], stream_), "expert use event")) return false;
+        if (!queued(cudaEventRecord(use_done_[part], moves), "expert use event")) return false;
         last_use_ = static_cast<int>(part);
     }
     return !add || sum == c.sums.size() || add_up();   // every expert of the layer may have been the helper's

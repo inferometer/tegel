@@ -246,6 +246,11 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 - **The ring as a parameter:** the lent memory is the owner's buffers, then the ring's parts beside the side's own, then the side's
   buffers (`ExpertSide::loan()`). `ready()` takes the number of those parts a chunk wants; with fewer its loan begins later, the owner's
   rows lying up against the parts it has. The default is all of them: see "Tried, no gain".
+- **Places filled beside the launches (Qwen4, Flash-Next):** a long chunk's uploaded expert that is hot enough is copied into a place of
+  the tier, and in the launches' own queue the card ran no kernel meanwhile: 2,091 copies, 3.44 GiB and 0.0022 ms a token in a read of
+  8,192 tokens on an RTX 3070 (a trace of 28 December). The copies now go through a side queue, behind the launches that may still read the
+  expert that leaves the place. The runtime's queue waits for them at the chunk's end, as nothing reads a new place before.
+  Same bits and the same places. Where: `kPlaceQueue` in Qwen4's runtime. Speed: not measured yet.
 - **Check the profile first:** without the recorded start profile the same change gave Inkling 1.8 % (the extra places took experts that are
   rarely used). A program copied out of its tree finds no profile: pass `--expert-profile`.
 
