@@ -117,12 +117,16 @@ struct Server {
     int64_t read = 0;   // tokens the last prompt read
 
     explicit Server(int64_t at) {
+        started.sessions.push_back(basalt::model::make_conversation_session(model, "none"));
+        open(at);
+    }
+    Server() = default;   // for one with sessions of its own, before open()
+    void open(int64_t at) {
         opts.max_context = kCells;
         opts.turn_token = kTurn, opts.reply_role_token = kReply, opts.system_role_token = kSystem;
         opts.prompt_cache_root = 256, opts.prompt_cache_root_at = at;
         opts.conversation_cache_mib = 64, opts.conversation_cache_min_free_mib = 0;
         started.model = std::make_unique<FakeModel>();
-        started.sessions.push_back(basalt::model::make_conversation_session(model, "none"));
         rt = std::make_unique<SessionRuntime>(opts, file, err, started);
         rt->conversations.emplace((size_t) 64 << 20, 8);
         // as SessionRuntime::init_before_input() makes them: a decoded window is observed by the policy
