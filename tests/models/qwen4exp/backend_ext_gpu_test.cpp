@@ -1550,6 +1550,13 @@ void bench_prompt_hc(const char* how, int rows = 512, bool pending = false, bool
     const double us = micros([&] { ops->hc_read(*device, p, a); }, rows > 512 ? 60 : 20);
     const uint64_t bits = hash_of({fetch(a.mixed, static_cast<size_t>(rows) * N), fetch(a.lo, static_cast<size_t>(rows) * LR), fetch(a.inject_out, static_cast<size_t>(rows) * hc)});
     std::printf("  bench prompt hc_read %d rows of %d, %s: %9.1f us, bits %016llx\n", rows, N, how, us, static_cast<unsigned long long>(bits));
+    // the calls above find the weights decoded; in a chunk the first piece of every read decodes them
+    const auto weights = [](const Mat& m) { return static_cast<const uint8_t*>(m.d.data); };
+    if (!bf16 && ext::cuda::prompt_hc_half(stream, weights(*down), weights(*inj), weights(*up), hc, N, LR, rows) != nullptr) {
+        uint16_t* const to = dev_zero<uint16_t>(static_cast<size_t>(ext::cuda::hc_chunk_halves(hc, N, LR)));
+        std::printf("  bench prompt hc_read, decoding its weights, once a chunk: %9.1f us\n",
+                    micros([&] { ext::cuda::hc_chunk_decode(stream, weights(*down), weights(*inj), weights(*up), to, hc, N, LR); }, 60));
+    }
     ext::cuda::prompt_arithmetic(false);
     free_all();
 }
@@ -1772,7 +1779,7 @@ void test_prompt_stages(QuantFormat first, QuantFormat second, QuantFormat last,
     const std::string name = std::string("prompt stages ") + backend::quant_format_name(first) + " " + backend::quant_format_name(second) + " " + backend::quant_format_name(last) + (coarse ? ", 8 bits" : ", 16 bits");
     inputs_of(name);
     const int rows = 150, N = 2048, S = 128, HK = 16, HV = 32, V = HV * S, C = (2 * HK + HV) * S, F = 512;
-    ext::PromptProductsArgs sizes{512, 512, V};
+    ext::PromptProductsArgs sizes{512, 4096, V};   // the items make the activations large enough for BF16 products on the cores
     sizes.dense8 = coarse, sizes.gdn_chunks = sizes.bf16_cores = true;
     if (!ops->prompt_products(*device, sizes).ok()) return;
     ext::cuda::prompt_arithmetic(true);
@@ -1804,6 +1811,11 @@ void test_prompt_stages(QuantFormat first, QuantFormat second, QuantFormat last,
         const float* const alpha = z + 2 * static_cast<size_t>(rows) * V;
         bits(name + ", gdn alpha", fetch(alpha, static_cast<size_t>(rows) * HV), alone(*al, x));
         bits(name + ", gdn beta", fetch(alpha + static_cast<size_t>(rows) * HV, static_cast<size_t>(rows) * HV), alone(*be, x));
+        ext::detail::MatView av, bv;
+        std::string why;
+        check(ext::detail::make_plan_view(p.alpha, av, why, "alpha") && ext::detail::make_plan_view(p.beta, bv, why, "beta"), "views of the gates");
+        float *const a2 = dev_zero<float>(static_cast<size_t>(rows) * HV), *const b2 = dev_zero<float>(static_cast<size_t>(rows) * HV);
+        check(ext::cuda::prompt_bf16_two(stream, av, bv, x, a2, b2, rows) == (coarse && core::device_tensor_cores()), name + ": the gates share a launch on the cores alone");
         // with 8-bit codes the last step writes them in place of its FP32 rows, so the scratch still has what it read
         float* const y = dev(fetch(z + static_cast<size_t>(rows) * V, static_cast<size_t>(rows) * V));
         if (coarse) ext::cuda::gdn_close(stream, y, z, p.norm_w, static_cast<int64_t>(rows) * HV, p.gate_silu, p.eps);
@@ -1905,7 +1917,7 @@ void test_rounded_in_place(bool timed) {
 /// Two BF16 matrices of few outputs in one launch on the tensor cores against a launch for each: the same bits.
 void test_prompt_bf16_two(bool timed) {
     if (!core::device_tensor_cores()) return;
-    ext::PromptProductsArgs sizes{2048, 2048, 4096};
+    ext::PromptProductsArgs sizes{2048, 4096, 4096};
     sizes.dense8 = sizes.bf16_cores = true;
     if (!ops->prompt_products(*device, sizes).ok()) return;
     ext::cuda::prompt_arithmetic(true);
