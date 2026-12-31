@@ -313,17 +313,17 @@ int64_t q8_blocks(int64_t cols) { return pad512(cols) / (4 * QK8_1); }
 int activation_layout(int t) { return t == kMxfp8 ? -1 : (int) mmq_get_q8_1_ds_layout(tile_type(t)); }
 
 void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream,
-              void* xq_low) {
+              void* xq_low, bool relu2) {
     if (rows <= 0) return;
     if (t == kMxfp8) {
-        if (xq_low != nullptr) {
-            basalt::log::error("basalt", "prefill mmq: MXFP8 activations have no 16-bit codes");
+        if (xq_low != nullptr || relu2) {
+            basalt::log::error("basalt", "prefill mmq: MXFP8 activations have no 16-bit codes and are not squared here");
             std::exit(1);
         }
         return mxfp8::quantize_rows(x, ids, rows, cols, ld, xq, stream);
     }
     quantize_mmq_q8_1_cuda(x, ids, xq, xq_low, tile_type(t), cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
-                           (cudaStream_t) stream);
+                           (cudaStream_t) stream, relu2);
     ck(cudaGetLastError(), "quantize");
 }
 

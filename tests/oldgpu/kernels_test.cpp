@@ -146,6 +146,23 @@ void a_table_from_the_host() {
     check(equal, "tables of 1 to 70,001 words from host memory, and nothing behind them");
 }
 
+void relu2_while_rounding() {
+    const int rows = 37, width = 1856;
+    const std::vector<float> x = normal(static_cast<size_t>(rows) * width);
+    std::vector<float> h = x;
+    for (float& v : h) v = v > 0.0f ? v * v : 0.0f;
+    const Dev<float> dx(x), dh(h);
+    bool equal = true;
+    for (const int type : {2, 8, 10, 12}) {   // Q4_0, Q8_0, Q2_K and Q4_K: a type of every layout
+        const std::vector<uint8_t> none(prefill::mmq::q8_bytes(rows, width));
+        const Dev<uint8_t> once(none), apart(none);
+        prefill::mmq::quantize(dx.p, nullptr, once.p, type, width, width, rows, nullptr, nullptr, true);
+        prefill::mmq::quantize(dh.p, nullptr, apart.p, type, width, width, rows, nullptr);
+        equal &= once.host() == apart.host() && once.host() != none;
+    }
+    check(equal, "hidden rows squared while they are rounded: the codes of rows squared before");
+}
+
 /// Rows of random codes with scales of about 0.01: hidden values reach thousands, and a sum of 32 is beyond FP16.
 void random_rows(QuantFormat f, uint8_t* to, int rows, int cols) {
     const int bytes = backend::lowbit::block_bytes(f);
@@ -365,6 +382,7 @@ int main() {
         for (const int k : {3, 4, 6, 8}) pairs_sum(k);
         rows_from_the_host();
     a_table_from_the_host();
+        relu2_while_rounding();
         for (const QuantFormat f : kTypes) {
             experts(f, f, true, {});
             if (f != QuantFormat::NVFP4) experts(f, QuantFormat::Q8_0, false, {});
