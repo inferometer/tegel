@@ -30,6 +30,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -86,6 +87,7 @@ public:
         int helper = -1;                     ///< a card that holds and computes experts beside this one
         uint64_t keep_free = 0;              ///< device bytes the resident experts leave free
         double cpu_share = -1.0;
+        int chats = 1;                       ///< conversations side by side (--max-running): a state and K/V each
         int least_cc = 0;                    ///< the lowest compute capability of the run's cards, which decides a long prompt's products
         std::vector<std::pair<int32_t, int32_t>> ranked;   ///< (layer of the tier, expert), most used first
     };
@@ -130,6 +132,9 @@ public:
     bool keep(int rows, std::string& err);
     /// The state was written over with that of another position.
     void restored(int64_t position) { forward_rows_ = 0, followed_ = position > 0 ? position - 1 : 0; }
+    /// Conversation `chat` of Setup::chats becomes the one the stage works on: its recurrent state, its K/V and the
+    /// last forward's position. Launches queued for the one before are expected to have settled (Model::select).
+    void select(int chat);
 
     // the last stage
     /// Every row of the last window's logits; their likeliest tokens to `best`.
@@ -158,7 +163,9 @@ public:
     float* spare_rows() const { return update_; }
     int layers() const { return s_.last - s_.first; }
     const Matrix& head_matrix() const { return head_; }
-    uint64_t kv_bytes() const { return kv_bytes_; }
+    /// The K/V's bytes: with several conversations one context's room for the routed variant (they share it), and every
+    /// conversation's own cells for the dense model.
+    uint64_t kv_bytes() const { return kv_bytes_ * (grows_ ? 1 : std::max<size_t>(1, chats_.size())); }
     /// Of the MLPs in host memory.
     uint64_t hosted_bytes() const { return host_.held(); }
     /// The routed experts' places and counts; empty for the dense model.
@@ -172,8 +179,8 @@ public:
     void beside(bool one, bool few) { beside_one_ = one && side_.is_open(), beside_few_ = few && side_.is_open(); }
     /// Room in the K/V for the first `positions` positions (RoutedExperts::hold_kv), with nothing of the stage under way;
     /// moves_kv(): whether anything has to move for it. The dense model's K/V is whole from the start.
-    bool moves_kv(int64_t positions, bool give_back) const { return grows_ && experts_.moves_kv(positions, give_back); }
-    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err);
+    bool moves_kv(int64_t positions, bool give_back, bool left = false) const { return grows_ && experts_.moves_kv(positions, give_back, &kv_now(), left); }
+    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, bool left = false);
 
 private:
     static constexpr int kPiece = Dense::kPiece;   ///< rows a layer takes at once
@@ -290,8 +297,24 @@ private:
     bool grows_ = false;
     std::vector<uint16_t*> head_k_, head_v_;   ///< [attention layer][key/value head]
     uint64_t kv_pages_ = 0;                  ///< device bytes of the whole context's, which the arena does not hold
+    uint64_t kv_step_pages_ = 0;             ///< of one conversation's first step, backed at start (each conversation has one)
     core::SharedKvPool kv_pool_;
-    core::PooledKv kv_;
+    core::PooledKv kv_;                       ///< the first conversation's K/V; further ones in chats_[i]->kv
+    /// A conversation that waits while another runs: its recurrent state, its K/V and the last forward's window fields.
+    struct Chat {
+        float *gdn_state[2] = {nullptr, nullptr}, *gdn_history[2] = {nullptr, nullptr};
+        int now = 0;
+        uint16_t *kv_k = nullptr, *kv_v = nullptr;          ///< dense model's cells
+        core::PooledKv kv;                                  ///< routed model's K/V
+        std::vector<uint16_t*> head_k, head_v;              ///< its key/value ranges by attention layer and head
+        int64_t forward_pos = 0;
+        int forward_rows = 0;
+        int64_t followed = 0;
+    };
+    std::vector<std::unique_ptr<Chat>> chats_;  ///< by conversation where several; the first one's fields stay the members above
+    int chat_ = 0;
+    core::PooledKv& kv_now() { return chat_ == 0 ? kv_ : chats_[static_cast<size_t>(chat_)]->kv; }
+    const core::PooledKv& kv_now() const { return chat_ == 0 ? kv_ : chats_[static_cast<size_t>(chat_)]->kv; }
     // routed experts
     std::unique_ptr<basalt::oldgpu::RowExperts> model_;
     basalt::oldgpu::RoutedExperts experts_;

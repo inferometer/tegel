@@ -51,6 +51,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
     const int layers = pack_.geo.n_layers;
     const uint64_t reserve = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kQwen35Reserve.mib)) << 20;
     const std::vector<model::GpuCards::Card>& cards = req.gpus.cards;
+    const int chats = std::max(1, req.sessions);
     std::vector<int64_t> free;
     for (size_t i = 0; i < std::clamp<size_t>(cards.size(), 1, 2); ++i) {
         Stage::Setup s;
@@ -59,6 +60,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         s.last = layers;
         s.context = context_, s.chunk = static_cast<int>(std::min<int64_t>(chunk_, context_)), s.window = window_;
         s.mtp = mtp_, s.taps = block_.target_layers;
+        s.chats = chats;
         s.threads = req.pool_workers;
         s.int8_kv = int8_kv_;
         setups.push_back(s);
@@ -75,6 +77,7 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
         int major = 0;
         few_rows_ = few_rows_ && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, s.device) == cudaSuccess && major >= 8;
     }
+    if (chats > 1) few_rows_ = false;   // several conversations write single rows, not copy windows
     // a window of copies needs no drafter and may be wider than a drafted one where the few-row kernel takes 16 rows in a pass
     lookup_ = few_rows_ && window_ > 1 && !mtp_ ? std::max(window_, static_cast<int>(std::min<int64_t>(kLookup, setups.front().chunk))) : window_;
     for (Stage::Setup& s : setups) s.window = lookup_;
@@ -151,7 +154,8 @@ bool Model::place(const model::LoadRequest& req, std::vector<Stage::Setup>& setu
 model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) try {
     const auto fail = [](const std::string& e) { return model::Result{model::Status::Error, "qwen35: " + e}; };
     if (req.paths.empty()) return fail("no model path");
-    if (req.sessions > 1) return {model::Status::Refused, "qwen35: one slot only on this card"};
+    if (req.sessions > kMostChats) return {model::Status::Refused, "qwen35: at most " + std::to_string(kMostChats) + " slots on this card"};
+    const int chats = std::max(1, req.sessions);
     if (req.vision) return {model::Status::NotImplemented, "qwen35: this card's runtime reads no images"};
     pack_.file = std::make_unique<GgufFile>(req.paths.front());
     for (const TensorInfo& t : pack_.file->tensors()) pack_.tensors[t.name] = &t;
@@ -167,7 +171,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     const int64_t longest = pack_.geo.context_length;
     context_ = req.max_context > 0 ? req.max_context : longest > 0 ? std::min(kContext, longest) : kContext;
     if (longest > 0 && context_ > longest) return fail("--max-context " + std::to_string(context_) + " is over the model's " + std::to_string(longest));
-    if (req.draft && req.spec > 1 && pack_.find("dflash.fc.weight") != nullptr) {
+    // with several conversations the drafters and windows stay off: each writes one token in its turn, exactly
+    if (chats <= 1 && req.draft && req.spec > 1 && pack_.find("dflash.fc.weight") != nullptr) {
         if (!block_meta(*pack_.file, block_, pack_.geo.n_embd, pack_.geo.n_layers, err_)) return {model::Status::Error, err_};
         const MetaValue* ff = pack_.file->get("qwen35.dflash.feed_forward_length");
         block_ff_ = ff != nullptr ? static_cast<int>(ff->u) : 0;
@@ -177,11 +182,12 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
             std::adjacent_find(taps.begin(), taps.end(), std::greater_equal<int>()) != taps.end())
             return fail("the pack's block drafter has a shape this card's runtime does not run");
         window_ = std::min({req.spec, block_.block, Stage::kWindow});
-    } else if (req.draft && req.spec > 1 && pack_.find("mtp.fc.weight") != nullptr && (!moe || pack_.drafter_experts())) {
+    } else if (chats <= 1 && req.draft && req.spec > 1 && pack_.find("mtp.fc.weight") != nullptr && (!moe || pack_.drafter_experts())) {
         // the drafter's layer of the routed-expert variant has experts of its own: without them in the pack it does not draft
         mtp_ = true, window_ = std::min(req.spec, moe ? Stage::kWindow : Stage::kLayerWindow);
     }
 
+    if (chats > 1) window_ = 1, mtp_ = false, block_.present = false;
     lookup_ = window_;   // place() widens it where the few-row kernel runs
     int8_kv_ = req.kv == "int8";
 
@@ -218,6 +224,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                           static_cast<long long>(context_), kv_name(), gib(stages_.back()->kv_bytes()).c_str(), !s.few_codes ? "fp32" : s.few_fine ? "int16" : "int8",
                           s.mtp && s.last == pack_.geo.n_layers ? ", the drafter" : "");
     }
+    if (chats > 1)
+        basalt::log::info("basalt qwen35", "%d conversations: each has its own recurrent state and K/V; %s; written tokens run one conversation after another, one token a pass%s",
+                          chats, moe ? "the K/V share one context's room" : "each conversation's K/V takes the full context on its card",
+                          req.draft && req.spec > 1 ? ", and drafters and multi-token windows are off" : "");
     if (split()) {
         if (!behind_.open(static_cast<size_t>(chunk_) * row * (mtp_ ? 2 : 1), [this](const float* in, int rows, int64_t pos, std::string& err) { return read(in, rows, pos, err); }, err_))
             return fail(err_);
@@ -239,10 +249,52 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     return {model::Status::Error, std::string("qwen35: ") + e.what()};
 }
 
-model::Result Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+model::Result Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (stages_.empty()) return {model::Status::Error, "qwen35: the model is not planned"};
-    sessions.push_back(model::make_conversation_session(*this, kv_name()));
+    if (req.sessions <= 1) {   // one conversation: the model itself, and nothing ever selects
+        sessions.push_back(model::make_conversation_session(*this, kv_name()));
+        return {};
+    }
+    chats_.assign(static_cast<size_t>(req.sessions), Chat{});
+    for (int i = 0; i < req.sessions; ++i) {
+        slots_.push_back(model::conversation_slot(*this, *this, i));
+        sessions.push_back(model::make_slot_session(*slots_.back(), *this, i, kv_name()));
+    }
     return {};
+}
+
+bool Model::select(int slot) {
+    if (slot == chat_) return true;
+    if (slot < 0 || slot >= static_cast<int>(chats_.size())) return err_ = "no such conversation", false;
+    if (!settle()) return false;   // a second card runs a chunk behind
+    Chat& from = chats_[static_cast<size_t>(chat_)];
+    from.pos = pos_, from.read_to = read_to_, from.written = written_, from.fed_pos = fed_pos_;
+    from.fed_rows = fed_rows_, from.refused = refused_, from.no_logits = no_logits_, from.fed_prompt = fed_prompt_, from.draft_told = draft_told_;
+    from.how = how_;
+    for (int i = 0; i < 2; ++i) from.unread[i] = unread_[i];
+    for (int i = 0; i < kLookup; ++i) from.window_tokens[i] = window_tokens_[i], from.best[i] = best_[i];
+    for (const auto& s : stages_) s->select(slot);
+    const Chat& to = chats_[static_cast<size_t>(slot)];
+    pos_ = to.pos, read_to_ = to.read_to, written_ = to.written, fed_pos_ = to.fed_pos;
+    fed_rows_ = to.fed_rows, refused_ = to.refused, no_logits_ = to.no_logits, fed_prompt_ = to.fed_prompt, draft_told_ = to.draft_told;
+    how_ = to.how;
+    for (int i = 0; i < 2; ++i) unread_[i] = to.unread[i];
+    for (int i = 0; i < kLookup; ++i) window_tokens_[i] = to.window_tokens[i], best_[i] = to.best[i];
+    side_.drop();
+    chat_ = slot;
+    return true;
+}
+
+void Model::trim(int64_t positions) {
+    // one conversation keeps its room; with several, what a chat has past it is another's room at once
+    if (chats_.empty()) return;
+    const int64_t at = std::max<int64_t>(positions, 1);
+    bool refused = false;
+    std::string ignored;
+    for (const auto& s : stages_) {
+        if (!s->moves_kv(at, true, true)) continue;
+        if (!settle() || !s->hold_kv(at, true, refused, ignored, true)) return;
+    }
 }
 
 bool Model::choose_queues(const std::string& setting, std::vector<std::string>& told) {
