@@ -59,11 +59,12 @@ public:
     void restored(int64_t position) override { chat().pos = position; }
     ModelSession::ExpertCounts expert_counts() const override { return {}; }
     std::vector<ModelSession::CardExperts> card_experts() const override { return {}; }
-    std::vector<ModelSession::CardKv> card_kv() const override { return {}; }
+    std::vector<ModelSession::CardKv> card_kv() const override { return {{0, 100 * chats_.size()}, {1, 10 * chats_.size()}}; }
     WeightPlaces weight_places() const override { return {}; }
     const std::string& error() const override { return err_; }
     int slots_rows() const override { return 4; }
     int chat_rows() const override { return most; }
+    bool windows_in_turn() const override { return in_turn; }
     bool feed_slots(std::span<const SlotRows> rows) override {
         ++passes;
         for (const SlotRows& r : rows)
@@ -72,6 +73,7 @@ public:
     }
     int64_t reading_of(int slot) const { return chats_[static_cast<size_t>(slot)].reading; }
     int switches = 0, passes = 0, most = 4;   // `most`: rows of one conversation a pass takes
+    bool in_turn = false;
 
 private:
     struct Chat {
@@ -153,6 +155,14 @@ int main() {
     check(words.find(" two_cards=split:3/8 ") != std::string::npos && words.find(" rounding=prompt-attention") != std::string::npos, "a slot's session names the two cards' way and the rounding");
     check(make_slot_session(*b, two, 1, "fp16")->info_words().find("two_cards=") == std::string::npos, "and neither where the runtime set none");
 
+    // the server adds up what its sessions hold on each card (card_kv.hpp): the runtime's figure once
+    uint64_t kv[2] = {0, 0};
+    for (int i = 0; i < 2; ++i) {
+        const std::unique_ptr<Conversation> c = conversation_slot(two, two, i);
+        for (const ModelSession::CardKv& k : make_slot_session(*c, two, i, "fp16")->kv_by_card()) kv[k.device] += k.bytes;
+    }
+    check(kv[0] == 200 && kv[1] == 20, "the K/V of all slots counts once");
+
     // the windows of two slots' sessions go to the runtime as one pass, and each session has the picks of its own rows:
     // those of the same windows one after the other
     const auto windows = [](Summing& rt, bool together, int32_t* picks, int& passes) {
@@ -189,6 +199,8 @@ int main() {
     check(windows(single, true, apart, passes) && passes == 0, "windows longer than a pass takes are no pass");
     check(std::equal(want, want + 7, apart), "and have the same picks");
     const auto of_slot = make_slot_session(*b, single, 1, "fp16");
+    check(of_slot->batch_session_rows() == 0 && of_slot->round_rows(3) == 3, "a runtime that does not ask for windows in turn has a row of each together");
+    single.in_turn = true;
     check(of_slot->batch_session_rows() == 1 && of_slot->max_window() == 4 && of_slot->round_rows(3) == 3, "the server learns that a pass takes one row of a session and its own windows are longer");
     check(s->batch_rows() == 0 && s->batch_session_rows() == 0, "a session that is not a slot's has no batch");
 

@@ -28,6 +28,9 @@ public:
     virtual int slots_rows() const { return 0; }
     /// The most rows one conversation brings to a feed_slots(); a longer window runs as its own feed().
     virtual int chat_rows() const { return 1; }
+    /// Several conversations that write may also have their own longer windows, one after the other, where that gives more tokens a
+    /// ms (ModelSession::batch_session_rows); false: they always share a pass.
+    virtual bool windows_in_turn() const { return false; }
     /// Written tokens of distinct conversations in one pass through the weights, at most slots_rows() rows in all. Each
     /// conversation ends as after its own feed(tokens, n, false), with the same bits, and its slot's logits() are those of
     /// its rows until any of them is fed again. False with the Conversation's error().

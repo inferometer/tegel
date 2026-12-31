@@ -252,6 +252,7 @@ public:
     // ConversationSlots: the conversations take turns
     bool select(int slot) override;
     int slots_rows() const override { return chats_.empty() ? 0 : kRowTokens; }
+    bool windows_in_turn() const override { return true; }
     bool feed_slots(std::span<const model::SlotRows> rows) override;
 
     // Conversation
