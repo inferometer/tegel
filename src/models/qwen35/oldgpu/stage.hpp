@@ -62,6 +62,12 @@ struct Pack {
     }
 };
 
+/// One row of a fused written pass: its conversation's slot and the position it is written at.
+struct SlotRow {
+    int slot = 0;
+    int64_t pos = 0;
+};
+
 class Stage {
 public:
     static constexpr int kWindow = 8;        ///< rows of a decoded window at most
@@ -129,6 +135,10 @@ public:
     /// The layers over `rows` rows from position pos0, moving the state past them. `tap` (may be empty): see Tap. `unread`:
     /// logits() is asked of none of the rows; where no drafter reads them either, the model's last layer leaves its cells alone.
     bool forward(int rows, int64_t pos0, Rows how, const Tap& tap, bool unread, std::string& err);
+    /// One written token of each of `rows` distinct conversations in one pass: the projections, MLP, router and routed
+    /// experts run over all rows together (exact few-row arithmetic), while each row's GDN scan and attention use its own
+    /// conversation's state and K/V at its own position. One card, no windows: the fused path of several conversations.
+    bool forward_slots(int rows, const SlotRow* at, std::string& err);
     /// Leaves the state as after the first `rows` rows of the last window.
     bool keep(int rows, std::string& err);
     /// The state was written over with that of another position.
@@ -196,6 +206,13 @@ public:
     /// moves_kv(): whether anything has to move for it. The dense model's K/V is whole from the start.
     bool moves_kv(int64_t positions, bool give_back, bool left = false) const { return grows_ && experts_.moves_kv(positions, give_back, &kv_now(), left); }
     bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, bool left = false);
+    /// The same for conversation `slot`'s K/V, whichever conversation the stage works on now.
+    bool hold_kv_slot(int slot, int64_t positions, bool give_back, bool& refused, std::string& err, bool left = false);
+    bool moves_kv_slot(int slot, int64_t positions, bool give_back, bool left = false) const {
+        if (!grows_) return false;
+        const core::PooledKv& kv = slot == 0 ? kv_ : chats_[static_cast<size_t>(slot)]->kv;
+        return experts_.moves_kv(positions, give_back, &kv, left);
+    }
 
 private:
     static constexpr int kPiece = Dense::kPiece;   ///< rows a layer takes at once
@@ -265,6 +282,12 @@ private:
     /// Without `out` the rows only leave their cells.
     bool attention(const Layer& l, float* out, int rows, int64_t pos0, bool cores, std::string& err);
     bool mlp(const Layer& l, float* out, int rows, bool cores, std::string& err);
+    /// A fused pass's mixers: batched projections, per-row GDN state and attention over each row's conversation's cells.
+    bool recurrent_slots(const Layer& l, float* out, int rows, const SlotRow* at, std::string& err);
+    bool attention_slots(const Layer& l, float* out, int rows, const SlotRow* at, std::string& err);
+    float* state_slot(int slot, const Layer& l) const;
+    float* history_slot(int slot, const Layer& l) const;
+    basalt::oldgpu::attention::Cache cache_slot(int slot, int i) const;
     /// The drafter over a piece's rows; without `answer` they only leave their cells.
     bool draft_rows(float* hidden, const float* next, int64_t cell0, int rows, bool answer, bool cores, std::string& err);
     float* state(const Layer& l, int which) const { return gdn_state_[which] + static_cast<size_t>(l.state) * gdn_.state_floats(); }

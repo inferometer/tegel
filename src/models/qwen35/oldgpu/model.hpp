@@ -88,8 +88,10 @@ private:
     bool refused() const override { return refused_; }
     /// With several conversations the calls above reach the one select() named last; by default one conversation at a time.
     bool select(int slot) override;
-    /// A conversation at a time: the server interleaves the slots' decode windows one token each, without a fused pass.
-    int slots_rows() const override { return 0; }
+    /// One written token of each active conversation in one pass over the weights on one card; 0 on two cards (timesliced).
+    int slots_rows() const override { return stages_.size() <= 1 ? kMostChats : 0; }
+    /// Written tokens of distinct conversations in one pass (one row each, distinct slots); false with error().
+    bool feed_slots(std::span<const model::SlotRows> rows) override;
     void trim(int64_t positions) override;
     double off_card_expert_share() const override { return basalt::oldgpu::off_card_expert_share(stages_); }
     uint64_t weights_in_file() const override { return weight_places().experts_file; }
@@ -223,6 +225,9 @@ private:
     std::vector<Chat> chats_;            ///< by slot with several conversations (empty for one)
     std::vector<std::unique_ptr<model::Conversation>> slots_;   ///< the view of each slot
     int chat_ = 0;                       ///< the slot whose fields are in the members above
+    /// Of the last fused feed, the row of the last forward that is each slot's (slot: row, -1: none); empty without one.
+    std::vector<int> slot_row_;
+    bool fused_logged_ = false;           ///< the one start line naming the fused written pass
     std::string err_;
 };
 

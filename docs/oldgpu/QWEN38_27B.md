@@ -278,15 +278,19 @@ measured on other RTX cards. With this file its logits were not compared with a 
 
 ## Several conversations
 
-With `--max-running N` (N from 2 to 8; 1, or leaving it out, is the single conversation as before) the server admits N requests
-and runs them in turns: each written token of an active conversation passes the model in its turn, one token a pass. This is
-timesliced decoding, not a fused multi-slot pass; prompts still read one at a time.
+With `--max-running N` (N from 2 to 8; 1, or leaving it out, is the single conversation as before) the server admits N requests.
+On one card, when several conversations write together, one written token of each active conversation (one row per slot) runs in
+one fused forward pass: the dense projections (qkv/z/ab/out, attention q/k/v/o) and the MLP read the weights once and compute all
+rows together in the exact few-row arithmetic of decoded rows; the GDN scan and attention store/queries/attend loop over the rows,
+each with its own conversation's state and K/V at its own position. With two cards the written pass falls back to the timesliced
+loop (one conversation's token after another). Prompts still read one at a time.
 
 Each conversation has its own recurrent state (the gated delta-net state and history) and its own K/V. For the dense model every
 conversation's K/V is its own whole-context allocation, so N conversations reserve N times the K/V cells and the start's memory
 check counts them (a start that does not fit is refused with its numbers). When N > 1 the drafters and multi-token windows are
 off (`--spec` has no effect on them): every conversation decodes single plain rows, and its tokens and logits are the same bits as
-its plain single-conversation decode. Slot 0's allocations and the single-conversation code path are unchanged.
+its plain single-conversation decode. Slot 0's allocations and the single-conversation code path are unchanged. The fused dense
+path shares its Stage/Model code with the routed model and was built here, not run on this model (no 27B pack on the test box).
 
 ## Not there yet
 
