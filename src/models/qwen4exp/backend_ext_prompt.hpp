@@ -35,6 +35,11 @@ bool prompt_gdn_chunks();
 bool prompt_hc_cores();
 /// Whether those take tall tiles on this card (HcChunkArgs::tall).
 bool prompt_hc_tall();
+/// The FP16 values of these matrices of a read (hc_chunk_decode(); `inject` may be null), which further calls on `stream` find
+/// again, or null where the read takes the matrices as they lie: before sm_80, for few rows, for another model's sizes.  They
+/// are known by their addresses, so what lies there must not change before the next prompt_products_op().
+const uint16_t* prompt_hc_half(cudaStream_t stream, const uint8_t* down, const uint8_t* inject, const uint8_t* up, int64_t hc, int64_t n_embd, int64_t lr,
+                               int64_t rows);
 /// Whether a product of `rows` rows with the BF16 matrix runs on the FP16 tensor cores (backend_ext_bf16_cores.hpp,
 /// PromptProductsArgs::bf16_cores), and that product, a pure enqueue.
 bool prompt_bf16_cores(const detail::MatView& w, const float* x, int64_t rows);

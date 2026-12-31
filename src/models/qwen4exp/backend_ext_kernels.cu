@@ -337,8 +337,9 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
     if (Result r = launch_check("hc_read norm"); !r.ok()) return r;
     if (cores) {
         const bool injects = has_inject && args.inject_out != nullptr;
+        const uint16_t* half = bf16 ? nullptr : cuda::prompt_hc_half(stream, down.data, has_inject ? inject.data : nullptr, up.data, hc, N, LR, rows);
         cuda::hc_chunk_products(stream, {down.data, injects ? inject.data : nullptr, up.data, na.half, args.lo, injects ? args.inject_out : nullptr, args.mixed, upv,
-                                         static_cast<int>(rows), static_cast<int>(hc), static_cast<int>(N), static_cast<int>(LR), cuda::prompt_hc_tall(), bf16});
+                                         static_cast<int>(rows), static_cast<int>(hc), static_cast<int>(N), static_cast<int>(LR), cuda::prompt_hc_tall(), bf16, half});
         return launch_check("hc_read on the cores");
     }
     if (has_inject && args.inject_out != nullptr && cuda::prompt_hc_in_one(down, inject, rows)) {

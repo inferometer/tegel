@@ -1323,6 +1323,14 @@ has the same bits beside any others, in any block and on any card of a run.
   (`hc_tall_tiles()`); RTX 30 keeps 128. Same bits. The norm and both products alone, 2,048 rows, us, before, with the injection along, and with tall
   tiles too: RTX 2070 SUPER 1,901 to 2,206, 1,816 to 1,825, 1,670 to 1,711; RTX 3070 1,253 to 1,344, 1,240 to 1,270, 1,324 to 1,423; RTX 3060 at 100 W
   2,004 to 2,015, 1,974, 1,937 (there only the first product's tile was tall).
+- **Weights decoded once (RTX 30):** every tile decodes the weights it multiplies, so a piece of 2,048 rows does it 16 times and a chunk of
+  8,192 rows 64 times. In a piece of more than 512 rows RTX 30 now decodes a read's matrices once for the whole chunk, to the same FP16 values,
+  and its tiles only copy them (`cp.async`, three steps in flight): 64 rows by 64 outputs over all inputs for the first product, 128 rows by 32
+  columns of the four streams for the second. The sums are those of the other tiles, a segment of 1,024 inputs at a time and added in order, so
+  the bits are the same; tests compare both. A layer's two reads are held, 16.9 MB of VRAM, which is the room of about ten of the 35B-A3B's
+  experts at 4 bits (calculated). RTX 20 has no `cp.async` and keeps its tall tiles; BF16 matrices keep theirs. **Not timed yet.** The tiles are
+  those of Basalt-Ampere's `thin_kernel` (`src/models/qwen4exp/prefill/gemm.cu`, 36faa99ea) and `gr_up_mix_kernel` (`kernels_body_hc.inc`,
+  10f338cc0), read at v0.12.0-ampere.3, MIT; written new for FP16 weights and for the sums of `m16n8k8`, which `m16n8k16` rounds otherwise.
 - **Without tensor cores** (GTX cards) the two matrices of few outputs lie one behind the other in VRAM, and one launch of 13's product reads
   both (`resolve_joined()`, `prompt_hc_in_one()`). The injection's four outputs had a launch of their own: 131 us on a GTX 1080 however few the
   rows, 80 times a chunk; the one launch takes 141 at 40 new tokens, the matrix before it alone 135. Same bits. GTX 1080 (PCIe 3.0 x8), UD-IQ4_XS,
