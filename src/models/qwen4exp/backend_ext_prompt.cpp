@@ -111,6 +111,7 @@ void load_prompt(const Products& p) {
     for (const RoutedExpertsPlan& e : a.experts) {
         if (!prompt_experts_cover(e, false)) continue;   // the FP16 products of MXFP8 load at their first launch
         if (e.mixed()) tiles(e.gate(), e.n_ff, true);
+        else if (mmq::pair_covers(static_cast<int>(e.gate_up_fmt), static_cast<int>(e.down_fmt), e.n_embd, e.n_ff, 1)) mmq::load_pair(static_cast<int>(e.gate_up_fmt));
         tiles(e.gate_up_fmt, e.mixed() ? e.n_ff : 2 * e.n_ff, true);
         tiles(e.down_fmt, e.n_embd, true);
     }
@@ -327,7 +328,25 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
     m.total_rows = args.n_items;
     m.max_rows = args.max_rows;
 
-    if (gu_half) {
+    // plain gate and up rows of one type, and a down matrix in integers: one kernel, from the chunk's codes to the hidden values'
+    const bool pair = args.rounded != nullptr && !plan.mixed() && !down_half && basalt::oldgpu::scale_tail(gu_type, down_type) == 0 &&
+                      mmq::pair_covers(gu_type, down_type, N, F, args.n_experts);
+    if (pair) {
+        mmq::Pair g;
+        g.w_ptrs = args.gate_up;
+        g.type = gu_type;
+        g.down_type = down_type;
+        g.w_cols = N;
+        g.n_ff = F;
+        g.n = args.n_experts;
+        g.xq = args.rounded;
+        g.xq_rows = args.x_rows;
+        g.rows = args.rows;
+        g.bounds = args.bounds;
+        g.total_rows = args.n_items;
+        g.out = p->activations;
+        mmq::run_pair(g, stream);
+    } else if (gu_half) {
         if (!mx::to_half(stream, args.x, args.rows, half, items, static_cast<int>(N), err) || !parts(args.gate_up_parts, 2 * F, N, gu)) return backend::error("qwen4exp extension: " + err);
     } else {
         m.w_rows = plan.mixed() ? F : 2 * F;
@@ -354,13 +373,15 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
         return {};
     }
 
-    mmq::ClampedTails scales;
-    scales.ptrs = reinterpret_cast<const uint8_t* const*>(args.gate_up);
-    scales.tail_off = mmq::matrix_bytes(gu_type, 2 * F, N) + mmq::matrix_bytes(down_type, N, F);
-    scales.bounds = args.bounds;
-    scales.n = args.n_experts;
-    mmq::swiglu_clamped_quantize(gu, nullptr, p->activations, down_type, args.n_items, F, 0.0f, stream,
-                                 basalt::oldgpu::scale_tail(gu_type, down_type) != 0 ? &scales : nullptr, true);
+    if (!pair) {
+        mmq::ClampedTails scales;
+        scales.ptrs = reinterpret_cast<const uint8_t* const*>(args.gate_up);
+        scales.tail_off = mmq::matrix_bytes(gu_type, 2 * F, N) + mmq::matrix_bytes(down_type, N, F);
+        scales.bounds = args.bounds;
+        scales.n = args.n_experts;
+        mmq::swiglu_clamped_quantize(gu, nullptr, p->activations, down_type, args.n_items, F, 0.0f, stream,
+                                     basalt::oldgpu::scale_tail(gu_type, down_type) != 0 ? &scales : nullptr, true);
+    }
     m.type = down_type;
     m.w_rows = N;
     m.w_cols = F;

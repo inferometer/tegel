@@ -4,7 +4,7 @@
 #include "basalt/core/prompt_weights.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
-#include "mmq/mmq.cuh"
+#include "mmq/mmq_pair.cuh"
 #include "mmq/quantize.cuh"
 
 #include <cstdio>
@@ -411,6 +411,27 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
                                               t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (cudaStream_t) stream);
     }
     ck(cudaGetLastError(), "swiglu_clamped_quantize");
+}
+
+bool pair_covers(int t, int down, int64_t w_cols, int64_t n_ff, int n) {
+    const auto plain = [](int f) { return supported(f) && f != kMxfp8 && f != GGML_TYPE_NVFP4; };
+    return plain(t) && plain(down) && w_cols % MMQ_ITER_K == 0 && n_ff % mmq_pair::kValues == 0 && n <= mmq_pair::kExperts && fits(t, 2 * n_ff);
+}
+
+void run_pair(const Pair& p, void* stream) {
+    if (p.n <= 0 || p.total_rows <= 0) return;
+    const mmq_pair::Args a = {(const char* const*) p.w_ptrs, p.xq, p.rows, p.bounds, p.out, p.n, (int) p.total_rows, (int) p.xq_rows,
+                              (int) p.w_cols, (int) p.n_ff, (int) q8_blocks(p.n_ff), mmq_get_q8_1_ds_layout(tile_type(p.down_type))};
+    with_tiles(tile_type(p.type), [&](auto c, auto dots) {
+        if constexpr (decltype(c)::value != GGML_TYPE_NVFP4) mmq_pair_run<decltype(c)::value, decltype(dots)::value>(a, (cudaStream_t) stream);
+    });
+    ck(cudaGetLastError(), "gate, up and SwiGLU");
+}
+
+void load_pair(int t) {
+    with_tiles(tile_type(t), [&](auto c, auto dots) {
+        if constexpr (decltype(c)::value != GGML_TYPE_NVFP4) mmq_pair_load<decltype(c)::value, decltype(dots)::value>();
+    });
 }
 
 void load(int t, int64_t w_rows, bool pointer_weights, bool wide) {

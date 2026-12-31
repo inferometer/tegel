@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Explicit instantiation of the MMQ kernel for IQ1_S; llama.cpp ggml/src/ggml-cuda/template-instances.
 //  Copyright (c) 2023-2026 The ggml authors.  MIT licence: see THIRD_PARTY_LICENSES.
-#include "../mmq.cuh"
+#include "../mmq_pair.cuh"
 
 DECL_MMQ_CASE(GGML_TYPE_IQ1_S);
+DECL_MMQ_PAIR(GGML_TYPE_IQ1_S);
