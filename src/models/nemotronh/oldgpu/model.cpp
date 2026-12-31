@@ -76,7 +76,8 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
     // Only a chunk that was asked for, or one of kChunk, is worth a shorter upload ring: short turns are read slower with it
     bool read = true;
     (void) basalt::oldgpu::chunk_to_fit(s.chunk, Stage::kPiece, {RoutedExperts::kRing, RoutedExperts::kRing / 2}, [&](int rows, int parts) {
-        if (req.prompt_chunk == 0 && rows > kChunk && parts < RoutedExperts::kRing) return false;
+        const bool longer = req.prompt_chunk == 0 && rows > kChunk;
+        if (longer && parts < RoutedExperts::kRing) return false;
         out.needs.clear(), out.why.clear();
         for (size_t i = 0; i < devices.size() && read && out.why.empty(); ++i) {
             Stage::Setup& t = out.stages[i];
@@ -85,9 +86,11 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
             // the count leaves out what the driver rounds each of the tier's allocations up to
             const auto room = [&](const Stage::Need& n) { return n.all() + (i == 0 ? out.head : 0) + 8 * backend::WeightMemory::kPage + t.keep_free; };
             Stage::Need& n = out.needs.emplace_back();
-            // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone
-            for (const bool lends : {rows > Stage::kPiece, false}) {
-                t.lends = lends;
+            // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone,
+            // which leaves hardly a place for the experts of written tokens, so a chunk over kChunk rows only lends
+            for (const int piece : {Stage::kLongPiece, Stage::kPiece, 0}) {
+                if (piece > 0 ? rows <= Stage::kPiece : longer) continue;
+                t.lent_piece = piece;
                 read = read && Stage::need(t, n = {}, err);
                 if (!read || room(n) <= free[i]) break;
             }
@@ -187,7 +190,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         const Stage::Setup& t = laid.stages[i];
         const uint64_t need = laid.needs[i].all() + (i == 0 ? laid.head : 0) + 8 * backend::WeightMemory::kPage + t.keep_free;
         basalt::log::info("basalt nemotronh", "card %d: prompt chunks of %d tokens, %s, %lld MiB needed, %lld MiB free, with the whole K/V and the reserve", t.device, t.chunk,
-                          t.lends ? "borrowed from the experts" : "memory of its own", static_cast<long long>((need + (1 << 20) - 1) >> 20), static_cast<long long>(free[i] >> 20));
+                          t.lends() ? "borrowed from the experts" : "memory of its own", static_cast<long long>((need + (1 << 20) - 1) >> 20), static_cast<long long>(free[i] >> 20));
     }
     chunk_ = s.chunk, windows_ = windows(req.spec);
     if (laid.stages.size() > 1) {

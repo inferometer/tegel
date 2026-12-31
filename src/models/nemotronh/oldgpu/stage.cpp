@@ -218,9 +218,9 @@ Stage::ChunkRows Stage::chunk_rows(uint8_t* at, int rows) const {
     part(c.x, R * E), part(c.h, R * E), part(c.upd, R * E), part(c.routed, R * E);
     part(c.weights, R * k), part(c.pairs, R * k * E), part(c.rlog, R * static_cast<size_t>(g_.n_expert)), part(c.ids, R * k);
     c.piece = kPiece, c.proj = own_proj_, c.in = own_in_, c.steps = own_steps_, c.mix = own_mix_;
-    if (s_.lends && rows > kPiece) {
+    if (s_.lends() && rows > kPiece) {
         const PieceWidth w = piece_width();
-        const size_t P = static_cast<size_t>(c.piece = std::min(rows, kLongPiece));
+        const size_t P = static_cast<size_t>(c.piece = std::min(rows, s_.lent_piece));
         part(c.proj, P * w.proj), part(c.in, P * w.in), part(c.steps, P * w.steps), part(c.mix, P * w.mix);
     }
     c.bytes = part.bytes();
@@ -272,12 +272,12 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.prompt_use = kPromptUse;
     for (const auto& [layer, expert] : s_.ranked)
         if (layer >= first_moe_ && layer < first_moe_ + n_moe_) e.ranked.emplace_back(layer - first_moe_, expert);
-    if (s_.lends) e.own_rows = kPiece, e.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
+    if (s_.lends()) e.own_rows = kPiece, e.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
     return e;
 }
 
 bool Stage::open_experts(std::string& err) {
-    lends_ = s_.lends;
+    lends_ = s_.lends();
     const int own = lends_ ? kPiece : s_.chunk;
     if (!take(own_rows_, chunk_rows(nullptr, own).bytes, "the chunk's buffers", err)) return false;
     use_rows(chunk_rows(own_rows_, own));
@@ -287,7 +287,7 @@ bool Stage::open_experts(std::string& err) {
 Dense::Room Stage::dense_room() const {
     Dense::Room room;
     room.rows = s_.chunk;
-    if (s_.lends) room.piece = kLongPiece;
+    if (s_.lends()) room.piece = s_.lent_piece;
     room.need(kQ8, std::max({g_.n_embd, shape_.inner(), g_.n_ff_shexp, g_.n_head * kAttnDim}));
     room.codes = s_.least_cc >= prefill::mmq::kLeastCc;   // the weakest card decides for all
     room.columns_out = g_.n_shared > 0 && !s_.half_cores ? g_.n_embd : 0;
@@ -306,7 +306,7 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     n.weights = t.counted_.bytes();
     if (!t.buffers(err)) return false;
     t.counted_.add(t.dense_room().bytes());
-    t.counted_.add(t.chunk_rows(nullptr, s.lends ? kPiece : s.chunk).bytes);
+    t.counted_.add(t.chunk_rows(nullptr, s.lends() ? kPiece : s.chunk).bytes);
     n.kv = t.kv_bytes_;
     const RoutedExperts::Setup e = t.experts_setup();
     n.buffers = t.counted_.bytes() - n.weights - n.kv + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0);

@@ -44,7 +44,8 @@ public:
         int64_t head_rows = 0;             ///< of the output matrix, the first ones; 0: all
         uint64_t keep_free = 0;
         int ring = 0;                      ///< parts of the experts' upload ring at most, as RoutedExperts::Setup::ring
-        bool lends = false;                ///< chunks over kPiece rows borrow places of experts, on a card with room for both (Model::lay)
+        int lent_piece = 0;                ///< above 0: chunks over kPiece rows borrow places of experts, on a card with room for both (Model::lay), and a mixer takes so many of their rows at once
+        bool lends() const { return lent_piece > 0; }
         double cpu_share = -1.0;           ///< RoutedExperts::Setup's
         bool half_cores = false;           ///< every card of the run has FP16 tensor cores, for a long prompt's attention and MXFP8 experts
         int least_cc = 0;                  ///< the lowest compute capability of the run's cards, which decides a long prompt's products
@@ -56,7 +57,7 @@ public:
     /// See Conversation::stop_when.
     void stop_when(const std::function<bool()>& stop) { stop_.when(stop); }
     bool open(const Setup& s, std::string& err);
-    /// Device bytes that open() takes, without the resident experts, with Setup::lends what long chunks borrow as well: load() and buffers() with a count in the place of the memory.
+    /// Device bytes that open() takes, without the resident experts, with Setup::lends() what long chunks borrow as well: load() and buffers() with a count in the place of the memory.
     struct Need {
         uint64_t weights = 0, kv = 0, buffers = 0;
         int64_t experts = 0;               ///< of the stage's layers
