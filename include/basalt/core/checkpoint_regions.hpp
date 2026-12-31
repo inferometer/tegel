@@ -10,6 +10,8 @@
 
 namespace basalt::core {
 
+class LeavingState;   // leaving_state.hpp
+
 /// One piece of running state in device memory.
 struct DeviceRegion {
     void* dev = nullptr;
@@ -37,17 +39,22 @@ using RestoreSegment = Segment<const uint8_t>;
 /// gives it back on a restore (a save fills it; a restore's call needs only its size).  A model split across two cards lists
 /// the second card's pieces in `peer_regions` with that card's stream and device: they follow the others in the bytes.
 /// Each card after the second is one `LaterCard`, on its own device, and its bytes follow `peer_regions`.
+/// `leaving`, one a card: a model that says what it is about to write over lets a save leave from where the state lies;
+/// without one the state is snapshotted on the card, into a spare buffer.
 struct RunningState {
     std::vector<uint8_t> head;
     std::vector<DeviceRegion> regions;
     void* stream = nullptr;
+    LeavingState* leaving = nullptr;
     std::vector<DeviceRegion> peer_regions;
     void* peer_stream = nullptr;
     int peer_device = -1;
+    LeavingState* peer_leaving = nullptr;
     struct LaterCard {
         std::vector<DeviceRegion> regions;
         void* stream = nullptr;
         int device = -1;
+        LeavingState* leaving = nullptr;
     };
     std::vector<LaterCard> further;
     static size_t sum(const std::vector<DeviceRegion>& rs) {

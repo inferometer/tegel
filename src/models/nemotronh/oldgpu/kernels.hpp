@@ -60,6 +60,11 @@ void attend(const float* q, int kv_heads, int64_t pos0, int rows, const uint16_t
 /// The same on the FP16 tensor cores (core::has_tensor_cores), for a long prompt chunk: queries and softmax weights round
 /// to FP16.
 void attend_prompt(const float* q, int kv_heads, int64_t pos0, int rows, const uint16_t* kv, float* out, void* stream);
+/// The same in FP32, for the rows of a long prompt in a run with a card that has no tensor cores: many rows share the reads
+/// of the cells. Its sums have another order than attend's, so its last bits differ.
+void attend_prompt_fp32(const float* q, int kv_heads, int64_t pos0, int rows, const uint16_t* kv, float* out, void* stream);
+/// Of at most `most` rows, as many as attend_prompt_fp32 takes without leaving processors of the card idle at the end.
+int attend_prompt_fp32_rows(int most, int kv_heads, int device);
 /// The card's compute capability, 86 for 8.6.
 int compute_capability(int device);
 

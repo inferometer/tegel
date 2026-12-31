@@ -12,6 +12,23 @@
 
 namespace basalt::core {
 
+/// The same (layer, expert) in the same order, but of the first n, for any n, no more than `share` are of the layers `held` names
+/// while there are others: a few places then do not nearly all start with the layers of the most uses.
+template <class Held>
+std::vector<std::pair<int32_t, int32_t>> at_most(const std::vector<std::pair<int32_t, int32_t>>& ranked, double share, const Held& held) {
+    std::vector<size_t> of[2];
+    for (size_t i = 0; i < ranked.size(); ++i) of[held(ranked[i].first) ? 1 : 0].push_back(i);
+    std::vector<std::pair<int32_t, int32_t>> order;
+    size_t at[2] = {0, 0};
+    while (order.size() < ranked.size()) {
+        const bool others = at[0] < of[0].size(), any = at[1] < of[1].size();
+        const bool fits = static_cast<double>(at[1] + 1) <= share * static_cast<double>(order.size() + 1);
+        const size_t k = !others || (any && fits && of[1][at[1]] < of[0][at[0]]) ? 1 : 0;
+        order.push_back(ranked[of[k][at[k]++]]);
+    }
+    return order;
+}
+
 /// Residency of `slots` places.  Every use of an expert adds to its heat, and heat halves every `half_life` tokens; an
 /// expert takes the coldest place that is large enough for it (or of its own size) once it is hotter than the one there by
 /// `kMargin`.
@@ -19,6 +36,7 @@ class ExpertHeat {
 public:
     static constexpr double kHalfLife = 300.0;
     static constexpr double kMargin = 1.5;
+    static constexpr double kFarLives = 768.0;   ///< half-lives: 2^768 beside a weight of 1e60 and all of a chunk's uses stays finite
     static constexpr int32_t kNone = -1;
     enum class Card { First, Second, Any };
     /// The last expert that has run: a layer after it gives up no place, nor does its own while a later expert is the coldest.
@@ -30,8 +48,9 @@ public:
     /// `ranked`: (layer, expert), hottest first.  The first `slots` start resident, pair i in place i, and the order
     /// breaks ties until experts have been used.  `layer_size`: the size class of each layer's experts, 0 the smallest
     /// (empty: all alike); a place has the class of the expert it starts with.  `second_card`: the places from it on are
-    /// another card's (kNone: one card has them all).  `own_size`: an expert takes no place of a larger class, for a tier
-    /// that keeps the experts off the cards in RAM: what leaves a place then fits the room of what enters.
+    /// another card's (kNone: one card has them all).  `own_size`: an expert takes places of its class alone, for a tier
+    /// that keeps the experts off the cards in RAM: what leaves a place then fits the room of what enters. The classes may then
+    /// tell more than sizes apart.
     void open(int64_t n_layers, int64_t n_expert, int64_t slots, const std::vector<std::pair<int32_t, int32_t>>& ranked,
               std::vector<int32_t> layer_size = {}, double half_life = kHalfLife, int32_t second_card = kNone, bool own_size = false) {
         second_card_ = second_card;
@@ -67,13 +86,17 @@ public:
     bool taken(int64_t place) const { return owner_[static_cast<size_t>(place)] != kNobody; }
     double heat(int64_t layer, int64_t expert) const { return heat_[key(layer, expert)] / weight_; }
 
-    /// What one use by the token `ahead` places after the last `advance` adds.
-    double use_weight(int64_t ahead) const { return weight_ * std::exp2(static_cast<double>(ahead) / half_life_); }
+    /// What one use by row `row` of a forward's `rows` adds, which advance(rows) ends. A row counts 2^(row / half_life) of the
+    /// first, and a double ends at 2^1024: of a longer chunk the rows up to kFarLives before its end count as its first.
+    double use_weight(int64_t row, int64_t rows) const {
+        const double far = std::max(0.0, static_cast<double>(rows) - kFarLives * half_life_);
+        return weight_ * std::exp2(std::max(0.0, static_cast<double>(row) - far) / half_life_);
+    }
     void use(int64_t layer, int64_t expert, double weight) { heat_[key(layer, expert)] += weight; }
 
     void advance(int64_t tokens) {
-        weight_ = use_weight(tokens);
-        if (weight_ < 1e200) return;
+        weight_ = use_weight(tokens, tokens);
+        if (weight_ < 1e60) return;
         for (double& h : heat_) h /= weight_;
         weight_ = 1.0;
         for (Places& p : coldest_) p = {};

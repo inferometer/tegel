@@ -60,6 +60,7 @@ concept StageOfLayers = requires(S s, const S c, const typename S::Setup& setup,
     { s.logits(0, rest, host, err) } -> std::same_as<bool>;        // the last stage: row `row` of the last forward; `rest`: the other card's part of the output matrix, or null
     { s.shortlist(0, rest, 1, 0.0f, list, err) } -> std::same_as<bool>;
     { c.running_state(regions) };                                  // the recurrent state, layer by layer: its bytes do not depend on the cut
+    { c.leaving() } -> std::convertible_to<core::LeavingState*>;   // told of every write to that state before it is queued; null: a save snapshots it
     { c.stream() } -> std::convertible_to<void*>;
     { c.device() } -> std::convertible_to<int>;
     { c.kv_bytes() } -> std::convertible_to<uint64_t>;
@@ -220,11 +221,11 @@ public:
 
     void running_state(core::RunningState& s) const override {
         first_->running_state(s.regions);
-        s.stream = first_->stream();
+        s.stream = first_->stream(), s.leaving = first_->leaving();
         if (!second_) return;
         second_->stage.running_state(s.peer_regions);
         s.peer_stream = second_->stage.stream();
-        s.peer_device = second_->stage.device();
+        s.peer_device = second_->stage.device(), s.peer_leaving = second_->stage.leaving();
     }
 
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override {

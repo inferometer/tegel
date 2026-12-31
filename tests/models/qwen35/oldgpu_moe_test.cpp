@@ -289,7 +289,7 @@ void auto_rule(const std::string& dir) {
     s.half_cores = core::devices_tensor_cores({0});
     q::oldgpu::Stage::Need n;
     if (!q::oldgpu::Stage::need(s, n, err)) return check(false, "the stage is counted: " + err);
-    const uint64_t beside = n.main + n.later + s.keep_free;
+    const uint64_t beside = n.main + s.keep_free;
     bool all = true;
     uint64_t places = 0, some = 0;
     bool ok = q::oldgpu::Stage::holds_all(s, beside + n.expert_bytes, all, some, err);

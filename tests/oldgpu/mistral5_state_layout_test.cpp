@@ -35,14 +35,14 @@ int main() {
     char state[] = "0123ab";
     const auto part = [&](size_t from, size_t to, int device) {
         CardState c;
-        c.device = device, c.stream = state + device;
+        c.device = device, c.stream = state + device, c.leaving = reinterpret_cast<basalt::core::LeavingState*>(state + device);   // a name, never used
         for (size_t i = from; i < to; ++i) c.regions.push_back({state + i, 1});
         return c;
     };
     const auto bytes = [&](CardState first, CardState second, CardState context, int peer) {
         basalt::core::RunningState s;
         lay_state(s, std::move(first), std::move(second), std::move(context));
-        failed += s.stream != state || s.peer_device != peer || s.peer_stream != (peer < 0 ? nullptr : state + peer) || s.peer_regions.empty() != (peer < 0);
+        failed += s.stream != state || s.peer_device != peer || s.peer_stream != (peer < 0 ? nullptr : state + peer) || static_cast<void*>(s.leaving) != s.stream || static_cast<void*>(s.peer_leaving) != s.peer_stream || s.peer_regions.empty() != (peer < 0);
         std::string all;
         for (const auto* regions : {&s.regions, &s.peer_regions})
             for (const auto& r : *regions) all += *static_cast<const char*>(r.dev);

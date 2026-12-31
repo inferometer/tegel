@@ -284,18 +284,20 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     if (best_t > 0 && best > base * (1.0 + margin_)) {
         p.lookup = true;
         p.t = best_t;
-        return p;
     }
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
     // need a size not measured yet (or not for long), it is tried (verification keeps the output; only the one
-    // round's speed is at stake)
+    // round's speed is at stake). Where a narrower copy pays, only a size that was never measured: the line through two near
+    // widths is a poor guess for one far off
     const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
-    if (!shaped_ && t_full > p.t && t_full <= every_ && unmeasured(t_full) && q >= 0.85) {
+    const bool guessed = p.lookup ? timed_ && base_n_[t_full] < kBasePrior + kProbes : unmeasured(t_full);
+    if (!shaped_ && t_full > p.t && t_full <= every_ && guessed && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
         probed_ = 'f';
         return p;
     }
+    if (p.lookup) return p;
     // prices that are old are tested again with one window of two rows, whatever q is, if it would pay at today's price
     if (p.t < 2 && max_t_ >= 2 && retry_due() && (1.0 + q) / fresh_pair_ms() > base * (1.0 + margin_)) {
         p.lookup = true;

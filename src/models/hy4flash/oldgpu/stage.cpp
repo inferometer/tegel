@@ -342,10 +342,7 @@ bool Stage::open(const Setup& s, std::string& err) try {
     s_.lends = s.chunk > kPiece, s_.long_ring = 0;
     if (!good(cudaMemGetInfo(&room, &all), "free memory", err) || !need(s_, n, err)) return false;
     s_.lends = s_.lends && n.main + n.later + kRounding + s.keep_free <= room;
-    // the ring, as long as the model asks for and the card has the room for; it lies in places of experts too
-    for (s_.long_ring = s.long_ring; s_.lends && s_.long_ring > RoutedExperts::kRing; --s_.long_ring)
-        if (!need(s_, n, err)) return false;
-        else if (n.main + n.later + kRounding + s.keep_free <= room) break;
+    s_.long_ring = s.long_ring;   // it lies in places of experts: fill() gives it what they have room for
     if (!good(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "a stream", err) ||
         !good(cudaStreamCreateWithFlags(&expert_stream_, cudaStreamNonBlocking), "a stream", err))
         return false;
@@ -375,22 +372,23 @@ bool Stage::reset(std::string& err) {
     logits_row_ = -1;
     std::vector<core::DeviceRegion> r;
     running_state(r);
+    leaving_.before_write(r);
     for (const core::DeviceRegion& x : r)
-        if (x.bytes > 0 && !good(cudaMemsetAsync(x.dev, 0, x.bytes, stream_), "clearing the state", err)) return false;
+        if (!good(cudaMemsetAsync(x.dev, 0, x.bytes, stream_), "clearing the state", err)) return false;
     return true;
 }
 
+std::array<core::DeviceRegion, 2> Stage::state_of(const Layer& l) const {
+    const size_t at = static_cast<size_t>(l.state), raw = static_cast<size_t>(kRawRing) * g_.idx_dim;
+    if (l.sparse) return {{{raw_values_ + at * raw, raw * sizeof(float)}, {raw_gates_ + at * raw, raw * sizeof(float)}}};
+    const size_t ring = static_cast<size_t>(ring_cells()) * mla::row_bytes(mla::Row::fp16, g_.kv_lora, g_.rope_dim);
+    return {{{rings_ + at * ring, ring}, {nullptr, 0}}};
+}
+
 void Stage::running_state(std::vector<core::DeviceRegion>& r) const {
-    const size_t row = mla::row_bytes(mla::Row::fp16, g_.kv_lora, g_.rope_dim), ring = static_cast<size_t>(ring_cells()) * row;
-    const size_t raw = static_cast<size_t>(kRawRing) * g_.idx_dim * sizeof(float);
-    for (const Layer& l : layers_) {   // layer by layer, so that its bytes do not depend on where the cards divide the model
-        if (!l.sparse) {
-            r.push_back({rings_ + static_cast<size_t>(l.state) * ring, ring});
-        } else {
-            r.push_back({raw_values_ + static_cast<size_t>(l.state) * kRawRing * g_.idx_dim, raw});
-            r.push_back({raw_gates_ + static_cast<size_t>(l.state) * kRawRing * g_.idx_dim, raw});
-        }
-    }
+    for (const Layer& l : layers_)   // layer by layer, so that its bytes do not depend on where the cards divide the model
+        for (const core::DeviceRegion& x : state_of(l))
+            if (x.bytes > 0) r.push_back(x);
 }
 
 basalt::oldgpu::ExpertTally Stage::tally() const { return basalt::oldgpu::tally_of(experts_); }
@@ -514,6 +512,7 @@ bool Stage::attention(const Layer& l, int r0, int rows, int64_t pos0, bool cores
     add_norm(qa_, nullptr, l.q_a_norm, rows, g_.q_lora, g_.rms_eps, qan_, stream_);
     if (!dense_.run(stream_, l.q_b, qan_, qb_, rows, cores, err)) return false;
     // the rows' cells first: a row attends itself, and the rows of its piece before it
+    for (const core::DeviceRegion& x : state_of(l)) leaving_.before_write(x.dev, x.bytes);
     mla::Cache cache;
     if (l.sparse) cache = {this->cache(l.state).kv, s_.fp8_kv ? mla::Row::fp8 : mla::Row::fp16, 0};
     else cache = {rings_ + static_cast<size_t>(l.state) * ring_cells() * mla::row_bytes(mla::Row::fp16, g_.kv_lora, g_.rope_dim), mla::Row::fp16, ring_cells()};

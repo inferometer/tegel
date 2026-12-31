@@ -86,11 +86,13 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   before and 1,567 ms after.
   A chunk borrows the places its own rows need, in pieces of 512: a turn of 600 tokens in a chat takes the places of 1,024 rows, not of
   the longest chunk, so fewer experts leave the card and come back.
-  Where experts take each other's places, a prompt row's use counts 0.3 of a written token's, so a reply's own experts get on the
-  card while it is written: on an RTX 2070 turns with 64 written tokens are 1.4 % shorter, a conversation of short questions 2.6 %,
-  and no read is slower ([expert swaps](TECHNIQUES.md#7-expert-swaps-and-a-start-profile)).
-- 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime; `--vram-reserve-mib` changes it.
-  Another 244 MiB of the first card are left for a copy of the conversation's state, which only the server takes.
+  The experts on the card follow the reply: a use counts half after 24 tokens, a prompt row's 0.3 of a written token's, and the layers
+  that a token passes three times keep the share of places they start with, four of five at the most
+  ([how it was chosen](TECHNIQUES.md#7-expert-swaps-and-a-start-profile)).
+- 300 MiB of each card stay free for the desktop and other programs, as for Qwen4, not the 1 GiB of the upstream runtime;
+  `--vram-reserve-mib` changes it. The program itself takes nothing of them: on an RTX 3070 the memory in use moved by 2 MiB at most
+  after the load, in seven starts with reads of up to 33,000 tokens and 1,300 written ones each.
+  A checkpoint of a chat needs none of the card: its 244 MiB leave from where they lie ([how](TECHNIQUES.md#49-checkpoints-that-leave-from-where-the-state-lies)).
 
 `--max-context` is 32,768 unless given.
 

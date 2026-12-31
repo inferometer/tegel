@@ -57,6 +57,7 @@ public:
     bool logits(int row, HeadPart*, float* host, std::string&) { return std::copy_n(x_.data() + static_cast<size_t>(row) * kWidth, kWidth, host), true; }
     bool shortlist(int, HeadPart*, int, float, model::ShortList& out, std::string&) { return out = {}, true; }
     void running_state(std::vector<core::DeviceRegion>& r) const { r.push_back({reinterpret_cast<uint8_t*>(const_cast<int64_t*>(&state_)), sizeof state_}); }
+    core::LeavingState* leaving() const { return reinterpret_cast<core::LeavingState*>(const_cast<int64_t*>(&state_)); }   // a name, never used
     void* stream() const { return nullptr; }
     int device() const { return s_.device; }
     uint64_t kv_bytes() const { return static_cast<uint64_t>(held_) * 8; }
