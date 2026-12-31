@@ -1765,6 +1765,59 @@ void test_prompt_gdn(int HK, int HV) {
     free_all();
 }
 
+/// What the dense stages of a long prompt share between their products, against the same products each on its own: the GDN's
+/// and the shared expert's, whose operands stay in the scratch.  `first`, `second`: the formats of the two matrices that read
+/// the same rows, whose rounding is made once where they round alike.
+void test_prompt_stages(QuantFormat first, QuantFormat second, QuantFormat last, bool coarse) {
+    const std::string name = std::string("prompt stages ") + backend::quant_format_name(first) + " " + backend::quant_format_name(second) + " " + backend::quant_format_name(last) + (coarse ? ", 8 bits" : ", 16 bits");
+    inputs_of(name);
+    const int rows = 150, N = 2048, S = 128, HK = 16, HV = 32, V = HV * S, C = (2 * HK + HV) * S, F = 512;
+    ext::PromptProductsArgs sizes{512, 512, V};
+    sizes.dense8 = coarse, sizes.gdn_chunks = sizes.bf16_cores = true;
+    if (!ops->prompt_products(*device, sizes).ok()) return;
+    ext::cuda::prompt_arithmetic(true);
+    const float* const x = dev(randn(static_cast<size_t>(rows) * N));
+    const auto alone = [&](const Mat& w, const float* from) {
+        float* to = dev_zero<float>(static_cast<size_t>(rows) * static_cast<size_t>(w.d.rows));
+        ext::LinearPlan p;
+        p.weight = w.d, p.in_cols = static_cast<int>(w.d.cols), p.out_rows = static_cast<int>(w.d.rows);
+        ext::LinearArgs a;
+        a.x = from, a.out = to, a.rows = rows, a.stream = bstream();
+        run(ops->linear(*device, p, a), "a product on its own");
+        return fetch(to, static_cast<size_t>(rows) * static_cast<size_t>(w.d.rows));
+    };
+    {
+        const auto qkv = mat(first, C, N), gate = mat(second, V, N), out = mat(last, N, V), al = mat(QuantFormat::BF16, HV, N), be = mat(QuantFormat::BF16, HV, N),
+                   conv = mat(QuantFormat::F32, C, 4, 0.5f);
+        ext::GdnPlan p;
+        p.qkv = qkv->d, p.gate = gate->d, p.out = out->d, p.alpha = al->d, p.beta = be->d, p.conv = conv->d;
+        p.norm_w = dev(randn(S)), p.dt_bias = dev(randn(HV)), p.ssm_a = dev(std::vector<float>(HV, -0.07f));
+        p.n_embd = N, p.conv_channels = C, p.k_heads = HK, p.v_heads = HV, p.state_size = S, p.conv_kernel = 4, p.eps = 1e-6f;
+        const uint64_t sb = ext::gdn_scratch_bytes(rows, C, HV, S);
+        ext::GdnArgs a;
+        float* const scr = reinterpret_cast<float*>(dev_zero<uint8_t>(sb));
+        a.x = x, a.out = dev_zero<float>(static_cast<size_t>(rows) * N), a.state = dev(randn(static_cast<size_t>(S * HV * S + C * 3), 0.1f)), a.rows = rows;
+        a.scratch = {scr, sb}, a.stream = bstream();
+        run(ops->gdn_chunk(*device, p, a), "gdn of a prompt");
+        const float* const z = scr + static_cast<size_t>(rows) * C;
+        bits(name + ", gdn gate", fetch(z, static_cast<size_t>(rows) * V), alone(*gate, x));
+    }
+    {
+        const auto gate = mat(first, F, N), up = mat(second, F, N), down = mat(last, N, F), gv = mat(QuantFormat::BF16, 1, N);
+        ext::SharedExpertGatedPlan p;
+        p.gate = gate->d, p.up = up->d, p.down = down->d, p.gate_vec = gv->d, p.n_embd = N, p.n_ff = F;
+        const uint64_t sb = ext::shared_expert_scratch_bytes(rows, F);
+        ext::SharedExpertGatedArgs a;
+        float* const scr = reinterpret_cast<float*>(dev_zero<uint8_t>(sb));
+        a.x = x, a.out = dev_zero<float>(static_cast<size_t>(rows) * N), a.gate = dev_zero<float>(rows), a.rows = rows, a.scratch = {scr, sb}, a.stream = bstream();
+        run(ops->shared_expert_gated(*device, p, a), "shared expert of a prompt");
+        const float* const u = scr + static_cast<size_t>(rows) * F;
+        bits(name + ", shared up", fetch(u, static_cast<size_t>(rows) * F), alone(*up, x));
+    }
+    ext::cuda::prompt_arithmetic(false);
+    free_all();
+}
+
 void test_prompt_products(bool coarse) {
     const int rows = 130, cols = 2048, outs = 256, most = 2048;
     const bool covered = 10 * device->caps().cc_major + device->caps().cc_minor >= basalt::prefill::mmq::kLeastCc;
@@ -2930,6 +2983,11 @@ int main(int argc, char** argv) {
     test_hc_chunk_half();
     test_prompt_hc_half();
     test_prompt_bf16_cores();
+    for (const bool coarse : {false, true}) {
+        test_prompt_stages(QuantFormat::Q5_K, QuantFormat::Q5_K, QuantFormat::Q5_K, coarse);
+        test_prompt_stages(QuantFormat::IQ4_XS, QuantFormat::Q8_0, QuantFormat::Q6_K, coarse);   // two formats that round alike
+        test_prompt_stages(QuantFormat::Q5_K, QuantFormat::Q8_0, QuantFormat::IQ4_XS, coarse);   // and two that do not
+    }
     test_prompt_gdn(16, 32);
     test_prompt_gdn(8, 24);
     test_row_products();

@@ -232,9 +232,9 @@ Result prompt_product(cudaStream_t stream, const detail::MatView& w, const float
                       const detail::MatView* before) {
     Products& p = *products_here();
     const int type = static_cast<int>(w.fmt);
-    // the activations' layout goes by the weights' format
+    // the activations' layout goes by the weights' format, and formats of one layout round alike
     void* low = p.size.dense8 ? nullptr : p.low;
-    const bool kept = before != nullptr && prompt_covers(*before, rows) && before->fmt == w.fmt && before->cols == w.cols;
+    const bool kept = before != nullptr && prompt_covers(*before, rows) && before->cols == w.cols && mmq::activation_layout(static_cast<int>(before->fmt)) == mmq::activation_layout(type);
     if (!kept) mmq::quantize(x, nullptr, p.activations, type, w.cols, w.cols, rows, stream, low);
     mmq::Product m;
     m.w = w.data;

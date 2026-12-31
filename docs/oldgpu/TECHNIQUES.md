@@ -1296,6 +1296,9 @@ has the same bits beside any others, in any block and on any card of a run.
   arithmetic of the kernels it replaces, so the bits are the same. Measured, RTX 3070, 8,192 tokens, synced stages: GDN 0.058 to
   0.052 ms a token, the read 3,241 to 3,279 and 3,304 tok/s. The row form of GTX cards keeps its passes: it reads the projections
   while it writes its output, so there is no second buffer for convolved rows.
+- **Rows rounded once:** the matrices of q, k, v and of the gate read the same rows, and so do the shared expert's gate and up matrices. The
+  second product now takes the codes the first one's rows were rounded to, where both formats round alike. Every card, same bits (tests: each
+  product on its own). Not timed yet.
 - **The 27B** reads prompts with it too (`src/models/qwen35/oldgpu/stage.cpp`; its buffers hold the history by row and the two
   gates in one row, which the kernel's arguments name), on runs whose cards all have FP16 tensor cores. Kernels alone, its layer
   of 512 rows on an RTX A4000 at 140 W: 224.9 us in chunks against 185.7 (inputs) + 585.5 (scan) of the row form. In the engine

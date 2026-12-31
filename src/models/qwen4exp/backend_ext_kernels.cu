@@ -560,7 +560,7 @@ Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
     float* alpha_buf = y_buf + rows * V;
     float* beta_buf = alpha_buf + rows * HV;
     if (Result r = cuda::gemm(stream, qkv, args.x, qkv_buf, rows, "gdn qkv"); !r.ok()) return r;
-    if (Result r = cuda::gemm(stream, gate, args.x, z_buf, rows, "gdn gate"); !r.ok()) return r;
+    if (Result r = cuda::gemm(stream, gate, args.x, z_buf, rows, "gdn gate", &qkv); !r.ok()) return r;
     if (Result r = cuda::gemm(stream, alpha, args.x, alpha_buf, rows, "gdn alpha"); !r.ok()) return r;
     if (Result r = cuda::gemm(stream, beta, args.x, beta_buf, rows, "gdn beta"); !r.ok()) return r;
     unsigned conv_blocks = 0, norm_blocks = 0, close_blocks = 0;
@@ -806,7 +806,7 @@ Result shared_expert_gated_op(backend::Device&, const SharedExpertGatedPlan& pla
     if (!grid_blocks(rows * F, kThreads, act_blocks, e, "shared_expert_gated")) return e;
     if (!grid_blocks(rows * N, kThreads, out_blocks, e, "shared_expert_gated")) return e;
     if (Result r = cuda::gemm(stream, gate, args.x, h, rows, "shared gate"); !r.ok()) return r;
-    if (Result r = cuda::gemm(stream, up, args.x, u, rows, "shared up"); !r.ok()) return r;
+    if (Result r = cuda::gemm(stream, up, args.x, u, rows, "shared up", &gate); !r.ok()) return r;
     if (Result r = cuda::gemm(stream, gv, args.x, g, rows, "shared gate_vec"); !r.ok()) return r;
     swiglu_kernel<<<act_blocks, kThreads, 0, stream>>>(h, u, rows * F);
     if (Result r = cuda::gemm(stream, down, h, args.out, rows, "shared down"); !r.ok()) return r;
