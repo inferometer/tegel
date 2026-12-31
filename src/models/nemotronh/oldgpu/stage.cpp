@@ -21,8 +21,8 @@ using basalt::oldgpu::ExpertShape, basalt::oldgpu::RowExperts, basalt::oldgpu::k
 namespace {
 
 constexpr int kF32 = 0;
-// How experts take each other's places (TECHNIQUES.md 7): a use counts half after 24 tokens, a prompt's row 0.3 of a written token.
-constexpr double kUseHalfLife = 24.0;
+// How experts take each other's places (TECHNIQUES.md 7): a use counts half after 32 tokens, a prompt's row 0.3 of a written token.
+constexpr double kUseHalfLife = 32.0;
 constexpr double kPromptUse = 0.3;
 
 bool good(cudaError_t e, const char* what, std::string& err) {
