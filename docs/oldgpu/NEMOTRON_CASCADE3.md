@@ -211,3 +211,26 @@ Up to 0.16.0, a file whose expert layers mix Q4_0 with other types could write w
 that mixes MXFP4 with others on every card: where the link takes more than 0.4 ms for an expert, one that came onto the card
 while a reply was written was read in the wrong order. The file that setup offers has Q4_0 in every expert layer and was not
 hit. Files whose dense matrices are not all Q8_0 are refused at the start, so they were not hit either.
+
+## Reading a prompt on a GTX 1080
+
+Where the time went, from a trace of 8,000 tokens read cold on 0.17.0 (a traced run is not a speed): the card computed for 94 % of the time, so
+the link was not the limit. Of 9.2 s, the Q8_0 matrices of the Mamba layers and the shared expert took 3.1 s, the experts 2.0, attention 1.9.
+
+GTX 1080 8 GB (PCIe 3.0 x8), Ryzen 5 3600XT, context 36,864, FP16 K/V, no drafts, each prompt read cold, order new, old, old, new:
+
+| | da1864799 | 703389691 |
+|---|---|---|
+| 8,000 tokens | 8,536 and 8,506 ms | 7,412 and 7,392 ms |
+| 16,000 tokens | 20,678 and 20,554 ms | 18,446 and 18,434 ms |
+| 94 tokens written after the 16,000 | 39.7 and 39.6 tok/s | 38.7 and 38.6 tok/s |
+| a turn of 300 new tokens behind 8,000 | 1,006 and 1,006 ms | 1,019 and 1,022 ms |
+| the next one | 974 and 974 ms | 942 and 941 ms |
+| 256 tokens written after 2,048 | 46.4 and 46.1 tok/s | 46.2 and 46.1 tok/s |
+
+The same tokens, and the same logits after 12,000. A reply right after a long prompt is written 2.5 % slower, probably because a chunk of 8,192 rows borrows the
+places of 292 experts and one of 4,096 those of 172, and they come back while it is written. What changed: chunks of 8,192 rows
+([6](TECHNIQUES.md#6-longer-chunks-where-the-link-is-the-limit)), products of 2,048 rows, Q8_0 products that share their weights between 64 rows
+([13](TECHNIQUES.md#13-integer-products-for-prompts)), a sum of experts that keeps its places in registers
+([35](TECHNIQUES.md#35-small-tables-on-the-card-not-in-host-memory)), a router product with shared reads, and the squared ReLU inside the
+rounding. RTX cards have not been timed with it.

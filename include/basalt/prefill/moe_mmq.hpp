@@ -46,8 +46,9 @@ int activation_layout(int ggml_type);
 /// q8_1 activations for MMQ against weights of `ggml_type`: row i of the output is row ids[i] of x (or row i when
 /// ids is null); `x` has `ld` floats per row.  With `xq_low` the codes have 16 bits, 256 times
 /// finer: xq takes their high halves and xq_low, as large, the low ones, for Product::xq_low (not for Q2_K and MXFP8).
+/// With `relu2` the values rounded are max(x, 0)^2, x staying as it is (8-bit codes, not for MXFP8).
 void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows,
-              void* stream, void* xq_low = nullptr);
+              void* stream, void* xq_low = nullptr, bool relu2 = false);
 
 /// Rows ids[0..rows) of `xq` (`src_rows` rows quantized for MMQ, `cols` values each) into `dst` as `rows` rows: the same
 /// bytes `quantize` writes when given those ids.

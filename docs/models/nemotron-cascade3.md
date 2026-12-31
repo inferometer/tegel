@@ -68,7 +68,7 @@ How it works:
 
 - The dense weights (1.96 GB) and the state are on the card; the token table is read from the pack in RAM. What VRAM is left
   holds routed experts, the most used ones; the others are kept in page-locked RAM, 16.5 GB for all of them.
-- A prompt is read in chunks of 4096 rows, or of the length `--prefill` gives (same tokens with 4,096, 3,584 and 1,536, 15,000 tokens read). Experts that are not on the card are uploaded for the chunk. For a decoded row the
+- A prompt is read in chunks of 8,192 rows on one card and 4,096 on two, or of the length `--prefill` gives (same tokens with 4,096, 3,584 and 1,536, 15,000 tokens read, and with 8,192 and 4,096, 26,000 read). Experts that are not on the card are uploaded for the chunk. For a decoded row the
   CPU computes most of them.
 - The buffers of a chunk over 512 rows lie in places that hold experts the rest of the time. On two RTX 3070 8 GB (120 W each, PCIe 3.0 x16,
   context 8,192) that made room for 2,098 instead of 1,785 of the 2,944 experts and wrote 4 % faster, with the same output (commit e65fc3b5d, two runs each):

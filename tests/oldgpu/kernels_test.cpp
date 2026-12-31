@@ -78,8 +78,8 @@ void router(int n, int k) {
     check(chosen && worst < 1e-6, "router, " + std::to_string(k) + " of " + std::to_string(n) + ": choices in order, weights to " + std::to_string(worst));
 }
 
-void pairs_sum() {
-    const int rows = 5, k = 8, width = 2304;
+void pairs_sum(int k) {
+    const int rows = 5, width = 2304;
     const size_t values = static_cast<size_t>(rows) * k * width;
     const std::vector<float> e = normal(values), w = normal(static_cast<size_t>(rows) * k);
     std::vector<uint8_t> off(static_cast<size_t>(rows) * k);
@@ -98,7 +98,7 @@ void pairs_sum() {
     Dev<float> de(card), dw(w), out(want.size());
     Dev<uint8_t> doff(off);
     combine_pairs(de.p, host, doff.p, dw.p, rows, k, width, out.p, nullptr);
-    check(out.host() == want, "pairs on the card and in host memory sum to the host's bits");
+    check(out.host() == want, "pairs on the card and in host memory sum to the host's bits, " + std::to_string(k) + " a row");
     cudaFreeHost(host);
 }
 
@@ -144,6 +144,23 @@ void a_table_from_the_host() {
         cudaFreeHost(host);
     }
     check(equal, "tables of 1 to 70,001 words from host memory, and nothing behind them");
+}
+
+void relu2_while_rounding() {
+    const int rows = 37, width = 1856;
+    const std::vector<float> x = normal(static_cast<size_t>(rows) * width);
+    std::vector<float> h = x;
+    for (float& v : h) v = v > 0.0f ? v * v : 0.0f;
+    const Dev<float> dx(x), dh(h);
+    bool equal = true;
+    for (const int type : {2, 8, 10, 12}) {   // Q4_0, Q8_0, Q2_K and Q4_K: a type of every layout
+        const std::vector<uint8_t> none(prefill::mmq::q8_bytes(rows, width));
+        const Dev<uint8_t> once(none), apart(none);
+        prefill::mmq::quantize(dx.p, nullptr, once.p, type, width, width, rows, nullptr, nullptr, true);
+        prefill::mmq::quantize(dh.p, nullptr, apart.p, type, width, width, rows, nullptr);
+        equal &= once.host() == apart.host() && once.host() != none;
+    }
+    check(equal, "hidden rows squared while they are rounded: the codes of rows squared before");
 }
 
 /// Rows of random codes with scales of about 0.01: hidden values reach thousands, and a sum of 32 is beyond FP16.
@@ -362,9 +379,10 @@ int main() {
         cudaSetDevice(d);
         std::printf("%s (sm_%d%d)\n", p.name, p.major, p.minor);
         router(512, 10), router(128, 6);
-        pairs_sum();
+        for (const int k : {3, 4, 6, 8}) pairs_sum(k);
         rows_from_the_host();
     a_table_from_the_host();
+        relu2_while_rounding();
         for (const QuantFormat f : kTypes) {
             experts(f, f, true, {});
             if (f != QuantFormat::NVFP4) experts(f, QuantFormat::Q8_0, false, {});

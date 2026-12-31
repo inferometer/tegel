@@ -65,11 +65,12 @@ inline void add_matrix(RowFile& file, int type, uint64_t bytes) {
 /// One card's products.
 class Dense {
 public:
-    static constexpr int kPiece = 512;   ///< rows a prompt product takes at once
+    static constexpr int kPiece = 512;   ///< rows a prompt product takes at once, where Room::piece says no other number
 
     /// What the matrices ask of the buffers.
     struct Room {
         int rows = 0;         ///< the most rows of a prompt chunk's product
+        int piece = kPiece;   ///< of them at once: more fill a card's last round of tiles better, and take 8-bit rows for so many
         int n_in = 0;         ///< the widest matrix
         bool half = false;    ///< FP16 rows
         bool codes = false;   ///< 8-bit rows
@@ -117,7 +118,7 @@ private:
     /// run() without the matrix's scales, but for `by`, which a product that applies it itself sets to 1.
     bool multiply(cudaStream_t s, const Matrix& m, const float* x, float* out, int rows, bool cores, std::string& err, bool same_x, int64_t ld_out, float& by);
     bool half_cores_ = false;
-    int rows_ = 0;                                   ///< that the codes hold
+    int rows_ = 0, piece_ = kPiece;                  ///< that the codes hold, and a product takes at once
     uint16_t* half_ = nullptr;
     void *codes_ = nullptr, *codes_low_ = nullptr;   ///< the rows' codes, and the low bytes of 16-bit ones
     float* sums_ = nullptr;                          ///< q8_by_column's

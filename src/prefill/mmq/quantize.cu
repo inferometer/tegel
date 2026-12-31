@@ -28,8 +28,8 @@ static __device__ __forceinline__ void mmq_q16(const float v, signed char & high
 // keep the sum of their rounded values times it.  Row i of the output is row ids[i] of the input (row i without `ids`).
 // With `kWide` a value's code has 16 bits, 256 times finer against the scale as stored: `vy` takes the high halves, rounded
 // to nearest, `vlow` the low ones, both signed.  The low block stores the code's own scale, or where the scale is FP16 and
-// comes with a rounded sum, what that rounding lost.
-template <mmq_q8_1_ds_layout ds_layout, bool kWide>
+// comes with a rounded sum, what that rounding lost.  With `kRelu2` the values are max(x, 0)^2.
+template <mmq_q8_1_ds_layout ds_layout, bool kWide, bool kRelu2>
 static __global__ void quantize_mmq_q8_1(
         const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy, void * __restrict__ vlow,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -63,6 +63,11 @@ static __global__ void quantize_mmq_q8_1(
 
     const int64_t ib0 = blockIdx.z*((int64_t)gridDim.x*gridDim.y*blockDim.x/QK8_1); // first block of channel
     const int64_t ib  = ib0 + k_block*ne1 + blockIdx.x;
+
+    if constexpr (kRelu2) {
+        xi.x = fmaxf(xi.x, 0.0f), xi.y = fmaxf(xi.y, 0.0f), xi.z = fmaxf(xi.z, 0.0f), xi.w = fmaxf(xi.w, 0.0f);
+        xi.x *= xi.x, xi.y *= xi.y, xi.z *= xi.z, xi.w *= xi.w;
+    }
 
     uint32_t most = max(max(magnitude_bits(xi.x), magnitude_bits(xi.y)), max(magnitude_bits(xi.z), magnitude_bits(xi.w)));
 
@@ -149,9 +154,10 @@ static __global__ void quantize_mmq_q8_1(
 void quantize_mmq_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy, void * vlow, const ggml_type type_x,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream, const bool relu2) {
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
+    GGML_ASSERT(!relu2 || vlow == nullptr);
 
     // ne1 tends to assume the highest values, therefore use it as the "x" dimension of the CUDA grid:
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
@@ -159,11 +165,14 @@ void quantize_mmq_q8_1_cuda(
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
     auto launch = [&](auto layout_tag) {
         constexpr mmq_q8_1_ds_layout L = decltype(layout_tag)::value;
-        if (vlow == nullptr) {
-            quantize_mmq_q8_1<L, false><<<num_blocks, block_size, 0, stream>>>(
+        if (relu2) {
+            quantize_mmq_q8_1<L, false, true><<<num_blocks, block_size, 0, stream>>>(
+                x, ids, vy, nullptr, ne00, s01, s02, s03, ne0, ne1, ne2);
+        } else if (vlow == nullptr) {
+            quantize_mmq_q8_1<L, false, false><<<num_blocks, block_size, 0, stream>>>(
                 x, ids, vy, nullptr, ne00, s01, s02, s03, ne0, ne1, ne2);
         } else if constexpr (L != MMQ_Q8_1_DS_LAYOUT_D2S6) {
-            quantize_mmq_q8_1<L, true><<<num_blocks, block_size, 0, stream>>>(
+            quantize_mmq_q8_1<L, true, false><<<num_blocks, block_size, 0, stream>>>(
                 x, ids, vy, vlow, ne00, s01, s02, s03, ne0, ne1, ne2);
         } else {
             GGML_ABORT("quantize_mmq_q8_1: no 16-bit codes for this format");

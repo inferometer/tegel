@@ -67,13 +67,16 @@ private:
     model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
 
-    static constexpr int kChunk = 4096;   ///< a prompt's rows at a time
+    static constexpr int kChunk = 4096, kLongChunk = 8192;   ///< a prompt's rows at a time: where two cards take turns, and on one card
+    /// Without --prefill: every chunk brings most of the experts off the card up again, so one card reads a long prompt in fewer;
+    /// a second card would wait longer for its first rows.
+    static int usual_chunk(size_t cards) { return cards > 1 ? kChunk : kLongChunk; }
 
     Pack pack_;
     model::ModelDesc desc_;
     platform::MappedFile map_;
     int64_t context_ = 0;
-    int chunk_ = kChunk;
+    int chunk_ = 0;
     basalt::oldgpu::DecodeWindows windows_;   ///< rows a drafted window may hold (--spec), and one of copies
     std::unique_ptr<Stage> first_;
     std::unique_ptr<basalt::oldgpu::SecondStage<Stage>> second_;

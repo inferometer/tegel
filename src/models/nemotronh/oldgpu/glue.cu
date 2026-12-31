@@ -47,29 +47,38 @@ __global__ void add_kernel(float* __restrict__ x, const float* __restrict__ a, c
         x[i] += b ? a[i] + b[i] : a[i];
 }
 
-/// A warp an output, for J rows; lane l takes the neighbours 4l..4l + 3 of every 128 values.
-template <int J>
+/// A warp O outputs of J rows, so that they share their reads; lane l takes the neighbours 4l..4l + 3 of every 128 values.
+template <int O, int J>
 __global__ void f32_kernel(const float* __restrict__ w, int n_out, int n_in, const float* __restrict__ x, int first, float* __restrict__ out) {
-    const int o = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (o >= n_out) return;
+    const int o0 = (blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5)) * O, lane = threadIdx.x & 31;
+    if (o0 >= n_out) return;
     const size_t r0 = static_cast<size_t>(first) + static_cast<size_t>(blockIdx.y) * J;
-    const float4* wr = reinterpret_cast<const float4*>(w + static_cast<size_t>(o) * n_in) + lane;
-    float acc[J];
+    const float4* const wr = reinterpret_cast<const float4*>(w + static_cast<size_t>(o0) * n_in) + lane;
+    const float4* const xr = reinterpret_cast<const float4*>(x + r0 * n_in) + lane;
+    float acc[O][J];
 #pragma unroll
-    for (int j = 0; j < J; ++j) acc[j] = 0.0f;
-    for (int b = 0; b < n_in / 4; b += 32) {
-        const float4 a = wr[b];
+    for (int o = 0; o < O; ++o)
 #pragma unroll
-        for (int j = 0; j < J; ++j) {
-            const float4 v = reinterpret_cast<const float4*>(x + (r0 + j) * n_in)[b + lane];
-            acc[j] = fmaf(a.w, v.w, fmaf(a.z, v.z, fmaf(a.y, v.y, fmaf(a.x, v.x, acc[j]))));
+        for (int j = 0; j < J; ++j) acc[o][j] = 0.0f;
+    const int row = n_in / 4;
+    for (int b = 0; b < row; b += 32) {
+        float4 v[J];
+#pragma unroll
+        for (int j = 0; j < J; ++j) v[j] = xr[j * row + b];
+#pragma unroll
+        for (int o = 0; o < O; ++o) {
+            const float4 a = wr[o * row + b];
+#pragma unroll
+            for (int j = 0; j < J; ++j) acc[o][j] = fmaf(a.w, v[j].w, fmaf(a.z, v[j].z, fmaf(a.y, v[j].y, fmaf(a.x, v[j].x, acc[o][j]))));
         }
     }
 #pragma unroll
-    for (int j = 0; j < J; ++j) {
-        const float s = warp_sum(acc[j]);
-        if (lane == 0) out[(r0 + j) * n_out + o] = s;
-    }
+    for (int o = 0; o < O; ++o)
+#pragma unroll
+        for (int j = 0; j < J; ++j) {
+            const float s = warp_sum(acc[o][j]);
+            if (lane == 0) out[(r0 + j) * n_out + o0 + o] = s;
+        }
 }
 
 unsigned value_blocks(int64_t n) { return static_cast<unsigned>(std::min<int64_t>((n + kThreads - 1) / kThreads, 65535)); }
@@ -98,12 +107,13 @@ void add(float* x, const float* a, const float* b, int64_t n, void* stream) {
 void f32_rows(const float* w, int n_out, int n_in, const float* x, int rows, float* out, void* stream) {
     if (rows <= 0) return;
     if (n_in % 128 != 0) throw std::runtime_error("nemotronh f32_rows: unsupported width");
-    constexpr int J = 4;
+    constexpr int O = 4, J = 8;
+    if (n_out % O != 0) throw std::runtime_error("nemotronh f32_rows: unsupported number of outputs");
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
-    const unsigned blocks = static_cast<unsigned>((n_out + kThreads / 32 - 1) / (kThreads / 32));
+    const auto blocks = [&](int o) { return static_cast<unsigned>((n_out / o + kThreads / 32 - 1) / (kThreads / 32)); };
     const int groups = rows / J, rest = rows % J;
-    if (groups > 0) f32_kernel<J><<<dim3(blocks, static_cast<unsigned>(groups)), kThreads, 0, s>>>(w, n_out, n_in, x, 0, out);
-    if (rest > 0) f32_kernel<1><<<dim3(blocks, static_cast<unsigned>(rest)), kThreads, 0, s>>>(w, n_out, n_in, x, groups * J, out);
+    if (groups > 0) f32_kernel<O, J><<<dim3(blocks(O), static_cast<unsigned>(groups)), kThreads, 0, s>>>(w, n_out, n_in, x, 0, out);
+    if (rest > 0) f32_kernel<1, 1><<<dim3(blocks(1), static_cast<unsigned>(rest)), kThreads, 0, s>>>(w, n_out, n_in, x, groups * J, out);
     launched("f32_rows");
 }
 
