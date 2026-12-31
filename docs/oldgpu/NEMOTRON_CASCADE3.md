@@ -124,6 +124,28 @@ of two cards in the same PC (Ryzen 5 3600XT). Prompts read cold, one card alone,
 The first column's two rows for the RTX 3070 are from another day's runs. A turn of 300 new tokens takes 0.48 s on the RTX 3070 with either
 of the last two rules, and took 0.89 s before the CPU had a share.
 
+## Experts that follow the reply
+
+A use of an expert counts half after 32 tokens, not 300, and a prompt's row 0.3 of a written token's; up to 24 experts are on their way to the card
+beside written tokens, not 4, and straight from page-locked RAM ([TECHNIQUES.md](TECHNIQUES.md#7-expert-swaps-and-a-start-profile)). A card leaves 300 MiB
+free, not 512, and a chat's checkpoints need no copy on it. GTX 1080 8 GB (PCIe 3.0 x8), Ryzen 5 2600, FP16 K/V, context 36,864, `--spec 0`, greedy,
+one start each in the order old, new, new, old, the same text in all four:
+
+| | da1864799 | 73a72c83b |
+|---|---|---|
+| experts on the card, of 2,944 | 865 | 914 |
+| 2,001 tokens read cold | 2,184 and 2,144 ms | 2,118 and 2,124 ms |
+| 256 tokens written after them | 24.0 and 23.5 ms a token | 18.9 and 18.9 |
+| a turn of 170 new tokens behind that reply | 684 and 673 ms | 682 and 665 ms |
+| 128 tokens written after it | 22.3 and 22.1 ms a token | 18.4 and 18.4 |
+| 16,001 tokens read cold | 20,815 and 20,806 ms | 20,878 and 20,871 ms |
+| 256 tokens written after them | 25.0 and 24.7 ms a token | 20.1 and 20.1 |
+| a turn of 1,949 new tokens behind that reply | 3,869 and 3,855 ms | 3,843 and 3,854 ms |
+| 128 tokens written after it | 26.0 and 25.5 ms a token | 21.0 and 21.0 |
+
+Of the experts that a written token uses, 46 to 55 % were on the card before, 69 to 78 % now. The memory in use moved by 2 MiB between the
+load and the end of these runs, so the program takes nothing of the 300 MiB; 285 were free. RTX cards have the same settings and have not been timed with them.
+
 ## Experts by columns on cards without tensor cores
 
 The routed experts (Q4_0) and the shared expert (Q8_0) end in a squared ReLU: 88.8 % and 86.1 % of their hidden values are zero when a token

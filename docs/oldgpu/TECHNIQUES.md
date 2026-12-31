@@ -325,8 +325,26 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   With the smaller reserve and the checkpoints of [49](#49-checkpoints-that-leave-from-where-the-state-lies) as well (fc5006e86 against 0.16.0,
   the same card and power, one quiet run a side, 257 or 258 tokens written, the same texts): after 5,070 tokens 35.7 to 43.1 tok/s, after
   20,239 32.7 to 40.6, after 32,915 30.7 to 38.7; 71 to 75 % of a token's experts were found on the card before, 84 to 86 % now.
-  Other models by the same replay: Nemotron would miss 7 of its experts a token in place of 17 with a short memory (not timed, not
-  set); NemoChonk gains nothing over its 80 tokens; Qwen4 and Flash-Next have used 25 since their first releases (their own tier).
+  Other models by the same replay: NemoChonk gains nothing over its 80 tokens; Qwen4 and Flash-Next have used 25 since their first
+  releases (their own tier).
+- **A short memory (Nemotron, 32 tokens, a prompt's row 0.3):** a GTX 1080 writes 20 % faster, with the smaller reserve and 49 included
+  ([times](NEMOTRON_CASCADE3.md#experts-that-follow-the-reply)). It passes every layer once, so `passes` stays empty. Chosen by the same replay on its own
+  routing (calculated; two cold reads of 2,001 and 16,203 tokens, two turns, 602 tokens written after them, 874 places; the engine's own count was
+  within one point of hits of it):
+
+  | A use counts half after | Experts missed of a token's 138 | Uploads a token |
+  |---|---|---|
+  | 300 tokens, 4 at a time, a prompt's row 1.0 (before) | 70.7 | 8.8 |
+  | 300, 24 at a time, 0.3 | 57.3 | 6.1 |
+  | 80 | 43.7 | 6.5 |
+  | 48 | 40.8 | 8.7 |
+  | **32** | 39.2 | 11.1 |
+  | 24 | 39.0 | 14.0 |
+  | 16 | 38.6 | 18.6 |
+  | the best there can be, the future known | 16.5 | 12.0 |
+
+  32 and not 24, because an upload of 5.6 MB takes 0.86 ms of a PCIe 3.0 x8 link (calculated) and the last 3 save nothing. Experts streamed for
+  1,000 rows of a long read: 543 or 544 with every rule.
 - **A straight copy from page-locked RAM (every model, also PolyStrata's way):** an expert that takes a place beside written tokens is read by the
   bus where it lies. It used to pass through a page-locked buffer first, so each one read RAM twice and wrote it once, beside the CPU's
   own experts. One that lies in the file, or in RAM that is not locked, still goes through a buffer: `core::ExpertUploads`.
