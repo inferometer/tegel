@@ -9,6 +9,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <type_traits>
 #include "basalt/log.hpp"
 
 #define MMQ_ITER_K             256
@@ -560,6 +561,16 @@ static constexpr __device__ bool mmq_tile_built(ggml_type type, int J, bool fall
     return config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, wide, mmq_arch_smem) <= mmq_arch_smem;
 }
 
+// The rows of the narrowest tile that a kernel with J rows of activations a tile runs in place of its own for an expert's last rows, which
+// seldom fill one; J where it runs only its own.  An sm_75 card loses more in full tiles than the 32 rows bring.
+static constexpr __device__ int mmq_least_rows(const int J, const bool has_x_ptrs) {
+#if defined(BASALT_TEGEL_OLDGPU) && defined(__CUDA_ARCH__)
+    return has_x_ptrs && J == 128 && !mmq_on_dp4a ? (__CUDA_ARCH__ >= 800 ? 32 : 64) : J;
+#else
+    return J;
+#endif
+}
+
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
 // The flat path uses `x` and channel/sample strides. The per-expert path loads a matrix base from `x_ptrs`; that generic
@@ -788,10 +799,17 @@ static __global__ void mul_mat_q(
             offset_x += fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
         }
 
-        mul_mat_q_process_tile<type, J, fallback, wide>
-            (xp, offset_x, y, y_low, offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup,
-             stride_row_x, ncols_y, stride_col_dst,
-             tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, fixup);
+        // The rows of a tile are ids_dst_shared's first: a narrower one takes the last rows of an expert in the same launch.
+        const auto process = [&](auto rows) {
+            mul_mat_q_process_tile<type, decltype(rows)::value, fallback, wide>
+                (xp, offset_x, y, y_low, offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup,
+                 stride_row_x, ncols_y, stride_col_dst,
+                 tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, fixup);
+        };
+        constexpr int least = mmq_least_rows(J, has_x_ptrs);
+        if (least < J && tile_y_max_j < least) process(std::integral_constant<int, least>{});
+        else if (least < J && tile_y_max_j < 64) process(std::integral_constant<int, 64 < J && least < J ? 64 : J>{});
+        else process(std::integral_constant<int, J>{});
 
         if (fixup) {
             return;
