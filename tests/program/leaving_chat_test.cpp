@@ -180,6 +180,7 @@ struct Chat {
         must(in, "the state back: " + err);
         must(s.running_restored(at, state.data()), "the state back");
         must(s.set_history(text.data(), at), "the tokens before it");
+        where = {};
         must(s.running_state(at, true, where), "the state again");   // its head tells of the restored one now
     }
 };
