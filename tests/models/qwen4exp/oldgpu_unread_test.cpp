@@ -5,7 +5,8 @@
 //   qwen4exp_unread_test [IDS.txt] --model PACK --max-context 36864 [--gpu 0 --kv int8 --mtp FILE --max-running 2 ...]
 //
 // IDS.txt: token ids of a text, else made-up ones. The other words are the program's own flags; it needs the model and an old card.
-// The lines that begin with "bits" are the same for two programs with the same output; diff those of two builds.
+// The lines that begin with "bits" are the same for two programs with the same output, those with "places" for two that keep the same
+// experts on the card; diff those of two builds.
 // The program starts as a server does; serve() below stands where the server's own is (oldgpu_session.cpp).
 #include "models/qwen4exp/oldgpu_session.hpp"
 
@@ -150,8 +151,9 @@ Seen cold(Conversation& c, int n, bool unread, bool aside, const std::string& na
     const auto after = c.expert_counts();
     s.of.push_back(cells_of(c, name));
     const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    std::printf("time %s: read %.0f ms, %d written with all their logits copied %.0f ms, %.1f %% of their experts on the card\n", name.c_str(), ms(t0, t1), kWritten, ms(t2, t3),
-                100.0 * static_cast<double>(after.hits - before.hits) / static_cast<double>(std::max<int64_t>(1, after.lookups - before.lookups)));
+    std::printf("places %s: %lld of %lld uses by the written tokens on the card\n", name.c_str(), static_cast<long long>(after.hits - before.hits),
+                static_cast<long long>(after.lookups - before.lookups));
+    std::printf("time %s: read %.0f ms, %d written with all their logits copied %.0f ms\n", name.c_str(), ms(t0, t1), kWritten, ms(t2, t3));
     return s;
 }
 

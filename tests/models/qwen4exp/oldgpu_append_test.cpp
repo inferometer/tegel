@@ -3,6 +3,7 @@
 #include "basalt/backend/cuda/probe.hpp"
 #include "basalt/backend/device.hpp"
 #include "basalt/models/qwen4exp/backend_ext.hpp"
+#include "basalt/models/qwen4exp/backend_ext_host.hpp"
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
 #include "models/qwen4exp/backend_ext_prompt_qsa.hpp"
