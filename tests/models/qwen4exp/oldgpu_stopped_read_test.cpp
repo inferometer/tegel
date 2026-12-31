@@ -82,7 +82,7 @@ std::vector<float> divided(basalt::model::Conversation& c, const std::vector<int
 
 namespace basalt::models::qwen4exp::oldgpu {
 
-int serve(Options&, core::ModelFile&, const core::ModelGeometry&, model::Conversation& c) {
+int serve(Options&, core::ModelFile&, const core::ModelGeometry&, model::Conversation& c, model::ConversationSlots&, int) {
     g_served = true;
     check(c.window_rows() >= kWindow, "the runtime decodes windows");
     std::vector<int32_t> tokens(1500);
