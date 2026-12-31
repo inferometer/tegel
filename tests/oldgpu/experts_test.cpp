@@ -341,14 +341,14 @@ void late_upload(const std::vector<uint8_t>& section, const std::string& path) {
     const auto row = [&](std::initializer_list<int> ids) { return b.forward(1, false, false, [&](int j) { return ids.begin()[j]; }); };
     bool ok = true;
     for (int i = 0; i < 6; ++i) ok &= row({1, 2, 3, 4}) && row({5, 6, 7, 1});   // 0 is the coldest
-    Traffic traffic, more;   // an upload takes whichever of a card's two copy engines is free (GTX 10)
+    Traffic traffic;
     constexpr int kFile = kExperts - 1, kRam = 8;
     ok &= row({kFile, 1, 2, 3});
-    traffic.to_card(), more.to_card();
+    traffic.to_card();
     ok &= row({kRam, kRam, kRam, 1});   // the file's expert sets out for the place of 0
     const bool late = !b.tier.sides()[0]->card.holds(0);
     ok &= row({kFile, kFile, 1, 2});    // and loses it to the other
-    traffic.wait(), more.wait();
+    traffic.wait();
     for (int i = 0; i < 6; ++i) ok &= row({kFile, kRam, 0, 1});
     check(late && ok, std::string("a place taken again before its expert arrived") + (late ? " " : ": the upload was not late ") + b.err);
 }
