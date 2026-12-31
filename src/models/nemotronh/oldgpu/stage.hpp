@@ -28,6 +28,7 @@ using basalt::oldgpu::Dense, basalt::oldgpu::HeadPart, basalt::oldgpu::Matrix, b
 class Stage {
 public:
     static constexpr int kPiece = Dense::kPiece;   ///< rows a mixer or the shared expert takes at once; a longer chunk's rows lie in memory the experts lend
+    static constexpr int kLongPiece = 4 * kPiece;  ///< in such a chunk, but for attention: the products' last round of tiles leaves less of a card idle
     static constexpr int kFewRows = 64;    ///< a prompt of at most this many has the bits of single rows
     /// Decoded rows, or those of a prompt of up to kFewRows tokens or of more, whichever part of it they are.
     enum class Rows { decoded, prompt, long_prompt };
@@ -127,7 +128,8 @@ private:
     struct ChunkRows {
         float *x = nullptr, *h = nullptr, *upd = nullptr, *routed = nullptr, *weights = nullptr, *pairs = nullptr, *rlog = nullptr;
         int32_t* ids = nullptr;
-        int rows = 0;
+        float *proj = nullptr, *in = nullptr, *steps = nullptr, *mix = nullptr;   ///< a piece's
+        int rows = 0, piece = 0;
         uint64_t bytes = 0;
     };
     /// The buffers of `rows` rows of a chunk from `at` on.
@@ -188,8 +190,15 @@ private:
     float *x_ = nullptr, *h_ = nullptr, *upd_ = nullptr, *routed_ = nullptr;
     float *weights_ = nullptr, *pairs_ = nullptr, *rlog_ = nullptr;
     int32_t* ids_ = nullptr;
-    // a piece's rows
+    // a piece's rows: the stage's own, or lent beside a chunk's
+    int piece_ = kPiece;
     float *proj_ = nullptr, *in_ = nullptr, *steps_ = nullptr, *mix_ = nullptr;
+    float *own_proj_ = nullptr, *own_in_ = nullptr, *own_steps_ = nullptr, *own_mix_ = nullptr;
+    struct PieceWidth {
+        size_t proj, in, steps, mix;
+    };
+    /// The floats of a row in them.
+    PieceWidth piece_width() const;
     void* parts_ = nullptr;
     int attend_rows_ = 1;                          ///< rows whose parts the scratch holds over the whole context
     float* logits_ = nullptr;

@@ -157,10 +157,16 @@ HeadPart::Head Stage::output_matrix(const Pack& p, const uint8_t* file, int wind
     return h;
 }
 
+Stage::PieceWidth Stage::piece_width() const {
+    const size_t q = static_cast<size_t>(g_.n_head) * kAttnDim, kv = static_cast<size_t>(g_.n_head_kv) * kAttnDim;
+    return {std::max({static_cast<size_t>(shape_.proj()), q, static_cast<size_t>(g_.n_ff_shexp)}), std::max(static_cast<size_t>(shape_.conv()), 2 * kv),
+            static_cast<size_t>(shape_.heads) * 2, std::max(static_cast<size_t>(shape_.inner()), q)};
+}
+
 bool Stage::buffers(std::string& err) {
     const size_t R = static_cast<size_t>(s_.chunk), P = std::min<size_t>(R, kPiece), F = std::min<size_t>(R, kFewRows), E = static_cast<size_t>(g_.n_embd);
-    const size_t k = static_cast<size_t>(g_.n_used), q = static_cast<size_t>(g_.n_head) * kAttnDim, kv = static_cast<size_t>(g_.n_head_kv) * kAttnDim;
-    const size_t inner = static_cast<size_t>(shape_.inner()), cols = static_cast<size_t>(shape_.conv());
+    const size_t k = static_cast<size_t>(g_.n_used);
+    const PieceWidth w = piece_width();
     const char* what = "the chunk's buffers";
     kv_bytes_ = static_cast<uint64_t>(n_attn_) * static_cast<uint64_t>(s_.context) * kv_row_values(g_.n_head_kv) * 2;
     if (!take(scan_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(shape_.scan_floats()), "the recurrent state", err) ||
@@ -177,12 +183,8 @@ bool Stage::buffers(std::string& err) {
     // a window's rows of the projection, which keep() reads, lie in a piece's rows behind those a decoded feed uses: 23 mixers with
     // 16 rows each fit there
     const size_t window = static_cast<size_t>(s_.window), Q = s_.window > 1 ? std::max(P, window * static_cast<size_t>(n_mamba_ + 1)) : P;
-    const size_t widest = std::max({static_cast<size_t>(shape_.proj()), q, static_cast<size_t>(g_.n_ff_shexp)});
-    if (!(take(proj_, Q * widest, what, err) &&
-          take(in_, P * std::max(cols, 2 * kv), what, err) && take(steps_, P * static_cast<size_t>(shape_.heads) * 2, what, err) &&
-          take(mix_, P * std::max(inner, q), what, err)))
-        return false;
-    window_proj_ = proj_ + window * widest;
+    if (!(take(own_proj_, Q * w.proj, what, err) && take(own_in_, P * w.in, what, err) && take(own_steps_, P * w.steps, what, err) && take(own_mix_, P * w.mix, what, err))) return false;
+    window_proj_ = own_proj_ + window * w.proj;
     if (n_attn_ > 0) {
         // a call's few rows, or as many as a fixed scratch holds of a long context
         const size_t row = attend_scratch_bytes(1, s_.context, g_.n_head_kv);
@@ -210,13 +212,20 @@ Stage::ChunkRows Stage::chunk_rows(uint8_t* at, int rows) const {
     basalt::oldgpu::ChunkBuffers part(at);
     part(c.x, R * E), part(c.h, R * E), part(c.upd, R * E), part(c.routed, R * E);
     part(c.weights, R * k), part(c.pairs, R * k * E), part(c.rlog, R * static_cast<size_t>(g_.n_expert)), part(c.ids, R * k);
+    c.piece = kPiece, c.proj = own_proj_, c.in = own_in_, c.steps = own_steps_, c.mix = own_mix_;
+    if (s_.lends && rows > kPiece) {
+        const PieceWidth w = piece_width();
+        const size_t P = static_cast<size_t>(c.piece = std::min(rows, kLongPiece));
+        part(c.proj, P * w.proj), part(c.in, P * w.in), part(c.steps, P * w.steps), part(c.mix, P * w.mix);
+    }
     c.bytes = part.bytes();
     return c;
 }
 
 void Stage::use_rows(const ChunkRows& c) {
     x_ = c.x, h_ = c.h, upd_ = c.upd, routed_ = c.routed, weights_ = c.weights, pairs_ = c.pairs, rlog_ = c.rlog, ids_ = c.ids;
-    rows_ = c.rows;
+    proj_ = c.proj, in_ = c.in, steps_ = c.steps, mix_ = c.mix;
+    rows_ = c.rows, piece_ = c.piece;
 }
 
 bool Stage::ready(int rows, std::string& err) {
@@ -272,6 +281,7 @@ bool Stage::open_experts(std::string& err) {
 Dense::Room Stage::dense_room() const {
     Dense::Room room;
     room.rows = s_.chunk;
+    if (s_.lends) room.piece = kLongPiece;
     room.need(kQ8, std::max({g_.n_embd, shape_.inner(), g_.n_ff_shexp, g_.n_head * kAttnDim}));
     room.codes = s_.least_cc >= prefill::mmq::kLeastCc;   // the weakest card decides for all
     room.columns_out = g_.n_shared > 0 && !s_.half_cores ? g_.n_embd : 0;
@@ -410,8 +420,8 @@ bool Stage::moe(const Layer& l, int rows, Rows how, std::string& err) {
         (!cores && !good(cudaMemcpyAsync(h_h_, h_, R * E * 4, cudaMemcpyDeviceToHost, stream_), "the routes", err)) ||
         !good(cudaEventRecord(routed_ev_, stream_), "the routes", err))
         return false;
-    for (int r = 0; r < rows; r += kPiece)
-        if (!shared_expert(l, h_ + static_cast<size_t>(r) * E, upd_ + static_cast<size_t>(r) * E, std::min(kPiece, rows - r), cores, err)) return false;
+    for (int r = 0; r < rows; r += piece_)
+        if (!shared_expert(l, h_ + static_cast<size_t>(r) * E, upd_ + static_cast<size_t>(r) * E, std::min(piece_, rows - r), cores, err)) return false;
     cudaError_t e;
     for (core::SpinWait wait; (e = cudaEventQuery(routed_ev_)) == cudaErrorNotReady;) wait();
     if (!good(e, "the routes", err)) return false;
@@ -444,9 +454,10 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
             if ((prompt && !stop_.go_on(stream_, err)) || !ahead(l.state + 1)) return false;   // before the next experts are sent
             continue;
         }
-        for (int r = 0; r < rows; r += kPiece) {
+        const int piece = l.kind == 'M' ? piece_ : kPiece;
+        for (int r = 0; r < rows; r += piece) {
             const size_t at = static_cast<size_t>(r) * E;
-            const int n = std::min(kPiece, rows - r);
+            const int n = std::min(piece, rows - r);
             if (!(l.kind == 'M' ? mamba(l, h_ + at, upd_ + at, n, cores, err) : attention(l, h_ + at, upd_ + at, n, pos0 + r, cores, err))) return false;
         }
         add(x_, upd_, nullptr, values, stream_);
