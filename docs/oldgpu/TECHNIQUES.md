@@ -601,6 +601,8 @@ has the same bits beside any others, in any block and on any card of a run.
   gives 38 %. Slower there, each against the same kernel without it, 512 rows over 32,768 keys: the softmax in the warp that multiplies the keys (4 %),
   eight rows with 16 keys a step (5 %), keys or values unpacked to FP32 in shared memory (7 and 4 %), two rows a block (57 %). The loop over the keys
   unrolled by two is between 1 % slower and 2 % faster. Cells that came from the L2 cache every time made it no faster, so it does not wait for memory.
+  What a step's larger maximum leaves of the sums crosses the second warp by shuffles, not through shared memory: 32,645 tokens were read 1.4 % faster
+  (99c352b57 and 88c6f4d67, two runs each), and two blocks fit the 64 KiB of an sm_75 processor (GTX 16; not measured there).
 - **Rows a call:** a GTX 1080 holds 40 such blocks, and 512 rows are 256 blocks: the last round is part empty. 480 rows are six full rounds, 8 % faster
   a row. `attend_prompt_fp32_rows` works that out from the card's processors.
 

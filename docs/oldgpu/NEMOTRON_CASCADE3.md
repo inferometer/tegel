@@ -60,7 +60,7 @@ tokens; the top token was the same in all 40 rows both times. A test build that 
 bits at 2,561, 4,100 and 4,637 tokens.
 
 The kernels have a test of their own, `nemotronh_oldgpu_parity`, against double precision. It passed on a GTX 1080, an RTX 2070 SUPER and an
-RTX 3070.
+RTX 3070; the FP32 prompt attention for runs with a GTX card, which came later, has passed on the GTX 1080 alone.
 
 ## Windows for repeated text
 
@@ -167,25 +167,60 @@ Where a written token's time goes (a trace on the same card, half-life 24, 128 t
 card computes 14.7, of which the Q8_0 matrices take 8.7 and the experts on the card 2.3. It stands still for 5.2, of which it waits 3.9 for
 the CPU's experts and 0.6 for the first launch after the routes. The link carries 13.9 experts a token beside it, 12.0 ms.
 
-## Long prompts on cards without tensor cores
+## Long prompts on a GTX 1080
 
-A run with a GTX card computed a long prompt's attention with the kernel for written tokens, at 19 % of the card's FP32 rate. It now has one
-for many rows ([TECHNIQUES.md](TECHNIQUES.md#36-fp32-prompt-attention-in-tiles)), which reaches about 60 %. GTX 1080 8 GB (PCIe 3.0 x8), Ryzen 5 2600, FP16 K/V,
-context 36,864, `--spec 0`, prompts read cold, 256 tokens written, two runs each in the order old, new, new, old:
+GTX 1080 8 GB (PCIe 3.0 x8), Ryzen 5 2600, Q4_0 experts, Q8_0 dense, FP16 K/V, context 36,864, `--spec 0`, greedy, one start each in the order old, new, new,
+old, prompts read cold but for the kept chat:
 
-| Prompt | da1864799 | 959c3fd1e |
-|---|---|---|
-| 4,021 tokens | 1,034 tok/s | 1,138 tok/s |
-| 16,146 | 768 | 1,012 |
-| 32,645 | 564 | 873 |
-| 901 new tokens in a kept chat of 5,520 | 564 | 617 |
+| | da1864799 read | 88c6f4d67 read | da1864799 wrote 256 | 88c6f4d67 wrote 256 |
+|---|---|---|---|---|
+| 4,021 tokens | 1,040 and 1,040 tok/s | 1,307 and 1,303 | 44.9 and 44.8 tok/s | 52.5 and 52.4 |
+| 16,146 | 770 and 770 | 1,201 and 1,196 | 41.8 and 41.8 | 45.4 and 45.4 |
+| 32,645 | 565 and 565 | 1,016 and 1,011 | 44.4 and 44.5 | 46.2 and 45.1 |
+| 301 new tokens in a kept chat of 4,364 | 347 and 348 | 379 and 379 | 48.0 and 47.9 | 51.2 and 51.2 |
+| 901 new tokens in one of 5,520 | 566 and 564 | 609 and 604 | 46.7 and 46.6 | 47.2 and 47.1 |
 
-The two runs of a kind differed by at most 0.4 %. The last bits of a long prompt changed, so a reply can take other words; generated tokens
-and prompts of up to 64 tokens kept their bits. A prompt read in chunks of 1,501 tokens has the bits of one read in chunks of 4,096.
+The written columns also hold what the section above brought. They are not the same replies: the last bits of a long prompt changed (below), and
+five of six replies took other words at some point, with other experts.
 
-Over 4,056 rows of eight texts of 300 to 32,645 tokens the loss moved by +0.0014 with a standard error of 0.0021, and the first choice stayed the same in
-97.4 %. The mean KL divergence between old and new was 0.0005 to 0.014 a text, single rows up to 1.8. That is how strongly the model answers
-any last bit: turning round the order of the new kernel's sums gave 0.0004 to 0.018 on four of the texts, single rows up to 6.3.
+What changed:
+
+- **Attention** used the kernel for written tokens, at 19 % of the card's FP32 rate. A run with a GTX card now has one for many rows
+  ([36](TECHNIQUES.md#36-fp32-prompt-attention-in-tiles)), at about 60 %. By itself (959c3fd1e) it took 32,645 tokens from 564 to 873 tok/s, 16,146 from 768
+  to 1,012 and 4,021 from 1,034 to 1,138.
+- **The rest**, by itself (703389691): 8,000 tokens in 7.4 s, not 8.5, and 16,000 in 18.4, not 20.6, with the same logits. A trace of 8,000 tokens on 0.17.0 had
+  shown the card at work for 94 % of the time, so the link was not the limit; of 9.2 s the Q8_0 matrices of the Mamba layers and the shared expert took
+  3.1, the experts 2.0, attention 1.9. One card now reads 8,192 rows at a time, two still 4,096 ([6](TECHNIQUES.md#6-longer-chunks-where-the-link-is-the-limit)); products
+  take 2,048 rows; Q8_0 products share a read of the weights between 64 rows ([13](TECHNIQUES.md#13-integer-products-for-prompts)); the sum of a row's experts keeps its places in
+  registers ([35](TECHNIQUES.md#35-small-tables-on-the-card-not-in-host-memory)); the router's product shares its reads, and the squared ReLU is part of the rounding.
+
+What it costs:
+
+- A reply right after a long prompt is written 2.5 % slower than with chunks of 4,096 rows (703389691, 94 tokens after 16,000), probably because a chunk of 8,192
+  borrows the places of 292 experts, not 172, and they come back while it is written.
+- A checkpoint inside a prompt lies at the end of a chunk, so on one card they are 8,192 tokens apart. A prompt of 16,000 tokens read cold and then sent
+  again with one token changed, da1864799 and 88c6f4d67, one run each: with token 15,900 changed 3,712 tokens again in 6.3 s against 7,808 in 7.2 s, with token 9,000 changed 7,808 tokens
+  in 12.2 and 7.2 s. A prompt of 6,000 has none inside: with token 5,900 changed 1,904 tokens in 2.5 s against all 6,000 in 4.7 s. A chat that only
+  grows reads its new tokens as before.
+- A card a little too small for 8,192 lent rows takes a shorter chunk, down to 4,096, and keeps its experts: with 4,550 MiB free 7,680 rows and
+  270 experts on the card (da1864799: 4,096 rows and 262; 99c352b57, which took a longer chunk in memory of its own first: 8,192 and 25).
+
+The last bits of a prompt over 64 tokens changed, by the new attention alone. Written tokens and prompts of up to 64 tokens kept their bits, and a prompt read
+in chunks of 1,501 rows has the bits of one read in chunks of 8,192 (745 rows of three prompts). Against the exact path, which reads every row in FP32 as if it were
+written, whole rows of log probabilities, the same card:
+
+| Text, rows compared | KL from the exact path, da1864799 | 88c6f4d67 | same first choice, da1864799 | 88c6f4d67 |
+|---|---|---|---|---|
+| chat of 4,096 tokens, 4,031 | 0.0069 +- 0.0004 | 0.0065 +- 0.0003 | 96.58 % | 96.95 % |
+| code of 4,096, 4,031 | 0.0020 +- 0.0002 | 0.0021 +- 0.0003 | 98.71 % | 98.76 % |
+| chat of 16,384, the last 1,024 | 0.0186 +- 0.0033 | 0.0225 +- 0.0051 | 95.02 % | 94.63 % |
+| chat of 32,768, the last 1,024 | 0.0183 +- 0.0021 | 0.0171 +- 0.0020 | 94.43 % | 94.73 % |
+| all 10,110 | 0.0073 | 0.0075 | 97.05 % | 97.21 % |
+
+The loss on the texts' next tokens is that of the exact path within its error for both (-0.0001 and +0.0002 over all rows). Turning round the order of the new kernel's
+sums moved the logits as much as the change of kernels did (mean KL 0.0004 to 0.018 on four texts), so that is how strongly this model answers any last bit.
+
+RTX cards have not been timed with any of this. With RTX cards alone attention is as before.
 
 ## Experts by columns on cards without tensor cores
 
@@ -211,26 +246,3 @@ Up to 0.16.0, a file whose expert layers mix Q4_0 with other types could write w
 that mixes MXFP4 with others on every card: where the link takes more than 0.4 ms for an expert, one that came onto the card
 while a reply was written was read in the wrong order. The file that setup offers has Q4_0 in every expert layer and was not
 hit. Files whose dense matrices are not all Q8_0 are refused at the start, so they were not hit either.
-
-## Reading a prompt on a GTX 1080
-
-Where the time went, from a trace of 8,000 tokens read cold on 0.17.0 (a traced run is not a speed): the card computed for 94 % of the time, so
-the link was not the limit. Of 9.2 s, the Q8_0 matrices of the Mamba layers and the shared expert took 3.1 s, the experts 2.0, attention 1.9.
-
-GTX 1080 8 GB (PCIe 3.0 x8), Ryzen 5 3600XT, context 36,864, FP16 K/V, no drafts, each prompt read cold, order new, old, old, new:
-
-| | da1864799 | 703389691 |
-|---|---|---|
-| 8,000 tokens | 8,536 and 8,506 ms | 7,412 and 7,392 ms |
-| 16,000 tokens | 20,678 and 20,554 ms | 18,446 and 18,434 ms |
-| 94 tokens written after the 16,000 | 39.7 and 39.6 tok/s | 38.7 and 38.6 tok/s |
-| a turn of 300 new tokens behind 8,000 | 1,006 and 1,006 ms | 1,019 and 1,022 ms |
-| the next one | 974 and 974 ms | 942 and 941 ms |
-| 256 tokens written after 2,048 | 46.4 and 46.1 tok/s | 46.2 and 46.1 tok/s |
-
-The same tokens, and the same logits after 12,000. A reply right after a long prompt is written 2.5 % slower, probably because a chunk of 8,192 rows borrows the
-places of 292 experts and one of 4,096 those of 172, and they come back while it is written. What changed: chunks of 8,192 rows
-([6](TECHNIQUES.md#6-longer-chunks-where-the-link-is-the-limit)), products of 2,048 rows, Q8_0 products that share their weights between 64 rows
-([13](TECHNIQUES.md#13-integer-products-for-prompts)), a sum of experts that keeps its places in registers
-([35](TECHNIQUES.md#35-small-tables-on-the-card-not-in-host-memory)), a router product with shared reads, and the squared ReLU inside the
-rounding. RTX cards have not been timed with it.
