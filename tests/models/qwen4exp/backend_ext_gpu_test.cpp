@@ -2174,6 +2174,63 @@ void test_prompt_products(bool coarse) {
     }
 }
 
+/// A long chunk's launch of experts, IQ4_XS gate/up and Q4_K down of 2048 x 512, its rows drawn from 8,192 that are rounded once: the time of each step.
+void bench_prompt_experts() {
+    namespace mmq = basalt::prefill::mmq;
+    constexpr int kRows = 8192, N = 2048, F = 512;
+    constexpr int gu_type = static_cast<int>(QuantFormat::IQ4_XS), down_type = static_cast<int>(QuantFormat::Q4_K);
+    const std::vector<int> a{1, 17, 63, 64, 65, 127, 128, 129, 190, 256, 300, 480, 700, 1576};
+    std::vector<int> twice = a;
+    twice.insert(twice.end(), a.begin(), a.end());
+    const std::pair<const char*, std::vector<int>> cases[] = {
+        {"4,096 items in 14 experts", a}, {"8,192 items in 28 experts", twice},
+        {"8,192 items in 40 experts", {1,   3,   9,   17,  33,  40,  63,  64,  65,  70,  90,  100, 110, 127, 128, 129, 140, 150, 160, 170,
+                                       180, 190, 200, 210, 220, 230, 240, 250, 256, 260, 280, 300, 320, 340, 360, 400, 480, 560, 700, 547}},
+        {"4,096 items in 16 experts of 256", std::vector<int>(16, 256)}};
+    ext::PromptProductsArgs sizes{2048, kRows, N};
+    sizes.dense8 = true;
+    if (!ops->prompt_products(*device, sizes).ok()) return;
+    inputs_of("prompt experts bench");
+    std::vector<const void*> gate_up(40), down(40);
+    for (size_t e = 0; e < gate_up.size(); ++e) gate_up[e] = dev(expert_rows(QuantFormat::IQ4_XS, 2 * F, N)), down[e] = dev(expert_rows(QuantFormat::Q4_K, N, F));
+    void *const rounded = dev_zero<uint8_t>(mmq::q8_bytes(kRows, N)), *const codes = dev_zero<uint8_t>(mmq::q8_bytes(kRows, N));
+    mmq::quantize(dev(randn(static_cast<size_t>(kRows) * N, 0.05f)), nullptr, rounded, gu_type, N, N, kRows, stream);
+    float *const gu = dev_zero<float>(static_cast<size_t>(kRows) * 2 * F), *const out = dev_zero<float>(static_cast<size_t>(kRows) * N);
+    int32_t* const own = dev_zero<int32_t>(kRows);
+    mmq::iota(own, kRows, stream);
+    mmq::Context context;
+    for (const auto& [name, counts] : cases) {
+        std::vector<int32_t> rows, bounds{0}, all(kRows);
+        std::iota(all.begin(), all.end(), 0);
+        for (const int n : counts) {
+            std::vector<int32_t> some;
+            std::sample(all.begin(), all.end(), std::back_inserter(some), n, rng);
+            rows.insert(rows.end(), some.begin(), some.end());
+            bounds.push_back(static_cast<int32_t>(rows.size()));
+        }
+        const auto items = static_cast<int64_t>(rows.size());
+        ext::PromptExpertsArgs args;
+        args.rounded = rounded, args.x_rows = kRows;
+        args.rows = dev(rows), args.bounds = dev(bounds), args.gate_up = dev(gate_up), args.down = dev(down), args.out = out;
+        args.n_experts = static_cast<int>(counts.size()), args.n_items = items, args.max_rows = *std::max_element(counts.begin(), counts.end());
+        args.scratch = {gu, static_cast<size_t>(items) * 2 * F * sizeof(float)};
+        args.stream = bstream();
+        mmq::Product p;
+        p.n = args.n_experts, p.xq = codes, p.bounds = args.bounds, p.ids = own, p.total_rows = items, p.max_rows = args.max_rows;
+        const auto product = [&](int type, int w_rows, int w_cols, const void* const* w, float* dst) {
+            p.type = type, p.w_rows = w_rows, p.w_cols = w_cols, p.expert_bytes = mmq::matrix_bytes(type, w_rows, w_cols), p.w_ptrs = w, p.dst = dst, p.ld_dst = w_rows;
+            context.run(p, stream);
+        };
+        const auto time = [&](const char* what, const std::function<void()>& f) { std::printf("  %-34s %-12s %8.1f us\n", name, what, micros(f, 60)); };
+        time("gather", [&] { mmq::gather_q8(rounded, kRows, args.rows, codes, items, N, stream); });
+        time("gate/up", [&] { product(gu_type, 2 * F, N, args.gate_up, gu); });
+        time("SwiGLU", [&] { mmq::swiglu_clamped_quantize(gu, nullptr, codes, down_type, items, F, 0.0f, stream, nullptr, true); });
+        time("down", [&] { product(down_type, N, F, args.down, out); });
+        time("whole", [&] { run(ops->prompt_experts(*device, {QuantFormat::IQ4_XS, QuantFormat::Q4_K, N, F}, args), "prompt_experts"); });
+    }
+    free_all();
+}
+
 ext::RowProduct product(const Mat& m, const float* x, float* out, int tokens = 1, ext::RowPost post = ext::RowPost::Plain) {
     ext::RowProduct p;
     p.data = m.d.data;
@@ -3100,6 +3157,10 @@ int main(int argc, char** argv) {
                     bench_prompt_hc(half ? "weights decoded once where that is used" : "weights decoded in the tiles", rows, true);
                 }
         return 0;
+    }
+    if (argc > 2 && std::string(argv[2]) == "prompt-experts") {   // a long chunk's launches of experts alone
+        for (int i = 0; i < 2; ++i) bench_prompt_experts();
+        return fails == 0 ? 0 : 1;
     }
     if (argc > 2 && std::string(argv[2]) == "prompt-stages") {   // the launches a long piece's dense stages share, then timed
         test_prompt_stages();
