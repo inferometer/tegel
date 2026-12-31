@@ -849,8 +849,8 @@ private:
     /// `index`: the layers' own.
     void state_of(core::RunningState& s, bool aside) const;
     mutable core::LeavingState leaving_;   // its way to the host
-    /// Layer `L` is about to write its part of the state, or a window's copy of it.
-    void before_state(const LayerRuntime& L, bool ple);
+    /// Layer `L` is about to write its part of the state of every conversation in the pass, or a window's copy of it.
+    void before_state(LayerRuntime& L, bool ple);
     int64_t index_floats() const { return gm_.idx_block * gm_.idx_key_dim; }   // a QSA layer's open block and the dead key
     bool window_open_ = false;           // the chunk under way is such a window
     int window_ = 0;                     // tokens of the last window; 0 when the last chunk was none
@@ -3459,19 +3459,18 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
     return (!aside || set_aside()) && (next_ == nullptr || hand_over(rows, pos0, prompt, aside));
 }
 
-void OldGpuQwen4Runtime::before_state(const LayerRuntime& L, bool ple) {
-    const size_t history = static_cast<size_t>(gm_.hc * gm_.n_embd * ple_history_rows_) * sizeof(float);
-    if (ple) {
-        leaving_.before_write(ple_hist_dev_, history);
-        if (window_open_) leaving_.before_write(d_ple_before_, history);
+void OldGpuQwen4Runtime::before_state(LayerRuntime& L, bool ple) {
+    const size_t history = static_cast<size_t>(gm_.hc * gm_.n_embd * ple_history_rows_) * sizeof(float), index = static_cast<size_t>(index_floats()) * sizeof(float);
+    const size_t gdn = static_cast<size_t>(gdn_state_bytes_);
+    for (int r = 0; r < std::max(1, static_cast<int>(together_.size())); ++r) {
+        if (ple) leaving_.before_write(ple_of(r), history);
+        if (L.gdn_slot >= 0) leaving_.before_write(gdn_state(L, gdn_of(r)), gdn);
+        if (L.is_qsa) leaving_.before_write(index_of(r, L).tail, index);
     }
-    if (L.gdn_slot >= 0) {
-        leaving_.before_write(gdn_state(L, d_gdn_state_all_), static_cast<size_t>(gdn_state_bytes_));
-        if (window_open_) leaving_.before_write(gdn_state(L, d_gdn_state_before_), static_cast<size_t>(gdn_state_bytes_));
-    }
-    if (!L.is_qsa) return;
-    leaving_.before_write(L.qsa_ib.tail, static_cast<size_t>(index_floats()) * sizeof(float));
-    if (window_open_) leaving_.before_write(d_index_before_ + L.qsa_slot * index_floats(), static_cast<size_t>(index_floats()) * sizeof(float));
+    if (!window_open_) return;   // one conversation's
+    if (ple) leaving_.before_write(d_ple_before_, history);
+    if (L.gdn_slot >= 0) leaving_.before_write(gdn_state(L, d_gdn_state_before_), gdn);
+    if (L.is_qsa) leaving_.before_write(d_index_before_ + L.qsa_slot * index_floats(), index);
 }
 
 /// Waits for the chunk's layers on this card, then starts the experts they missed on their way into the tier.
