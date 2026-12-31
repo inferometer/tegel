@@ -55,7 +55,7 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
     s.file = file;
     s.last = g.n_layers;
     s.context = context;
-    s.chunk = static_cast<int>(std::min<int64_t>(req.prompt_chunk > 0 ? req.prompt_chunk : kChunk, context));
+    s.chunk = static_cast<int>(std::min<int64_t>(req.prompt_chunk > 0 ? req.prompt_chunk : usual_chunk(devices.size()), context));
     s.window = windows(req.spec).copies;
     s.cpu_share = req.prefill_cpu_share;
     const uint64_t reserve = static_cast<uint64_t>(std::max(0, req.vram_reserve_given ? req.vram_reserve_mib : models::kNemotronhReserve.mib)) << 20;
@@ -72,9 +72,11 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
         out.stages[1].head_rows = HeadPart::first(g.n_vocab);
         out.head = HeadPart::bytes(Stage::output_matrix(pack, file, s.window));
     }
-    // the longest prompt chunk with which every card holds its layers: a shorter one's buffers take less, and a long prompt more time
+    // the longest prompt chunk with which every card holds its layers: a shorter one's buffers take less, and a long prompt more time.
+    // Only a chunk that was asked for, or one of kChunk, is worth a shorter upload ring: short turns are read slower with it
     bool read = true;
     (void) basalt::oldgpu::chunk_to_fit(s.chunk, Stage::kPiece, {RoutedExperts::kRing, RoutedExperts::kRing / 2}, [&](int rows, int parts) {
+        if (req.prompt_chunk == 0 && rows > kChunk && parts < RoutedExperts::kRing) return false;
         out.needs.clear(), out.why.clear();
         for (size_t i = 0; i < devices.size() && read && out.why.empty(); ++i) {
             Stage::Setup& t = out.stages[i];
@@ -177,9 +179,10 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     const Stage::Setup& s = laid.stages.front();
     const int64_t asked = std::min<int64_t>(req.prompt_chunk, context_);
     if (s.chunk < asked) basalt::log::warn("basalt nemotronh", "--prefill %lld does not fit: prompt chunks of %d tokens", static_cast<long long>(asked), s.chunk);
-    if (req.prompt_chunk == 0 && s.chunk < std::min<int64_t>(kChunk, context_))
+    const int usual = usual_chunk(laid.stages.size());
+    if (req.prompt_chunk == 0 && s.chunk < std::min<int64_t>(usual, context_))
         basalt::log::warn("basalt nemotronh", "a context of %lld tokens leaves VRAM for %d tokens of a prompt at a time, not %d: a longer prompt takes longer; a smaller --max-context keeps the speed",
-                          static_cast<long long>(context_), s.chunk, kChunk);
+                          static_cast<long long>(context_), s.chunk, usual);
     for (size_t i = 0; i < laid.stages.size(); ++i) {   // near a card's limit a few dozen MiB decide it
         const Stage::Setup& t = laid.stages[i];
         const uint64_t need = laid.needs[i].all() + (i == 0 ? laid.head : 0) + 8 * backend::WeightMemory::kPage + t.keep_free;

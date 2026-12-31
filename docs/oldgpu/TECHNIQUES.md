@@ -272,10 +272,14 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   stay at 8,192 rows at any length.
 
 - **Where:** `kChunk` and `kLongChunk` in each `model.hpp`. NemoChonk, Qwen4 and Flash-Next read up to 8,192 rows (on two cards from 2,048 on), 27B and Muse 512, or
-  2,048 with MLPs in RAM. Inkling reads up to 8,192 too (4,096 beside a helper card, whose rows cross in page-locked RAM of the chunk's size); Nemotron stops at 4,096.
+  2,048 with MLPs in RAM. Inkling reads up to 8,192 too (4,096 beside a helper card, whose rows cross in page-locked RAM of the chunk's size), and so does Nemotron on one card (4,096 on two).
 - **Measured, Inkling 2 Mini IQ4_NL,** 8,191 tokens cold, context 36,864, 4,096 rows (63edd581e) against 8,192 with places lent by rows (5), A B B A, same
   logits: RTX 2070 SUPER alone 6,689 / 6,590 ms against 5,217 / 5,224 ms (+27 %). A trace had put its link at the limit there (32 GB uploaded for
   that read) and the break-even length at about 7,000 rows; on an RTX 3070 (PCIe 4.0 x8) at about 4,700.
+- **Measured, Nemotron Cascade 3 on a GTX 1080** (PCIe 3.0 x8), read cold, context 36,864, `--prefill 4096` against 8192 (0.17.0), A B B A: 16,000
+  tokens in 21,018 and 20,810 ms against 20,293 and 19,957. One run each, `--prefill 4096` against the new default (da1864799 with trial changes): 26,000 tokens 41,361 and 40,562 ms,
+  and 16,000 with a context of 131,072 23,099 and 22,453 ms. Same tokens, and the same logits after 12,000. The card is the limit there, not the link, so the gain is small. A
+  2,048-token prompt right after a long read was read in 2,214 instead of 2,076 ms (once): more places wait for their experts to come back.
 - **Output:** same bits by rule: the arithmetic follows the feed's length, never the chunk. Test it with two chunk sizes. A kernel that
   computes neighbouring rows together names their number in `Conversation::block_rows()`, and chunks are multiples of it.
 - **Not done:** the sizes are constants, but for Qwen4's and Flash-Next's. No flag sets them (`--prefill` has no effect here), and `tegel tune` does not try others.
