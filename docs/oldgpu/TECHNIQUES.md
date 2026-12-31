@@ -279,7 +279,7 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
 - **Measured, Nemotron Cascade 3 on a GTX 1080** (PCIe 3.0 x8), read cold, context 36,864, `--prefill 4096` against 8192 (0.17.0), A B B A: 16,000
   tokens in 21,018 and 20,810 ms against 20,293 and 19,957. One run each, `--prefill 4096` against the new default (da1864799 with trial changes): 26,000 tokens 41,361 and 40,562 ms,
   and 16,000 with a context of 131,072 23,099 and 22,453 ms. Same tokens, and the same logits after 12,000. The card is the limit there, not the link, so the gain is small. A
-  2,048-token prompt right after a long read was read in 2,214 instead of 2,076 ms (once): more places wait for their experts to come back.
+  2,048-token prompt after a longer one is read as fast as before (2,068 and 2,051 against 2,090 and 2,085 ms, 703389691 and da1864799).
 - **Output:** same bits by rule: the arithmetic follows the feed's length, never the chunk. Test it with two chunk sizes. A kernel that
   computes neighbouring rows together names their number in `Conversation::block_rows()`, and chunks are multiples of it.
 - **Not done:** the sizes are constants, but for Qwen4's and Flash-Next's. No flag sets them (`--prefill` has no effect here), and `tegel tune` does not try others.
@@ -422,6 +422,11 @@ Code: `src/oldgpu/miss_share.hpp`, used by `RoutedExperts` and by Qwen4's runtim
   A tile is told by a constant whether its codes have 16 bits: from the second pointer alone the compiler kept code for both. Same bits. The same
   products with 16 bits, before both changes and after: RTX 2070 SUPER, 22 types, 7 to 19 % less time (Q3_K 1.171 to 1.006 ms, IQ4_XS 0.866 to 0.704);
   RTX 3070 11 to 16 % for the six types with a scale per 16 weights (Q3_K 0.633 to 0.534), level for the others.
+  On GTX 10 a tile of Q8_0 with 16-bit codes held 32 of its 64 rows of activations at a time, as a block there has 48 KiB of shared memory,
+  and went over the weights twice. It holds 128 values of each row at a time now, so the weights serve all 64 rows, and the words of a row of
+  codes lie with neighbours changed: dp4a reads two registers at once only if their numbers differ modulo 4. Same bits. 512 rows, GTX 1080,
+  before and after, two runs each: 10,304 x 2,688 3.510 and 3.503 to 3.133 and 3.116 ms, 3,712 x 2,688 1.232 and 1.242 to 1.013 and 1.002.
+  The same order of words in the tiles of the other types and of 8-bit codes made no clear difference (between 4 % less time and 4 % more).
   A GTX 16 card's tile is alone on its SM (a tile's shared memory is over half of an sm_75 SM's) and is compiled for that: a thread then has
   the registers for its 64 sums, where the bound for two tiles left it 128 and put 36 to 48 values on the stack. Same bits. Measured on an RTX
   2070 SUPER made to take the GTX 16 kernels, not on a GTX 16 card: 4096 x 4096 values with 512 rows in 8 bits, two rounds, Q4_K 1.255-1.284 to
@@ -1479,7 +1484,9 @@ The router's kernel writes its choice into page-locked memory, and no copy waits
 - **Measured,** GTX 1080 (PCIe 3.0 x8): rounding 2,560 rows of 2,304 values by row numbers takes 0.130 ms with the numbers on the card and
   1.36 ms with them in host memory; the sum of 4,096 rows' pairs 5.0 against 5.5 ms. On an RTX 2070 SUPER with an idle link the same rounding
   takes 0.088 against 0.113 ms. Inkling 2 Mini with this and 27's change above: a cold prompt of 8,190 tokens 24.6 to 15.4 s on the GTX 1080,
-  same logits. Not measured by itself in a model run, and not yet timed for NemoChonk and Nemotron.
+  same logits. Not measured by itself in a model run, and not yet timed for NemoChonk. Nemotron's sum of a row's pairs, 8,000 tokens read on
+  the GTX 1080 (traces): 376 ms with the flags in host memory, 217 with them on the card, and 59 once the kernel is compiled for 6 experts a row,
+  so that a thread keeps their places in registers and not on its stack.
 - **How to find it:** in a kernel trace a small kernel whose time does not fit its bytes (here 873 us to round a few thousand rows, about 20 GB/s
   on a card with 320). Time it alone with its index arrays in host memory and on the card.
 
