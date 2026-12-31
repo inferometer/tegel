@@ -225,7 +225,9 @@ private:
     std::vector<Chat> chats_;            ///< by slot with several conversations (empty for one)
     std::vector<std::unique_ptr<model::Conversation>> slots_;   ///< the view of each slot
     int chat_ = 0;                       ///< the slot whose fields are in the members above
-    /// Of the last fused feed, the row of the last forward that is each slot's (slot: row, -1: none); empty without one.
+    /// Of the last feed, the row of the last forward that is each slot's: -2 none, -1 its own feed's rows 0.., or the
+    /// first row of a fused feed; empty without several conversations.
+    static constexpr int kNoLogitsRow = -2;
     std::vector<int> slot_row_;
     bool fused_logged_ = false;           ///< the one start line naming the fused written pass
     std::string err_;

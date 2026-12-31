@@ -276,7 +276,7 @@ model::Result Model::attach(const model::LoadRequest& req, std::vector<std::uniq
         return {};
     }
     chats_.assign(static_cast<size_t>(req.sessions), Chat{});
-    slot_row_.assign(static_cast<size_t>(req.sessions), -1);
+    slot_row_.assign(static_cast<size_t>(req.sessions), kNoLogitsRow);
     for (int i = 0; i < req.sessions; ++i) {
         slots_.push_back(model::conversation_slot(*this, *this, i));
         sessions.push_back(model::make_slot_session(*slots_.back(), *this, i, kv_name()));
@@ -366,6 +366,7 @@ bool Model::feed_slots(std::span<const model::SlotRows> rows) {
         basalt::log::info("basalt qwen35", "fused written pass: %zu conversation rows in one forward (projections, MLP, router and routed experts shared; GDN scan and attention per row on its conversation's state and K/V)",
                           rows.size());
     }
+    if (!slot_row_.empty()) std::fill(slot_row_.begin(), slot_row_.end(), kNoLogitsRow);
     Stage& s = *stages_.front();
     if (!s.drain(err_) || !embed(tokens.data(), static_cast<int>(tokens.size()), rows_h_)) return false;
     if (!s.take(rows_h_, static_cast<int>(tokens.size()), err_) || !s.forward_slots(static_cast<int>(tokens.size()), at.data(), err_)) return false;
@@ -465,7 +466,7 @@ bool Model::reset() {
     if (split()) (void) behind_.settle(dropped);
     err_.clear();
     if (!end_region()) return false;
-    if (!slot_row_.empty()) std::fill(slot_row_.begin(), slot_row_.end(), -1);
+    if (!slot_row_.empty()) std::fill(slot_row_.begin(), slot_row_.end(), kNoLogitsRow);
     pos_ = 0, fed_rows_ = 0, read_to_ = written_ = 0;
     pics_.clear();
     for (const auto& s : stages_)
@@ -568,7 +569,10 @@ bool Model::catch_up(int32_t token) {
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     err_.clear();
-    if (chat_ < static_cast<int>(slot_row_.size())) slot_row_[static_cast<size_t>(chat_)] = -1;   // its next logits are this feed's row 0
+    if (!slot_row_.empty()) {
+        std::fill(slot_row_.begin(), slot_row_.end(), kNoLogitsRow);
+        slot_row_[static_cast<size_t>(chat_)] = -1;   // its next logits are this feed's row 0
+    }
 
     if (n < 1 || n > (prompt ? chunk_ : lookup_) || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
     side_.drop();
@@ -638,7 +642,12 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
 bool Model::logits(int row, std::vector<float>& out) {
     if (row < 0 || row >= fed_rows_) return err_ = "logits of a row that was not fed", false;
     out.resize(static_cast<size_t>(pack_.geo.n_vocab));
-    const int phys = chat_ < static_cast<int>(slot_row_.size()) && slot_row_[static_cast<size_t>(chat_)] >= 0 ? slot_row_[static_cast<size_t>(chat_)] + row : row;
+    int phys = row;
+    if (!slot_row_.empty()) {
+        const int base = chat_ < static_cast<int>(slot_row_.size()) ? slot_row_[static_cast<size_t>(chat_)] : kNoLogitsRow;
+        if (base == kNoLogitsRow) return err_ = "logits of a row that was not fed", false;
+        if (base >= 0) phys = base + row;
+    }
     return last().logits(phys, fed_prompt_, out.data(), err_);
 }
 
