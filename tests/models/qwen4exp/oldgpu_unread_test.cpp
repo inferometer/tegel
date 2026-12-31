@@ -2,9 +2,11 @@
 // state, the K/V and the logits of every later token that a read with all its rows leaves, bit for bit. Single reads of many lengths,
 // a second turn, a read that is stopped inside a chunk and one after it, a scored read, two conversations in turn.
 //
-//   qwen4exp_unread_test [IDS.txt] --model PACK --max-context 36864 [--gpu 0 --kv int8 --mtp FILE --max-running 2 ...]
+//   qwen4exp_unread_test early|whole [IDS.txt] [--reads 16384,32000] --model PACK --max-context 36864 [--gpu 0 --kv int8 --mtp FILE ...]
 //
-// IDS.txt: token ids of a text, else made-up ones. The other words are the program's own flags; it needs the model and an old card.
+// early, whole: what the last layer must do in every read without logits; whole with the model's own draft layer and with K/V in RAM.
+// (A program from before the change is always "whole".) IDS.txt: token ids of a text, else made-up ones. --reads: single reads of these
+// lengths and nothing else. The other words are the program's own flags; it needs the model and an old card.
 // The lines that begin with "bits" are the same for two programs with the same output; diff those of two builds. "places" tells how many
 // of the written tokens' experts were on the card, which moves a little with the time an upload takes.
 // The program starts as a server does; serve() below stands where the server's own is (oldgpu_session.cpp).
@@ -28,7 +30,8 @@ namespace {
 using basalt::model::Conversation;
 
 int g_fail = 0;
-bool g_served = false;
+bool g_served = false, g_early = false, g_some = false;
+std::vector<int> g_reads = {65, 80, 700, 4000, 8192, 8492, 9000, 16384, 32000};
 void check(bool ok, const std::string& what) {
     if (!ok) std::printf("FAIL %s\n", what.c_str()), ++g_fail;
 }
@@ -157,10 +160,11 @@ Seen cold(Conversation& c, int n, bool unread, bool aside, const std::string& na
     return s;
 }
 
-/// The error where the rule holds; a runtime or a drafter that keeps the layer whole gives the row's own logits.
+/// The error where the last layer ends early; else the row's own logits.
 void judge(const Seen& whole, const Seen& unread, const std::string& name) {
     check(!whole.of.empty() && whole.of == unread.of && whole.ids == unread.ids, name + ": the state, the K/V and every later row have the same bits");
     const bool told = unread.unread.find("read without them") != std::string::npos;
+    check(told == g_early, name + (g_early ? ": the last layer ends at the keys and values" : ": the last layer runs whole"));
     check(told || unread.unread == whole.unread, name + ": logits() of the read's row is an error or right, it says: " + unread.unread);
     std::printf("rule %s: %s\n", name.c_str(), told ? "the last layer ended at the keys and values" : "the last layer ran whole");
 }
@@ -209,8 +213,11 @@ int serve(Options&, core::ModelFile&, const core::ModelGeometry&, model::Convers
     const int room = static_cast<int>(c.max_context()) - kWritten - 1;
     if (g_tokens.empty())
         for (size_t i = 0; i < 40000; ++i) g_tokens.push_back(static_cast<int32_t>(1000 + (i * 7919 + i * i * 31) % 40000));
-    for (const int n : {65, 80, 700, 4000, 8192, 8492, 9000, 16384, 32000}) {
-        if (n > room || n >= static_cast<int>(g_tokens.size())) continue;
+    for (const int n : g_reads) {
+        if (n > room || n >= static_cast<int>(g_tokens.size())) {
+            check(!g_some, std::to_string(n) + " tokens: no room or too few ids");
+            continue;
+        }
         const std::string name = std::to_string(n) + " tokens";
         const bool aside = n == 9000 || n == 16384;
         // a drafter names the tokens it has seen, in earlier conversations too: both arms begin with all of this one's
@@ -219,6 +226,7 @@ int serve(Options&, core::ModelFile&, const core::ModelGeometry&, model::Convers
         judge(whole, unread, name);
         show(name, unread);
     }
+    if (g_some) return 0;
     if (room > 5000) {
         const Seen whole = turns(c, 4000, 700, false, "two turns whole"), unread = turns(c, 4000, 700, true, "two turns unread");
         check(!whole.of.empty() && whole.of == unread.of && whole.ids == unread.ids, "two turns: the same bits");
@@ -270,22 +278,40 @@ int serve(Options&, core::ModelFile&, const core::ModelGeometry&, model::Convers
 
 }  // namespace basalt::models::qwen4exp::oldgpu
 
+/// The whole numbers in a text.
+static std::vector<int32_t> numbers_in(const std::string& text) {
+    std::vector<int32_t> out;
+    for (size_t at = 0; at < text.size();) {
+        if (std::isdigit(static_cast<unsigned char>(text[at])) == 0) {
+            ++at;
+            continue;
+        }
+        size_t used = 0;
+        out.push_back(static_cast<int32_t>(std::stol(text.substr(at, 12), &used)));
+        at += used;
+    }
+    return out;
+}
+
 int main(int argc, char** argv) {
     std::vector<std::string> words(argv, argv + argc);
-    if (argc > 1 && argv[1][0] != '-') {
-        std::ifstream in(argv[1]);
-        const std::string text{std::istreambuf_iterator<char>(in), {}};
-        for (size_t at = 0; at < text.size();) {
-            if (std::isdigit(static_cast<unsigned char>(text[at])) == 0) {
-                ++at;
-                continue;
-            }
-            size_t used = 0;
-            g_tokens.push_back(static_cast<int32_t>(std::stol(text.substr(at, 12), &used)));
-            at += used;
-        }
-        check(!g_tokens.empty(), std::string("no ids in ") + argv[1]);
+    const std::string ends = argc > 1 ? argv[1] : "";
+    if (ends != "early" && ends != "whole") {
+        std::printf("usage: qwen4exp_unread_test early|whole [IDS.txt] [--reads N,N] --model PACK [the program's flags]\n");
+        return 2;
+    }
+    g_early = ends == "early";
+    words.erase(words.begin() + 1);
+    if (words.size() > 1 && words[1][0] != '-') {
+        std::ifstream in(words[1]);
+        g_tokens = numbers_in({std::istreambuf_iterator<char>(in), {}});
+        check(!g_tokens.empty(), "no ids in " + words[1]);
         words.erase(words.begin() + 1);
+    }
+    if (words.size() > 2 && words[1] == "--reads") {
+        g_reads = numbers_in(words[2]);
+        g_some = true;
+        words.erase(words.begin() + 1, words.begin() + 3);
     }
     words.insert(words.begin() + 1, "--serve");
     std::vector<char*> args;
