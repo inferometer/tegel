@@ -387,20 +387,20 @@ def test_several_chats_are_offered_where_the_runtime_writes_them_together():
     assert "chats" not in table.with_pictures(by_id("qwen4/UD-IQ4_XS"))   # its runtime reads pictures with one chat only
     settings, offered = fields("inkling2/IQ4_NL", R3070)
     field = next(f for f in offered if f["key"] == "max-running")
-    assert (field["value"], field["max"]) == (1, 4) and "0.6 GB" in field["label"]
+    assert (field["value"], field["max"]) == (1, 8) and "0.3 GB" in field["label"]
     assert "measured" not in field["label"]
     nemo = next(f for f in fields("nemochonk/UD-Q4_K_XL", R3070, R2070)[1] if f["key"] == "max-running")   # a figure of one case says which
     assert nemo["max"] == 4 and "0.1 GB" in nemo["label"] and "measured on two 8 GB cards" in nemo["label"]
     assert "max-running" not in table.changed(settings, offered, {"max-running": 1})
     assert table.changed(settings, offered, {"max-running": 3})["max-running"] == 3
     with pytest.raises(ValueError):
-        table.changed(settings, offered, {"max-running": 5})
+        table.changed(settings, offered, {"max-running": 9})
 
 
 def test_further_chats_count_as_card_memory():
     model, pc = by_id("inkling2/IQ4_NL"), report(R3070)
     settings = {**table.presets(model, pc)[0]["settings"], "max-context": 65536}
-    needs = [table.vram({**model, "takes": {**model["takes"], "card-mib": 1230 + n * 584}}, [R3070], 65536) for n in (0, 3)]
+    needs = [table.vram({**model, "takes": {**model["takes"], "card-mib": 1230 + n * 308}}, [R3070], 65536) for n in (0, 3)]
     tight = {**R3070, "vram_mib": round(sum(needs) / 2 / table.MIB / (1 + table.NEAR)) + table.DRIVER // table.MIB}
     assert table.refused(model, report(tight), settings) is None
     assert table.refused(model, report(tight), {**settings, "max-running": 4})["verdict"] == "vram"

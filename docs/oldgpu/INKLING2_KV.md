@@ -116,8 +116,8 @@ the order threads finish in, so that a chat gives the same logits after a restor
 
 ## Several chats at once
 
-- **`--max-running N`** (2 to 4, with `--serve`) holds N conversations on the cards and runs their requests at the same
-  time. Without the flag, or with 1, nothing changes: one conversation, the same bits, the same memory. A larger N runs 4,
+- **`--max-running N`** (2 to 8, with `--serve`) holds N conversations on the cards and runs their requests at the same
+  time. Without the flag, or with 1, nothing changes: one conversation, the same bits, the same memory. A larger N runs 8,
   with a warning.
 - **What a chat owns:** its position, its convolution inputs, its windows' rings and its caches of the full layers. A change
   of chat swaps which of them the layers work on and copies nothing.
@@ -133,16 +133,15 @@ the order threads finish in, so that a chat gives the same logits after a restor
   (`--exp concur9_logit_hash=1` prints them). The same check with the layers divided over two RTX A4000
   (`--gpu-mode split`, 12 layers a card): 800 rows, one hash each. On an RTX 3070 with an RTX 2070 SUPER (14 and 10
   layers, `--max-running 2`): two chats of two turns, all four answers and the logits of all 184 decoded rows those of
-  the same chats alone. One chat without the flag, 2,048 tokens read and 32 written, has the same logits on either card
+  the same chats alone. On the GTX 1080 with `--max-running 8 --max-context 32768` and fp16 (commit 5578ed818): eight chats of two turns
+  each, prompts of 122 to 5,325 tokens, 24 written: all 384 decoded rows had the logits of the same chats one after the other without the
+  flag. One chat without the flag, 2,048 tokens read and 32 written, has the same logits on either card
   alone and with the layers divided over both.
 - **Memory:** every further chat takes room from the experts at the start, for its rings, its convolution inputs and the
-  first 2,048 positions of its caches. On that GTX 1080 at 32,768 tokens of context, fp16: 1,154 of the 3,072 experts in
-  VRAM with one chat, 1,030 with two slots, 912 with three: about 120 experts (0.55 GiB) a further chat. With int8:
-  1,195 with one, 1,055 with three (70 experts, 0.33 GiB, a further chat). Those starts still loaded every kernel when
-  they had several chats, which took about 110 MiB once; since that is gone, on an RTX 2070 SUPER (fp16, 32,768 tokens)
-  1,055 experts with one chat and 938 with two (117 experts, 0.54 GiB), and on an RTX 3070 with an RTX 2070 SUPER and
-  divided layers 1,369 and 986 with one chat, 1,287 and 954 with two. The server holds 15 checkpoints of 244 MiB in RAM
-  with two chats, 6 with one.
+  first 2,048 positions of its caches. On that GTX 1080 at 32,768 tokens of context, fp16 (commit 5578ed818): 1,271 of the 3,072 experts in
+  VRAM with one chat and 794 with eight, 68 experts (0.30 GiB) a further chat. It was 0.55 GiB before checkpoints left the card
+  without a second copy there, which the speeds below still had. The server holds 15 checkpoints of 244 MiB in RAM with eight chats, 6 with
+  one.
 - **Speed:** every chat has less than alone, all of them together more, and a chat stands still while another chat's
   prompt is read. Tokens a second of all chats together, each count twice, fp16, `--max-context 32768`, prompts read
   beforehand:
