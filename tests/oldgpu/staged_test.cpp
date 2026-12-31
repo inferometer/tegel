@@ -97,12 +97,14 @@ private:
 
 class Model final : public StagedOn<FakeStage, FakeSecond> {
 public:
-    bool open(bool two, int chunk, int window, int64_t context, int64_t kv_room = 0) {
+    bool open(bool two, int chunk, int window, int64_t context, int64_t kv_room = 0, int chats = 1) {
         FakeStage::Setup a, b;
-        a.first = 0, a.last = two ? 2 : 5, a.context = context, a.kv_room = kv_room;
+        a.first = 0, a.last = two ? 2 : 5, a.context = context, a.kv_room = kv_room, a.chats = chats;
         b = a, b.device = 1, b.first = 2, b.last = 5;
         context_ = context, chunk_ = chunk, window_ = window;
-        return open_stages(a, two ? &b : nullptr, static_cast<size_t>(chunk) * kWidth, err_);
+        if (!open_stages(a, two ? &b : nullptr, static_cast<size_t>(chunk) * kWidth, err_)) return false;
+        open_chats(chats);
+        return true;
     }
     int64_t vocab() const override { return kWidth; }
     FakeStage& first() const { return *first_; }
@@ -197,6 +199,73 @@ void conversation(bool two) {
     expect((!fed || !g.settle()) && g.error() == model::kReadStopped, cards + "a stopped read ends with its error");
     g.stop_when({});
     expect(g.reset() && g.position() == 0 && read(g, t, 512, true, single, ss) && single == whole, cards + "and the next read after a reset is whole");
+}
+
+/// Several conversations in one runtime: each writes what it writes in a runtime of its own, whoever shares its passes.
+void chats(bool two) {
+    const std::string cards = two ? "two cards: " : "one card: ";
+    constexpr int kChats = 3;
+    const int prompt[kChats] = {300, 40, 130};
+    Model m, alone[kChats];
+    std::vector<float> out, want;
+    int64_t state[2];
+    bool ok = m.open(two, 512, 8, 4096, 0, kChats) && m.slots_rows() == kChats;
+    // the prompts in turn, the long one in two reads with another conversation's between them
+    const std::vector<int32_t> t = tokens(300);
+    const auto part = [&](int c, int from, int n) {
+        const std::vector<int32_t> p(t.begin() + from, t.begin() + from + n);
+        ok = ok && m.select(c) && read(m, p, 100, true, out, state) && read(alone[c], p, 100, true, want, state) && out == want;
+    };
+    for (Model& a : alone) ok = ok && a.open(two, 512, 8, 4096);
+    part(0, 0, 200), part(1, 0, prompt[1]), part(0, 200, 100), part(2, 0, prompt[2]);
+    expect(ok, cards + "prompts of three conversations in turn give the rows of each alone");
+
+    // passes of two and three of them, in any order
+    int64_t written[kChats] = {};
+    const auto pass = [&](const std::vector<int>& who) {
+        std::vector<int32_t> tok;
+        std::vector<model::SlotRows> rows;
+        for (const int c : who) tok.push_back(static_cast<int32_t>((c * 31 + written[c]++ * 17) % 101));
+        for (size_t i = 0; i < who.size(); ++i) rows.push_back({who[i], &tok[i], 1});
+        ok = ok && m.feed_slots(rows);
+        for (size_t i = who.size(); i-- > 0;)   // read in another order than fed
+            ok = ok && m.select(who[i]) && m.logits(0, out) && !m.logits(1, want) && alone[who[i]].feed(&tok[i], 1, false) && alone[who[i]].logits(0, want) && out == want &&
+                 m.position() == alone[who[i]].position();
+    };
+    pass({0, 1, 2}), pass({2, 0}), pass({1, 2}), pass({2, 1, 0});
+    expect(ok && m.first().together == 4 && m.last().together == 4, cards + "written tokens of several in one pass have the rows of each alone");
+    for (int c = 0; c < kChats; ++c) ok = ok && m.select(c) && m.first().state_ == alone[c].first().state_ && m.last().state_ == alone[c].last().state_;
+    expect(ok, cards + "and leave each one's state");
+
+    // rows that another conversation's have replaced are refused, and so is a window of them
+    pass({0, 1});
+    expect(ok && m.select(2) && !m.logits(0, out) && m.select(1) && m.logits(0, out), cards + "a conversation outside the last pass has no logits");
+    const std::vector<int32_t> w = {5, 6, 7, 8};
+    expect(m.select(0) && m.feed(w.data(), 4, false) && m.select(1) && !m.logits(0, out) && m.select(0) && m.logits(3, out) && m.keep(m.position() - 2) && m.logits(1, out) && !m.logits(2, out),
+           cards + "a window of one is its own, also after a look at another one");
+    expect(alone[0].feed(w.data(), 2, false) && alone[0].logits(1, want) && m.logits(1, out) && out == want, cards + "and is kept as alone");
+    const int64_t end = m.position();
+    expect(m.feed(w.data(), 4, false) && m.select(1) && m.feed(w.data(), 1, false) && m.select(0) && !m.keep(end + 1) && m.keep(end + 4), cards + "a window that another feed has replaced is not cut");
+
+    // a read that pauses behind a chunk without logits
+    m.reading(200, true), m.no_logits();
+    const model::SlotRows both[] = {{1, w.data(), 1}, {2, w.data() + 1, 1}};
+    ok = m.feed(t.data(), 100, true) && m.feed_slots(both) && m.select(1) && m.logits(0, out) && m.select(2) && m.logits(0, out) && m.select(0) && !m.logits(99, out);
+    expect(ok, cards + "a chunk without logits is that conversation's alone");
+    const model::SlotRows twice[] = {{1, w.data(), 1}, {1, w.data(), 1}}, wide[] = {{1, w.data(), 2}}, none[] = {{3, w.data(), 1}};
+    expect(!m.feed_slots(twice) && !m.feed_slots(wide) && !m.feed_slots(none) && !m.select(3), cards + "a pass takes one row of each of its conversations");
+
+    // together they have one context's room; one that leaves the cards gives its part back at once
+    Model r;
+    ok = r.open(two, 512, 1, 1000, 0, 2) && read(r, tokens(700), 512, true, out, state) && r.select(1);
+    expect(ok && !r.hold(400) && r.refused(), cards + "room that another conversation has is refused");
+    expect(r.select(0) && (r.trim(0), r.select(1)) && r.hold(400) && read(r, tokens(400), 512, true, out, state), cards + "and is there once that one has left");
+    Model one;
+    ok = one.open(two, 512, 1, 1000) && read(one, tokens(700), 512, true, out, state);
+    const int holds = one.first().holds;
+    one.trim(0);
+    const model::SlotRows lone[] = {{0, w.data(), 1}};
+    expect(ok && one.first().holds == holds && one.slots_rows() == 0 && !one.feed_slots(lone), cards + "a runtime of one conversation keeps its room and has no such pass");
 }
 
 void laying() {
@@ -369,6 +438,8 @@ int main() {
     trial();
     conversation(false);
     conversation(true);
+    chats(false);
+    chats(true);
     laying();
     shared_lines();
     std::printf("%s\n", failures ? "FAILED" : "all ok");
