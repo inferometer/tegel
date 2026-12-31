@@ -307,7 +307,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                           static_cast<double>(t->experts().bytes()) / kGiB, static_cast<double>(t->experts().held_bytes()) / kGiB, static_cast<long long>(context_),
                           static_cast<double>(t->kv_bytes()) / kGiB, t->chunk(), !t->on_cores() ? "fp32" : req.prompt_attention_fast ? "on tensor cores, a prompt rounded once" : "on tensor cores");
     if (req.sessions > 1)
-        basalt::log::info("basalt gemma4", "%d conversations: each has its own sliding-window rings and shared full-layer KV room; while several write, each writes a token a pass",
+        basalt::log::info("basalt gemma4", "%d conversations: each has its own sliding-window rings and shared full-layer KV room; while several write, their decoded tokens run as one row each in one fused pass through the layers",
                           req.sessions);
     return {};
 }
@@ -318,7 +318,7 @@ model::Result Model::attach(const model::LoadRequest& req, std::vector<std::uniq
         sessions.push_back(model::make_conversation_session(*this, "fp16"));
         return {};
     }
-    set_chats(req.sessions);
+    set_chats(req.sessions, kMostChats);
     views_.clear();
     for (int i = 0; i < req.sessions; ++i) {
         views_.push_back(model::conversation_slot(*this, *this, i));

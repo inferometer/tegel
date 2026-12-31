@@ -226,7 +226,8 @@ bool Stage::buffers(std::string& err) {
         return false;
     if (head_.w != nullptr || (mem_.counting && s_.last == g_.n_layers)) {
         const size_t listed = static_cast<size_t>(basalt::oldgpu::top_room(basalt::oldgpu::kMostTop));
-        if (!mem_.take(logits_, static_cast<size_t>(s_.window) * static_cast<size_t>(g_.n_vocab), "the logits", err) || !mem_.take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) ||
+        const size_t logit_rows = static_cast<size_t>(std::max(s_.window, std::max(1, s_.chats)));
+        if (!mem_.take(logits_, logit_rows * static_cast<size_t>(g_.n_vocab), "the logits", err) || !mem_.take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) ||
             !mem_.take(list_.scratch, static_cast<size_t>(basalt::oldgpu::kTopScratch), "the logits", err) || !mem_.take(list_.card, listed, "the logits", err) ||
             !mem_.take_host(list_.host, listed, err))
             return false;
@@ -378,7 +379,7 @@ bool Stage::open(const Setup& s, std::string& err) {
 
 bool Stage::reset(std::string& err) {
     const core::OnDevice on(s_.device);
-    decoded_ = logit_rows_ = 0;
+    decoded_ = logit_rows_ = 0, fused_row_ = -1;
     std::vector<core::DeviceRegion> r;
     running_state(r);
     for (const core::DeviceRegion& x : r)
@@ -413,12 +414,17 @@ void Stage::select(int chat) {
     if (chat == chat_ || chats_.empty()) return;
     Chat& from = *chats_[static_cast<size_t>(chat_)];
     Chat& to = *chats_[static_cast<size_t>(chat)];
-    from.decoded = decoded_, from.logit_first = logit_first_, from.logit_rows = logit_rows_;
+    from.decoded = decoded_, from.logit_first = logit_first_, from.logit_rows = logit_rows_, from.fused_row = fused_row_;
     if (from.layers.size() != layers_.size()) from.layers.resize(layers_.size());
     for (size_t i = 0; i < layers_.size(); ++i) from.layers[i] = layers_[i].kv;
-    decoded_ = to.decoded, logit_first_ = to.logit_first, logit_rows_ = to.logit_rows;
+    decoded_ = to.decoded, logit_first_ = to.logit_first, logit_rows_ = to.logit_rows, fused_row_ = to.fused_row;
     for (size_t i = 0; i < layers_.size(); ++i) layers_[i].kv = to.layers[i];
     chat_ = chat;
+}
+
+basalt::oldgpu::gqa::Cells& Stage::cells_for(int slot, size_t layer_index) {
+    if (slot == chat_) return layers_[layer_index].kv;
+    return chats_[static_cast<size_t>(slot)]->layers[layer_index];
 }
 
 bool Stage::copy_cells(void* to, const void* from, size_t bytes, bool to_host) const { return basalt::oldgpu::copy_cells(s_.device, stream_, to, from, bytes, to_host); }
@@ -495,6 +501,33 @@ bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::s
     return true;
 }
 
+bool Stage::attention_slots(const Layer& l, size_t layer_index, int rows, const int* slots, const int64_t* positions, std::string& err) {
+    const LayerShape& sh = l.sh;
+    const size_t qd = static_cast<size_t>(sh.n_head) * sh.hd, kd = static_cast<size_t>(sh.n_kv) * sh.hd;
+    if (!dense_.run(stream_, l.q, in_, q_, rows, false, err) || !dense_.run(stream_, l.k, in_, k_, rows, false, err, true) ||
+        (!sh.one && !dense_.run(stream_, l.v, in_, v_, rows, false, err, true)))
+        return false;
+    for (int r = 0; r < rows; ++r) {
+        Cells kv = cells_for(slots[r], layer_index);
+        Attend a;
+        a.pos0 = positions[r], a.k_norm = l.k_norm, a.rope = l.rope, a.sh = sh, a.kv = kv;
+        a.q = qp_ + static_cast<size_t>(r) * qd;
+        basalt::oldgpu::gqa::Cores c;
+        c.q = a.q, c.pos0 = a.pos0, c.k_weight = a.k_norm, c.rope = a.rope, c.kv = kv;
+        c.sh.n_head = sh.n_head, c.sh.n_kv = sh.n_kv, c.sh.hd = sh.hd, c.sh.rot = sh.rot, c.sh.window = sh.window;
+        Prepare p;
+        p.q = q_ + static_cast<size_t>(r) * qd, p.k = k_ + static_cast<size_t>(r) * kd, p.v = v_ + static_cast<size_t>(r) * kd;
+        p.q_norm = l.q_norm, p.k_norm = l.k_norm, p.eps = g_.rms_eps, p.pos0 = a.pos0, p.rope = l.rope, p.sh = sh, p.kv = kv;
+        p.q_out = qp_ + static_cast<size_t>(r) * qd;
+        prepare(p, 1, stream_);
+        a.out = q_ + static_cast<size_t>(r) * qd;
+        c.out = a.out;
+        if (cores_) basalt::oldgpu::gqa::attend_few_on_cores(c, 1, scratch_, stream_);
+        else attend(a, 1, scratch_, stream_);
+    }
+    return dense_.run(stream_, l.o, q_, y_, rows, false, err);
+}
+
 bool Stage::mlp(const Layer& l, int rows, bool cores, cudaStream_t s, std::string& err) {
     const size_t E = static_cast<size_t>(g_.n_embd);
     for (int r0 = 0; r0 < rows; r0 += kPiece) {
@@ -540,20 +573,43 @@ bool Stage::run_experts(const Layer& l, int rows, Rows how, std::string& err) {
     return true;
 }
 
-bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
+bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) {
+    return forward_impl(rows, pos0, nullptr, nullptr, how, err);
+}
+
+bool Stage::forward_slots(int rows, const int* slots, const int64_t* positions, std::string& err) try {
+    if (rows < 1 || rows > rows_) return err = "rows outside the stage's chunk", false;
+    if (chats_.empty()) return err = "this runtime has one conversation", false;
+    for (int r = 0; r < rows; ++r) {
+        if (slots[r] < 0 || slots[r] >= static_cast<int>(chats_.size())) return err = "no such conversation", false;
+        if (positions[r] < 0 || positions[r] + 1 > s_.context) return err = "a feed outside the context", false;
+    }
+    return forward_impl(rows, 0, slots, positions, Rows::decoded, err);
+} catch (const std::exception& e) {
+    err = e.what();
+    return false;
+}
+
+bool Stage::forward_impl(int rows, int64_t pos0, const int* slots, const int64_t* positions, Rows how, std::string& err) try {
     const core::OnDevice on(s_.device);
-    if (rows < 1 || rows > rows_ || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
+    if (rows < 1 || rows > rows_ || (slots == nullptr && pos0 + rows > s_.context)) return err = "rows outside the stage's chunk or context", false;
     const bool prompt = how != Rows::decoded, cores = how == Rows::long_prompt;
     if (!cores && rows > kFewRows) return err = "more rows than are computed one by one", false;
-    if (!prompt && rows > s_.window) return err = "more decoded rows than the window holds", false;
+    if (slots == nullptr && !prompt && rows > s_.window) return err = "more decoded rows than the window holds", false;
     if (!drain(err) || !experts_.begin(prompt, cores, err)) return false;
-    decoded_ = prompt ? 0 : rows, logit_rows_ = 0;
+    decoded_ = prompt ? 0 : rows, logit_rows_ = 0, fused_row_ = -1;
+    for (auto& c : chats_)
+        if (c) c->fused_row = -1;
     const auto ahead = [&](int moe) { return !prompt || moe >= n_moe_ || experts_.read_ahead(moe, rows, err); };
     if (!ahead(0)) return false;
     norm_rows(x_, layers_.front().attn_norm, rows, g_.n_embd, g_.rms_eps, in_, stream_);
     for (size_t i = 0; i < layers_.size(); ++i) {
         const Layer& l = layers_[i];
-        if (!attention(l, rows, pos0, cores, err)) return false;
+        if (slots == nullptr) {
+            if (!attention(l, rows, pos0, cores, err)) return false;
+        } else {
+            if (!attention_slots(l, i, rows, slots, positions, err)) return false;
+        }
         AfterAttention a;
         a.x = x_, a.y = y_, a.w_post = l.post_attn, a.ffn_norm = l.ffn_norm, a.mlp_in = in_, a.eps = g_.rms_eps;
         if (l.moe >= 0) a.pre_ffw2 = l.pre_ffw2, a.router_in = routed_, a.expert_in = expert_in_;
@@ -596,8 +652,31 @@ bool Stage::keep(int kept, std::string& err) {
 
 /// Starts the output head over a row of the last forward, or over a decoded window's rows, which share one read of the
 /// matrix: logits = cap * tanh(W rms(x) / cap).
+bool Stage::fused_head(int rows, std::string& err) {
+    if (head_.w == nullptr) return err = "the logits of a stage without the last layers", false;
+    if (rows < 1 || rows > std::max(s_.window, std::max(1, s_.chats))) return err = "head rows outside its buffer", false;
+    if (!dense_.run(stream_, head_, in_, logits_, rows, false, err)) return false;
+    softcap_values(logits_, static_cast<int64_t>(rows) * g_.n_vocab, g_.softcap, stream_);
+    logit_first_ = 0, logit_rows_ = rows;
+    return true;
+}
+
+void Stage::record_fused(int slot, int row, bool has_head) {
+    const int first = 0, rows = has_head ? 1 : 0, fused = has_head ? row : -1;
+    if (slot == chat_) {
+        decoded_ = 1, logit_first_ = first, logit_rows_ = rows, fused_row_ = fused;
+        return;
+    }
+    Chat& c = *chats_[static_cast<size_t>(slot)];
+    c.decoded = 1, c.logit_first = first, c.logit_rows = rows, c.fused_row = fused;
+}
+
 bool Stage::head(int row, std::string& err) {
     if (head_.w == nullptr) return err = "the logits of a stage without the last layers", false;
+    if (fused_row_ >= 0) {
+        if (row != 0) return err = "logits of a row that was not fed", false;
+        return true;
+    }
     const int rows = decoded_ > 1 ? decoded_ : 1, first = decoded_ > 1 ? 0 : row;
     if (logit_first_ == first && logit_rows_ >= rows) return true;   // keep() left the first rows of a window
     if (!dense_.run(stream_, head_, in_ + static_cast<size_t>(first) * static_cast<size_t>(g_.n_embd), logits_, rows, false, err)) return false;
@@ -610,7 +689,8 @@ bool Stage::logits(int row, HeadPart*, float* host, std::string& err) try {
     const core::OnDevice on(s_.device);
     if (!head(row, err)) return false;
     const size_t V = static_cast<size_t>(g_.n_vocab);
-    if (!good(cudaMemcpyAsync(logits_h_, logits_ + static_cast<size_t>(row - logit_first_) * V, V * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) || !drain(err)) return false;
+    const size_t at = static_cast<size_t>(fused_row_ >= 0 ? fused_row_ : row - logit_first_);
+    if (!good(cudaMemcpyAsync(logits_h_, logits_ + at * V, V * 4, cudaMemcpyDeviceToHost, stream_), "the logits", err) || !drain(err)) return false;
     std::memcpy(host, logits_h_, V * 4);
     return true;
 } catch (const std::exception& e) {
@@ -623,7 +703,8 @@ bool Stage::shortlist(int row, HeadPart*, int n, float temperature, model::Short
     if (n > basalt::oldgpu::most_top(g_.n_vocab)) return true;
     const core::OnDevice on(s_.device);
     if (!head(row, err)) return false;
-    const float* mine = logits_ + static_cast<size_t>(row - logit_first_) * static_cast<size_t>(g_.n_vocab);
+    const size_t at = static_cast<size_t>(fused_row_ >= 0 ? fused_row_ : row - logit_first_);
+    const float* mine = logits_ + at * static_cast<size_t>(g_.n_vocab);
     if (!good(list_.queue(mine, g_.n_vocab, n, temperature, stream_), "the highest logits", err) || !drain(err)) return false;
     if (!basalt::oldgpu::add_listed(list_.host, n, 0, out)) out = {};
     return true;

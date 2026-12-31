@@ -9,6 +9,7 @@
 // staged_model.hpp names the cards' Second and the copies.
 #pragma once
 
+#include "basalt/log.hpp"
 #include "model/conversation_session.hpp"
 #include "model/conversation_slots.hpp"
 #include "oldgpu/side_ways.hpp"
@@ -143,6 +144,8 @@ public:
 
     int64_t max_context() const override { return context_; }
     int64_t position() const override { return pos_; }
+    int slots_rows() const override { return slots_rows_; }
+    int chat_rows() const override { return 1; }
     // Several conversations in this runtime: `select` makes one current, after every card's queued work. Slot 0's
     // allocation and metadata are the single conversation's, unchanged; slots 1.. have their own in the stage.
     bool select(int slot) override {
@@ -168,6 +171,75 @@ public:
         side_.drop();   // a step of the one before is not this one's
         return true;
     }
+
+    /// One written token of each of several conversations in one pass through the weights: a row a conversation, each
+    /// at its own position over its own caches. Only stages with a stage-wide fused path take part; a host stage in tests
+    /// has none. Each conversation ends as after its own single-row feed, and its logits stay for that slot until any
+    /// conversation is fed again.
+    bool feed_slots(std::span<const model::SlotRows> rows) override {
+        if (chats_.empty()) {
+            err_ = "this start feeds one conversation at a time";
+            return false;
+        }
+        const int n = static_cast<int>(rows.size());
+        if (n < 1 || n > slots_rows_ || n > static_cast<int>(chats_.size())) {
+            err_ = "a feed of several conversations outside its rows";
+            return false;
+        }
+        if constexpr (!requires(Stage& s, std::string& e) { s.forward_slots(1, nullptr, nullptr, e); }) {
+            (void) rows;
+            err_ = "this runtime has no fused feed";
+            return false;
+        } else {
+            std::vector<int> slots(static_cast<size_t>(n));
+            std::vector<int64_t> positions(static_cast<size_t>(n));
+            std::vector<int32_t> tokens(static_cast<size_t>(n));
+            std::vector<bool> seen(chats_.size(), false);
+            for (int i = 0; i < n; ++i) {
+                const model::SlotRows& r = rows[static_cast<size_t>(i)];
+                if (r.n != 1 || r.tokens == nullptr || r.slot < 0 || r.slot >= static_cast<int>(chats_.size()) || seen[static_cast<size_t>(r.slot)]) {
+                    err_ = "a feed of several conversations takes one written token of each";
+                    return false;
+                }
+                seen[static_cast<size_t>(r.slot)] = true;
+                slots[static_cast<size_t>(i)] = r.slot;
+                tokens[static_cast<size_t>(i)] = r.tokens[0];
+            }
+            side_.drop();
+            for (int i = 0; i < n; ++i) {
+                if (!select(slots[static_cast<size_t>(i)])) return false;
+                if (pos_ + 1 > context_) {
+                    err_ = "a feed outside the context";
+                    return false;
+                }
+                read_to_ = 0, ++written_;
+                if (!hold_kv(pos_ + 1, written_ >= kLongAnswer)) return false;
+                positions[static_cast<size_t>(i)] = pos_;
+            }
+            Stage& first = *stages_.front();
+            if (!first.embed(tokens.data(), n, 0, err_) || !first.forward_slots(n, slots.data(), positions.data(), err_)) return false;
+            if (second_) {
+                float* across = second_->buffer(err_);
+                if (across == nullptr || !first.give_rows(across, n, err_)) return false;
+                if (!second_->settle(err_) || !second_->stage.take_rows(across, n, err_) || !second_->stage.forward_slots(n, slots.data(), positions.data(), err_)) return false;
+            }
+            if (!stages_.back()->fused_head(n, err_)) return false;
+            for (int i = 0; i < n; ++i) {
+                const int slot = slots[static_cast<size_t>(i)];
+                if (!select(slot)) return false;
+                ++pos_;
+                last_rows_ = 1, decoded_ = 1, read_to_ = 0;
+                for (Stage* s : stages_) s->record_fused(slot, i, s == stages_.back());
+            }
+            static bool told = false;
+            if (!told) {
+                told = true;
+                basalt::log::info("basalt oldgpu", "fused decode: %d conversations in one pass through the layers", n);
+            }
+            return true;
+        }
+    }
+
     int feed_rows() const override { return chunk_; }
     int window_rows() const override { return window_; }
     const std::string& error() const override { return err_; }
@@ -279,10 +351,14 @@ public:
 protected:
     /// Several conversations: slots 0..n-1. Called once before any slot session is made; n <= 1 leaves the single
     /// conversation's fields where they were and allocates nothing.
-    void set_chats(int n) {
+    void set_chats(int n, int most = 0) {
         chats_.clear();
         chat_ = 0;
-        if (n > 1) chats_.assign(static_cast<size_t>(n), Chat{});
+        slots_rows_ = 0;
+        if (n > 1) {
+            chats_.assign(static_cast<size_t>(n), Chat{});
+            slots_rows_ = most > 0 ? most : n;
+        }
     }
     /// Opens the first stage, and `later` behind it on the second card. `across`: the floats of a chunk's rows as give_rows()
     /// writes them: chunk * width, times the residual streams of a model that has several.
@@ -327,6 +403,7 @@ protected:
     std::vector<Stage*> stages_;
     // the conversation
     int chat_ = 0;                      ///< the current slot; `chats_` empty: this runtime has one conversation
+    int slots_rows_ = 0;                ///< rows a fused feed takes in all; 0: one conversation at a time
     std::vector<Chat> chats_;           ///< by slot, with several
     int64_t pos_ = 0;
     int last_rows_ = 0;

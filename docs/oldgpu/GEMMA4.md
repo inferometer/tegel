@@ -45,12 +45,15 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
   conversation by default; `--max-running N` (up to 8 in the runtime) keeps up to N conversations side by side. Each slot
   has its own sliding-window rings (300 MiB of card memory for the 26B at any context up to the window's ring) and its own
   copy of the metadata; the full layers' cells share one context's room in the experts' last places, as a single chat's do.
-  With N > 1 `--spec` is off (each written token runs alone in its turn, one slot after another). Measured on one 8 GB
-  RTX 2070 at context 8,192: 2, 4 and 6 conversations gave the same tokens and every decoded row's logit hash as each chat
-  alone; 6 was the most that loaded there (about 0.6 GiB of card memory per further chat, mostly the rings and the
-  reserve the server keeps for their checkpoint copy; experts give way), and 7 or 8 were refused cleanly at start for
-  VRAM. A long prompt still reads in chunks on the engine's thread; prompts are read one at a time, decoded tokens of the
-  active slots take turns.
+  With N > 1 `--spec` is off. Decoded tokens of the active slots are one row each in one fused forward pass through the
+  layers: the dense projections (q, k, v, o and the MLP), norms, router, shared expert and routed experts run once over
+  all rows; only the attention cell stores and reads loop per row, each on its own slot's rings and full-layer cells at
+  its own position. A one-time log line (`fused decode: N conversations in one pass through the layers`) marks the first
+  fused pass. Measured on one 8 GB RTX 2070 at context 8,192: 2, 4 and 6 conversations gave the same tokens and every
+  decoded row's logit hash as each chat alone, including two-turn chats and a 2,028-token prompt; 6 was the most that
+  loaded there (about 0.6 GiB of card memory per further chat, mostly the rings and the reserve the server keeps for
+  their checkpoint copy; experts give way), and 7 or 8 were refused cleanly at start for VRAM. A long prompt still reads
+  in chunks on the engine's thread; prompts are read one at a time.
 - **Layers.** A window layer keeps a ring of 1,536 positions (window 1,024 and 512 beyond it, a piece of a prompt's
   rows) of keys and values; a full
   layer keeps values only where the model's keys are its values (the 26B and the 31B), and the kernel derives each key

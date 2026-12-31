@@ -110,6 +110,15 @@ public:
     bool take_rows(const float* host, int rows, std::string& err);
     bool give_rows(float* host, int rows, std::string& err);
     bool forward(int rows, int64_t pos0, Rows how, std::string& err);
+    /// One decoded row of each of several conversations in one pass through the layers: row r is conversation
+    /// slots[r] at its position positions[r], with its own cells in the attention. The dense, MLP, router and expert
+    /// products run once over all rows.
+    bool forward_slots(int rows, const int* slots, const int64_t* positions, std::string& err);
+    /// The output head over the rows of a forward_slots(), into logits_ [0, rows).
+    bool fused_head(int rows, std::string& err);
+    /// Stores what a fused feed leaves for conversation `slot`, whose row was `row` of the pass. `has_head`: this
+    /// stage carries the output head.
+    void record_fused(int slot, int row, bool has_head);
     bool drain(std::string& err);
     /// The dense MLP of a layer with experts goes into a queue of its own, beside the router and the experts, which need nothing
     /// of it: for a single row (`one`), for the other rows computed one by one (`few`). The sums and their order stay.
@@ -190,6 +199,10 @@ private:
     bool count(const Setup& s, std::string& err);
 
     bool attention(const Layer& l, int rows, int64_t pos0, bool cores, std::string& err);
+    bool attention_slots(const Layer& l, size_t layer_index, int rows, const int* slots, const int64_t* positions, std::string& err);
+    bool forward_impl(int rows, int64_t pos0, const int* slots, const int64_t* positions, Rows how, std::string& err);
+    /// The cells of layer `layer_index` of conversation `slot`: the live layer's for the current one, else its stored cells.
+    basalt::oldgpu::gqa::Cells& cells_for(int slot, size_t layer_index);
     /// In queue `s`: the caller ties it to the main one.
     bool mlp(const Layer& l, int rows, bool cores, cudaStream_t s, std::string& err);
     /// The router's choices on their way to the host; then, behind them, whatever the caller queues while the host waits.
@@ -221,6 +234,7 @@ private:
         std::vector<Cells> layers;         ///< each layer's cells (a window layer's ring, a full layer's cache)
         core::PooledKv kv;                 ///< its own full layers' cells where they grow into the experts' places
         int decoded = 0, logit_first = 0, logit_rows = 0;
+        int fused_row = -1;                ///< with a fused feed: this conversation's row in logits_
     };
     core::SharedKvPool kv_pool_;
     core::PooledKv kv_;                    ///< slot 0's full layers' cells, which take the experts' last places as they grow
@@ -230,6 +244,7 @@ private:
     uint64_t ring_bytes_ = 0, whole_kv_bytes_ = 0, counted_kv_ = 0, counted_kv_start_ = 0;
     int decoded_ = 0;                      ///< rows of the last forward, if it decoded them
     int logit_first_ = 0, logit_rows_ = 0; ///< the rows of the last forward whose logits logits_ holds
+    int fused_row_ = -1;                   ///< with a fused feed: the current conversation's row in logits_
     /// The current conversation's full layers' pooled cells, null where the stage's K/V does not grow.
     core::PooledKv* cur_kv() { return chat_ == 0 ? &kv_ : &chats_[static_cast<size_t>(chat_)]->kv; }
     const core::PooledKv* cur_kv() const { return chat_ == 0 ? &kv_ : &chats_[static_cast<size_t>(chat_)]->kv; }
