@@ -112,11 +112,10 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
   layers in one pass: the attention runs over each chat's own keys and values, every other product once for all rows, and a chat's
   tokens have the bits they have alone. Prompts are read one at a time. A further chat of the 26B takes 300 MiB for its rings and
   20 MiB for the first 2,048 positions of its full layers (calculated), which experts give up; past those positions all chats together
-  have the room of one whole context. A chat that leaves the card gives its part back at once; a request that finds too little
-  even then ends with an error. Drafted windows are for a chat that writes alone. Without the flag nothing changes.
+  have the room of one whole context. A chat that leaves the card gives its part back at once. A request that finds too little
+  waits for a chat that writes, or that chat moves to RAM; with nothing else running it ends with an error. Drafted windows are for a chat that writes alone. Without the flag nothing changes.
   **This form has not run with a released model yet**, so setup does not offer it: `oldgpu_gemma4_chats_test` runs four chats
-  over a small made-up model with experts in RAM and passes on a GTX 1080. An earlier form gave 2, 4 and 6 chats the same tokens as
-  alone on an RTX 2070 with a context of 8,192. The speed is not measured.
+  over a small made-up model with experts in RAM and passes on a GTX 1080. The speed is not measured.
 - **Without `--max-context`** the context is 32,768 tokens; the reserve a card keeps free is 512 MiB (a figure borrowed
   from Inkling 2 Mini on these cards, not measured for Gemma 4).
 
