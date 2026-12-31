@@ -88,7 +88,7 @@ private:
     static constexpr int64_t kLongAnswer = 64;   ///< tokens after which a short chat gets back the experts' room a long one took
     static constexpr int kParts = 2;      ///< of a feed, side by side in the chunk's buffers
 public:
-    static constexpr int kMostChats = 4;  ///< conversations side by side (--max-running)
+    static constexpr int kMostChats = 8;  ///< conversations side by side (--max-running)
     static constexpr int kSlotsRows = kMostChats;   ///< rows of a pass that holds several of them: a written token of each
 
 private:
