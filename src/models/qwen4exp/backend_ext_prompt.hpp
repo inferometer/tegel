@@ -40,6 +40,8 @@ bool prompt_hc_tall();
 /// are known by their addresses, so what lies there must not change before the next prompt_products_op().
 const uint16_t* prompt_hc_half(cudaStream_t stream, const uint8_t* down, const uint8_t* inject, const uint8_t* up, int64_t hc, int64_t n_embd, int64_t lr,
                                int64_t rows);
+/// The room of those values goes back to the card, with everything on it done: the run's pieces will be too short for them.
+void prompt_drop_hc_half();
 /// Whether a product of `rows` rows with the BF16 matrix runs on the FP16 tensor cores (backend_ext_bf16_cores.hpp,
 /// PromptProductsArgs::bf16_cores), and that product, a pure enqueue.
 bool prompt_bf16_cores(const detail::MatView& w, const float* x, int64_t rows);

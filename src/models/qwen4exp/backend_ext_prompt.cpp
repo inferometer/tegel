@@ -17,6 +17,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::qwen4exp::backend_ext::cuda {
@@ -204,6 +205,10 @@ const uint16_t* prompt_hc_half(cudaStream_t stream, const uint8_t* down, const u
         hc_chunk_decode(stream, down, inject, up, half, static_cast<int>(hc), static_cast<int>(n_embd), static_cast<int>(lr));
     }
     return half;
+}
+
+void prompt_drop_hc_half() {
+    if (Products* p = products_here(); p != nullptr) (void) cudaFree(std::exchange(p->hc_half, nullptr));
 }
 
 bool prompt_bf16_cores(const detail::MatView& w, const float* x, int64_t rows) {

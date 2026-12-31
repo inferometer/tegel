@@ -457,6 +457,7 @@ private:
     bool send_ahead(int64_t li, const float* logits, int rows, int on_cpu, double holds);
     bool keep_flights(int64_t li, const std::vector<ExpertFlights::Flight>& used);
     int64_t routed_ = 0, routed_card_ = 0, routed_link_ = 0;   // the first without the last
+    bool long_pieces_fit(uint64_t taken);
     bool fill_expert_tier();
     bool open_flights(double link_rate);
 
@@ -3133,6 +3134,17 @@ bool OldGpuQwen4Runtime::load_plans() {
     return fill_expert_tier();
 }
 
+/// Whether the experts will have the room that a chunk with pieces of twice the usual rows borrows, when `taken` bytes of the free
+/// VRAM go to others; else fill_expert_tier() shortens its pieces to the usual.
+bool OldGpuQwen4Runtime::long_pieces_fit(uint64_t taken) {
+    size_t free_b = 0, total_b = 0;
+    if (chunk_rows_ <= piece_rows_ || core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return true;
+    const int64_t longest = std::exchange(long_piece_rows_, std::min(2 * piece_rows_, long_piece_rows_));
+    const uint64_t need = chunk_buffers(nullptr, chunk_rows_, stream_parts(chunk_rows_)).bytes;
+    long_piece_rows_ = longest;
+    return free_b >= taken + need;
+}
+
 /// Fills the VRAM left after every other allocation and the reserve with the experts the profile ranks first; use moves
 /// them from there.
 bool OldGpuQwen4Runtime::fill_expert_tier() {
@@ -3144,6 +3156,7 @@ bool OldGpuQwen4Runtime::fill_expert_tier() {
     uint64_t used = 0, later = kv_.growth(kv_cells_);   // of the K/V, at the full context
     uint64_t every = later;   // and of every conversation's
     for (size_t k = 1; k < chats_.size(); ++k) every += chats_[k].kv.growth(kv_cells_);
+    if (prompt_products_ && !long_pieces_fit(reserve + every)) backend_ext::cuda::prompt_drop_hc_half();   // the experts' then
     for (;;) {
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {

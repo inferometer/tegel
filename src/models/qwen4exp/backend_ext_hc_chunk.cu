@@ -280,7 +280,6 @@ __device__ __forceinline__ void copy_ahead(void* to, const void* from) {
 __device__ __forceinline__ void close_step() { asm volatile("cp.async.commit_group;\n" ::); }
 /// Waits for all steps closed but the newest.
 __device__ __forceinline__ void wait_for_step() { asm volatile("cp.async.wait_group 1;\n" ::); }
-__device__ __forceinline__ void ask_ahead(const void* at) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(at)); }
 
 /// A row's place in a stage, eight halves at a time: the order of the eights changes from row to row, so that the eight rows an
 /// ldmatrix reads lie in different banks.
@@ -395,7 +394,7 @@ __global__ void __launch_bounds__(kUpThreads, 2) hc_up_half_kernel(HcChunkArgs a
     extern __shared__ __align__(16) uint8_t shared[];
     constexpr int kStageX = kUpRows * kUpStep, kStageW = 4 * kUpColumns * kUpStep;
     uint16_t *const xs = reinterpret_cast<uint16_t*>(shared), *const ws = xs + kStages * kStageX;
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, rows32 = warp & 3, columns16 = warp >> 2;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rows32 = warp & 3, columns16 = warp >> 2;
     const int r0 = blockIdx.y * kUpRows, d0 = blockIdx.x * kUpColumns, N = a.n_embd, steps = a.lr / kUpStep;
     const uint16_t* const up = a.half + static_cast<size_t>(a.lr + a.hc) * a.hc * N;
     const auto load = [&](int k) {
@@ -404,12 +403,6 @@ __global__ void __launch_bounds__(kUpThreads, 2) hc_up_half_kernel(HcChunkArgs a
         stage_rows<4 * kUpColumns, kUpStep, kUpThreads>(ws + s * kStageW, k,
                                                         [&](int row) { return up + (static_cast<size_t>(row / kUpColumns) * N + d0 + column_of(row % kUpColumns)) * a.lr; });
     };
-    // the rows the mix reads, into the L2 while the product runs
-#pragma unroll
-    for (int i = 0; i < kUpRows * 4 / kUpThreads; ++i) {
-        const int id = t + i * kUpThreads, r = r0 + id / 4;
-        if (r < a.rows) ask_ahead(a.xn + (static_cast<size_t>(r) * a.hc + id % 4) * N + d0);
-    }
     float acc[2][4][2][4] = {};   // by 16 rows, stream, 8 columns
     load(0), close_step();
     load(1), close_step();
