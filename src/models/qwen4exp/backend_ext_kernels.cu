@@ -90,7 +90,9 @@ Result linear_op(backend::Device&, const LinearPlan& plan, const LinearArgs& arg
     if (args.rows < 0) return err("linear: negative rows");
     if (args.rows == 0) return {};
     if (args.x == nullptr || args.out == nullptr) return err("linear: null x/out");
-    return cuda::gemm(static_cast<cudaStream_t>(args.stream.handle), w, args.x, args.out, args.rows, "linear");
+    MatView before;
+    if (args.before != nullptr && !view_of(args.before->weight, before, "linear weight before", e)) return e;
+    return cuda::gemm(static_cast<cudaStream_t>(args.stream.handle), w, args.x, args.out, args.rows, "linear", args.before != nullptr ? &before : nullptr);
 }
 
 // ---- rms_norm / add_rows --------------------------------------------------------------------------------------

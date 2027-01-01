@@ -3890,9 +3890,11 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, in
     const int64_t hd = gm_.head_dim;
     const int64_t idim = gm_.idx_key_dim;
     const int64_t idx_heads = gm_.idx_q_heads;
+    const LinearPlan* before = nullptr;   // the last product over the rows of x
     auto linear = [&](LinearPlan& plan, const float* x, float* out, const char* what) -> bool {
         backend_ext::LinearArgs la;
         la.x = x;
+        la.before = std::exchange(before, &plan);
         la.out = out;
         la.rows = rows;
         la.scratch = scratch;
@@ -3990,6 +3992,7 @@ bool OldGpuQwen4Runtime::run_qsa_layer(LayerRuntime& L, int64_t r0, int rows, in
         if (!check_result(r, "qsa attention")) return false;
     }
     // output projection from the gated attention rows
+    before = nullptr;
     float* out = d_block_out_ + r0 * gm_.n_embd;
     if (rows <= kRowTokens && !long_) {
         const backend_ext::RowProduct p = product(L.qsa_o_plan.weight, d_attn_gated_, out, rows);

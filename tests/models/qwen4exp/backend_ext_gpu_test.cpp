@@ -2038,6 +2038,32 @@ void test_prompt_stages() {
     test_prompt_bf16_two(false);
 }
 
+/// A sparse layer's five products of one input, each with a rounding of its own and with the first one's.
+void bench_products_of_one_input() {
+    const int rows = 2048, cols = 2048;
+    ext::PromptProductsArgs sizes{rows, rows, 2560};
+    sizes.dense8 = true;
+    if (!ops->prompt_products(*device, sizes).ok()) return;
+    std::vector<ext::LinearPlan> plans;
+    for (const int outs : {2048, 512, 512, 128, 128}) {
+        ext::LinearPlan p;
+        p.weight = mat(QuantFormat::Q8_0, outs, cols)->d, p.in_cols = cols, p.out_rows = outs;
+        plans.push_back(p);
+    }
+    ext::LinearArgs a;
+    a.x = dev(randn(static_cast<size_t>(rows) * cols)), a.out = dev_zero<float>(static_cast<size_t>(rows) * 2048), a.rows = rows, a.stream = bstream();
+    const auto all = [&](bool one) {
+        for (size_t i = 0; i < plans.size(); ++i) {
+            a.before = one && i > 0 ? &plans[i - 1] : nullptr;
+            run(ops->linear(*device, plans[i], a), "a product of a sparse layer");
+        }
+    };
+    ext::cuda::prompt_arithmetic(true);
+    const double a0 = micros([&] { all(false); }, 60), b0 = micros([&] { all(true); }, 60), b1 = micros([&] { all(true); }, 60), a1 = micros([&] { all(false); }, 60);
+    ext::cuda::prompt_arithmetic(false);
+    std::printf("  five products of 2,048 rows: %.1f and %.1f us, with one rounding %.1f and %.1f\n", a0, a1, b0, b1);
+}
+
 void test_prompt_products(bool coarse) {
     const int rows = 130, cols = 2048, outs = 256, most = 2048;
     const bool covered = 10 * device->caps().cc_major + device->caps().cc_minor >= basalt::prefill::mmq::kLeastCc;
@@ -2082,6 +2108,21 @@ void test_prompt_products(bool coarse) {
             same(name, fetch(a.out, all.size()), all);
         }
         a.rows = rows;
+        // another matrix over the same rows, which takes their rounding where its format has the same
+        for (const QuantFormat g : {f, QuantFormat::Q8_0, QuantFormat::Q5_K}) {
+            const auto other = mat(g, outs, cols);
+            ext::LinearPlan q = p;
+            q.weight = other->d;
+            ext::LinearArgs b = a;
+            b.out = dev_zero<float>(want.size());
+            run(ops->linear(*device, q, b), "another product");
+            const std::vector<float> alone = fetch(b.out, want.size());
+            run(ops->linear(*device, p, a), "prompt linear");
+            b.before = &p;
+            put(b.out, std::vector<float>(want.size(), 0.0f));
+            run(ops->linear(*device, q, b), "a product behind another");
+            same(name + " and " + backend::quant_format_name(g) + " behind it", fetch(b.out, want.size()), alone);
+        }
         ext::cuda::prompt_arithmetic(false);
         run(ops->linear(*device, p, a), "linear out of the prompt arithmetic");
         compare(name + " off", fetch(a.out, want.size()), want, 2e-5);
@@ -3253,7 +3294,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 2 && std::string(argv[2]) == "prompt-stages") {   // the launches a long piece's dense stages share, then timed
         test_prompt_stages();
-        for (int i = 0; i < 2; ++i) test_rounded_in_place(true), test_prompt_bf16_two(true);
+        for (int i = 0; i < 2; ++i) test_rounded_in_place(true), test_prompt_bf16_two(true), bench_products_of_one_input();
         std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
         return fails == 0 ? 0 : 1;
     }

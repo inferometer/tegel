@@ -180,6 +180,7 @@ struct LinearPlan {
 struct LinearArgs {
     const float* x = nullptr;    ///< device [rows][in_cols] FP32
     float* out = nullptr;        ///< device [rows][out_rows] FP32
+    const LinearPlan* before = nullptr;   ///< optional: the product launched last on this stream read the same x; its rounding of x is used again where it fits
     int rows = 0;
     backend::Scratch scratch;
     backend::Stream stream;
