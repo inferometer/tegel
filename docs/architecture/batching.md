@@ -49,6 +49,11 @@ row counts. A model captures one graph per composition and keeps the most recent
 
 ### Scheduling slots x draft rows
 
+A model whose drafted windows cannot join a batch (`batch_session_rows()`) has them run alone, one after the other, beside the pass
+that the other slots share with a row each. `own_windows` (`batch_plan.hpp`) picks those that run alone: what gives a token of every
+slot in the least time, by the draft policy's price of each window, the tokens its drafts promise and the line through the shared
+passes timed so far (`SharedPass`). `SlotDrafts` rests the drafter of a slot whose own windows save less than it takes.
+
 The shared engine schedules; a model only states its cap and its most slots (`ModelAdapter::max_slots`, the segments of one
 window): a start asking for more slots (`--max-running`) is refused, naming the model and the limit. A start's windows hold
 `model::batch_window_rows(slots, a slot's window, cap)` rows, the cap only at enough slots to fill it, so the buffers a window's

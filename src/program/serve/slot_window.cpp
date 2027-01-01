@@ -445,7 +445,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             emit_err("%s", r.message.c_str());
             return false;
         }
-        gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
+        w.draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
+        gap_work_ms += w.draft_ms;
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
         if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
             double joint = 1.0;
@@ -469,7 +470,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     if (fin == nullptr) {
         sl.wide_copy.observe(s.max_window(), s.policy_window(), w.from_sfx, w.match, T, a);
         if (!w.from_grammar) bpolicy->observe_unused(w.unused_copy.data(), (int) w.unused_copy.size(), w.out.data(), a + 1, w.match, sampled_copies(b));
-        if (w.solo || !w.drafting) {
+        if (w.solo || (!w.drafting && s.batch_session_rows() == 0)) {   // a pass shared with others is not the price of a window that runs alone
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms, sampled_copies(b));

@@ -262,8 +262,8 @@ public:
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
     /// The most rows one session brings to a decode_batch of several; a longer window runs alone. 0: what batch_rows() leaves.
-    /// Where a session's own windows are longer, a round runs either every session's window in its turn or a row of each
-    /// together, whichever gave more tokens a ms at that many running slots.
+    /// Where a session's own windows are longer, a round runs those alone whose tokens cost less than a row in the pass that the
+    /// others share, by the times measured of both.
     virtual int batch_session_rows() const { return 0; }
     /// The rows one batch window may hold: what decode_batch accepts. A model whose packing cap (batch_rows) can move between
     /// a round's planning and its window returns the larger one here.
