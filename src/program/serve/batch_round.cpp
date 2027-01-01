@@ -602,7 +602,7 @@ bool Runtime::batch_round() {
             if (w.T > drafted) tokens += (w.T - drafted) * (drafted > 1 ? tokens - bpolicy->drafter_tokens(w.chance, drafted - 1) : 1.0);
             cost[i] = bpolicy->cost_ms(w.T) / tokens;
         }
-        const std::vector<bool> own = own_windows(cost, shared_pass, batch_cap, row_ms);
+        const std::vector<bool> own = own_windows(cost, shared_pass, batch_cap, row_ms, ++since_alone_ >= kOwnRetry);
         for (size_t i = 0; i < act.size(); ++i) {
             SlotWin& w = wins[i];
             if (!own[i] && !o.reproducible && w.T > 1) {
@@ -813,6 +813,7 @@ bool Runtime::batch_round() {
         for (const size_t i : group) {
             if (!choice) break;
             ++choice_windows_, alone_windows_ += alone;
+            if (alone) since_alone_ = 0;
             SlotDrafts& drafts = bs[(size_t) act[i]].drafts;
             if (wins[i].fin != nullptr) continue;   // the slot has ended
             if (!drafts.on()) drafts.rested();

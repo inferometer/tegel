@@ -631,6 +631,10 @@ int run_batch_plan_test() {
         // hardly any gain from sharing (the experts off the card): the drafts that pay for one chat pay for several
         check(own_windows({7.0, 7.5, 12.0}, line(0.5, 10.0, {1, 3}), 8, row) == std::vector<bool>({true, true, false}), "own windows: most slots where a pass is as dear as its rows");
 
+        check(own_windows({60.0, 50.0, 0.0}, p, 8, row, true) == std::vector<bool>({false, true, false}) && std::fabs(row - 4.5) < 0.1,
+              "own windows: where none ran for long, the cheapest is tried again");
+        check(own_windows({0.0, 0.0}, p, 8, row, true) == std::vector<bool>({false, false}), "own windows: no retry without a drafted window");
+
         const auto drafted = [](SlotDrafts& d, double saved, int windows) {
             int n = 0;
             for (int i = 0; i < windows; ++i) {

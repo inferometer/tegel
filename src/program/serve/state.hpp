@@ -648,6 +648,7 @@ public:
     /// The batch windows' draft policy, which the runtime sets up, and each slot's sampling (slot_set_sampling).
     std::optional<basalt::spec::DraftPolicy> bpolicy{};
     int64_t gp_rounds_ = 0, choice_windows_ = 0, alone_windows_ = 0;
+    int since_alone_ = kOwnRetry;   ///< rounds since a drafted window ran alone beside others; none has: the first is tried at once
     GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
     SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
     SharedPass shared_pass{};   ///< what a row of each slot together costs, where drafted windows run alone
