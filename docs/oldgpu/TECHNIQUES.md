@@ -41,7 +41,7 @@ The last two are dense: they have no experts.
 | [32 BF16 products on tensor cores](#32-bf16-products-on-tensor-cores) (RTX) | yes | yes (s) | - | - | - | - | - |
 | [17 Short list of logits from the card](#17-short-list-of-logits-from-the-card) | yes | yes | yes | yes | **COULD** | **COULD** (e) | **COULD** (e) |
 | [34 An estimate before the output matrix](#34-an-estimate-before-the-output-matrix) (option) | yes | COULD | - | - | - | COULD | - |
-| [18 Routes written straight to host memory](#18-routes-written-straight-to-host-memory) | yes | yes | **COULD** | **COULD** | yes | - | - |
+| [18 Routes written straight to host memory](#18-routes-written-straight-to-host-memory) | yes | yes | **COULD** | yes | yes | - | - |
 | [19 K/V that grows with the chat](#19-kv-that-grows-with-the-chat) | yes | yes | yes | **COULD** | yes | - | - |
 | [20 K/V in RAM](#20-kv-in-ram-and-in-int8) | yes | yes (f) | **COULD** | - | - | - | - |
 | [20 K/V in INT8](#20-kv-in-ram-and-in-int8) | yes | yes | **COULD** | **COULD** | yes | **COULD** | **COULD** |
@@ -1438,7 +1438,13 @@ has the same bits beside any others, in any block and on any card of a run.
 
 ### 18 Routes written straight to host memory
 The router's kernel writes its choice into page-locked memory, and no copy waits in the queue. A small gain: Qwen4 on a GTX 1080 0.8 to 1.5 %
-(0bd9727e0). Same bits. Code: Qwen4's runtime, `route()` of Inkling.
+(0bd9727e0). Same bits. Code: Qwen4's runtime, `route()` of Inkling and Nemotron.
+
+Nemotron goes two steps further. The norm before a layer's router writes the rows that the CPU's experts read into host memory too, in place of a copy of
+10.5 KB that stood between the router and the shared expert; and the sum of the experts gets its flags (which pairs lie in host memory) as a number in the launch
+(`combine_pairs`, `off_written`), so that no block asks over the link where its rows are. GTX 1080 (PCIe 3.0 x8), a trace: the sum 21.4 to 9.9 us a layer, the two copies and the
+gaps beside them 17 us a layer to none, norm and router 5 us longer. Two runs each in the order old, new, new, old, 256 tokens written after 4,021 and 16,146: 52.6 and
+52.7 to 53.9 and 53.9 tok/s, 45.6 and 45.6 to 46.5 and 46.5, same bits. The flags in the launch fit every model that calls `combine_pairs`; the others have not been tried.
 
 ### 33 A prompt's rows routed on the card
 - **What:** for a long chunk the host took the router's logits, 8 MB a layer at 8,192 rows, and chose every row's experts: softmax over all

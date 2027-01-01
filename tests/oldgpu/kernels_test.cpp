@@ -96,7 +96,10 @@ void pairs_sum(int rows, int k, int width) {
             }
     Dev<float> de(card), dw(w), out(want.size());
     Dev<uint8_t> doff(off);
+    Dev<float> told(want.size());
+    if (rows * k <= 64) combine_pairs(de.p, host, off.data(), dw.p, rows, k, width, told.p, nullptr, true);
     combine_pairs(de.p, host, doff.p, dw.p, rows, k, width, out.p, nullptr);
+    if (rows * k <= 64) check(told.host() == want, "and where the launch says which are which");
     check(out.host() == want, std::to_string(rows) + " rows of " + std::to_string(k) + " pairs on the card and in host memory sum to the host's bits");
     cudaFreeHost(host);
 }
