@@ -263,4 +263,6 @@ Ryzen 5 3600XT, greedy, context 36,864, `--spec 0`, one start each in the order 
 | 256 tokens written after them | 64.5 and 64.3 tok/s | 75.8 and 75.7 tok/s |
 
 All token ids matched. Written tokens after a prompt are 16 to 18 % faster, and 32 after a warm-up 18 to 22 %; the 16,146-token read is
-2 to 4 % slower, and 4,021 tokens lie within the old build's own spread. RTX 2070 SUPER alone and two RTX cards were not timed with this.
+2 to 4 % slower, and 4,021 tokens lie within the old build's own spread. On a GTX 1080 the same texts, A B B A, read 16,146 tokens at 1,207
+and 1,209 tok/s against 1,209 and 1,204, wrote 256 at 46.6 and 46.7 against 46.6 and 46.6, and every token id was equal. RTX 2070 SUPER
+alone and two RTX cards were not timed with this.
