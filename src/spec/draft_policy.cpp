@@ -266,6 +266,13 @@ double DraftPolicy::drafter_tokens(const float* chance, int t) const {
     return e;
 }
 
+double DraftPolicy::copy_tokens(int t, int match, bool sampled) const {
+    const double q = lookup_rate(match, sampled);
+    double e = 1.0, all = 1.0;
+    for (int i = 1; i < t; ++i) e += all *= q;
+    return e;
+}
+
 // `base`: the expected tokens per ms of the window of t the drafter would run
 DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int match, bool sampled) const {
     Pick p;

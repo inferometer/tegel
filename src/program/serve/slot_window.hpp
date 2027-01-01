@@ -35,6 +35,7 @@ struct SlotWin {
     int sfx_skip = 0;        // the lookup match that skipped this round's drafter launch (0: not skipped)
     int sfx_skip_k = 0;      // and the proposals it held
     bool drafting = false;
+    double draft_ms = 0;     // the drafter's pass after the window
     bool solo = true;
     bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
     bool emitted = false;    // the window's tokens are written (slot_window_emit)

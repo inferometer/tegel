@@ -578,22 +578,40 @@ bool Runtime::batch_round() {
     // DraftCost prices each draft row against a single-window t(R) = a + b R + c U(R) model (pruning down to 1 row/slot
     // whenever drafts do not pay), so it supersedes both the coarse SpecPolicy on/off switch and GroupPolicy splitting.
     const bool bandits = measured && !dcost_on;
-    // windows longer than a session's part of a batch: each in its turn, or a row of each together
+    // windows longer than a session's part of a batch run alone: those that pay against a row in the pass the others share
     const int part = slot_session(act[0]).batch_session_rows();
     const bool choice = part > 0 && n_act > 1 && !any_reading && slot_session(act[0]).max_window() > part;
-    const bool in_turn = choice && (o.reproducible || spolicy.in_turn(n_act));
     const bool spec = !bandits || slot_session(act[0]).full_draft_windows(n_act) || spolicy.draft(n_act);
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
-    if (in_turn) {   // as each slot would run alone
+    double row_ms = 0.0;   // what a slot with a window of its own saves the shared pass
+    if (choice) {
         spec_cap = per_slot_cap = 1 << 20;
         wins.resize(act.size()), rows.resize(act.size());
+        std::vector<double> cost(act.size(), 0.0);
         for (size_t i = 0; i < act.size(); ++i) {
-            slot_window_begin(act[i], wins[i], spec_cap);
-            rows[i] = wins[i].T;
+            SlotWin& w = wins[i];
+            slot_window_begin(act[i], w, spec_cap);   // as the slot would run alone
+            if (w.T < 2) continue;
+            const int drafted = w.from_sfx ? w.T : w.n_neural + 1;
+            double tokens = w.from_sfx ? bpolicy->copy_tokens(w.T, w.match, sampled_copies(act[i])) : bpolicy->drafter_tokens(w.chance, drafted);
+            // the grammar's own rows behind the drafts hold if those do
+            if (w.T > drafted) tokens += (w.T - drafted) * (drafted > 1 ? tokens - bpolicy->drafter_tokens(w.chance, drafted - 1) : 1.0);
+            cost[i] = bpolicy->cost_ms(w.T) / tokens;
+        }
+        const std::vector<bool> own = own_windows(cost, shared_pass, batch_cap, row_ms);
+        for (size_t i = 0; i < act.size(); ++i) {
+            SlotWin& w = wins[i];
+            if (!own[i] && !o.reproducible && w.T > 1) {
+                const int match = w.match;
+                if (w.from_sfx) w.unused_copy.assign(w.win.begin() + 1, w.win.end());   // its first token is judged all the same
+                slot_window_begin(act[i], w, 1);
+                w.match = match;
+            }
+            rows[i] = w.T;
         }
     } else {
         plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act);
@@ -665,7 +683,8 @@ bool Runtime::batch_round() {
         basalt::log::info("basalt batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s",
                           gpolicy.describe().c_str(), spolicy.describe().c_str());
     if (choice && ++gp_rounds_ % 256 == 0)
-        basalt::log::info("basalt batch", "tokens a ms by slot class, drafted windows in turn and a row of each together:%s", spolicy.describe().c_str());
+        basalt::log::info("basalt batch", "a pass the slots share: %s; %lld of %lld windows ran alone", shared_pass.describe().c_str(),
+                          (long long) alone_windows_, (long long) choice_windows_);
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
     int round_tokens = 0, round_fin = 0;
@@ -755,6 +774,7 @@ bool Runtime::batch_round() {
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
             // (with no draft row next round the slot keeps this round's ask: its chain still advances its draft K/V)
             if (wins[i].want > 0 && full_windows && !draft_cost_on() && next_most > 0) wins[i].want = next_most;
+            if (choice && !o.reproducible && !bs[(size_t) act[i]].drafts.on()) wins[i].want = 0;
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
                 ds.push_back(&slot_session(act[i]));
@@ -768,6 +788,8 @@ bool Runtime::batch_round() {
         const Clock::time_point kept0 = Clock::now();
         if (const basalt::model::Result r = ss[0]->decode_kept(ss.data(), kept.data(), (int) ss.size()); !r.ok()) return failed(r.message);
         gap_work_ms += ms_since(kept0);
+        const bool alone = group.size() == 1 && rows[group[0]] > 1;
+        if (part > 0 && !alone && !group_busy_reading(group)) shared_pass.observe(group_rows, ms_since(t0));
         // the drafts and their reads are many short launches: a prompt chunk reading beside holds its next layers meanwhile
         basalt::model::beside_yield().store(true, std::memory_order_release);
         struct Resume {
@@ -788,11 +810,20 @@ bool Runtime::batch_round() {
         for (const size_t i : group)
             if (!slot_window_end(act[i], wins[i])) return false;
         basalt::model::beside_yield().store(false, std::memory_order_release);
+        for (const size_t i : group) {
+            if (!choice) break;
+            ++choice_windows_, alone_windows_ += alone;
+            SlotDrafts& drafts = bs[(size_t) act[i]].drafts;
+            if (wins[i].fin != nullptr) continue;   // the slot has ended
+            if (!drafts.on()) drafts.rested();
+            else if (alone && row_ms > 0.0) drafts.observe(wins[i].kept * row_ms - ms_since(t0));
+            else if (wins[i].drafting) drafts.observe(-wins[i].draft_ms);
+        }
     }
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
-    if (bandits || choice) spolicy.observe(round_tokens, round_ms);
+    if (bandits) spolicy.observe(round_tokens, round_ms);
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     return true;
 }
