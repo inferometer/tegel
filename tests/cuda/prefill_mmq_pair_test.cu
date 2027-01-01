@@ -154,6 +154,10 @@ int main(int argc, char** argv) {
         ok = many_experts(context, {"Q4_K", QuantFormat::Q4_K}, N, 512, identity, rng) && ok;
     }
     int checked = 0;
+    if (!mmq::pair_covers(static_cast<int>(QuantFormat::IQ4_XS), static_cast<int>(QuantFormat::Q4_K), N, 512, 1)) {
+        std::puts("SKIP: the kernel needs int8 tensor cores");
+        return ok ? 77 : 1;
+    }
     for (const Format& type : kPairs) {
         const int t = static_cast<int>(type.f);
         void* xq = device(std::vector<uint8_t>(mmq::q8_bytes(kRows, N)));

@@ -24,7 +24,8 @@ struct Order {
 };
 __device__ __forceinline__ int operator*(const int i, const Order & o) { return (8 * (i >> 4) + (i & 7)) * o.row + (i & 8 ? o.up : 0); }
 
-constexpr int kValues = 64;    // hidden values of a tile
+constexpr int kValues = 64;   // hidden values of a tile
+constexpr int kRows = 128;    // rows of activations of one
 
 // Single operations as a file without -use_fast_math has them: these flush nothing.
 __device__ __forceinline__ float times(const float a, const float b) { float r; asm("mul.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r; }
@@ -188,7 +189,7 @@ static __device__ __forceinline__ void run(const Tile & t, int * const shared) {
 #endif
     for (int kb = 0; kb < t.blocks; kb += 2 * QK8_1_MMQ / qk) {
         load_tiles(t.x, tile_x, t.first_x + kb, I - 1, t.order);
-#pragma unroll (mmq_on_dp4a ? 1 : 2)
+#pragma unroll
         for (int half = 0; half < 2; ++half) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             copies_wait();
@@ -214,28 +215,17 @@ static __device__ __forceinline__ void run(const Tile & t, int * const shared) {
 
     float * const h = (float *) shared;   // [J][kValues]
     const auto each = [&](auto && gated) {   // of this thread's sums
-        if constexpr (mmq_on_dp4a) {
-            using P = mmq_dp4a::place<type, J, false>;
+        constexpr int ntx = ggml_cuda_mmq_get_rows_per_warp(type, J, false) / 16;   // as in the tensor-core dots, whose tile of sums has the rows g and g + 8
+        const int lane = threadIdx.x, value = threadIdx.y / ntx * ntx * 8 + lane / 4;
 #pragma unroll
-            for (int v = 0; v < P::NY; ++v)
+        for (int j0 = 0; j0 < J; j0 += 8 * ntx)
 #pragma unroll
-                for (int u = 0; u < P::NX; u += 2) {
-                    const int i = P::x_row(u);
-                    h[P::y_row(v) * kValues + 8 * (i >> 4) + (i & 7)] = gated(sum[v * P::NX + u], sum[v * P::NX + u + 1]);
+            for (int n = 0; n < ntx; ++n)
+#pragma unroll
+                for (int l = 0; l < 2; ++l) {
+                    const int c = 4 * (j0 / 8 + n) + l;
+                    h[(j0 + threadIdx.y % ntx * 8 + lane % 4 * 2 + l) * kValues + value + 8 * n] = gated(sum[c], sum[c + 2]);
                 }
-        } else {
-            constexpr int ntx = ggml_cuda_mmq_get_rows_per_warp(type, J, false) / 16;   // as in the tensor-core dots, whose tile of sums has the rows g and g + 8
-            const int lane = threadIdx.x, value = threadIdx.y / ntx * ntx * 8 + lane / 4;
-#pragma unroll
-            for (int j0 = 0; j0 < J; j0 += 8 * ntx)
-#pragma unroll
-                for (int n = 0; n < ntx; ++n)
-#pragma unroll
-                    for (int l = 0; l < 2; ++l) {
-                        const int c = 4 * (j0 / 8 + n) + l;
-                        h[(j0 + threadIdx.y % ntx * 8 + lane % 4 * 2 + l) * kValues + value + 8 * n] = gated(sum[c], sum[c + 2]);
-                    }
-        }
     };
     bool odd = false;
     each([&](const float g, const float u) {
@@ -256,37 +246,23 @@ struct Args {
     mmq_q8_1_ds_layout layout;    // of the down matrix
 };
 
-// The shared memory of a tile, by the card's compute capability.
-static constexpr __host__ __device__ size_t shared_bytes(const ggml_type type, const int J, const int cc) {
-    return J * sizeof(int) + (cc >= 80 ? 2 : 1) * J * sizeof(block_q8_1_mmq) + ggml_cuda_mmq_get_nbytes_shared_x(ggml_cuda_mmq_get_config(type, J, false));
-}
-// Whether the architecture being compiled has this tile: before sm_70, where a block has 48 KiB of shared memory, the one of 64 rows, else
-// the one of 128, which fits the 64 KiB of an sm_75 card for every type.
-static constexpr __device__ bool built(const ggml_type type, const int J) {
-    return (J == 128) == (shared_bytes(type, 128, 75) <= mmq_arch_smem);
-}
-
 // A grid of n_ff / kValues by items / J + n blocks, mul_mat_q's compact one.
-template <ggml_type type, int J>
-__launch_bounds__(256, mmq_blocks_per_sm(type, J, false))
+template <ggml_type type>
+__launch_bounds__(256, mmq_blocks_per_sm(type, kRows, false))
 static __global__ void kernel(const Args a) {
-    if (!built(type, J)) {
+    constexpr int J = kRows;
+    if (mmq_on_dp4a) {   // no launch there, and nothing to compile
         __trap();
         return;
     }
-    const int lane = threadIdx.x, slot = blockIdx.y;
-    const int before = mmq_expert_of_slot<J>(slot, a.bounds, a.n);
+    const int slot = blockIdx.y, before = mmq_expert_of_slot<J>(slot, a.bounds, a.n);
     if (before == a.n) return;
     const int col = a.bounds[before], n = a.bounds[before + 1] - col, first = J * (slot - before - col / J);
     if (first < 0 || first >= n) return;
 
     extern __shared__ int pair_shared[];
-#pragma unroll
-    for (int k = 0; k < (J + 255) / 256; ++k) {
-        const int j = threadIdx.y * 32 + lane + 256 * k;
-        if (j < J) pair_shared[j] = a.rows[col + min(first + j, n - 1)];
-    }
-    const int blocks = a.w_cols / ggml_cuda_type_traits<type>::qk, it = blockIdx.x, thread = threadIdx.y * 32 + lane, last = n - first - 1;
+    const int blocks = a.w_cols / ggml_cuda_type_traits<type>::qk, it = blockIdx.x, thread = threadIdx.y * 32 + threadIdx.x, last = n - first - 1;
+    if (thread < J) pair_shared[thread] = a.rows[col + first + min(thread, last)];
     Tile t;
     t.x = a.w[before];
 #if defined(__CUDA_ARCH__)
@@ -312,7 +288,7 @@ static __global__ void kernel(const Args a) {
     };
     // the last rows of an expert seldom fill a tile
     if (last < 32) tile(std::integral_constant<int, 32>{});
-    else if (J == 64 || last < 64) tile(std::integral_constant<int, 64>{});
+    else if (last < 64) tile(std::integral_constant<int, 64>{});
     else tile(std::integral_constant<int, J>{});
 
     if ((it + 1) * kValues < a.n_ff) return;
@@ -321,68 +297,61 @@ static __global__ void kernel(const Args a) {
         for (int w = thread; w < min(J, last + 1) * 9; w += 256) ((int4 *) (out + (int64_t) c * a.items))[w] = make_int4(0, 0, 0, 0);
 }
 
-// f(J) for the widest tile that fits the current card, its limit raised; false where none does.
-template <ggml_type type, typename F>
-static bool with_tile(F && f) {
-    const ggml_cuda_device_info::cuda_device_info & card = ggml_cuda_info().devices[ggml_cuda_get_device()];
-    const auto with = [&](auto rows) {
-        constexpr int J = decltype(rows)::value;
-        const size_t bytes = shared_bytes(type, J, card.cc);
-        if (bytes > card.smpbo) return false;
-        CUDA_SET_SHARED_MEMORY_LIMIT((kernel<type, J>), bytes);
-        f(rows, bytes);
-        return true;
-    };
-    return with(std::integral_constant<int, 128>{}) || with(std::integral_constant<int, 64>{});
+// Raises the kernel's limit of shared memory on the current card, and says what it needs there.
+template <ggml_type type>
+static size_t ready() {
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const size_t bytes = kRows * sizeof(int) + (cc >= 80 ? 2 : 1) * kRows * sizeof(block_q8_1_mmq) + ggml_cuda_mmq_get_nbytes_shared_x(ggml_cuda_mmq_get_config(type, kRows, false));
+    CUDA_SET_SHARED_MEMORY_LIMIT(kernel<type>, bytes);
+    return bytes;
 }
 
 }  // namespace mmq_pair
 
-template <ggml_type type, bool dots>
-bool mmq_pair_run(const mmq_pair::Args & a, cudaStream_t stream) {
-    return mmq_pair::with_tile<type>([&](auto rows, const size_t bytes) {
-        constexpr int J = decltype(rows)::value;
-        mmq_pair::kernel<type, J><<<dim3(a.n_ff / mmq_pair::kValues, a.items / J + a.n), dim3(32, 8), bytes, stream>>>(a);
-    });
+// For cards with int8 tensor cores: on a GTX 1080 (sm_61) the three launches took as long.
+template <ggml_type type>
+void mmq_pair_run(const mmq_pair::Args & a, cudaStream_t stream) {
+    const size_t bytes = mmq_pair::ready<type>();
+    mmq_pair::kernel<type><<<dim3(a.n_ff / mmq_pair::kValues, a.items / mmq_pair::kRows + a.n), dim3(32, 8), bytes, stream>>>(a);
 }
 
-template <ggml_type type, bool dots>
+template <ggml_type type>
 void mmq_pair_load() {
-    mmq_pair::with_tile<type>([&](auto rows, size_t) { ggml_cuda_func_load((const void *) mmq_pair::kernel<type, decltype(rows)::value>); });
+    ggml_cuda_func_load((const void *) mmq_pair::kernel<type>);
+    mmq_pair::ready<type>();
 }
 
 // explicit instantiations live in instances/
-#define MMQ_PAIR_INSTANCES(prefix, type, dots) \
-    prefix template bool mmq_pair_run<type, dots>(const mmq_pair::Args & a, cudaStream_t stream); \
-    prefix template void mmq_pair_load<type, dots>()
+#define MMQ_PAIR_INSTANCES(prefix, type) \
+    prefix template void mmq_pair_run<type>(const mmq_pair::Args & a, cudaStream_t stream); \
+    prefix template void mmq_pair_load<type>()
 #if defined(MMQ_DOTS)
-#define DECL_MMQ_PAIR(type) MMQ_PAIR_INSTANCES(, type, true)
+#define DECL_MMQ_PAIR(type)
 #else
-#define DECL_MMQ_PAIR(type) MMQ_PAIR_INSTANCES(, type, false)
+#define DECL_MMQ_PAIR(type) MMQ_PAIR_INSTANCES(, type)
 #endif
-#define MMQ_PAIR_ELSEWHERE(type) MMQ_PAIR_INSTANCES(extern, type, false); MMQ_PAIR_INSTANCES(extern, type, true)
 
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_IQ1_M);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_IQ1_S);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_IQ2_S);
-MMQ_PAIR_ELSEWHERE(MMQ_TYPE_IQ2_S_BYTES);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_IQ2_XS);
-MMQ_PAIR_ELSEWHERE(MMQ_TYPE_IQ2_XS_BYTES);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_IQ2_XXS);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_IQ3_S);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_IQ3_XXS);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_IQ4_NL);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_IQ4_XS);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_MXFP4);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_Q2_0);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_Q2_K);
-MMQ_PAIR_ELSEWHERE(MMQ_TYPE_Q2_K_BYTES);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_Q3_K);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_Q4_0);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_Q4_1);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_Q4_K);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_Q5_0);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_Q5_1);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_Q5_K);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_Q6_K);
-MMQ_PAIR_ELSEWHERE(GGML_TYPE_Q8_0);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_IQ1_M);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_IQ1_S);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_IQ2_S);
+MMQ_PAIR_INSTANCES(extern, MMQ_TYPE_IQ2_S_BYTES);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_IQ2_XS);
+MMQ_PAIR_INSTANCES(extern, MMQ_TYPE_IQ2_XS_BYTES);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_IQ2_XXS);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_IQ3_S);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_IQ3_XXS);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_IQ4_NL);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_IQ4_XS);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_MXFP4);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_Q2_0);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_Q2_K);
+MMQ_PAIR_INSTANCES(extern, MMQ_TYPE_Q2_K_BYTES);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_Q3_K);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_Q4_0);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_Q4_1);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_Q4_K);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_Q5_0);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_Q5_1);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_Q5_K);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_Q6_K);
+MMQ_PAIR_INSTANCES(extern, GGML_TYPE_Q8_0);
