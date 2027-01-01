@@ -562,7 +562,7 @@ private:
     /// The (expert, row) pairs the card runs of a layer, in launches, and the rows' sums over them.
     struct CardItems {
         struct Call {
-            size_t batch = 0;   // the upload its last experts come from, 0: none so far
+            size_t first_batch = 0, batch = 0;   // the uploads its first and last experts come from, 0: none so far
             int from = 0, count = 0;
             backend::mx::Runs runs;
             int span = 0, n_spans = 0, bounds = 0, max_rows = 0;   // its share of the experts
@@ -4957,8 +4957,12 @@ bool OldGpuQwen4Runtime::plan_calls(int64_t li, const std::vector<std::vector<in
     c.first_upload = 1 + (ahead ? ahead_.size() : 0);
     c.uploads.resize(c.first_upload);
     std::vector<int32_t> sent(ahead ? by_expert.size() : 0, -1);
-    for (size_t p = 0; p + 1 < c.first_upload; ++p)
+    // parts that have landed share a launch with what runs before them; one still on its way begins another
+    std::vector<uint8_t> landed(c.first_upload, 0);
+    for (size_t p = 0; p + 1 < c.first_upload; ++p) {
+        landed[p + 1] = cudaEventQuery(up_done_[p]) == cudaSuccess;
         for (size_t k = 0; k < ahead_[p].size(); ++k) sent[static_cast<size_t>(ahead_[p][k])] = static_cast<int32_t>(p * kStreamBlobs + k);
+    }
     ahead_.clear();
     size_t batch = 0;
     std::vector<int32_t> order;
@@ -5000,16 +5004,18 @@ bool OldGpuQwen4Runtime::plan_calls(int64_t li, const std::vector<std::vector<in
         }
         for (size_t i = 0; i < at.size();) {
             const auto room = [&](const CardItems::Call& call) { return (call.n_spans < prefill::mmq::kPairExperts ? few : many) - call.count; };
-            if (c.calls.empty() || c.calls.back().batch != batch || room(c.calls.back()) <= 0 || to_sum == 0) {
+            const bool apart = c.calls.empty() || (c.calls.back().batch != batch && (batch >= c.first_upload || !landed[batch]));
+            if (apart || room(c.calls.back()) <= 0 || to_sum == 0) {
                 if (to_sum == 0) to_sum = kItemsPerLongSum;
                 c.calls.emplace_back();
-                c.calls.back().batch = batch;
+                c.calls.back().first_batch = batch;
                 c.calls.back().from = c.n_items;
                 c.calls.back().span = static_cast<int>(c.spans.size());
             }
             CardItems::Call& call = c.calls.back();
             const int take = std::min({static_cast<int>(at.size() - i), room(call), to_sum});
             to_sum -= take;
+            call.batch = batch;
             c.spans.push_back({e, blob, at.data() + i, take});
             ++call.n_spans;
             call.count += take;
@@ -5200,10 +5206,12 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, CardItems& c) {
     if (c.host_items > 0 && !check_result(host_.start(rp, d_mixed_, h_item_rows_, d_item_rows_, c.host_experts), "experts on the CPU")) return false;
     for (size_t ci = 0; ci < c.calls.size(); ++ci) {
         const CardItems::Call& call = c.calls[ci];
-        const CardItems::Upload& t = c.uploads[call.batch];
-        const size_t part = call.batch > 0 ? (call.batch - 1) % parts : 0;
-        if (call.batch > 0 && (ci == 0 || c.calls[ci - 1].batch != call.batch)) {
-            if (call.batch >= c.first_upload && !upload_part(li, t.experts, part)) return false;
+        const size_t behind = ci + 1 < c.calls.size() ? c.calls[ci + 1].first_batch : c.uploads.size();   // the next call's first upload
+        for (size_t b = std::max<size_t>(call.first_batch, 1); b <= call.batch; ++b) {
+            const CardItems::Upload& t = c.uploads[b];
+            const size_t part = (b - 1) % parts;
+            if (t.experts.empty() || (ci > 0 && c.calls[ci - 1].batch == b)) continue;
+            if (b >= c.first_upload && !upload_part(li, t.experts, part)) return false;
             if (!queued(cudaStreamWaitEvent(stream_, up_done_[part], 0), "expert upload wait")) return false;
         }
         if (timed && !card_clock_.open() && !queued(card_clock_.begin(stream_), "the experts' time")) return false;
@@ -5233,11 +5241,12 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, CardItems& c) {
             if (!own_experts(li, expert_layers_[static_cast<size_t>(li)], h_items_ + call.from, d_items_ + call.from, call.runs, rows, reinterpret_cast<float*>(d_scratch_), out)) return false;
         }
         const bool summed = add && ci == c.sums[sum].last_call;
-        if (timed && (summed || ci + 1 == c.calls.size() || c.calls[ci + 1].batch != call.batch) &&
+        if (timed && (summed || behind != call.batch) &&
             !queued(card_clock_.end(stream_, std::exchange(timed_experts, 0), std::exchange(timed_items, 0)), "the experts' time"))
             return false;
         if (summed && !add_up()) return false;
-        if (call.batch == 0 || (ci + 1 < c.calls.size() && c.calls[ci + 1].batch == call.batch)) continue;
+        const size_t done = behind == call.batch ? call.batch : call.batch + 1;   // the uploads before this one were read for the last time
+        if (std::max<size_t>(call.first_batch, 1) >= done) continue;
         uses_counted();
         // An uploaded expert hot enough for the tier moves there from the buffer, its zeros too: the place may be larger. A long
         // chunk's go behind the launches so far, which may read the place given up, and the later ones run beside them: none reads
@@ -5245,15 +5254,20 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, CardItems& c) {
         // its copies, and every part's event is in that one queue, so the last part's stands for all.
         const cudaStream_t moves = add ? side_[kPlaceQueue] : stream_;
         if (add && !queued(side_.fork(stream_, kPlaceQueue + 1), "expert admission")) return false;
-        for (size_t k = 0; tier_.valid() && k < t.experts.size(); ++k) {
-            const int32_t slot = heat_.take(li, t.experts[k], {li, one_sum(rows) ? gm_.n_expert : t.experts.back()});
-            if (slot == core::ExpertHeat::kNone) continue;
-            if (!copy_dev_to_dev_async(tier_.device_slot(slot), stream_place(part, static_cast<size_t>(t.places[k])),
-                                       blob_bytes + expert_tail(li), "expert admission", moves))
-                return false;
+        for (size_t b = std::max<size_t>(call.first_batch, 1); b < done; ++b) {
+            const CardItems::Upload& t = c.uploads[b];
+            const size_t part = (b - 1) % parts;
+            if (t.experts.empty()) continue;
+            for (size_t k = 0; tier_.valid() && k < t.experts.size(); ++k) {
+                const int32_t slot = heat_.take(li, t.experts[k], {li, one_sum(rows) ? gm_.n_expert : t.experts.back()});
+                if (slot == core::ExpertHeat::kNone) continue;
+                if (!copy_dev_to_dev_async(tier_.device_slot(slot), stream_place(part, static_cast<size_t>(t.places[k])),
+                                           blob_bytes + expert_tail(li), "expert admission", moves))
+                    return false;
+            }
+            if (!queued(cudaEventRecord(use_done_[part], moves), "expert use event")) return false;
+            last_use_ = static_cast<int>(part);
         }
-        if (!queued(cudaEventRecord(use_done_[part], moves), "expert use event")) return false;
-        last_use_ = static_cast<int>(part);
     }
     uses_counted();
     return !add || sum == c.sums.size() || add_up();   // every expert of the layer may have been the helper's
