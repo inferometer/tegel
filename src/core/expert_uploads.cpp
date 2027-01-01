@@ -62,8 +62,9 @@ void ExpertUploads::close() {
     stop_ = false;
 }
 
-void ExpertUploads::start(int32_t place, uint8_t* dst, const uint8_t* blob, const ExpertSize& size, const LeavingExpert& leaving, bool leaving_ram_form, bool locked) {
-    const Copy c{free_.back(), place, dst, blob, size, leaving_ram_form, locked, leaving};
+void ExpertUploads::start(int32_t place, uint8_t* dst, const uint8_t* blob, const ExpertSize& size, const LeavingExpert& leaving, bool leaving_ram_form, bool locked,
+                          bool turn) {
+    const Copy c{free_.back(), place, dst, blob, size, leaving_ram_form, locked, turn, leaving};
     free_.pop_back();
     ++waiting_[static_cast<size_t>(place)];
     started_.push_back(c);
@@ -127,6 +128,7 @@ void ExpertUploads::run() {
         }
         if (e == cudaSuccess) e = cudaMemcpyAsync(c.dst, from, size.bytes, cudaMemcpyHostToDevice, stream_);
         if (e == cudaSuccess && read != nullptr) e = cudaEventRecord(read, stream_);
+        if (e == cudaSuccess && c.turn) e = size.form->turn(stream_, c.dst, size.bytes, 1, false, scratch_);
         if (e == cudaSuccess && size.zeros > 0) e = cudaMemsetAsync(c.dst + size.bytes, 0, size.zeros, stream_);
         if (e == cudaSuccess) e = cudaEventRecord(done_[static_cast<size_t>(c.event)], stream_);
         {

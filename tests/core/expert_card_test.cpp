@@ -254,6 +254,23 @@ int main() {
         for (int p = 13; p < 20; ++p) ok &= same(own.place(p), p) && !own.ram_form(p);
         check(ok && same(own.place(10), 63) && same(own.place(7), 60) && same(own.place(8), 61) && same(own.place(11), 64) && same(own.place(12), 65), "and turn them again");
         own.close();
+        // an owner whose products of decoded tokens read the file's form: what comes out of RAM beside them is turned behind its copy
+        ExpertCard rows;
+        ExpertCard::Setup as_file{device, s, kBlob, kParts, kPart, swapped.form->scratch_bytes()};
+        as_file.reads_ram_form = false;
+        ok = rows.open(as_file, err) && rows.fill({{loose.data(), swapped}, {loose.data() + kBlob, swapped}, {loose.data() + 2 * kBlob, {kBlob, 0}}}, 1, kExperts, err);
+        if (ok) {
+            rows.upload(0, pinned + 60 * kBlob, swapped, true, {home, swapped});
+            rows.upload(1, loose.data() + 61 * kBlob, swapped, false);
+            rows.upload(2, loose.data() + 62 * kBlob, {kBlob, 0}, true);   // an expert without another form lies in RAM as in the file
+            ok = rows.uploads().collect(true, err);
+            for (int p = 0; p < 3; ++p) ok &= rows.holds(p) && same(rows.place(p), 60 + p) && !rows.ram_form(p);
+            ok &= in_ram(home, 0);
+            rows.upload(0, pinned + 63 * kBlob, swapped, true, {home, swapped});
+            ok &= rows.uploads().collect(true, err) && same(rows.place(0), 63) && in_ram(home, 60);
+        }
+        check(ok, "or arrives in the file's form where the owner reads that");
+        rows.close();
     }
     cudaFreeHost(home);
     cudaFree(room);

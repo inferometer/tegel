@@ -45,8 +45,10 @@ public:
     /// they started, so a place taken again before its copy landed ends up with the later expert.  The size's zeros are
     /// written behind the blob, where a larger expert may have been.  The place gets the blob as it lies; `locked`: that is in
     /// page-locked memory, which keeps it until the copy has landed, so the bus reads it there and the CPU copies nothing.
-    /// `leaving_ram_form`: the leaving expert lies in its size's form.
-    void start(int32_t place, uint8_t* dst, const uint8_t* blob, const ExpertSize& size, const LeavingExpert& leaving = {}, bool leaving_ram_form = false, bool locked = false);
+    /// `leaving_ram_form`: the leaving expert lies in its size's form. `turn`: so does the blob, and the place gets the file's,
+    /// turned on the card behind the copy.
+    void start(int32_t place, uint8_t* dst, const uint8_t* blob, const ExpertSize& size, const LeavingExpert& leaving = {}, bool leaving_ram_form = false, bool locked = false,
+               bool turn = false);
     /// Whether `place` holds what was last started into it.
     bool holds(int32_t place) const { return waiting_.empty() || waiting_[static_cast<size_t>(place)] == 0; }
     /// Takes note of the copies that have landed; `wait`: of all of them. False with `err` when a copy failed.
@@ -60,7 +62,7 @@ private:
         const uint8_t* blob = nullptr;
         ExpertSize size;
         bool leaving_ram_form = false;
-        bool locked = false;
+        bool locked = false, turn = false;
         LeavingExpert leaving;
     };
     void run();

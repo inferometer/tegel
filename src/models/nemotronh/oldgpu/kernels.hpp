@@ -72,6 +72,8 @@ int compute_capability(int device);
 
 /// out[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w, and the same into `host`, page-locked, where there is one.
 void rms_norm(const float* x, const float* w, int rows, int width, float eps, float* out, void* stream, float* host = nullptr);
+/// add(x, a, b) over the rows and then rms_norm(x), in one launch; without `a` the norm alone.
+void add_norm(float* x, const float* a, const float* b, const float* w, int rows, int width, float eps, float* out, void* stream, float* host = nullptr);
 /// x = max(x, 0)^2 over n values.
 void relu2(float* x, int64_t n, void* stream);
 /// x += a + b over n values; b may be null.

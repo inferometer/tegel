@@ -288,6 +288,14 @@ void glue() {
     const Floats one = dx.host();
     add(dx.p, out.p, out.p, static_cast<int64_t>(x.size()), nullptr);
     const Floats two = dx.host();
+    const Dev<float> more(normal(rng, x.size(), 0.5f));
+    for (const float* b : {static_cast<const float*>(nullptr), static_cast<const float*>(more.p)}) {   // the two in one launch
+        Dev<float> apart(x), at_once(x), want_norm(x.size()), got_norm(x.size());
+        add(apart.p, out.p, b, static_cast<int64_t>(x.size()), nullptr);
+        rms_norm(apart.p, dw.p, rows, width, 1e-5f, want_norm.p, nullptr);
+        add_norm(at_once.p, out.p, b, dw.p, rows, width, 1e-5f, got_norm.p, nullptr);
+        expect(apart.host() == at_once.host() && want_norm.host() == got_norm.host(), "a sum and its norm in one launch: the bits of two");
+    }
     bool ok = true;
     for (size_t i = 0; i < x.size(); ++i) {
         const float p = std::max(x[i], 0.0f), a = p * p + normed[i];
