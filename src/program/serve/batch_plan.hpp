@@ -440,12 +440,13 @@ private:
     double a_ = 0.0, b_ = 0.0;
 };
 
+constexpr int kOwnRetry = 256;   ///< rounds without a window alone before own_windows() retries one
+
 /// Which slots of a round run a window of their own, one after the other, while the others share a pass with a row each.
 /// `cost[i]`: the ms a token costs slot i in its own window, by the tokens that window is expected to keep; 0: it has none. Taken is
 /// what gives a token of every slot in the least time: the windows with the cheapest tokens, as many as pay against the shared pass.
 /// `row_ms`: what a slot with a window of its own saves the shared pass. `retry`: the cheapest window runs alone whatever its price,
 /// which is old or was never measured.
-constexpr int kOwnRetry = 256;   // rounds without a window alone before a retry
 inline std::vector<bool> own_windows(const std::vector<double>& cost, const SharedPass& pass, int cap, double& row_ms, bool retry = false) {
     const int n = (int) cost.size();
     std::vector<size_t> by;
