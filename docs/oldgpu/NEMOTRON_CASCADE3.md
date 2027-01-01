@@ -239,10 +239,28 @@ runs each in the order old, new, new, old, the same tokens in all:
 | 128 tokens written after them | 37.7 tok/s | 44.8 tok/s |
 
 A prompt right after an answer is read 4 % slower, since the places the answer turned to columns are turned back as the prompt meets them;
-the answer's gain is many times that. RTX cards keep both matrices by rows: their long prompts would pay more for the turns than the zeros
-save.
+the answer's gain is many times that. Until the change below, RTX cards kept both matrices by rows: their long prompts paid more for the
+turns than the zeros save.
 
 Up to 0.16.0, a file whose expert layers mix Q4_0 with other types could write wrong text on GTX 10 and GTX 16 cards, and one
 that mixes MXFP4 with others on every card: where the link takes more than 0.4 ms for an expert, one that came onto the card
 while a reply was written was read in the wrong order. The file that setup offers has Q4_0 in every expert layer and was not
 hit. Files whose dense matrices are not all Q8_0 are refused at the start, so they were not hit either.
+
+## Written tokens on cards with tensor cores
+
+The same columns on cards with tensor cores: the routed experts (Q4_0) and the shared expert (Q8_0) of a run whose cards have tensor cores now
+lie by columns too, and the residual sum of a layer goes into the next layer's norm in one launch (`add_norm` in
+`src/models/nemotronh/oldgpu/glue.cu`, the bits of the two launches, checked by `nemotronh_oldgpu_parity`). RTX 3070 alone (PCIe 4.0 x8),
+Ryzen 5 3600XT, greedy, context 36,864, `--spec 0`, one start each in the order old, new, new, old, the same tokens in all:
+
+| | c76186abc | now |
+|---|---|---|
+| 32 tokens written after 2,048, warm | 62.0 and 60.5 tok/s | 73.4 and 73.6 tok/s |
+| 4,021 tokens read cold | 3,573 and 3,887 tok/s | 3,549 and 3,519 tok/s |
+| 256 tokens written after them | 89.9 and 88.7 tok/s | 103.9 and 104.2 tok/s |
+| 16,146 tokens read cold | 4,487 and 4,582 tok/s | 4,326 and 4,336 tok/s |
+| 256 tokens written after them | 64.5 and 64.3 tok/s | 75.8 and 75.7 tok/s |
+
+All token ids matched. Written tokens are 16 to 18 % faster; the 16,146-token read is 2 to 4 % slower, and 4,021 tokens lie within the old
+build's own spread. RTX 2070 SUPER alone and two RTX cards were not timed with this.

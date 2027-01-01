@@ -12,10 +12,13 @@ namespace {
 
 constexpr int kThreads = 256;
 
-__global__ void rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, int width, float eps, float* __restrict__ out, float* __restrict__ host) {
+/// With `a` x takes a and b (which may be null) first, as add_kernel gives them to it.
+__global__ void rms_norm_kernel(float* __restrict__ x, const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ w, int width, float eps,
+                                float* __restrict__ out, float* __restrict__ host) {
     constexpr int kMax = 8;   // fours a thread holds
     const size_t r = blockIdx.x;
-    const float4 *xr = reinterpret_cast<const float4*>(x + r * width), *wr = reinterpret_cast<const float4*>(w);
+    float4* const xr = reinterpret_cast<float4*>(x + r * width);
+    const float4 *ar = reinterpret_cast<const float4*>(a + r * width), *br = reinterpret_cast<const float4*>(b + r * width), *wr = reinterpret_cast<const float4*>(w);
     const int fours = width / 4;
     float4 v[kMax];
     float square = 0.0f;
@@ -23,6 +26,15 @@ __global__ void rms_norm_kernel(const float* __restrict__ x, const float* __rest
     for (int i = 0; i < kMax; ++i)
         if (const int c = threadIdx.x + i * kThreads; c < fours) {
             v[i] = xr[c];
+            if (a != nullptr) {
+                float4 y = ar[c];
+                if (b != nullptr) {
+                    const float4 z = br[c];
+                    y.x += z.x, y.y += z.y, y.z += z.z, y.w += z.w;
+                }
+                v[i].x += y.x, v[i].y += y.y, v[i].z += y.z, v[i].w += y.w;
+                xr[c] = v[i];
+            }
             square = fmaf(v[i].w, v[i].w, fmaf(v[i].z, v[i].z, fmaf(v[i].y, v[i].y, fmaf(v[i].x, v[i].x, square))));
         }
     __shared__ float sums[kThreads / 32];
@@ -90,8 +102,16 @@ unsigned value_blocks(int64_t n) { return static_cast<unsigned>(std::min<int64_t
 void rms_norm(const float* x, const float* w, int rows, int width, float eps, float* out, void* stream, float* host) {
     if (rows <= 0) return;
     if (width % 4 != 0 || width > 32 * kThreads) throw std::runtime_error("nemotronh rms_norm: unsupported width");
-    rms_norm_kernel<<<rows, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(x, w, width, eps, out, host);
+    rms_norm_kernel<<<rows, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(const_cast<float*>(x), nullptr, nullptr, w, width, eps, out, host);   // without `a` x is only read
     launched("rms_norm");
+}
+
+void add_norm(float* x, const float* a, const float* b, const float* w, int rows, int width, float eps, float* out, void* stream, float* host) {
+    if (a == nullptr) return rms_norm(x, w, rows, width, eps, out, stream, host);
+    if (rows <= 0) return;
+    if (width % 4 != 0 || width > 32 * kThreads) throw std::runtime_error("nemotronh add_norm: unsupported width");
+    rms_norm_kernel<<<rows, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(x, a, b, w, width, eps, out, host);
+    launched("add_norm");
 }
 
 void relu2(float* x, int64_t n, void* stream) {

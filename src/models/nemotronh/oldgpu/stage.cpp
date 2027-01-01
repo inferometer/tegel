@@ -181,7 +181,7 @@ bool Stage::buffers(std::string& err) {
     // where the run has no tensor cores, as the routed experts' (RowExperts)
     size_t other = 0;
     for (const Layer& l : layers_)
-        if (!s_.half_cores && l.kind == 'E' && has_columns(l.out)) other = std::max<size_t>(other, other_form_bytes(l.out));
+        if (l.kind == 'E' && has_columns(l.out)) other = std::max<size_t>(other, other_form_bytes(l.out));
     if (other > 0 && !(take(spare_, other, "room for a matrix's other form", err) && (counting_ || good(cudaMemset(spare_, 0, other), "room for a matrix's other form", err)))) return false;
     if (s_.window > 1 && !take(before_, static_cast<size_t>(n_mamba_) * static_cast<size_t>(shape_.scan_floats() + shape_.conv_floats()) * 4, "a window's state", err)) return false;
     // a window's rows of the projection, which keep() reads, lie in a piece's rows behind those a decoded feed uses: 23 mixers with
@@ -290,7 +290,7 @@ Dense::Room Stage::dense_room() const {
     if (s_.lends()) room.piece = s_.lent_piece;
     room.need(kQ8, std::max({g_.n_embd, shape_.inner(), g_.n_ff_shexp, g_.n_head * kAttnDim}));
     room.codes = s_.least_cc >= prefill::mmq::kLeastCc;   // the weakest card decides for all
-    room.columns_out = g_.n_shared > 0 && !s_.half_cores ? g_.n_embd : 0;
+    room.columns_out = g_.n_shared > 0 ? g_.n_embd : 0;
     return room;
 }
 
@@ -417,7 +417,7 @@ bool Stage::shared_expert(const Layer& l, const float* x, float* out, int rows, 
 
 bool Stage::lay_downs(bool cores, std::string& err) {
     for (Layer& l : layers_)
-        if (!s_.half_cores && l.kind == 'E' && has_columns(l.out) && !lay(stream_, l.out, !(cores && l.out.int8), spare_, err)) return false;
+        if (l.kind == 'E' && has_columns(l.out) && !lay(stream_, l.out, !(cores && l.out.int8), spare_, err)) return false;
     return true;
 }
 
@@ -460,11 +460,12 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
     const int64_t values = static_cast<int64_t>(rows) * g_.n_embd;
     const auto ahead = [&](int moe) { return !prompt || moe >= n_moe_ || experts_.read_ahead(moe, rows, err); };
     if (!ahead(0)) return false;
+    const float *last = nullptr, *last_too = nullptr;   // what the layer before gave, which the next norm adds to the rows
     for (const Layer& l : layers_) {
-        rms_norm(x_, l.norm, rows, g_.n_embd, g_.rms_eps, h_, stream_, l.kind == 'E' && !cores ? h_h_ : nullptr);   // for the CPU's experts
+        add_norm(x_, last, last_too, l.norm, rows, g_.n_embd, g_.rms_eps, h_, stream_, l.kind == 'E' && !cores ? h_h_ : nullptr);   // for the CPU's experts
+        last = upd_, last_too = l.kind == 'E' ? routed_ : nullptr;
         if (l.kind == 'E') {
             if (!moe(l, rows, how, err)) return false;
-            add(x_, upd_, routed_, values, stream_);
             if ((prompt && !stop_.go_on(stream_, err)) || !ahead(l.state + 1)) return false;   // before the next experts are sent
             continue;
         }
@@ -474,8 +475,8 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
             const int n = std::min(piece, rows - r);
             if (!(l.kind == 'M' ? mamba(l, h_ + at, upd_ + at, n, cores, err) : attention(l, h_ + at, upd_ + at, n, pos0 + r, cores, err))) return false;
         }
-        add(x_, upd_, nullptr, values, stream_);
     }
+    if (last != nullptr) add(x_, last, last_too, values, stream_);
     experts_.end(rows);
     return good(cudaGetLastError(), "the forward", err);
 } catch (const std::exception& e) {

@@ -82,7 +82,7 @@ The last two are dense: they have no experts.
 - (i) Not its drafter's layers, which were slower with it.
 - (j) Its small FP32 products of a prompt (norms, gates, low-rank parts) were not read for this.
 - (k) `RoutedExperts` decides expert by expert what the link, the CPU and the other card may take, and its experts change places. Fixed places are not tried there.
-- (l) Only in a run whose cards have no tensor cores (GTX 10, GTX 16): see 1.
+- (l) Q4_0 and Q8_0, on cards with tensor cores too: see 1.
 - (m) Not tried. It pays only for weights of the types IQ1 to IQ3, and needs a KL comparison for each model.
 - (n) Kernels of their own, not compared with this one.
 - (o) Not tried. It needs a split and a drafter that makes more drafts at once than a window takes.
@@ -113,10 +113,14 @@ VRAM?
   there: a cold 2,048 tokens +0.5 %, 8,000 tokens -1.8 %, and 2,048 tokens right after an answer +3.9 % (2.54 to 2.64 s), because the places the
   answer turned are turned back as the prompt meets them; that turn as a whole, read and 600 written, takes 11.1 s in place of 12.9 s. With
   `--prefill-cpu-share 0` the gain in writing is the same, so it does not hang on the CPU's share of a prompt.
-- **Only without tensor cores, for Q4_0 and Q8_0.** A long prompt's product reads rows. With columns, a card's experts are turned for it and back
-  for the next token, which costs an RTX card more than the zeros save: an RTX 3070 with an RTX 2070 SUPER read 2,048 tokens of Nemotron in 782 ms
-  against 734 ms (e17af6169). So a run whose cards all have tensor cores keeps Q4_0 and Q8_0 by rows; a GTX card, whose prompts are slow
-  arithmetic either way, takes the columns. NemoChonk's MXFP4 lies by columns on every card.
+- **On cards with tensor cores too, for Q4_0 and Q8_0.** A long prompt's product reads rows. With columns, a card's experts are turned for it
+  and back for the next token, which cost an RTX card more than the zeros saved: an RTX 3070 with an RTX 2070 SUPER read 2,048 tokens of Nemotron
+  in 782 ms against 734 ms (e17af6169), and RTX cards kept Q4_0 and Q8_0 by rows. Whole model on an RTX 3070 alone (PCIe 4.0 x8), Ryzen 5 3600XT,
+  greedy, context 36,864, `--spec 0`, two runs each in the order old, new, new, old, the same tokens in all: against c76186abc, the columns and
+  the fused residual sum of the next norm read 16,146 tokens at 4,326 and 4,336 tok/s against 4,487 and 4,582 (2 to 4 % slower) and wrote
+  256 tokens after them at 75.8 and 75.7 tok/s against 64.5 and 64.3; after 4,021 tokens 103.9 and 104.2 tok/s against 89.9 and 88.7, and
+  3,549 and 3,519 tok/s against 3,573 and 3,887. All token ids matched. The 4,021-token read lies within the old build's own two runs.
+  NemoChonk's MXFP4 lies by columns on every card.
 - **Each place has its form.** A card's place holds its expert by rows or by columns, and a product turns the places it uses if it needs the other
   form: a token to columns, a long prompt's rounded product to rows. A short prompt reads each as it lies. Turning all of a card's experts at
   once made every prompt over 64 tokens and the first token after it wait 26 to 43 ms a card (measured with Nemotron and NemoChonk).
@@ -125,7 +129,9 @@ VRAM?
   tokens are read in 1,564 ms against 1,576 and 2,883 against 2,899, the 3,000 cold in 2,159 against 2,162 and 3,602 against 3,600.
 - **An expert that arrives in the other form** than its part's is turned behind its copy on a card with tensor cores, and from the link's buffer
   straight into the part on a card without. Each card was slower the other way: the GTX 1080 read 8,000 tokens in 12.3 s in place of 11.4 s,
-  the RTX pair 2,000 new tokens of NemoChonk in 1.69 s in place of 1.56 s. Why they differ is not separated.
+  the RTX pair 2,000 new tokens of NemoChonk in 1.69 s in place of 1.56 s. Why they differ is not separated. An expert that comes out of RAM
+  to a card whose products read the file's form is now turned behind its copy too, once, instead of turning its places before each product of a
+  written token; the card's test checks that it arrives in the file's form and leaves in RAM's (`expert_card_test`).
 - **Output:** same bits. Only decoding uses it.
 - **GTX 10 note:** a card kernel that reads its launch arguments through a reference copies them to each thread's stack on sm_61. Six experts took
   328 us that way and 39 us with the item taken by value (87476253f).
