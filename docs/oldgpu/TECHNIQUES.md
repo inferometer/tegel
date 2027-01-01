@@ -1084,7 +1084,7 @@ has the same bits beside any others, in any block and on any card of a run.
   5. **The last sum joins the next read.** The kernel that norms the residual for the next layer adds the chunk's last sum of experts itself. Not
      before the n-gram rows, at the card's last layer or at a hand-over to another card.
   6. **A layer writes the residual once.** The attention half's read keeps the residual in registers and leaves only the output it added (a quarter
-     of the bytes) behind the last sum's outputs; the experts' half adds both and writes. No memory more, and no expert loses its place.
+     of the bytes) behind the last sum's outputs; the experts' half adds both and writes. The place is there already, so this one takes no more memory.
 - **When:** Qwen4 and Flash-Next, chunks of over 64 tokens whose rows are rounded once (43). 1 needs int8 tensor cores (RTX) and gate and up rows of
   one type; mixed types, MXFP8 and types with scales behind an expert keep the three launches, of up to 4,096 rows. 5 and 6 run on every card.
 - **Output:** the same bits. `prefill_mmq_pair_test` compares 1 with the three launches, 21 types and three layouts, experts of 0 to 1,576 rows, and the
@@ -1109,6 +1109,7 @@ has the same bits beside any others, in any block and on any card of a run.
   | 32,000 | 4,457 and 4,457 to 4,794 and 4,789 (+7.5 %) | 6,003 and 5,995 to 6,189 and 6,195 (+3.2 %) | 1,079 and 1,078 to 1,087 and 1,088 (+0.8 %) |
 
   A change of subject, 8,192 tokens: RTX 3070 4,704 and 4,710 to 5,082 and 5,082 (+8.0 %). Writing 128 tokens after them took as long as before.
+  Experts on the card, before and after: 3,003 and 3,001 on the RTX 3070, 7,240 and 7,239 on both (likely the larger program and tables; not looked at).
   The GTX 1080's program was built from the same engine source before it was committed.
 - **What is left:** in a traced read of 16,384 tokens on the RTX 3070 routing, gate and sum fell from 0.0199 to 0.0092 ms a token, the experts' products
   (the hidden values now counted with them) from 0.0463 to 0.0414, and the launches from 18,292 to 12,359. The time without any kernel rose from 0.0041 to
