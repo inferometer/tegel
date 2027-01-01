@@ -79,6 +79,9 @@ bool prompt_experts_cover(const RoutedExpertsPlan& plan, bool half_cores);
 /// then takes twice PromptProductsArgs::items: gate and up need no room.
 bool prompt_experts_in_codes(const RoutedExpertsPlan& plan);
 
+/// Whether hc_read() takes HcReadArgs::sum of a long chunk's rows.
+bool prompt_hc_sums(const HcPlan& plan);
+
 /// Copies a small table (4-byte words) from page-locked memory with a kernel: a copy on `stream` would queue in the
 /// card's one host-to-device engine behind the experts on their way for the next layer.
 backend::Result fetch_table(cudaStream_t stream, void* dst, const void* host, size_t bytes);

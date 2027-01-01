@@ -273,6 +273,9 @@ struct HcReadArgs {
     float* lo = nullptr;             ///< device [rows][hc_lr] output
     float* rs = nullptr;             ///< device [rows][hc] output
     float* inject_out = nullptr;     ///< optional device [rows][hc] output (null on the final mixer)
+    /// Optional, where cuda::prompt_hc_sums() says so: the last routed_add() of bo_prev, which stays as it is, its sum going into R alone.
+    /// The read takes `v`, `items`, `weights`, `gate` and `bounds`, here one for every row of the read and the end of the last.
+    const struct RoutedAddArgs* sum = nullptr;
     int rows = 0;
     backend::Scratch scratch;
     backend::Stream stream;

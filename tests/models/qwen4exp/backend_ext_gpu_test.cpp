@@ -1654,6 +1654,56 @@ void test_prompt_hc_half() {
     (void) ops->prompt_products(*device, {});
 }
 
+/// A long piece's read that takes the last sum of the write before it along, against routed_add() and then the read: the same bits, in the
+/// outputs and in the residual. Rows of no, one and many experts, with and without the shared expert's gate. `timed`: both ways' times.
+void test_prompt_hc_sum(bool timed) {
+    const int rows = timed ? 2048 : 150, hc = 4, N = 2048, LR = 256, D = hc * N;
+    ext::PromptProductsArgs sizes{2048, 2048, 2560};
+    sizes.dense8 = sizes.hc_cores = true;
+    if (!ops->prompt_products(*device, sizes).ok()) return;
+    inputs_of("prompt hc sum");
+    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR), inj = mat(QuantFormat::Q8_0, hc, D);
+    ext::HcPlan p;
+    p.norm = norm->d, p.down = down->d, p.up = up->d, p.inject = inj->d, p.hc = hc, p.n_embd = N, p.hc_lr = LR, p.eps = 1e-6f;
+    ext::cuda::prompt_arithmetic(true);
+    check(ext::cuda::prompt_hc_sums(p), "a long chunk's read takes a sum along");
+    std::vector<int32_t> bounds{5}, every(static_cast<size_t>(rows));   // the tables of a chunk's other sums lie before
+    std::iota(every.begin(), every.end(), 0);
+    for (int r = 0; r < rows; ++r) bounds.push_back(bounds.back() + (timed ? 2 + r % 2 : r % 7 == 3 ? 0 : r % 7 == 5 ? 8 : 1 + r % 3));
+    const auto n = static_cast<size_t>(bounds.back());
+    std::vector<int32_t> items(n);
+    std::iota(items.begin(), items.end(), 0);
+    std::shuffle(items.begin(), items.end(), rng);
+    const size_t all = static_cast<size_t>(rows);
+    const std::vector<float> R = randn(all * D), out = randn(all * N);
+    const uint64_t sb = ext::hc_scratch_bytes(rows, hc, N);
+    float *const dR = dev(R), *const acc = dev(out);
+    ext::RoutedAddArgs sum{dev(randn(n * N)), dev(every), dev(bounds), dev(items), dev(randn(n, 0.3f)), acc, rows, N, nullptr, bstream()};
+    ext::HcReadArgs a;
+    a.R = dR, a.bo_prev = acc, a.inj_prev = dev(randn(all * hc)), a.apply = true, a.mixed = dev_zero<float>(all * N), a.lo = dev_zero<float>(all * LR), a.rs = dev_zero<float>(all * hc);
+    a.inject_out = dev_zero<float>(all * hc), a.rows = rows, a.scratch = {dev_zero<uint8_t>(sb), sb}, a.stream = bstream();
+    const auto two = [&] { a.sum = nullptr, run(ops->routed_add(*device, sum), "routed_add"), run(ops->hc_read(*device, p, a), "hc_read after a sum"); };
+    const auto one = [&] { a.sum = &sum, run(ops->hc_read(*device, p, a), "hc_read with a sum"); };
+    for (const float* gate : {static_cast<const float*>(nullptr), static_cast<const float*>(dev(randn(all)))}) {
+        sum.gate = gate;
+        std::vector<std::vector<float>> got[2];
+        for (const int i : {0, 1}) {
+            put(dR, R), put(acc, out);
+            i == 0 ? two() : one();
+            got[i] = {fetch(dR, all * D), fetch(a.mixed, all * N), fetch(a.lo, all * LR), fetch(a.rs, all * hc), fetch(a.inject_out, all * hc)};
+        }
+        for (size_t o = 0; o < got[0].size(); ++o) bits("hc_read with the last sum" + std::string(gate != nullptr ? " and the gate" : "") + ", output " + std::to_string(o), got[1][o], got[0][o]);
+    }
+    sum.gate = nullptr;
+    if (timed) {
+        const double a0 = micros(two, 60), b0 = micros(one, 60), b1 = micros(one, 60), a1 = micros(two, 60);
+        std::printf("  a sum of %zu outputs and the read of 2,048 rows: %.1f and %.1f us, in one %.1f and %.1f\n", n, a0, a1, b0, b1);
+    }
+    ext::cuda::prompt_arithmetic(false);
+    free_all();
+    (void) ops->prompt_products(*device, {});   // its decoded weights are known by their addresses
+}
+
 /// The hyper-connections' products of a long prompt on the FP16 tensor cores.
 void test_prompt_hc_cores() {
     if (!core::device_tensor_cores()) return;
@@ -3172,6 +3222,10 @@ int main(int argc, char** argv) {
                 }
         return 0;
     }
+    if (argc > 2 && std::string(argv[2]) == "hc-sum") {   // a layer's last sum of experts and the next one's read, apart and in one
+        for (int i = 0; i < 2; ++i) test_prompt_hc_sum(true);
+        return fails == 0 ? 0 : 1;
+    }
     if (argc > 2 && std::string(argv[2]) == "prompt-experts") {   // a long chunk's launches of experts alone
         for (int i = 0; i < 2; ++i) bench_prompt_experts();
         return fails == 0 ? 0 : 1;
@@ -3212,6 +3266,7 @@ int main(int argc, char** argv) {
     test_prompt_hc_cores();
     test_hc_chunk_half();
     test_prompt_hc_half();
+    test_prompt_hc_sum(false);
     test_prompt_bf16_cores();
     test_prompt_stages();
     test_prompt_gdn(16, 32);

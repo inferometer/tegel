@@ -828,6 +828,8 @@ private:
     float* d_hc_inject_ = nullptr;
     float* d_hc_inject2_ = nullptr;
     const float* pending_inject_ = nullptr;   // the injection of a layer's last write, left to the next layer's read
+    bool sum_to_next_ = false;                // that read takes the layer's last sum of experts along as well, and here it is
+    std::optional<backend_ext::RoutedAddArgs> pending_sum_;
     float* d_head_mixed_ = nullptr;
     float* d_router_logits_ = nullptr;
     float* d_shared_gate_ = nullptr;   // of a long chunk's rows: its first sum applies the shared expert's gate
@@ -1209,7 +1211,7 @@ private:
     }
     /// With `write_inject` it first takes along the write of `write` by that injection.
     bool hc_read(float* R, HcPlan& plan, float* mixed, float* inject, int rows, const char* what, const float* write = nullptr,
-                 const float* write_inject = nullptr);
+                 const float* write_inject = nullptr, int64_t first = -1);   // first: the chunk's row R begins with, for pending_sum_
     bool norm(const float* x, const float* gamma, float* out, int64_t rows, int64_t cols, const char* what);
     bool norm_rope(std::initializer_list<backend_ext::NormRopeSet> sets, const char* what);
     bool compute_logits(int row);
@@ -3454,6 +3456,7 @@ bool OldGpuQwen4Runtime::run_stage(int rows, int64_t pos0, bool prompt) {
     std::fill(std::begin(row_write_), std::end(row_write_), backend_ext::RowHcOpenArgs{});
     logits_rows_ = logits_under_way_ = 0;
     pending_inject_ = nullptr;
+    pending_sum_.reset();
     // experts the helper read ahead in vain may still arrive in the memory it lends
     if (helped_ && !helper_->drain()) {
         err_ = helper_->err_;
@@ -3722,8 +3725,14 @@ bool OldGpuQwen4Runtime::shortlist(int row, int n, float temperature, model::Sho
 }
 
 bool OldGpuQwen4Runtime::hc_read(float* R, HcPlan& plan, float* mixed, float* inject, int rows, const char* what,
-                                 const float* write, const float* write_inject) {
+                                 const float* write, const float* write_inject, int64_t first) {
     backend_ext::HcReadArgs ha;
+    std::optional<backend_ext::RoutedAddArgs> sum = first >= 0 ? pending_sum_ : std::nullopt;
+    if (sum) {
+        sum->bounds += first;
+        if (sum->gate != nullptr) sum->gate += first;
+        ha.sum = &*sum;
+    }
     ha.R = R;
     ha.apply = write_inject != nullptr;
     if (ha.apply) ha.bo_prev = write, ha.inj_prev = write_inject;
@@ -3804,7 +3813,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
             if (!mark(kStagePle)) return false;
         }
         if (!hc_read(d_R_ + r0 * D, L.hc_attn, d_mixed_ + r0 * N, d_hc_inject_ + r0 * hc, n, "hc_read attn", d_block_out_ + r0 * N,
-                     pending_inject_ == nullptr ? nullptr : pending_inject_ + r0 * hc) ||
+                     pending_inject_ == nullptr ? nullptr : pending_inject_ + r0 * hc, r0) ||
             !tap(li, d_mixed_ + r0 * N, r0, n, rows))
             return false;
         if (L.is_qsa) {
@@ -3828,10 +3837,12 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
             return false;
     }
 
+    pending_sum_.reset();
     if (ends) return pending_inject_ = nullptr, true;
-    if (!run_moe_layer(L, rows, prompt)) return false;
     // the next read takes this write along, unless something else reads the residual first
     const bool read_next = li + 1 < hi_ && !(has_ple_ && li + 1 == gm_.ple_layer);
+    sum_to_next_ = read_next && long_ && backend_ext::cuda::prompt_hc_sums(layers_[static_cast<size_t>(li) + 1].hc_attn);
+    if (!run_moe_layer(L, rows, prompt)) return false;
     pending_inject_ = read_next ? d_hc_inject2_ : nullptr;
     return read_next || hc_write(d_hc_inject2_, 0, rows, "hc_write ffn");
 }
@@ -5096,7 +5107,7 @@ void OldGpuQwen4Runtime::fill_sums(const float* weights, int rows, int top_k, Ca
         int at = m.from;
         for (int r = 0; r < rows; ++r) {
             const int n = row_end[static_cast<size_t>(r)];
-            if (n == 0 && k > 0) continue;   // the first sum has every row: it applies the shared expert's gate
+            if (n == 0 && k > 0 && !(sum_to_next_ && k + 1 == c.sums.size())) continue;   // the first sum has every row: it applies the shared expert's gate
             h_sum_rows_[c.n_sums] = r;
             h_sum_bounds_[c.n_sums++ + static_cast<int>(k)] = at;   // a sum has one bound more than rows
             row_end[static_cast<size_t>(r)] = at;
@@ -5200,7 +5211,7 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, CardItems& c) {
         aa.n_rows = c.sums[sum].n_rows;
         aa.n_embd = static_cast<int>(gm_.n_embd);
         aa.stream = stream;
-        ++sum;
+        if (++sum == c.sums.size() && sum_to_next_) return pending_sum_ = aa, true;
         return check_result(ext_.routed_add(device_, aa), "routed_add");
     };
     if (c.host_items > 0 && !check_result(host_.start(rp, d_mixed_, h_item_rows_, d_item_rows_, c.host_experts), "experts on the CPU")) return false;
