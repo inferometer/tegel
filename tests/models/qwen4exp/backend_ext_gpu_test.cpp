@@ -1655,7 +1655,8 @@ void test_prompt_hc_half() {
 }
 
 /// A long piece's read that takes the last sum of the write before it along, against routed_add() and then the read: the same bits, in the
-/// outputs and in the residual. Rows of no, one and many experts, with and without the shared expert's gate. `timed`: both ways' times.
+/// outputs and in the residual. Rows of no, one and many experts, with and without the shared expert's gate. Then a layer's two reads of
+/// which only the second writes the residual, against two that do. `timed`: both ways' times.
 void test_prompt_hc_sum(bool timed) {
     const int rows = timed ? 2048 : 150, hc = 4, N = 2048, LR = 256, D = hc * N;
     ext::PromptProductsArgs sizes{2048, 2048, 2560};
@@ -1695,8 +1696,28 @@ void test_prompt_hc_sum(bool timed) {
         for (size_t o = 0; o < got[0].size(); ++o) bits("hc_read with the last sum" + std::string(gate != nullptr ? " and the gate" : "") + ", output " + std::to_string(o), got[1][o], got[0][o]);
     }
     sum.gate = nullptr;
+    // the next read of the same rows, behind a block's output of its own
+    ext::HcReadArgs b = a;
+    b.sum = nullptr, b.bo_prev = dev(randn(all * N)), b.inj_prev = dev(randn(all * hc)), b.mixed = dev_zero<float>(all * N);
+    const float* const kept_inject = a.inj_prev;
+    float* const kept = dev_zero<float>(all * N);
+    const auto both_write = [&] { a.sum = &sum, a.kept = nullptr, b.bo_kept = b.inj_kept = nullptr, run(ops->hc_read(*device, p, a), "the first read"), run(ops->hc_read(*device, p, b), "the second read"); };
+    const auto second_writes = [&] {
+        a.sum = &sum, a.kept = kept, b.bo_kept = kept, b.inj_kept = kept_inject;
+        run(ops->hc_read(*device, p, a), "a read that keeps its write"), run(ops->hc_read(*device, p, b), "a read with a kept write");
+    };
+    std::vector<std::vector<float>> got[2];
+    for (const int i : {0, 1}) {
+        put(dR, R), put(acc, out);
+        i == 0 ? both_write() : second_writes();
+        got[i] = {fetch(dR, all * D), fetch(a.mixed, all * N), fetch(b.mixed, all * N), fetch(b.lo, all * LR), fetch(b.rs, all * hc), fetch(b.inject_out, all * hc)};
+    }
+    for (size_t o = 0; o < got[0].size(); ++o) bits("two reads and one write, output " + std::to_string(o), got[1][o], got[0][o]);
     if (timed) {
-        const double a0 = micros(two, 60), b0 = micros(one, 60), b1 = micros(one, 60), a1 = micros(two, 60);
+        double a0 = micros(both_write, 60), b0 = micros(second_writes, 60), b1 = micros(second_writes, 60), a1 = micros(both_write, 60);
+        std::printf("  a layer's two reads of 2,048 rows: %.1f and %.1f us, with one write %.1f and %.1f\n", a0, a1, b0, b1);
+        a.kept = nullptr;
+        a0 = micros(two, 60), b0 = micros(one, 60), b1 = micros(one, 60), a1 = micros(two, 60);
         std::printf("  a sum of %zu outputs and the read of 2,048 rows: %.1f and %.1f us, in one %.1f and %.1f\n", n, a0, a1, b0, b1);
     }
     ext::cuda::prompt_arithmetic(false);

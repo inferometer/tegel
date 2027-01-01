@@ -179,7 +179,11 @@ struct HcNormKernelArgs {
     uint16_t* half;   ///< takes xn in FP16 in place of `xn`, when not null
     int64_t hc, n_embd, D;
     float eps;
-    RoutedAddArgs sum;   ///< hc_norm_row_kernel<true>: what is still to be added to bo_prev
+    // hc_norm_row_kernel's: HcReadArgs has them too
+    RoutedAddArgs sum;
+    float* kept;
+    const float* bo_kept;
+    const float* inj_kept;
 };
 
 /// One block per (row, stream): R takes the pending write, then xn[t][c][d] = R[t][c][d] * norm[c][d] * rs[t][c], in FP32 or
@@ -213,8 +217,9 @@ constexpr int kHcNormPer = 8;   ///< values of a stream a thread of hc_norm_row_
 
 /// The same for a row's streams in one block, 256 threads a stream, with FP32 norm weights: a thread keeps its values in
 /// registers between the two passes, and the sums are added in hc_norm_kernel's order, so the bits are its bits.
-/// kSum: the pending write's last experts are added first, as routed_add_kernel does it, two values a thread.
-template <bool kSum>
+/// kSum: the pending write's last experts are added first, as routed_add_kernel does it, two values a thread; with `kept` the residual is
+/// left for the next read, which takes both writes (kBoth).
+template <bool kSum, bool kBoth>
 __global__ void __launch_bounds__(1024) hc_norm_row_kernel(HcNormKernelArgs a) {
     __shared__ float sums[4][8];
     const int64_t t = blockIdx.x;
@@ -239,6 +244,7 @@ __global__ void __launch_bounds__(1024) hc_norm_row_kernel(HcNormKernelArgs a) {
             s = make_float2(fmaf(w, x.x, s.x), fmaf(w, x.y, s.y));
         }
         whole[i] = s;
+        if (a.kept != nullptr) reinterpret_cast<float2*>(a.kept + t * a.n_embd)[i] = s;
         __syncthreads();
         bot = reinterpret_cast<const float*>(whole);
     }
@@ -249,8 +255,17 @@ __global__ void __launch_bounds__(1024) hc_norm_row_kernel(HcNormKernelArgs a) {
         float b[kHcNormPer];
 #pragma unroll
         for (int k = 0; k < kHcNormPer; ++k) b[k] = bot[g + k * 256];
+        if constexpr (kBoth) {
+            const float first = 2.0f * math::sigmoid(a.inj_kept[t * a.hc + c] / static_cast<float>(a.hc));
+            const float* const before = a.bo_kept + t * a.n_embd;
 #pragma unroll
-        for (int k = 0; k < kHcNormPer; ++k) rt[g + k * 256] = r[k] = fmaf(b[k], gw, r[k]);
+            for (int k = 0; k < kHcNormPer; ++k) r[k] = fmaf(before[g + k * 256], first, r[k]);
+        }
+#pragma unroll
+        for (int k = 0; k < kHcNormPer; ++k) r[k] = fmaf(b[k], gw, r[k]);
+        if (!kSum || a.kept == nullptr)
+#pragma unroll
+            for (int k = 0; k < kHcNormPer; ++k) rt[g + k * 256] = r[k];
     }
 #pragma unroll
     for (int k = 0; k < kHcNormPer; ++k) {
@@ -357,13 +372,16 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
     const bool cores = cuda::prompt_hc_cores() && cuda::hc_chunk_covers(hc, N, LR, bf16) && (bf16 || (down.fmt == QuantFormat::Q8_0 && up.fmt == QuantFormat::Q6_K)) &&
                        (!has_inject || inject.fmt == down.fmt) && down.row_bytes == math::row_bytes(down.fmt, D) &&
                        up.row_bytes == math::row_bytes(up.fmt, LR) && (!has_inject || inject.row_bytes == down.row_bytes);
-    HcNormKernelArgs na{norm, args.R, args.bo_prev, args.inj_prev, args.apply, args.rs, xn, cores ? reinterpret_cast<uint16_t*>(xn) : nullptr, hc, N, D, plan.eps, {}};
+    HcNormKernelArgs na{norm, args.R, args.bo_prev, args.inj_prev, args.apply, args.rs, xn, cores ? reinterpret_cast<uint16_t*>(xn) : nullptr, hc, N, D, plan.eps, {}, args.kept, args.bo_kept, args.inj_kept};
     if (args.sum != nullptr) {
         const RoutedAddArgs& s = na.sum = *args.sum;
-        if (!args.apply || !cuda::prompt_hc_sums(plan) || s.v == nullptr || s.bounds == nullptr || s.items == nullptr || s.weights == nullptr) return err("hc_read: a sum it cannot take");
-        hc_norm_row_kernel<true><<<static_cast<unsigned>(rows), static_cast<unsigned>(hc) * 256, 0, stream>>>(na);
+        if (!args.apply || args.bo_kept != nullptr || !cuda::prompt_hc_sums(plan) || s.v == nullptr || s.bounds == nullptr || s.items == nullptr || s.weights == nullptr) return err("hc_read: a sum it cannot take");
+        hc_norm_row_kernel<true, false><<<static_cast<unsigned>(rows), static_cast<unsigned>(hc) * 256, 0, stream>>>(na);
+    } else if (args.kept != nullptr || args.bo_kept != nullptr) {
+        if (args.kept != nullptr || !args.apply || args.inj_kept == nullptr || !cuda::prompt_hc_sums(plan)) return err("hc_read: a kept write it cannot take");
+        hc_norm_row_kernel<false, true><<<static_cast<unsigned>(rows), static_cast<unsigned>(hc) * 256, 0, stream>>>(na);
     } else if (cuda::prompt_hc_sums(plan))
-        hc_norm_row_kernel<false><<<static_cast<unsigned>(rows), static_cast<unsigned>(hc) * 256, 0, stream>>>(na);
+        hc_norm_row_kernel<false, false><<<static_cast<unsigned>(rows), static_cast<unsigned>(hc) * 256, 0, stream>>>(na);
     else
         hc_norm_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(hc)), kThreads,
                          static_cast<size_t>(N) * sizeof(float), stream>>>(na);
@@ -1107,7 +1125,7 @@ bool prompt_hc_sums(const HcPlan& plan) { return prompt_arithmetic() && hc_by_ro
 const Ops& phase1_ops() { return portable_ops(); }
 
 void load_block_kernels() {
-    oldgpu::load_kernels(rms_norm_kernel, hc_norm_kernel, hc_norm_row_kernel<false>, hc_norm_row_kernel<true>, hc_lo_kernel, hc_mix_kernel, hc_write_kernel, gdn_conv_kernel,
+    oldgpu::load_kernels(rms_norm_kernel, hc_norm_kernel, hc_norm_row_kernel<false, false>, hc_norm_row_kernel<true, false>, hc_norm_row_kernel<false, true>, hc_lo_kernel, hc_mix_kernel, hc_write_kernel, gdn_conv_kernel,
                          gdn_qk_norm_kernel, gdn_recurrence_kernel<kGdnState>, gdn_close_kernel, fetch_table_kernel, ple_gate_kernel,
                          ple_conv_kernel, ple_history_kernel, swiglu_kernel, row_gate_kernel, routed_add_kernel, route_rows_kernel<8>, route_rows_kernel<kRouteLane>);
 }

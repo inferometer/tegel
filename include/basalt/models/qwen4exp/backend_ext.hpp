@@ -276,6 +276,11 @@ struct HcReadArgs {
     /// Optional, where cuda::prompt_hc_sums() says so: the last routed_add() of bo_prev, which stays as it is, its sum going into R alone.
     /// The read takes `v`, `items`, `weights`, `gate` and `bounds`, here one for every row of the read and the end of the last.
     const struct RoutedAddArgs* sum = nullptr;
+    /// Optional, with `sum`: R stays as it is, and bo_prev with its sum goes to `kept` [rows][n_embd], for the next read of R to write both.
+    float* kept = nullptr;
+    /// Optional, where a read takes sums: what the read before kept, and its inj_prev; written to R before bo_prev is.
+    const float* bo_kept = nullptr;
+    const float* inj_kept = nullptr;
     int rows = 0;
     backend::Scratch scratch;
     backend::Stream stream;

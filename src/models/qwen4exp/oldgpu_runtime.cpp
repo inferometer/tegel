@@ -777,6 +777,7 @@ private:
     struct ChunkBuffers {
         float *R = nullptr, *mixed = nullptr, *block_out = nullptr, *card_slots = nullptr, *inject = nullptr, *inject2 = nullptr, *router_logits = nullptr, *shared_gate = nullptr;
         uint8_t *rounded = nullptr, *stream = nullptr;
+        int64_t slots = 0;   // the outputs card_slots has room for
         int parts = 0;
         // what the stages take by the piece
         int64_t piece = 0, select_rows = 0;
@@ -815,7 +816,8 @@ private:
     float* d_mixed_ = nullptr;
     float* d_block_out_ = nullptr;
     float* d_shared_out_ = nullptr;
-    float* d_card_slots_ = nullptr;   // [rows * top_k][n_embd]: outputs of the experts run on the card
+    float* d_card_slots_ = nullptr;   // [slots_][n_embd]: outputs of the experts run on the card
+    int64_t slots_ = 0;
     float* d_host_slots_ = nullptr;   // [rows][top_k][n_embd]: outputs of the experts run on the CPU
     float* d_route_w_ = nullptr;
     int32_t* d_route_src_ = nullptr;
@@ -830,6 +832,7 @@ private:
     const float* pending_inject_ = nullptr;   // the injection of a layer's last write, left to the next layer's read
     bool sum_to_next_ = false;                // that read takes the layer's last sum of experts along as well, and here it is
     std::optional<backend_ext::RoutedAddArgs> pending_sum_;
+    int pending_items_ = 0;                   // the outputs in d_card_slots_ it adds
     float* d_head_mixed_ = nullptr;
     float* d_router_logits_ = nullptr;
     float* d_shared_gate_ = nullptr;   // of a long chunk's rows: its first sum applies the shared expert's gate
@@ -1210,8 +1213,13 @@ private:
         return row_copy(reinterpret_cast<const float*>(from), reinterpret_cast<float*>(to), static_cast<int>(n), 0, 1);
     }
     /// With `write_inject` it first takes along the write of `write` by that injection.
+    struct SumWrite {   // of a long chunk's read: the sum its write lacks, or the write the read before it kept (HcReadArgs)
+        const backend_ext::RoutedAddArgs* sum = nullptr;
+        float* kept = nullptr;
+        const float *bo = nullptr, *inject = nullptr;
+    };
     bool hc_read(float* R, HcPlan& plan, float* mixed, float* inject, int rows, const char* what, const float* write = nullptr,
-                 const float* write_inject = nullptr, int64_t first = -1);   // first: the chunk's row R begins with, for pending_sum_
+                 const float* write_inject = nullptr, const SumWrite* with = nullptr);
     bool norm(const float* x, const float* gamma, float* out, int64_t rows, int64_t cols, const char* what);
     bool norm_rope(std::initializer_list<backend_ext::NormRopeSet> sets, const char* what);
     bool compute_logits(int row);
@@ -2632,7 +2640,8 @@ OldGpuQwen4Runtime::ChunkBuffers OldGpuQwen4Runtime::chunk_buffers(uint8_t* at, 
     floats(b.R, rows * gm_.hc * gm_.n_embd);
     floats(b.mixed, rows * gm_.n_embd);
     floats(b.block_out, rows * gm_.n_embd);
-    floats(b.card_slots, std::min<int64_t>(rows * gm_.n_expert_used, kItemsPerLongSum) * gm_.n_embd);
+    b.slots = std::min<int64_t>(rows * gm_.n_expert_used, kItemsPerLongSum);
+    floats(b.card_slots, b.slots * gm_.n_embd);
     floats(b.inject, rows * gm_.hc);
     floats(b.inject2, rows * gm_.hc);
     floats(b.router_logits, rows * gm_.n_expert + routes_floats(rows));   // behind the logits what the host takes of a routed chunk
@@ -2687,7 +2696,7 @@ uint64_t OldGpuQwen4Runtime::piece_scratch(int64_t piece, int64_t& select_rows) 
 }
 
 void OldGpuQwen4Runtime::use_buffers(const ChunkBuffers& b) {
-    d_R_ = b.R, d_mixed_ = b.mixed, d_block_out_ = b.block_out, d_card_slots_ = b.card_slots;
+    d_R_ = b.R, d_mixed_ = b.mixed, d_block_out_ = b.block_out, d_card_slots_ = b.card_slots, slots_ = b.slots;
     d_hc_inject_ = b.inject, d_hc_inject2_ = b.inject2, d_router_logits_ = b.router_logits, d_shared_gate_ = b.shared_gate, d_rounded_ = b.rounded;
     d_stream_buf_ = b.stream, stream_parts_ = b.parts;
     piece_now_ = b.piece, select_rows_ = b.select_rows;
@@ -3725,14 +3734,9 @@ bool OldGpuQwen4Runtime::shortlist(int row, int n, float temperature, model::Sho
 }
 
 bool OldGpuQwen4Runtime::hc_read(float* R, HcPlan& plan, float* mixed, float* inject, int rows, const char* what,
-                                 const float* write, const float* write_inject, int64_t first) {
+                                 const float* write, const float* write_inject, const SumWrite* with) {
     backend_ext::HcReadArgs ha;
-    std::optional<backend_ext::RoutedAddArgs> sum = first >= 0 ? pending_sum_ : std::nullopt;
-    if (sum) {
-        sum->bounds += first;
-        if (sum->gate != nullptr) sum->gate += first;
-        ha.sum = &*sum;
-    }
+    if (with != nullptr) ha.sum = with->sum, ha.kept = with->kept, ha.bo_kept = with->bo, ha.inj_kept = with->inject;
     ha.R = R;
     ha.apply = write_inject != nullptr;
     if (ha.apply) ha.bo_prev = write, ha.inj_prev = write_inject;
@@ -3791,6 +3795,8 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
     };
 
     if (!ends && rows >= kReadAheadRows && !read_ahead(li, rows)) return false;
+    // The experts' outputs behind the last sum's keep that sum: the residual, four times as large, is then written by the second read alone.
+    float* const kept = pending_sum_ && !ends && pending_items_ + rows <= slots_ ? d_card_slots_ + pending_items_ * N : nullptr;
     // the attention half, a piece of the chunk at a time
     for (int64_t r0 = 0; r0 < rows; r0 += piece_now_) {
         if (!ends && !read_on()) return false;
@@ -3812,8 +3818,16 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
             if (!check_result(ext_.ple_block(device_, ple_plan_, pa), "ple_block")) return false;
             if (!mark(kStagePle)) return false;
         }
+        SumWrite with;
+        backend_ext::RoutedAddArgs sum;
+        if (pending_sum_) {
+            sum = *pending_sum_;
+            sum.bounds += r0;
+            if (sum.gate != nullptr) sum.gate += r0;
+            with.sum = &sum, with.kept = kept == nullptr ? nullptr : kept + r0 * N;
+        }
         if (!hc_read(d_R_ + r0 * D, L.hc_attn, d_mixed_ + r0 * N, d_hc_inject_ + r0 * hc, n, "hc_read attn", d_block_out_ + r0 * N,
-                     pending_inject_ == nullptr ? nullptr : pending_inject_ + r0 * hc, r0) ||
+                     pending_inject_ == nullptr ? nullptr : pending_inject_ + r0 * hc, &with) ||
             !tap(li, d_mixed_ + r0 * N, r0, n, rows))
             return false;
         if (L.is_qsa) {
@@ -3832,8 +3846,10 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
             if (!mark(kStageGdn)) return false;
         }
         if (ends) continue;
+        if (kept != nullptr) with = {nullptr, nullptr, kept + r0 * N, pending_inject_ + r0 * hc};
+        else with = {};
         if (!hc_read(d_R_ + r0 * D, L.hc_ffn, d_mixed_ + r0 * N, d_hc_inject2_ + r0 * hc, n, "hc_read ffn", d_block_out_ + r0 * N,
-                     d_hc_inject_ + r0 * hc))
+                     d_hc_inject_ + r0 * hc, &with))
             return false;
     }
 
@@ -5211,7 +5227,7 @@ bool OldGpuQwen4Runtime::launch_calls(LayerRuntime& L, int rows, CardItems& c) {
         aa.n_rows = c.sums[sum].n_rows;
         aa.n_embd = static_cast<int>(gm_.n_embd);
         aa.stream = stream;
-        if (++sum == c.sums.size() && sum_to_next_) return pending_sum_ = aa, true;
+        if (++sum == c.sums.size() && sum_to_next_) return pending_sum_ = aa, pending_items_ = c.sums.back().count, true;
         return check_result(ext_.routed_add(device_, aa), "routed_add");
     };
     if (c.host_items > 0 && !check_result(host_.start(rp, d_mixed_, h_item_rows_, d_item_rows_, c.host_experts), "experts on the CPU")) return false;
