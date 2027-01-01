@@ -415,7 +415,7 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
 
 bool pair_covers(int t, int down, int64_t w_cols, int64_t n_ff, int n) {
     const auto plain = [](int f) { return supported(f) && f != kMxfp8 && f != GGML_TYPE_NVFP4; };
-    return plain(t) && plain(down) && w_cols % MMQ_ITER_K == 0 && n_ff % mmq_pair::kValues == 0 && n <= mmq_pair::kExperts && fits(t, 2 * n_ff);
+    return plain(t) && plain(down) && w_cols % MMQ_ITER_K == 0 && n_ff % mmq_pair::kValues == 0 && n <= kPairExperts && fits(t, 2 * n_ff);
 }
 
 void run_pair(const Pair& p, void* stream) {

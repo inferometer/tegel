@@ -2227,6 +2227,20 @@ void bench_prompt_experts() {
         time("SwiGLU", [&] { mmq::swiglu_clamped_quantize(gu, nullptr, codes, down_type, items, F, 0.0f, stream, nullptr, true); });
         time("down", [&] { product(down_type, N, F, args.down, out); });
         time("whole", [&] { run(ops->prompt_experts(*device, {QuantFormat::IQ4_XS, QuantFormat::Q4_K, N, F}, args), "prompt_experts"); });
+        for (const size_t calls : {size_t{2}, size_t{3}}) {   // the same experts in several launches
+            if (items <= 4096) break;
+            std::vector<ext::PromptExpertsArgs> parts;
+            for (size_t c = 0, e = 0; c < calls; ++c) {
+                const size_t from = e;
+                while (e < counts.size() && (c + 1 == calls || bounds[e + 1] * static_cast<int64_t>(calls) <= items * static_cast<int64_t>(c + 1))) ++e;
+                std::vector<int32_t> own_bounds;
+                for (size_t k = from; k <= e; ++k) own_bounds.push_back(bounds[k] - bounds[from]);
+                ext::PromptExpertsArgs& a = parts.emplace_back(args);
+                a.rows += bounds[from], a.bounds = dev(own_bounds), a.gate_up += from, a.down += from, a.out += static_cast<int64_t>(bounds[from]) * N;
+                a.n_experts = static_cast<int>(e - from), a.n_items = bounds[e] - bounds[from], a.max_rows = *std::max_element(counts.begin() + static_cast<std::ptrdiff_t>(from), counts.begin() + static_cast<std::ptrdiff_t>(e));
+            }
+            time(calls == 2 ? "in two" : "in three", [&] { for (const auto& a : parts) run(ops->prompt_experts(*device, {QuantFormat::IQ4_XS, QuantFormat::Q4_K, N, F}, a), "prompt_experts"); });
+        }
     }
     free_all();
 }

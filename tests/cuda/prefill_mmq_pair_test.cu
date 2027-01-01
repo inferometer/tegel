@@ -1,8 +1,9 @@
 // prefill_mmq_pair_test - the gate and up products and the SwiGLU in one kernel (moe_mmq.hpp, run_pair) against the three launches it
 // stands for (gather_q8, Context::run, swiglu_clamped_quantize), byte for byte:
 //   - every type it takes for the gate and up rows, with a down type of each layout of codes, 512 and 640 hidden values;
-//   - experts of 0 to 1,576 rows around the tiles' edges, their rows scattered in the chunk; 64 experts in one launch;
+//   - experts of 0 to 1,576 rows around the tiles' edges, their rows scattered in the chunk; 200 experts in one launch;
 //   - ordinary rows, and rows that make hidden values infinite, not numbers, beyond FP16 and tiny.
+// A product of 200 experts in one launch, which finds each tile's expert, against a launch an expert over flat weights.
 // And its SiLU (mmq_pair.cuh, compiled as the kernel is) against g / (1 + expf(-g)) for all 2^32 values of g.
 // --bench: microseconds of both ways for one case. Exit 77 without a CUDA device.
 #include "basalt/prefill/moe_mmq.hpp"
@@ -64,6 +65,44 @@ bool every_silu() {
 }
 
 struct Format { const char* name; QuantFormat f; };
+struct Case { int n; int64_t items; int most; const int32_t *rows, *bounds; };
+
+bool many_experts(mmq::Context& context, const Format& type, int w_rows, int w_cols, const int32_t* identity, std::mt19937& rng) {
+    constexpr int kMany = 200;
+    const int t = static_cast<int>(type.f);
+    std::vector<int32_t> bounds{0};
+    for (int e = 0; e < kMany; ++e) bounds.push_back(bounds.back() + (e % 11 == 6 ? 0 : 1 + static_cast<int>(rng() % (e % 20 == 3 ? 300 : 40))));
+    const int64_t items = bounds.back();
+    std::vector<float> x(static_cast<size_t>(items) * w_cols);
+    std::normal_distribution<float> normal;
+    for (float& v : x) v = 0.3f * normal(rng);
+    const float* const d_x = device(x);
+    std::vector<void*> blobs;
+    for (int k = 0; k < 8; ++k) blobs.push_back(device(oldgpu_test::random_rows(type.f, w_rows, w_cols, static_cast<unsigned>(rng()))));
+    std::vector<const void*> w;
+    for (int e = 0; e < kMany; ++e) w.push_back(blobs[static_cast<size_t>(e * 5 % 8)]);
+    const size_t values = static_cast<size_t>(items) * w_rows;
+    float *const together = device(std::vector<float>(values)), *const alone = device(std::vector<float>(values));
+    void* const xq = device(std::vector<uint8_t>(mmq::q8_bytes(items, w_cols)));
+    mmq::Product p;
+    p.type = t, p.w_rows = w_rows, p.w_cols = w_cols, p.expert_bytes = mmq::matrix_bytes(t, w_rows, w_cols), p.xq = xq, p.ids = identity, p.ld_dst = w_rows;
+    mmq::quantize(d_x, nullptr, xq, t, w_cols, w_cols, items, nullptr);
+    p.w_ptrs = device(w), p.n = kMany, p.bounds = device(bounds), p.total_rows = items, p.max_rows = 300, p.dst = together;
+    context.run(p, nullptr);
+    p.w_ptrs = nullptr, p.n = 1;
+    for (int e = 0; e < kMany; ++e) {
+        const int32_t n = bounds[static_cast<size_t>(e) + 1] - bounds[static_cast<size_t>(e)];
+        if (n == 0) continue;
+        mmq::quantize(d_x + static_cast<size_t>(bounds[static_cast<size_t>(e)]) * w_cols, nullptr, xq, t, w_cols, w_cols, n, nullptr);
+        p.w = w[static_cast<size_t>(e)], p.bounds = device(std::vector<int32_t>{0, n}), p.total_rows = p.max_rows = n, p.dst = alone + static_cast<size_t>(bounds[static_cast<size_t>(e)]) * w_rows;
+        context.run(p, nullptr);
+    }
+    std::vector<float> a(values), b(values);
+    cu(cudaMemcpy(a.data(), together, values * 4, cudaMemcpyDeviceToHost), "read"), cu(cudaMemcpy(b.data(), alone, values * 4, cudaMemcpyDeviceToHost), "read");
+    const bool same = std::memcmp(a.data(), b.data(), values * 4) == 0;
+    std::printf("%s, %d by %d, %d experts of %lld rows in one launch: %s\n", type.name, w_rows, w_cols, kMany, static_cast<long long>(items), same ? "the bits of a launch each" : "OTHER BITS");
+    return same;
+}
 const Format kPairs[] = {{"IQ1_S", QuantFormat::IQ1_S}, {"IQ1_M", QuantFormat::IQ1_M}, {"IQ2_XXS", QuantFormat::IQ2_XXS}, {"IQ2_XS", QuantFormat::IQ2_XS}, {"IQ2_S", QuantFormat::IQ2_S},
     {"IQ3_XXS", QuantFormat::IQ3_XXS}, {"IQ3_S", QuantFormat::IQ3_S}, {"IQ4_NL", QuantFormat::IQ4_NL}, {"IQ4_XS", QuantFormat::IQ4_XS}, {"Q2_0", QuantFormat::Q2_0}, {"Q2_K", QuantFormat::Q2_K},
     {"Q3_K", QuantFormat::Q3_K}, {"Q4_0", QuantFormat::Q4_0}, {"Q4_1", QuantFormat::Q4_1}, {"Q4_K", QuantFormat::Q4_K}, {"Q5_0", QuantFormat::Q5_0}, {"Q5_1", QuantFormat::Q5_1}, {"Q5_K", QuantFormat::Q5_K},
@@ -95,9 +134,9 @@ int main(int argc, char** argv) {
     }
     const float* x = device(values);
 
-    std::vector<std::vector<int>> cases = {{1, 0, 63, 64, 65, 127, 128, 129, 1576, 31, 32, 33, 700}, std::vector<int>(64, 100)};
+    std::vector<std::vector<int>> cases = {{1, 0, 63, 64, 65, 127, 128, 129, 1576, 31, 32, 33, 700}, {}};
+    for (int e = 0; e < 200; ++e) cases[1].push_back(e % 9 == 4 ? 0 : 1 + e * 37 % 71);
     if (bench) cases = {{1, 17, 63, 64, 65, 127, 128, 129, 190, 256, 300, 480, 700, 1576}};
-    struct Case { int n; int64_t items; int most; const int32_t *rows, *bounds; };
     std::vector<Case> launches;
     for (const auto& counts : cases) {
         std::vector<int32_t> rows, bounds{0};
@@ -110,6 +149,10 @@ int main(int argc, char** argv) {
     }
 
     bool ok = bench || every_silu();
+    if (!bench) {
+        ok = many_experts(context, {"IQ4_XS", QuantFormat::IQ4_XS}, 1024, N, identity, rng) && ok;
+        ok = many_experts(context, {"Q4_K", QuantFormat::Q4_K}, N, 512, identity, rng) && ok;
+    }
     int checked = 0;
     for (const Format& type : kPairs) {
         const int t = static_cast<int>(type.f);
@@ -119,7 +162,7 @@ int main(int argc, char** argv) {
             std::vector<const void*> experts;
             std::vector<void*> owned;
             for (int e = 0; e < 8; ++e) owned.push_back(device(oldgpu_test::random_rows(type.f, 2 * F, N, static_cast<unsigned>(rng()))));
-            for (int e = 0; e < 64; ++e) experts.push_back(owned[static_cast<size_t>(e * 5 % 8)]);
+            for (int e = 0; e < 200; ++e) experts.push_back(owned[static_cast<size_t>(e * 5 % 8)]);
             const void* const* w = device(experts);
             for (const Format& down : kDown)
                 for (const Case& c : launches) {

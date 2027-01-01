@@ -468,7 +468,7 @@ private:
     static constexpr int kAheadParts = 2;      // parts on the link while a layer's experts are not known yet
     static constexpr int kOwnParts = shape::kOwnParts;        // of them a chunk without borrowed places has
     static_assert(ExpertFlights::kMost <= kOwnParts * kStreamBlobs);
-    static constexpr int kItemsPerCall = 4096;   // (expert, row) pairs one launch takes
+    static constexpr int kItemsPerCall = 4096;   // (expert, row) pairs one launch takes, or twice as many: items_per_call()
     static constexpr int kItemsPerSum = 5 * kItemsPerCall;   // whose outputs join the rows' sums at once
     /// The same in a chunk that takes several sums, each of which reads and writes the rows' sums in the card's memory: 8,192 rows
     /// of eight experts take three in place of four. Twice as many outputs (two sums) brought at most 0.6 % more for 168 MB.
@@ -653,6 +653,11 @@ private:
     bool rounds_once(int64_t li) const {
         const ExpertLayoutRow& ex = expert_layers_[static_cast<size_t>(li)];
         return long_ && prompt_covers(li) && ex.up_fmt != QuantFormat::MXFP8 && rounded_alike(ex);
+    }
+    /// The pairs of a long chunk's launch over `experts` of a layer's experts: twice as many where it needs no room for gate and up.
+    int items_per_call(int64_t li, int experts) const {
+        const bool in_codes = rounds_once(li) && backend_ext::cuda::prompt_experts_in_codes(experts_plan(expert_layers_[static_cast<size_t>(li)]));
+        return in_codes && experts <= prefill::mmq::kPairExperts ? 2 * kItemsPerCall : kItemsPerCall;
     }
     int32_t *h_sum_rows_ = nullptr, *d_sum_rows_ = nullptr;       // for every call the rows its outputs go to, and
     int32_t *h_sum_bounds_ = nullptr, *d_sum_bounds_ = nullptr;   // where in d_route_src_ and d_route_w_ theirs start
@@ -4969,6 +4974,8 @@ bool OldGpuQwen4Runtime::plan_calls(int64_t li, const std::vector<std::vector<in
     }
     std::vector<uint8_t> on_host(c.host.empty() ? 0 : by_expert.size(), 0);
     for (const int32_t e : c.host) on_host[static_cast<size_t>(e)] = 1;
+    const int few = items_per_call(li, 1), many = items_per_call(li, std::numeric_limits<int>::max());
+    int to_sum = kItemsPerLongSum;   // a call ends where a sum is full
     for (const int32_t e : order) {
         const std::vector<int32_t>& at = by_expert[static_cast<size_t>(e)];
         const uint8_t* blob = nullptr;
@@ -4992,14 +4999,17 @@ bool OldGpuQwen4Runtime::plan_calls(int64_t li, const std::vector<std::vector<in
             continue;
         }
         for (size_t i = 0; i < at.size();) {
-            if (c.calls.empty() || c.calls.back().batch != batch || c.calls.back().count == kItemsPerCall) {
+            const auto room = [&](const CardItems::Call& call) { return (call.n_spans < prefill::mmq::kPairExperts ? few : many) - call.count; };
+            if (c.calls.empty() || c.calls.back().batch != batch || room(c.calls.back()) <= 0 || to_sum == 0) {
+                if (to_sum == 0) to_sum = kItemsPerLongSum;
                 c.calls.emplace_back();
                 c.calls.back().batch = batch;
                 c.calls.back().from = c.n_items;
                 c.calls.back().span = static_cast<int>(c.spans.size());
             }
             CardItems::Call& call = c.calls.back();
-            const int take = std::min(static_cast<int>(at.size() - i), kItemsPerCall - call.count);
+            const int take = std::min({static_cast<int>(at.size() - i), room(call), to_sum});
+            to_sum -= take;
             c.spans.push_back({e, blob, at.data() + i, take});
             ++call.n_spans;
             call.count += take;

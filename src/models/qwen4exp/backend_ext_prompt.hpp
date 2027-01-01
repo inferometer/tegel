@@ -75,6 +75,9 @@ void swiglu(cudaStream_t stream, float* gate, const float* up, int64_t total);
 /// Whether prompt_experts_op() takes experts of these formats and sizes on a card it is built for. MXFP8 rows need the FP16
 /// tensor cores: `half_cores` where every card of the run has them (core::devices_tensor_cores()).
 bool prompt_experts_cover(const RoutedExpertsPlan& plan, bool half_cores);
+/// Whether prompt_experts_op() forms the hidden values of rounded rows (PromptExpertsArgs::rounded) in one kernel, straight into codes. It
+/// then takes twice PromptProductsArgs::items: gate and up need no room.
+bool prompt_experts_in_codes(const RoutedExpertsPlan& plan);
 
 /// Copies a small table (4-byte words) from page-locked memory with a kernel: a copy on `stream` would queue in the
 /// card's one host-to-device engine behind the experts on their way for the next layer.

@@ -25,7 +25,6 @@ struct Order {
 __device__ __forceinline__ int operator*(const int i, const Order & o) { return (8 * (i >> 4) + (i & 7)) * o.row + (i & 8 ? o.up : 0); }
 
 constexpr int kValues = 64;    // hidden values of a tile
-constexpr int kExperts = 64;   // the most experts of a launch
 
 // Single operations as a file without -use_fast_math has them: these flush nothing.
 __device__ __forceinline__ float times(const float a, const float b) { float r; asm("mul.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r; }
@@ -267,7 +266,7 @@ static constexpr __device__ bool built(const ggml_type type, const int J) {
     return (J == 128) == (shared_bytes(type, 128, 75) <= mmq_arch_smem);
 }
 
-// A grid of n_ff / kValues by items / J + n blocks: expert e's tiles begin at slot e + bounds[e] / J, as in mul_mat_q's compact one.
+// A grid of n_ff / kValues by items / J + n blocks, mul_mat_q's compact one.
 template <ggml_type type, int J>
 __launch_bounds__(256, mmq_blocks_per_sm(type, J, false))
 static __global__ void kernel(const Args a) {
@@ -276,12 +275,7 @@ static __global__ void kernel(const Args a) {
         return;
     }
     const int lane = threadIdx.x, slot = blockIdx.y;
-    int before = 0;
-#pragma unroll
-    for (int first = 0; first < kExperts; first += 32) {
-        const int e = first + lane;
-        if (first < a.n) before += __popc(__ballot_sync(0xffffffff, e < a.n && slot > e + a.bounds[e + 1] / J));
-    }
+    const int before = mmq_expert_of_slot<J>(slot, a.bounds, a.n);
     if (before == a.n) return;
     const int col = a.bounds[before], n = a.bounds[before + 1] - col, first = J * (slot - before - col / J);
     if (first < 0 || first >= n) return;

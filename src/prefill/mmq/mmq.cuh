@@ -574,6 +574,21 @@ static constexpr __device__ int mmq_least_rows(const int J, const bool has_x_ptr
 #endif
 }
 
+// The compact grid of a launch over n experts: expert e's tiles begin at slot e + floor(bounds[e]/J). The expert of a slot, n for one behind
+// the last; the lanes of a warp look at an expert each, of 32 at a time.
+constexpr int MMQ_COMPACT_EXPERTS = 256;
+template <int J>
+static __device__ __forceinline__ int mmq_expert_of_slot(const int slot, const int32_t * __restrict__ bounds, const int n) {
+    int before = 0;
+#pragma unroll 1
+    for (int first = 0; first < n; first += 32) {
+        const int e = first + (int) threadIdx.x;
+        const int end = e < n ? bounds[e + 1] : 0;
+        before += __popc(__ballot_sync(0xffffffff, e < n && slot > e + end / J));
+    }
+    return before;
+}
+
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
 // The flat path uses `x` and channel/sample strides. The per-expert path loads a matrix base from `x_ptrs`; that generic
@@ -695,14 +710,10 @@ static __global__ void mul_mat_q(
     // kbc == k block continuous, current index in continuous ijk space.
     int kbc, kbc_stop;
     if (has_x_ptrs && gridDim.y > 1) {
-        // The compact grid owns whole tiles. Expert e starts at slot e + floor(bounds[e]/J).
+        // The compact grid owns whole tiles.
         const int slot = blockIdx.y;
-        // A lane an expert: the launch has a warp in x, and takes this grid for no more experts than a warp has lanes.
-        static_assert(warp_size == 32);
-        const int lane = threadIdx.x;
         const int n = nchannels_y.z;
-        const int end = lane < n ? expert_bounds[lane + 1] : 0;
-        const int expert = __popc(__ballot_sync(0xffffffff, lane < n && slot > lane + end / J));
+        const int expert = mmq_expert_of_slot<J>(slot, expert_bounds, n);
         if (expert == n) return;
         const int first = expert_bounds[expert];
         const int col = slot - expert - first / J;
@@ -1044,7 +1055,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 #endif
     dim3 block_nums_stream_k(whole ? ntiles_dst : nsm, 1, 1);
     if constexpr (has_x_ptrs) {
-        if (whole && args.ids_dst && args.nsamples_y == 1 && args.nchannels_y <= warp_size) {
+        if (whole && args.ids_dst && args.nsamples_y == 1 && args.nchannels_y <= MMQ_COMPACT_EXPERTS) {
             // Reserve an extra tile per expert to cover unaligned boundaries. A single grid row means stream-k.
             const int64_t slots = args.ncols_y / J + args.nchannels_y;
             if (slots > 1 && slots <= 65535 && slots < (int64_t) ntx * ntzw) {

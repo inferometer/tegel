@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <string>
 #include <tuple>
@@ -111,7 +112,7 @@ void load_prompt(const Products& p) {
     for (const RoutedExpertsPlan& e : a.experts) {
         if (!prompt_experts_cover(e, false)) continue;   // the FP16 products of MXFP8 load at their first launch
         if (e.mixed()) tiles(e.gate(), e.n_ff, true);
-        else if (mmq::pair_covers(static_cast<int>(e.gate_up_fmt), static_cast<int>(e.down_fmt), e.n_embd, e.n_ff, 1)) mmq::load_pair(static_cast<int>(e.gate_up_fmt));
+        else if (prompt_experts_in_codes(e)) mmq::load_pair(static_cast<int>(e.gate_up_fmt));
         tiles(e.gate_up_fmt, e.mixed() ? e.n_ff : 2 * e.n_ff, true);
         tiles(e.down_fmt, e.n_embd, true);
     }
@@ -142,9 +143,9 @@ Result prompt_products_op(backend::Device&, const PromptProductsArgs& args) {
     p->gdn_chunks = args.gdn_chunks && core::device_tensor_cores() && !args.fp32;
     p->hc_cores = args.hc_cores && core::device_tensor_cores() && !args.fp32;
     const int64_t most = std::max<int64_t>(args.rows, args.items);
-    std::vector<int32_t> spans(2 * static_cast<size_t>(args.rows + 1), 0), identity(static_cast<size_t>(most));
+    std::vector<int32_t> spans(2 * static_cast<size_t>(args.rows + 1), 0), identity(static_cast<size_t>(std::max<int64_t>(args.rows, 2 * args.items)));
     for (int32_t r = 0; r <= args.rows; ++r) spans[2 * static_cast<size_t>(r) + 1] = r;
-    for (int32_t i = 0; i < most; ++i) identity[static_cast<size_t>(i)] = i;
+    std::iota(identity.begin(), identity.end(), 0);
     p->activation_bytes = mmq::q8_bytes(most, args.cols);
     p->bf16_cores = args.bf16_cores && args.dense8 && core::device_tensor_cores() && !args.fp32 &&
                     static_cast<size_t>(args.rows) * kBf16WorkFloats * sizeof(float) <= p->activation_bytes;
@@ -295,6 +296,11 @@ bool prompt_experts_cover(const RoutedExpertsPlan& plan, bool half_cores) {
     return takes(plan.gate_up_fmt, plan.mixed() ? plan.n_ff : 2 * plan.n_ff, plan.n_embd, plan.n_embd) && takes(plan.down_fmt, plan.n_embd, plan.n_ff, 256);
 }
 
+bool prompt_experts_in_codes(const RoutedExpertsPlan& plan) {
+    const int gate_up = static_cast<int>(plan.gate_up_fmt), down = static_cast<int>(plan.down_fmt);
+    return !plan.mixed() && basalt::oldgpu::scale_tail(gate_up, down) == 0 && mmq::pair_covers(gate_up, down, plan.n_embd, plan.n_ff, 1);
+}
+
 Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const PromptExpertsArgs& args) {
     if (args.n_items == 0) return {};
     Products* p = products_here();
@@ -302,13 +308,15 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
     const bool gu_half = plan.gate_up_fmt == QuantFormat::MXFP8, down_half = plan.down_fmt == QuantFormat::MXFP8;
     if (p == nullptr || !prompt_experts_cover(plan, (gu_half || down_half) && core::device_tensor_cores()))
         return backend::refused("qwen4exp extension: prompt_experts: not covered on this card");
-    if (args.n_items < 0 || args.n_items > p->size.items || std::max(N, F) > p->size.cols || args.n_experts <= 0 ||
+    // gate and up rows and a down matrix of ordinary types: one kernel, from the chunk's codes to those of the hidden values
+    const bool pair = args.rounded != nullptr && args.n_experts <= mmq::kPairExperts && prompt_experts_in_codes(plan);
+    if (args.n_items < 0 || args.n_items > (pair ? 2 : 1) * p->size.items || std::max(N, F) > p->size.cols || args.n_experts <= 0 ||
         args.max_rows <= 0)
         return backend::error("qwen4exp extension: prompt_experts: invalid sizes");
     const bool alike = !plan.mixed() || mmq::activation_layout(static_cast<int>(plan.gate())) == mmq::activation_layout(static_cast<int>(plan.gate_up_fmt));
     if ((args.x == nullptr && (args.rounded == nullptr || !alike)) || args.rows == nullptr || args.bounds == nullptr || args.gate_up == nullptr ||
         args.down == nullptr || args.out == nullptr || args.scratch.data == nullptr || (plan.mixed() && args.up == nullptr) || (gu_half && args.gate_up_parts == nullptr) || (down_half && args.down_parts == nullptr) ||
-        args.scratch.bytes < static_cast<uint64_t>(args.n_items * 2 * F) * sizeof(float))
+        (!pair && args.scratch.bytes < static_cast<uint64_t>(args.n_items * 2 * F) * sizeof(float)))
         return backend::error("qwen4exp extension: prompt_experts: null argument or scratch too small");
     const auto stream = static_cast<cudaStream_t>(args.stream.handle);
     float* gu = static_cast<float*>(args.scratch.data);
@@ -328,9 +336,6 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
     m.total_rows = args.n_items;
     m.max_rows = args.max_rows;
 
-    // plain gate and up rows of one type, and a down matrix in integers: one kernel, from the chunk's codes to the hidden values'
-    const bool pair = args.rounded != nullptr && !plan.mixed() && !down_half && basalt::oldgpu::scale_tail(gu_type, down_type) == 0 &&
-                      mmq::pair_covers(gu_type, down_type, N, F, args.n_experts);
     if (pair) {
         mmq::Pair g;
         g.w_ptrs = args.gate_up;

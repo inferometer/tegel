@@ -117,7 +117,8 @@ struct Pair {
     int64_t total_rows = 0;
     void* out = nullptr;
 };
-/// Whether run_pair takes these: not the types with scales of their own behind an expert (NVFP4, MXFP8), nor more than 64 experts.
+constexpr int kPairExperts = 256;   // the most of one launch
+/// Whether run_pair takes these: not the types with scales of their own behind an expert (NVFP4, MXFP8), nor more than 256 experts.
 bool pair_covers(int type, int down_type, int64_t w_cols, int64_t n_ff, int n);
 void run_pair(const Pair& p, void* stream);
 /// Readies its kernel for `type` on the current device, as load().
