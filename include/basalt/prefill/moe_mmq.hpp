@@ -102,6 +102,29 @@ struct ClampedTails {
 void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
                              float limit, void* stream, const ClampedTails* tails = nullptr, bool exact_exp = false);
 
+/// The gate and up products of n experts and the exact SwiGLU between them and the down product, in one kernel: row i of `out` gets
+/// row rows[i] of `xq` (`xq_rows` rows quantized for `type`) times its expert's [2 n_ff, w_cols] matrix, gated and quantized for
+/// `down_type` - the bytes gather_q8, Context::run and swiglu_clamped_quantize (no limit, exact_exp) leave.
+struct Pair {
+    const void* const* w_ptrs = nullptr;   // as Product's
+    int type = -1, down_type = -1;
+    int64_t w_cols = 0, n_ff = 0;
+    int n = 0;
+    const void* xq = nullptr;
+    int64_t xq_rows = 0;
+    const int32_t* rows = nullptr;
+    const int32_t* bounds = nullptr;
+    int64_t total_rows = 0;
+    void* out = nullptr;
+};
+constexpr int kPairExperts = 256;   // the most of one launch
+/// Whether run_pair takes these on the current device, which needs int8 tensor cores: not the types with scales of their own behind an expert (NVFP4, MXFP8), nor more than 256 experts,
+/// nor hidden values that leave a block of 128 codes half full.
+bool pair_covers(int type, int down_type, int64_t w_cols, int64_t n_ff, int n);
+void run_pair(const Pair& p, void* stream);
+/// Readies its kernel for `type` on the current device, as load().
+void load_pair(int type);
+
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on
 /// the card. Set `pointer_weights` when the prompt path can launch products using per-expert pointers as well, and `wide`

@@ -64,6 +64,7 @@ The last two are dense: they have no experts.
 | [39 Windows of 16-bit rows on the int8 tensor cores](#39-windows-of-16-bit-rows-on-the-int8-tensor-cores) | - | - | - | - | - | - | replaced by 40 |
 | [40 Written rows in 8 bits, read where the weights lie](#40-written-rows-in-8-bits-read-where-the-weights-lie) | (m) | (m) | (m) | (m) | (m) | yes | yes |
 | [43 A chunk's rows rounded once for its experts](#43-a-chunks-rows-rounded-once-for-its-experts) | yes | yes | **COULD** | **COULD** | **COULD** | - | - |
+| [50 A chunk's experts in one kernel to their hidden values, and in fewer launches](#50-a-chunks-experts-in-one-kernel-to-their-hidden-values-and-in-fewer-launches) (RTX) | yes | yes (f) | **COULD** | **COULD** | **COULD** | - | - |
 | [44 Experts of a few tokens in several queues](#44-experts-of-a-few-tokens-in-several-queues) | yes | yes (f) | **COULD** | **COULD** | **COULD** | - | - |
 | [46 Written tokens with inputs in 16 bits](#46-written-tokens-with-inputs-in-16-bits) (option) | yes | yes (t) | **COULD** | **COULD** | **COULD** | - | - |
 | [47 A prompt's last layer stops at the keys and values](#47-a-prompts-last-layer-stops-at-the-keys-and-values) | yes | yes | **COULD** | **COULD** | **COULD** | yes | yes |
@@ -1065,6 +1066,58 @@ has the same bits beside any others, in any block and on any card of a run.
   same logits and text in every run. Nemotron Cascade 3 on an RTX 2070 SUPER alone, 8,000 tokens cold, four runs each: 3,527 before and
   3,509 ms after, level. NemoChonk there, three runs each: 11,096 and 11,147 ms, with 12 % between runs of one program (part of its
   experts comes from the SSD on one card): not decided. The same bits for both.
+
+- **A sparse layer's input (Qwen4, Flash-Next):** queries, keys, values and both index products read the same rows, and each rounded them. A
+  product now uses the rounding of the one before it where both formats take one layout of codes (`LinearArgs::before`), on every card. Same bits.
+  Five Q8_0 products of 2,048 rows, kernels alone, us: RTX 3070 807 to 596, RTX 2070 SUPER 1,074 to 840, GTX 1080 2,448 to 2,081 (53289d67a).
+
+### 50 A chunk's experts in one kernel to their hidden values, and in fewer launches
+- **What:** six changes to a long chunk's experts and to what follows them, all with the same bits.
+  1. **One kernel from the chunk's codes to those of the hidden values.** A launch of experts gathered its rows' codes, wrote the gate and up values
+     in FP32, and a third kernel formed SiLU(gate) times up and rounded it for the down product. Now a tile takes 64 gate rows and the 64 up rows of
+     the same hidden values, reads the chunk's codes where they lie, and turns its own sums into the down product's codes in shared memory.
+  2. **An expert's last rows in a small tile.** Experts seldom have a multiple of 128 rows, and the last tile computed all 128. It now takes 32 or 64
+     where that is enough; on sm_75 only 64, as the 32 rows made full tiles slower there. This is in every product reached through a pointer an
+     expert, so the other models have it too. Measured on an RTX 2070 SUPER, 8,192-token cold reads, 32 written, before and after (A B B A):
+     Gemma 4 26B A4B 3,798 and 3,798 to 3,749 and 3,789 ms of prompt and 455 and 456 to 455 and 458 ms of writing; Inkling 2 Mini IQ4_NL
+     4,870 and 4,818 to 4,719 and 4,732 ms and 795 and 802 to 798 and 801 ms; the same text from both.
+  3. **Up to 8,192 rows and 256 experts a launch,** not 4,096 and 32, where 1 runs: the FP32 gate and up values, which took the room, are gone.
+  4. **Experts that have landed share a launch.** Each part of an upload began a launch, also when it was on the card already.
+  5. **The last sum joins the next read.** The kernel that norms the residual for the next layer adds the chunk's last sum of experts itself. Not
+     before the n-gram rows, at the card's last layer or at a hand-over to another card.
+  6. **A layer writes the residual once.** The attention half's read keeps the residual in registers and leaves only the output it added (a quarter
+     of the bytes) behind the last sum's outputs; the experts' half adds both and writes. Chunks of 513 to 2,730 rows borrow up to 22 MB more for it while the prompt is read (17 MB for
+     the 2,048 of two cards); longer ones have the place when the last sum leaves it: 3,073 to 5,461 and 6,145 to 8,192 rows. Others write twice.
+- **When:** Qwen4 and Flash-Next, chunks of over 64 tokens whose rows are rounded once (43). 1 needs int8 tensor cores (RTX) and gate and up rows of
+  one type; 3 comes with it. Mixed types, MXFP8 and types with scales behind an expert keep the three launches, of up to 4,096 rows. 5 and 6 run on every card.
+- **Output:** the same bits. `prefill_mmq_pair_test` compares 1 with the three launches, 21 types and three layouts, experts of 0 to 1,576 rows, and the
+  SiLU for all 2^32 gates. States, K/V, logits and ids of whole reads of 65 to 32,000 tokens, with 16-bit and INT8 K/V, both drafters, two cards and two
+  chats (`qwen4exp_unread_test`), are those of the program before on an RTX 3070, an RTX 2070 SUPER (16-bit K/V alone), both, and a GTX 1080
+  (no drafter, one chat).
+- **Origin:** the order of the gate and up rows, the SwiGLU at the tile's end and the empty rows left out are ideas of Basalt's fused kernel
+  (d9915bbc8), which Basalt-Ampere runs on Ampere cards (`fused::v2_kernel`, read at bb67667a2, v0.12.0-ampere.3, MIT). Written new for the int8 tensor
+  cores' tiles and today's bits. 3 to 6 are Tegel's own.
+- **Where:** `src/prefill/mmq/mmq_pair.cuh`, `mmq_least_rows()` and `mmq_expert_of_slot()` in `mmq.cuh`; `plan_calls()`, `pending_sum_` and `SumWrite` in
+  Qwen4's runtime, `HcReadArgs::sum`, `kept` and `bo_kept`.
+- **Measured, kernels alone,** IQ4_XS and Q4_K experts, all of a launch's work, us, before and after 1 and 2: 8,192 rows in 28 experts RTX 3070 1,283 to
+  1,050, RTX 2070 SUPER 1,869 to 1,663; 4,096 in 14 669 to 570 and 951 to 824. One launch of 8,192 rows against three (3 and 4): 1,148 to 1,050 and 1,790 to
+  1,653. 5 with 2,048 rows: 1,289 to 1,239 and 1,857 to 1,769. 6, a layer's two reads: 2,347 to 2,216 and 3,445 to 3,327.
+- **Measured, whole reads,** with the shared rounding of 43, 53289d67a against 9381a15cc, old new new old, UD-IQ4_XS, 16-bit K/V, cold, no drafter,
+  context 36,864 (GTX 1080 32,768), the same text read again behind other texts, tok/s:
+
+  | tokens | RTX 3070 | RTX 3070 and RTX 2070 SUPER, split | GTX 1080 (PCIe 3.0 x8) |
+  |---|---|---|---|
+  | 4,096 | 3,917 and 3,908 to 4,004 and 4,000 (+2.3 %) | 4,655 and 4,645 to 4,826 and 4,811 (+3.6 %) | 1,204 and 1,201 to 1,212 and 1,210 (+0.7 %) |
+  | 16,384 | 4,622 and 4,620 to 4,985 and 4,985 (+7.9 %) | 5,907 and 5,912 to 6,110 and 6,133 (+3.6 %) | 1,134 and 1,133 to 1,143 and 1,143 (+0.8 %) |
+  | 32,000 | 4,457 and 4,457 to 4,794 and 4,789 (+7.5 %) | 6,003 and 5,995 to 6,189 and 6,195 (+3.2 %) | 1,079 and 1,078 to 1,087 and 1,088 (+0.8 %) |
+
+  A change of subject, 8,192 tokens: RTX 3070 4,704 and 4,710 to 5,082 and 5,082 (+8.0 %). Writing 128 tokens after them took as long as before.
+  Experts on the card, before and after: 3,003 and 3,001 on the RTX 3070, 7,240 and 7,239 on both (likely the larger program and tables; not looked at).
+  The GTX 1080's program was built from the same engine source before it was committed.
+- **What is left:** in a traced read of 16,384 tokens on the RTX 3070 routing, gate and sum fell from 0.0199 to 0.0092 ms a token, the experts' products
+  (the hidden values now counted with them) from 0.0463 to 0.0414, and the launches from 18,292 to 12,359. The time without any kernel rose from 0.0041 to
+  0.0112 ms: the card now waits more often, most likely for experts on their way over the link (not looked at). 4,096 tokens gain less, as the experts
+  off the card cross the link once a chunk however long it is.
 
 ### 44 Experts of a few tokens in several queues
 - **What:** the launches of a written token's or a draft window's experts are short of blocks, and in one queue (a CUDA stream) each waits for the
@@ -2275,3 +2328,7 @@ it. The CPU's experts in 3 use AVX2 at most.
 | Qwen4's block drafter asked for its whole block every step, not for one draft more than the last window used; and the same with the model's own prices of a step by its rows, every width up to 8 weighed | RTX 3060 at 100 W, UD-IQ4_XS, twelve texts of 2,048 tokens, 256 written, up and down, all tokens over all time: as it is 92.0 and 92.7 tok/s, whole block 90.8 and 91.9 (-1.0 %), with prices 91.9 and 92.3; all texts equal | the drafter's pass takes 0.3 to 0.5 ms longer for 7 drafts than for 2 or 3, on every drafted step, and the wider windows bring no more than that; the prices alone had shown +0.6 % in an earlier run, so 0.6 % is the run's noise. Timed plain rounds and widths tried for their price are 0.2 % of Qwen4's time, so prices save nothing there either |
 | Qwen4's long-chunk attention with two FP16 halves: the second halves' products summed in FP16 runs of 64 values (after Basalt's dense prompt attention, `src/models/deepseek41/kernels/prefill_attn.cu`, Basalt-Ampere 4aaccf2ab), a third value of `--prompt-attention` | kernel alone 7 to 27 % sooner on an RTX 3070 and about 10 % on an RTX 2070 SUPER, 1 to 7 % later on an RTX 3060 and an RTX A4000; a whole read on an RTX 2070 (UD-IQ4_XS, 16-bit K/V, cold, three forms in the order A B C C B A): 8,192 tokens 2,319 / 2,326 to 2,334 / 2,341 tok/s (+0.7 %), 16,384 tokens 2,229 / 2,251 to 2,228 / 2,272 (+0.4 %) | only cards whose tensor cores sum in FP32 at half the rate gain, and this kernel is a small part of their read; other last bits for under 1 % do not earn a value of the flag |
 | A copy behind a match under 16 tokens stopped when one of the drafter's first two drafts differs from it and the drafter states a higher chance for its draft than the copies' kept share | Replays of step logs had given +0.6 % on a 27B's twelve texts (one chat +6.8 %) and nothing on Qwen4. Timed on twelve new prompts (Qwen3.8-27B UD-IQ3_XXS, RTX A4000, eight chats and four files, 256 written, off, on, on, off, all replies equal): mean -0.06 %, two texts 0.5 and 0.6 % slower. Only one copy was stopped in the twelve, and wrongly: the copy held 6 tokens and a copy of 16 rows behind it was lost | A draft the drafter gives 0.99 is still wrong where the text repeats itself, and the replay's gain came from one window. A drafter's chance does not say whether a copy holds |
+| The kernel for the hidden values (50) on a GTX 1080, with tiles of 32, 48, 64 and 80 rows | kernels alone, us: 4,096 rows in 14 experts 1,367 with 80 rows, the best, against 1,345 for the three launches; 8,192 in 28 2,746 against 2,749 (0b106e6f8 took it out) | dp4a products are so slow there that the passes through memory hardly count. It also had other bits for five types of gate and up rows, which was not looked into |
+| The gate and up product reading the chunk's codes where they lie (50), without the SwiGLU in the tile | 4,096 rows in 14 experts, RTX 3070, us: 486 to 530 in the first form and 363 to 372 in the best, against 350 to 390 for the gather and the product (kernel bench, not merged) | each weight tile reads scattered rows again, and the gather it saves takes only 46 |
+| 50's last rows told to the dots as a bound, in place of a smaller tile | full tiles slower (kernel bench, not merged) | not looked at; likely the dots are no longer unrolled |
+| The outputs of a sum (50, and `routed_add`) asked for four at a time | the sum with the read behind it, us: RTX 3070 1,264 against 1,239 one by one, RTX 2070 SUPER 1,783 to 1,800 against 1,769; the sum alone level (kernel bench, not merged) | not looked at |

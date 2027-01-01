@@ -1654,6 +1654,77 @@ void test_prompt_hc_half() {
     (void) ops->prompt_products(*device, {});
 }
 
+/// A long piece's read that takes the last sum of the write before it along, against routed_add() and then the read: the same bits, in the
+/// outputs and in the residual. Rows of no, one and many experts, with and without the shared expert's gate. Then a layer's two reads of
+/// which only the second writes the residual, against two that do. `timed`: both ways' times.
+void test_prompt_hc_sum(bool timed) {
+    const int rows = timed ? 2048 : 150, hc = 4, N = 2048, LR = 256, D = hc * N;
+    ext::PromptProductsArgs sizes{2048, 2048, 2560};
+    sizes.dense8 = sizes.hc_cores = true;
+    if (!ops->prompt_products(*device, sizes).ok()) return;
+    inputs_of("prompt hc sum");
+    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR), inj = mat(QuantFormat::Q8_0, hc, D);
+    ext::HcPlan p;
+    p.norm = norm->d, p.down = down->d, p.up = up->d, p.inject = inj->d, p.hc = hc, p.n_embd = N, p.hc_lr = LR, p.eps = 1e-6f;
+    ext::cuda::prompt_arithmetic(true);
+    check(ext::cuda::prompt_hc_sums(p), "a long chunk's read takes a sum along");
+    std::vector<int32_t> bounds{5}, every(static_cast<size_t>(rows));   // the tables of a chunk's other sums lie before
+    std::iota(every.begin(), every.end(), 0);
+    for (int r = 0; r < rows; ++r) bounds.push_back(bounds.back() + (timed ? 2 + r % 2 : r % 7 == 3 ? 0 : r % 7 == 5 ? 8 : 1 + r % 3));
+    const auto n = static_cast<size_t>(bounds.back());
+    std::vector<int32_t> items(n);
+    std::iota(items.begin(), items.end(), 0);
+    std::shuffle(items.begin(), items.end(), rng);
+    const size_t all = static_cast<size_t>(rows);
+    const std::vector<float> R = randn(all * D), out = randn(all * N);
+    const uint64_t sb = ext::hc_scratch_bytes(rows, hc, N);
+    float *const dR = dev(R), *const acc = dev(out);
+    ext::RoutedAddArgs sum{dev(randn(n * N)), dev(every), dev(bounds), dev(items), dev(randn(n, 0.3f)), acc, rows, N, nullptr, bstream()};
+    ext::HcReadArgs a;
+    a.R = dR, a.bo_prev = acc, a.inj_prev = dev(randn(all * hc)), a.apply = true, a.mixed = dev_zero<float>(all * N), a.lo = dev_zero<float>(all * LR), a.rs = dev_zero<float>(all * hc);
+    a.inject_out = dev_zero<float>(all * hc), a.rows = rows, a.scratch = {dev_zero<uint8_t>(sb), sb}, a.stream = bstream();
+    const auto two = [&] { a.sum = nullptr, run(ops->routed_add(*device, sum), "routed_add"), run(ops->hc_read(*device, p, a), "hc_read after a sum"); };
+    const auto one = [&] { a.sum = &sum, run(ops->hc_read(*device, p, a), "hc_read with a sum"); };
+    for (const float* gate : {static_cast<const float*>(nullptr), static_cast<const float*>(dev(randn(all)))}) {
+        sum.gate = gate;
+        std::vector<std::vector<float>> got[2];
+        for (const int i : {0, 1}) {
+            put(dR, R), put(acc, out);
+            i == 0 ? two() : one();
+            got[i] = {fetch(dR, all * D), fetch(a.mixed, all * N), fetch(a.lo, all * LR), fetch(a.rs, all * hc), fetch(a.inject_out, all * hc)};
+        }
+        for (size_t o = 0; o < got[0].size(); ++o) bits("hc_read with the last sum" + std::string(gate != nullptr ? " and the gate" : "") + ", output " + std::to_string(o), got[1][o], got[0][o]);
+    }
+    sum.gate = nullptr;
+    // the next read of the same rows, behind a block's output of its own
+    ext::HcReadArgs b = a;
+    b.sum = nullptr, b.bo_prev = dev(randn(all * N)), b.inj_prev = dev(randn(all * hc)), b.mixed = dev_zero<float>(all * N);
+    const float* const kept_inject = a.inj_prev;
+    float* const kept = dev_zero<float>(all * N);
+    const auto both_write = [&] { a.sum = &sum, a.kept = nullptr, b.bo_kept = b.inj_kept = nullptr, run(ops->hc_read(*device, p, a), "the first read"), run(ops->hc_read(*device, p, b), "the second read"); };
+    const auto second_writes = [&] {
+        a.sum = &sum, a.kept = kept, b.bo_kept = kept, b.inj_kept = kept_inject;
+        run(ops->hc_read(*device, p, a), "a read that keeps its write"), run(ops->hc_read(*device, p, b), "a read with a kept write");
+    };
+    std::vector<std::vector<float>> got[2];
+    for (const int i : {0, 1}) {
+        put(dR, R), put(acc, out);
+        i == 0 ? both_write() : second_writes();
+        got[i] = {fetch(dR, all * D), fetch(a.mixed, all * N), fetch(b.mixed, all * N), fetch(b.lo, all * LR), fetch(b.rs, all * hc), fetch(b.inject_out, all * hc)};
+    }
+    for (size_t o = 0; o < got[0].size(); ++o) bits("two reads and one write, output " + std::to_string(o), got[1][o], got[0][o]);
+    if (timed) {
+        double a0 = micros(both_write, 60), b0 = micros(second_writes, 60), b1 = micros(second_writes, 60), a1 = micros(both_write, 60);
+        std::printf("  a layer's two reads of 2,048 rows: %.1f and %.1f us, with one write %.1f and %.1f\n", a0, a1, b0, b1);
+        a.kept = nullptr;
+        a0 = micros(two, 60), b0 = micros(one, 60), b1 = micros(one, 60), a1 = micros(two, 60);
+        std::printf("  a sum of %zu outputs and the read of 2,048 rows: %.1f and %.1f us, in one %.1f and %.1f\n", n, a0, a1, b0, b1);
+    }
+    ext::cuda::prompt_arithmetic(false);
+    free_all();
+    (void) ops->prompt_products(*device, {});   // its decoded weights are known by their addresses
+}
+
 /// The hyper-connections' products of a long prompt on the FP16 tensor cores.
 void test_prompt_hc_cores() {
     if (!core::device_tensor_cores()) return;
@@ -1967,6 +2038,32 @@ void test_prompt_stages() {
     test_prompt_bf16_two(false);
 }
 
+/// A sparse layer's five products of one input, each with a rounding of its own and with the first one's.
+void bench_products_of_one_input() {
+    const int rows = 2048, cols = 2048;
+    ext::PromptProductsArgs sizes{rows, rows, 2560};
+    sizes.dense8 = true;
+    if (!ops->prompt_products(*device, sizes).ok()) return;
+    std::vector<ext::LinearPlan> plans;
+    for (const int outs : {2048, 512, 512, 128, 128}) {
+        ext::LinearPlan p;
+        p.weight = mat(QuantFormat::Q8_0, outs, cols)->d, p.in_cols = cols, p.out_rows = outs;
+        plans.push_back(p);
+    }
+    ext::LinearArgs a;
+    a.x = dev(randn(static_cast<size_t>(rows) * cols)), a.out = dev_zero<float>(static_cast<size_t>(rows) * 2048), a.rows = rows, a.stream = bstream();
+    const auto all = [&](bool one) {
+        for (size_t i = 0; i < plans.size(); ++i) {
+            a.before = one && i > 0 ? &plans[i - 1] : nullptr;
+            run(ops->linear(*device, plans[i], a), "a product of a sparse layer");
+        }
+    };
+    ext::cuda::prompt_arithmetic(true);
+    const double a0 = micros([&] { all(false); }, 60), b0 = micros([&] { all(true); }, 60), b1 = micros([&] { all(true); }, 60), a1 = micros([&] { all(false); }, 60);
+    ext::cuda::prompt_arithmetic(false);
+    std::printf("  five products of 2,048 rows: %.1f and %.1f us, with one rounding %.1f and %.1f\n", a0, a1, b0, b1);
+}
+
 void test_prompt_products(bool coarse) {
     const int rows = 130, cols = 2048, outs = 256, most = 2048;
     const bool covered = 10 * device->caps().cc_major + device->caps().cc_minor >= basalt::prefill::mmq::kLeastCc;
@@ -2011,6 +2108,21 @@ void test_prompt_products(bool coarse) {
             same(name, fetch(a.out, all.size()), all);
         }
         a.rows = rows;
+        // another matrix over the same rows, which takes their rounding where its format has the same
+        for (const QuantFormat g : {f, QuantFormat::Q8_0, QuantFormat::Q5_K}) {
+            const auto other = mat(g, outs, cols);
+            ext::LinearPlan q = p;
+            q.weight = other->d;
+            ext::LinearArgs b = a;
+            b.out = dev_zero<float>(want.size());
+            run(ops->linear(*device, q, b), "another product");
+            const std::vector<float> alone = fetch(b.out, want.size());
+            run(ops->linear(*device, p, a), "prompt linear");
+            b.before = &p;
+            put(b.out, std::vector<float>(want.size(), 0.0f));
+            run(ops->linear(*device, q, b), "a product behind another");
+            same(name + " and " + backend::quant_format_name(g) + " behind it", fetch(b.out, want.size()), alone);
+        }
         ext::cuda::prompt_arithmetic(false);
         run(ops->linear(*device, p, a), "linear out of the prompt arithmetic");
         compare(name + " off", fetch(a.out, want.size()), want, 2e-5);
@@ -2172,6 +2284,77 @@ void test_prompt_products(bool coarse) {
                     backend::quant_format_name(f), wide, cols, n, coarse ? 8 : 16, us[1], us[0]);
         free_all();
     }
+}
+
+/// A long chunk's launch of experts, IQ4_XS gate/up and Q4_K down of 2048 x 512, its rows drawn from 8,192 that are rounded once: the time of each step.
+void bench_prompt_experts() {
+    namespace mmq = basalt::prefill::mmq;
+    constexpr int kRows = 8192, N = 2048, F = 512;
+    constexpr int gu_type = static_cast<int>(QuantFormat::IQ4_XS), down_type = static_cast<int>(QuantFormat::Q4_K);
+    const std::vector<int> a{1, 17, 63, 64, 65, 127, 128, 129, 190, 256, 300, 480, 700, 1576};
+    std::vector<int> twice = a;
+    twice.insert(twice.end(), a.begin(), a.end());
+    const std::pair<const char*, std::vector<int>> cases[] = {
+        {"4,096 items in 14 experts", a}, {"8,192 items in 28 experts", twice},
+        {"8,192 items in 40 experts", {1,   3,   9,   17,  33,  40,  63,  64,  65,  70,  90,  100, 110, 127, 128, 129, 140, 150, 160, 170,
+                                       180, 190, 200, 210, 220, 230, 240, 250, 256, 260, 280, 300, 320, 340, 360, 400, 480, 560, 700, 547}},
+        {"4,096 items in 16 experts of 256", std::vector<int>(16, 256)}};
+    ext::PromptProductsArgs sizes{2048, kRows, N};
+    sizes.dense8 = true;
+    if (!ops->prompt_products(*device, sizes).ok()) return;
+    inputs_of("prompt experts bench");
+    std::vector<const void*> gate_up(40), down(40);
+    for (size_t e = 0; e < gate_up.size(); ++e) gate_up[e] = dev(expert_rows(QuantFormat::IQ4_XS, 2 * F, N)), down[e] = dev(expert_rows(QuantFormat::Q4_K, N, F));
+    void *const rounded = dev_zero<uint8_t>(mmq::q8_bytes(kRows, N)), *const codes = dev_zero<uint8_t>(mmq::q8_bytes(kRows, N));
+    mmq::quantize(dev(randn(static_cast<size_t>(kRows) * N, 0.05f)), nullptr, rounded, gu_type, N, N, kRows, stream);
+    float *const gu = dev_zero<float>(static_cast<size_t>(kRows) * 2 * F), *const out = dev_zero<float>(static_cast<size_t>(kRows) * N);
+    int32_t* const own = dev_zero<int32_t>(kRows);
+    mmq::iota(own, kRows, stream);
+    mmq::Context context;
+    for (const auto& [name, counts] : cases) {
+        std::vector<int32_t> rows, bounds{0}, all(kRows);
+        std::iota(all.begin(), all.end(), 0);
+        for (const int n : counts) {
+            std::vector<int32_t> some;
+            std::sample(all.begin(), all.end(), std::back_inserter(some), n, rng);
+            rows.insert(rows.end(), some.begin(), some.end());
+            bounds.push_back(static_cast<int32_t>(rows.size()));
+        }
+        const auto items = static_cast<int64_t>(rows.size());
+        ext::PromptExpertsArgs args;
+        args.rounded = rounded, args.x_rows = kRows;
+        args.rows = dev(rows), args.bounds = dev(bounds), args.gate_up = dev(gate_up), args.down = dev(down), args.out = out;
+        args.n_experts = static_cast<int>(counts.size()), args.n_items = items, args.max_rows = *std::max_element(counts.begin(), counts.end());
+        args.scratch = {gu, static_cast<size_t>(items) * 2 * F * sizeof(float)};
+        args.stream = bstream();
+        mmq::Product p;
+        p.n = args.n_experts, p.xq = codes, p.bounds = args.bounds, p.ids = own, p.total_rows = items, p.max_rows = args.max_rows;
+        const auto product = [&](int type, int w_rows, int w_cols, const void* const* w, float* dst) {
+            p.type = type, p.w_rows = w_rows, p.w_cols = w_cols, p.expert_bytes = mmq::matrix_bytes(type, w_rows, w_cols), p.w_ptrs = w, p.dst = dst, p.ld_dst = w_rows;
+            context.run(p, stream);
+        };
+        const auto time = [&](const char* what, const std::function<void()>& f) { std::printf("  %-34s %-12s %8.1f us\n", name, what, micros(f, 60)); };
+        time("gather", [&] { mmq::gather_q8(rounded, kRows, args.rows, codes, items, N, stream); });
+        time("gate/up", [&] { product(gu_type, 2 * F, N, args.gate_up, gu); });
+        time("SwiGLU", [&] { mmq::swiglu_clamped_quantize(gu, nullptr, codes, down_type, items, F, 0.0f, stream, nullptr, true); });
+        time("down", [&] { product(down_type, N, F, args.down, out); });
+        time("whole", [&] { run(ops->prompt_experts(*device, {QuantFormat::IQ4_XS, QuantFormat::Q4_K, N, F}, args), "prompt_experts"); });
+        for (const size_t calls : {size_t{2}, size_t{3}}) {   // the same experts in several launches
+            if (items <= 4096) break;
+            std::vector<ext::PromptExpertsArgs> parts;
+            for (size_t c = 0, e = 0; c < calls; ++c) {
+                const size_t from = e;
+                while (e < counts.size() && (c + 1 == calls || bounds[e + 1] * static_cast<int64_t>(calls) <= items * static_cast<int64_t>(c + 1))) ++e;
+                std::vector<int32_t> own_bounds;
+                for (size_t k = from; k <= e; ++k) own_bounds.push_back(bounds[k] - bounds[from]);
+                ext::PromptExpertsArgs& a = parts.emplace_back(args);
+                a.rows += bounds[from], a.bounds = dev(own_bounds), a.gate_up += from, a.down += from, a.out += static_cast<int64_t>(bounds[from]) * N;
+                a.n_experts = static_cast<int>(e - from), a.n_items = bounds[e] - bounds[from], a.max_rows = *std::max_element(counts.begin() + static_cast<std::ptrdiff_t>(from), counts.begin() + static_cast<std::ptrdiff_t>(e));
+            }
+            time(calls == 2 ? "in two" : "in three", [&] { for (const auto& a : parts) run(ops->prompt_experts(*device, {QuantFormat::IQ4_XS, QuantFormat::Q4_K, N, F}, a), "prompt_experts"); });
+        }
+    }
+    free_all();
 }
 
 ext::RowProduct product(const Mat& m, const float* x, float* out, int tokens = 1, ext::RowPost post = ext::RowPost::Plain) {
@@ -3101,9 +3284,17 @@ int main(int argc, char** argv) {
                 }
         return 0;
     }
+    if (argc > 2 && std::string(argv[2]) == "hc-sum") {   // a layer's last sum of experts and the next one's read, apart and in one
+        for (int i = 0; i < 2; ++i) test_prompt_hc_sum(true);
+        return fails == 0 ? 0 : 1;
+    }
+    if (argc > 2 && std::string(argv[2]) == "prompt-experts") {   // a long chunk's launches of experts alone
+        for (int i = 0; i < 2; ++i) bench_prompt_experts();
+        return fails == 0 ? 0 : 1;
+    }
     if (argc > 2 && std::string(argv[2]) == "prompt-stages") {   // the launches a long piece's dense stages share, then timed
         test_prompt_stages();
-        for (int i = 0; i < 2; ++i) test_rounded_in_place(true), test_prompt_bf16_two(true);
+        for (int i = 0; i < 2; ++i) test_rounded_in_place(true), test_prompt_bf16_two(true), bench_products_of_one_input();
         std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
         return fails == 0 ? 0 : 1;
     }
@@ -3137,6 +3328,7 @@ int main(int argc, char** argv) {
     test_prompt_hc_cores();
     test_hc_chunk_half();
     test_prompt_hc_half();
+    test_prompt_hc_sum(false);
     test_prompt_bf16_cores();
     test_prompt_stages();
     test_prompt_gdn(16, 32);

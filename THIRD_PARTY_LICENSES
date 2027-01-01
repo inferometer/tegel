@@ -742,6 +742,8 @@ From v0.12.0-ampere.3 (commit bb67667a2), written new: the tiles for weights dec
 src/models/qwen4exp/backend_ext_hc_chunk.cu (hc_down_half_kernel, hc_up_half_kernel) have the form of its thin_kernel
 (src/models/qwen4exp/prefill/gemm.cu, 36faa99ea) and gr_up_mix_kernel (kernels_body_hc.inc, 10f338cc0); and two matrices in one
 launch in src/models/qwen4exp/backend_ext_bf16_cores.cu take the idea of ThinSegs (the same gemm.cu, ee422fe93).
+Read there as well, and Basalt's own (d9915bbc8): the order of the gate and up rows, the SwiGLU at a tile's end and the
+empty rows left out, in src/prefill/mmq/mmq_pair.cuh and mmq_least_rows() of mmq.cuh, written new after fused::v2_kernel.
 ================================================================================
 Basalt-Ada ZHA attention (https://github.com/KurrynDev13/Basalt-Ada), commit c9a6803ac
 The ZHA hierarchical attention API, host validation and CUDA kernels in
