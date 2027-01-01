@@ -272,6 +272,11 @@ void glue() {
     rms_norm(dx.p, dw.p, rows, width, 1e-5f, out.p, nullptr);
     const Floats normed = out.host();
     below(row_error(normed, want, width), 1e-6, "rms norm");
+    float* host = nullptr;
+    expect(cudaHostAlloc(reinterpret_cast<void**>(&host), x.size() * 4, cudaHostAllocMapped) == cudaSuccess, "host memory");
+    rms_norm(dx.p, dw.p, rows, width, 1e-5f, out.p, nullptr, host);
+    expect(cudaDeviceSynchronize() == cudaSuccess && std::memcmp(host, normed.data(), x.size() * 4) == 0 && out.host() == normed, "rms norm, into host memory as well");
+    cudaFreeHost(host);
     f32_rows(dm.p, n_out, width, dx.p, rows, logits.p, nullptr);
     const Floats l = logits.host();
     below(row_error(l, wl, n_out), 2e-6, "FP32 rows");

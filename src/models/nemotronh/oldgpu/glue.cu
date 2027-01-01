@@ -12,7 +12,7 @@ namespace {
 
 constexpr int kThreads = 256;
 
-__global__ void rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, int width, float eps, float* __restrict__ out) {
+__global__ void rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, int width, float eps, float* __restrict__ out, float* __restrict__ host) {
     constexpr int kMax = 8;   // fours a thread holds
     const size_t r = blockIdx.x;
     const float4 *xr = reinterpret_cast<const float4*>(x + r * width), *wr = reinterpret_cast<const float4*>(w);
@@ -31,7 +31,9 @@ __global__ void rms_norm_kernel(const float* __restrict__ x, const float* __rest
     for (int i = 0; i < kMax; ++i)
         if (const int c = threadIdx.x + i * kThreads; c < fours) {
             const float4 n = wr[c];
-            reinterpret_cast<float4*>(out + r * width)[c] = make_float4(v[i].x * inv * n.x, v[i].y * inv * n.y, v[i].z * inv * n.z, v[i].w * inv * n.w);
+            const float4 y = make_float4(v[i].x * inv * n.x, v[i].y * inv * n.y, v[i].z * inv * n.z, v[i].w * inv * n.w);
+            reinterpret_cast<float4*>(out + r * width)[c] = y;
+            if (host != nullptr) reinterpret_cast<float4*>(host + r * width)[c] = y;
         }
 }
 
@@ -85,10 +87,10 @@ unsigned value_blocks(int64_t n) { return static_cast<unsigned>(std::min<int64_t
 
 }  // namespace
 
-void rms_norm(const float* x, const float* w, int rows, int width, float eps, float* out, void* stream) {
+void rms_norm(const float* x, const float* w, int rows, int width, float eps, float* out, void* stream, float* host) {
     if (rows <= 0) return;
     if (width % 4 != 0 || width > 32 * kThreads) throw std::runtime_error("nemotronh rms_norm: unsupported width");
-    rms_norm_kernel<<<rows, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(x, w, width, eps, out);
+    rms_norm_kernel<<<rows, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(x, w, width, eps, out, host);
     launched("rms_norm");
 }
 

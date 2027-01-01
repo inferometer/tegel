@@ -161,9 +161,9 @@ __global__ void route_rows_kernel(const float* __restrict__ logits, const float*
 /// out[r] = the sum of row r's K pairs, and with Gated one more term. The host's rows are read straight over the link. Four
 /// values a thread; a block has every gridDim.y-th run of its threads' values of its row. K is known here so that a row's K
 /// reads are all under way before the first is used. With Gated a thread reads extra's values before it writes out's, so the
-/// two may be one buffer.
+/// two may be one buffer. Without `off` bit p of `bits` says it for pair p.
 template <int K, bool Gated>
-__global__ void combine_kernel(const float* __restrict__ e, const float* __restrict__ host, const uint8_t* __restrict__ off, const float* __restrict__ w,
+__global__ void combine_kernel(const float* __restrict__ e, const float* __restrict__ host, const uint8_t* __restrict__ off, uint64_t bits, const float* __restrict__ w,
                                const float* __restrict__ gate, int gate_stride, const float* extra, int n, float* out) {
     const size_t r = blockIdx.x;
     const float* from[K];
@@ -171,7 +171,7 @@ __global__ void combine_kernel(const float* __restrict__ e, const float* __restr
 #pragma unroll
     for (int j = 0; j < K; ++j) {
         const size_t p = r * K + j;
-        from[j] = (off[p] ? host : e) + p * n;
+        from[j] = ((off != nullptr ? off[p] != 0 : (bits >> p & 1) != 0) ? host : e) + p * n;
         wj[j] = w[p];
     }
     const float share = Gated ? 1.0f / backend::expert_math::one_plus_exp_neg(gate[r * static_cast<size_t>(gate_stride)]) : 0.0f;
@@ -194,13 +194,13 @@ __global__ void combine_kernel(const float* __restrict__ e, const float* __restr
 /// Up to kFewRows rows have a block for every 256 values of a row, so that a written token's sum does not wait for one
 /// block's threads to go round the row; more rows fill the card with a block each.
 template <bool Gated, int K = kMost>
-void launch_combine(const float* e, const float* host, const uint8_t* off, const float* w, const float* gate, int gate_stride, const float* extra, int rows, int k, int n,
+void launch_combine(const float* e, const float* host, const uint8_t* off, uint64_t bits, const float* w, const float* gate, int gate_stride, const float* extra, int rows, int k, int n,
                     float* out, cudaStream_t s) {
     if constexpr (K > 1)
-        if (k < K) return launch_combine<Gated, K - 1>(e, host, off, w, gate, gate_stride, extra, rows, k, n, out, s);
+        if (k < K) return launch_combine<Gated, K - 1>(e, host, off, bits, w, gate, gate_stride, extra, rows, k, n, out, s);
     const bool few = rows <= kFewRows;
-    combine_kernel<K, Gated><<<dim3(static_cast<unsigned>(rows), few ? static_cast<unsigned>((n + 255) / 256) : 1u), few ? 64 : 128, 0, s>>>(e, host, off, w, gate, gate_stride,
-                                                                                                                                            extra, n, out);
+    combine_kernel<K, Gated><<<dim3(static_cast<unsigned>(rows), few ? static_cast<unsigned>((n + 255) / 256) : 1u), few ? 64 : 128, 0, s>>>(e, host, off, bits, w, gate,
+                                                                                                                                            gate_stride, extra, n, out);
 }
 
 /// Four values are read at once.
@@ -229,10 +229,15 @@ void route_rows(const RouteRule& u, const float* logits, int rows, int32_t* ids,
 }
 
 void combine_pairs(const float* e, const float* host, const uint8_t* off, const float* w, int rows, int k, int n, float* out,
-                   void* stream) {
+                   void* stream, bool off_written) {
     if (rows <= 0) return;
     if (k < 1 || k > kMost || !in_fours(n, {e, host, out})) throw std::runtime_error("combine_pairs: 1 to 16 experts a row, and rows of whole fours at 16-byte addresses");
-    launch_combine<false>(e, host, off, w, nullptr, 0, nullptr, rows, k, n, out, static_cast<cudaStream_t>(stream));
+    uint64_t bits = 0;
+    if (off_written && rows * k <= 64) {
+        for (int p = 0; p < rows * k; ++p) bits |= static_cast<uint64_t>(off[p] != 0) << p;
+        off = nullptr;
+    }
+    launch_combine<false>(e, host, off, bits, w, nullptr, 0, nullptr, rows, k, n, out, static_cast<cudaStream_t>(stream));
     check("combine_pairs");
 }
 
@@ -241,7 +246,7 @@ void combine_pairs_gated(const float* e, const float* host, const uint8_t* off, 
     if (rows <= 0) return;
     if (k < 1 || k > kMost || gate_stride < 1 || !in_fours(n, {e, host, extra, out}))
         throw std::runtime_error("combine_pairs_gated: 1 to 16 experts a row, a gate, and rows of whole fours at 16-byte addresses");
-    launch_combine<true>(e, host, off, w, gate, gate_stride, extra, rows, k, n, out, static_cast<cudaStream_t>(stream));
+    launch_combine<true>(e, host, off, 0, w, gate, gate_stride, extra, rows, k, n, out, static_cast<cudaStream_t>(stream));
     check("combine_pairs_gated");
 }
 

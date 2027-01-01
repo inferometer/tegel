@@ -425,9 +425,9 @@ bool Stage::moe(const Layer& l, int rows, Rows how, std::string& err) {
     const bool prompt = how != Rows::decoded, cores = how == Rows::long_prompt;
     const size_t R = static_cast<size_t>(rows), E = static_cast<size_t>(g_.n_embd), k = static_cast<size_t>(g_.n_used);
     f32_rows(l.router, g_.n_expert, g_.n_embd, h_, rows, rlog_, stream_);
-    basalt::oldgpu::route(rlog_, l.router_bias, rows, g_.n_expert, g_.n_used, g_.expert_scale, ids_, weights_, stream_);
-    if (!good(cudaMemcpyAsync(ids_h_, ids_, R * k * 4, cudaMemcpyDeviceToHost, stream_), "the routes", err) ||
-        (!cores && !good(cudaMemcpyAsync(h_h_, h_, R * E * 4, cudaMemcpyDeviceToHost, stream_), "the routes", err)) ||
+    // the kernels write a few rows' routes and inputs (forward) into host memory themselves: no copy stands between the router and the shared expert
+    basalt::oldgpu::route(rlog_, l.router_bias, rows, g_.n_expert, g_.n_used, g_.expert_scale, cores ? ids_ : ids_h_, weights_, stream_);
+    if ((cores && !good(cudaMemcpyAsync(ids_h_, ids_, R * k * 4, cudaMemcpyDeviceToHost, stream_), "the routes", err)) ||
         !good(cudaEventRecord(routed_ev_, stream_), "the routes", err))
         return false;
     for (int r = 0; r < rows; r += piece_)
@@ -443,7 +443,7 @@ bool Stage::moe(const Layer& l, int rows, Rows how, std::string& err) {
     const bool many = rows > kFewRows;
     uint8_t* off = reinterpret_cast<uint8_t*>(ids_);   // the routes are on the host by now
     if (many) basalt::oldgpu::fetch(off_h_, off, (R * k + 3) / 4 * 4, stream_);
-    basalt::oldgpu::combine_pairs(pairs_, pairs_h_, many ? off : off_h_, weights_, rows, g_.n_used, g_.n_embd, routed_, stream_);
+    basalt::oldgpu::combine_pairs(pairs_, pairs_h_, many ? off : off_h_, weights_, rows, g_.n_used, g_.n_embd, routed_, stream_, !many);
     return true;
 }
 
@@ -461,7 +461,7 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
     const auto ahead = [&](int moe) { return !prompt || moe >= n_moe_ || experts_.read_ahead(moe, rows, err); };
     if (!ahead(0)) return false;
     for (const Layer& l : layers_) {
-        rms_norm(x_, l.norm, rows, g_.n_embd, g_.rms_eps, h_, stream_);
+        rms_norm(x_, l.norm, rows, g_.n_embd, g_.rms_eps, h_, stream_, l.kind == 'E' && !cores ? h_h_ : nullptr);   // for the CPU's experts
         if (l.kind == 'E') {
             if (!moe(l, rows, how, err)) return false;
             add(x_, upd_, routed_, values, stream_);
