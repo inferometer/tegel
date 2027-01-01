@@ -158,6 +158,10 @@ int main(int argc, char** argv) {
         std::puts("SKIP: the kernel needs int8 tensor cores");
         return ok ? 77 : 1;
     }
+    if (mmq::pair_covers(static_cast<int>(QuantFormat::IQ4_XS), static_cast<int>(QuantFormat::Q4_K), N, 576, 1)) {
+        std::puts("FAIL: it takes 576 hidden values, whose last block of codes it would leave half written");
+        ok = false;
+    }
     for (const Format& type : kPairs) {
         const int t = static_cast<int>(type.f);
         void* xq = device(std::vector<uint8_t>(mmq::q8_bytes(kRows, N)));

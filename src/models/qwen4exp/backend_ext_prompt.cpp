@@ -309,6 +309,7 @@ Result prompt_experts_op(backend::Device&, const RoutedExpertsPlan& plan, const 
     if (p == nullptr || !prompt_experts_cover(plan, (gu_half || down_half) && core::device_tensor_cores()))
         return backend::refused("qwen4exp extension: prompt_experts: not covered on this card");
     // gate and up rows and a down matrix of ordinary types: one kernel, from the chunk's codes to those of the hidden values
+    // (twice the items fit: theirs reach into `low`, as the buffer has room for `items` rows of `cols` values twice)
     const bool pair = args.rounded != nullptr && args.n_experts <= mmq::kPairExperts && prompt_experts_in_codes(plan);
     if (args.n_items < 0 || args.n_items > (pair ? 2 : 1) * p->size.items || std::max(N, F) > p->size.cols || args.n_experts <= 0 ||
         args.max_rows <= 0)

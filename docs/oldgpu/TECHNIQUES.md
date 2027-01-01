@@ -1078,15 +1078,18 @@ has the same bits beside any others, in any block and on any card of a run.
      the same hidden values, reads the chunk's codes where they lie, and turns its own sums into the down product's codes in shared memory.
   2. **An expert's last rows in a small tile.** Experts seldom have a multiple of 128 rows, and the last tile computed all 128. It now takes 32 or 64
      where that is enough; on sm_75 only 64, as the 32 rows made full tiles slower there. This is in every product reached through a pointer an
-     expert, so the other models have it too; it was not timed with them.
-  3. **Up to 8,192 rows and 256 experts a launch,** not 4,096 and 32: the FP32 gate and up values, which took the room, are gone.
+     expert, so the other models have it too. Measured on an RTX 2070 SUPER, 8,192-token cold reads, 32 written, before and after (A B B A):
+     Gemma 4 26B A4B 3,798 and 3,798 to 3,749 and 3,789 ms of prompt and 455 and 456 to 455 and 458 ms of writing; Inkling 2 Mini IQ4_NL
+     4,870 and 4,818 to 4,719 and 4,732 ms and 795 and 802 to 798 and 801 ms; the same text from both.
+  3. **Up to 8,192 rows and 256 experts a launch,** not 4,096 and 32, where 1 runs: the FP32 gate and up values, which took the room, are gone.
   4. **Experts that have landed share a launch.** Each part of an upload began a launch, also when it was on the card already.
   5. **The last sum joins the next read.** The kernel that norms the residual for the next layer adds the chunk's last sum of experts itself. Not
      before the n-gram rows, at the card's last layer or at a hand-over to another card.
   6. **A layer writes the residual once.** The attention half's read keeps the residual in registers and leaves only the output it added (a quarter
-     of the bytes) behind the last sum's outputs; the experts' half adds both and writes. The place is there already, so this one takes no more memory.
+     of the bytes) behind the last sum's outputs; the experts' half adds both and writes. Chunks of 513 to 2,730 rows borrow up to 22 MB more for it while the prompt is read (17 MB for
+     the 2,048 of two cards); longer ones have the place when the last sum leaves it: 3,073 to 5,461 and 6,145 to 8,192 rows. Others write twice.
 - **When:** Qwen4 and Flash-Next, chunks of over 64 tokens whose rows are rounded once (43). 1 needs int8 tensor cores (RTX) and gate and up rows of
-  one type; mixed types, MXFP8 and types with scales behind an expert keep the three launches, of up to 4,096 rows. 5 and 6 run on every card.
+  one type; 3 comes with it. Mixed types, MXFP8 and types with scales behind an expert keep the three launches, of up to 4,096 rows. 5 and 6 run on every card.
 - **Output:** the same bits. `prefill_mmq_pair_test` compares 1 with the three launches, 21 types and three layouts, experts of 0 to 1,576 rows, and the
   SiLU for all 2^32 gates. States, K/V, logits and ids of whole reads of 65 to 32,000 tokens, with 16-bit and INT8 K/V, both drafters, two cards and two
   chats (`qwen4exp_unread_test`), are those of the program before on an RTX 3070, an RTX 2070 SUPER (16-bit K/V alone), both, and a GTX 1080

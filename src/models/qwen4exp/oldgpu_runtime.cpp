@@ -2640,7 +2640,8 @@ OldGpuQwen4Runtime::ChunkBuffers OldGpuQwen4Runtime::chunk_buffers(uint8_t* at, 
     floats(b.R, rows * gm_.hc * gm_.n_embd);
     floats(b.mixed, rows * gm_.n_embd);
     floats(b.block_out, rows * gm_.n_embd);
-    b.slots = std::min<int64_t>(rows * gm_.n_expert_used, kItemsPerLongSum);
+    // in a long chunk of one sum an output a row more, where a layer's first read leaves its write: run_layer()
+    b.slots = std::min<int64_t>(rows * (gm_.n_expert_used + (rows > piece_rows_ ? 1 : 0)), kItemsPerLongSum);
     floats(b.card_slots, b.slots * gm_.n_embd);
     floats(b.inject, rows * gm_.hc);
     floats(b.inject2, rows * gm_.hc);
@@ -3796,7 +3797,7 @@ bool OldGpuQwen4Runtime::run_layer(int li, int rows, bool prompt) {
 
     if (!ends && rows >= kReadAheadRows && !read_ahead(li, rows)) return false;
     // The experts' outputs behind the last sum's keep that sum: the residual, four times as large, is then written by the second read alone.
-    float* const kept = pending_sum_ && !ends && pending_items_ + rows <= slots_ ? d_card_slots_ + pending_items_ * N : nullptr;
+    float* const kept = pending_sum_ && !ends && pending_items_ + rows <= slots_ && backend_ext::cuda::prompt_hc_sums(L.hc_ffn) ? d_card_slots_ + pending_items_ * N : nullptr;
     // the attention half, a piece of the chunk at a time
     for (int64_t r0 = 0; r0 < rows; r0 += piece_now_) {
         if (!ends && !read_on()) return false;
