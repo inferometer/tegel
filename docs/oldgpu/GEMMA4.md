@@ -116,7 +116,11 @@ not load in the upstream runtime. The assistant drafter's GGUF and the mmproj ar
   hold it in their places. A chat that leaves the card gives its part back at once. A request that finds too little
   waits for a chat that writes, or that chat moves to RAM; with nothing else running it ends with an error. Drafted windows are
   for a chat that writes alone. Without the flag nothing changes.
-  **This form has not run with a released model yet**, so setup does not offer it: `oldgpu_gemma4_chats_test` runs four chats
+  **Run with one released file**, gemma-4-26B-A4B-it UD-IQ2_XXS on an RTX 3070 (8 GB, 220 W, PCIe 4.0 x8; context 32,768, FP16
+  K/V, program 9ecc3e190, 1 January 2027): with two and four chats at once, two turns each, and with three that share one
+  context's room, every text and every row's logits were those of each chat alone. Prompts of 2,000 tokens, then 192 written
+  each: one chat 94 tok/s, two 131 together, four 151 together (means of two starts). On two cards only the made-up model
+  below has run. Setup does not offer it yet: `oldgpu_gemma4_chats_test` runs four chats
   over a small made-up model with experts in RAM and passes on a GTX 1080, an RTX 3070, an RTX 2070 SUPER and those two
   together, also when a chat is cancelled. The speed is not measured.
 - **Without `--max-context`** the context is 32,768 tokens; the reserve a card keeps free is 512 MiB (a figure borrowed
