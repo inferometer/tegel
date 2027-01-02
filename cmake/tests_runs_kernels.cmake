@@ -646,6 +646,7 @@ basalt_gpu_test(NAME row_norm_parity COMMAND row_norm_parity)
 if(BUILD_TESTING)
   add_executable(doorbell_abort_test tests/kernels/doorbell_abort_test.cu)
   target_link_libraries(doorbell_abort_test PRIVATE kernels ${_gpu_runtime_target})
+  set_target_properties(doorbell_abort_test PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE)   # it launches kernels of its own
   basalt_gpu_test(NAME doorbell_abort_test COMMAND doorbell_abort_test)
   set_tests_properties(doorbell_abort_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
