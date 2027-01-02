@@ -65,6 +65,7 @@ public:
         core::SharedKvPool* kv_pool = nullptr;
         int64_t kv_positions = 0;                            ///< that it backs at the full context
         std::vector<core::PooledKv*> more_kv;                ///< further conversations' K/Vs of the same pool and positions, each grown through hold_kv(.., kv)
+        bool kv_whole = true;                                ///< back the K/V whole at start when it fits beside every expert; false with several conversations whose K/V shares one growth (deal_room)
         double cpu_share = -1.0;                             ///< --prefill-cpu-share; below 0: by the measured times
         double link[2] = {0.0, 0.0};                         ///< bytes a second from the host to the main card and the helper (link_rate); 0: fill() times it
     };

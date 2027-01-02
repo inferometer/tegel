@@ -217,13 +217,12 @@ bool Stage::buffers(std::string& err) {
         for (size_t c = 1; c < nchats; ++c) {
             chats_[c] = std::make_unique<Chat>();
             if (counting_) continue;
-            for (int i = 0; i < (windows() ? 2 : 1); ++i) {
-                chats_[c]->gdn_state[i] = gdn_state_[i] + c * state_n;
-                chats_[c]->gdn_history[i] = gdn_history_[i] + c * history_n;
-                if (!good(cudaMemsetAsync(chats_[c]->gdn_state[i], 0, state_n * 4, stream_), "clearing a further conversation's state", err) ||
-                    !good(cudaMemsetAsync(chats_[c]->gdn_history[i], 0, history_n * 4, stream_), "clearing a further conversation's state", err))
-                    return false;
-            }
+            if (windows()) return err = "several conversations use single states, not windows", false;
+            chats_[c]->gdn_state = gdn_state_[0] + c * state_n;
+            chats_[c]->gdn_history = gdn_history_[0] + c * history_n;
+            if (!good(cudaMemsetAsync(chats_[c]->gdn_state, 0, state_n * 4, stream_), "clearing a further conversation's state", err) ||
+                !good(cudaMemsetAsync(chats_[c]->gdn_history, 0, history_n * 4, stream_), "clearing a further conversation's state", err))
+                return false;
         }
     }
     const size_t cells = static_cast<size_t>(n_attention_) * attention_ops::Cache::values(g.n_kv, s_.context, cells_form());
@@ -407,11 +406,8 @@ void Stage::select(int chat) {
     if (!chats_[static_cast<size_t>(chat_)]) chats_[static_cast<size_t>(chat_)] = std::make_unique<Chat>();
     Chat& from = *chats_[static_cast<size_t>(chat_)];
     Chat& to = *chats_[static_cast<size_t>(chat)];
-    for (int i = 0; i < 2; ++i) {
-        from.gdn_state[i] = gdn_state_[i], gdn_state_[i] = to.gdn_state[i], to.gdn_state[i] = from.gdn_state[i];
-        from.gdn_history[i] = gdn_history_[i], gdn_history_[i] = to.gdn_history[i], to.gdn_history[i] = from.gdn_history[i];
-    }
-    from.now = now_, now_ = to.now, to.now = from.now;
+    from.gdn_state = gdn_state_[0], gdn_state_[0] = to.gdn_state, to.gdn_state = from.gdn_state;
+    from.gdn_history = gdn_history_[0], gdn_history_[0] = to.gdn_history, to.gdn_history = from.gdn_history;
     from.kv_k = kv_k_, kv_k_ = to.kv_k, to.kv_k = from.kv_k;
     from.kv_v = kv_v_, kv_v_ = to.kv_v, to.kv_v = from.kv_v;
     from.head_k.swap(head_k_), head_k_.swap(to.head_k);
@@ -476,14 +472,12 @@ bool Stage::attention(const Layer& l, float* out, int rows, int64_t pos0, bool c
 }
 
 float* Stage::state_slot(int slot, const Layer& l) const {
-    const int which = slot == chat_ ? now_ : chats_[static_cast<size_t>(slot)]->now;
-    const float* base = slot == chat_ ? gdn_state_[which] : chats_[static_cast<size_t>(slot)]->gdn_state[which];
+    const float* base = slot == chat_ ? gdn_state_[now_] : chats_[static_cast<size_t>(slot)]->gdn_state;
     return const_cast<float*>(base) + static_cast<size_t>(l.state) * gdn_.state_floats();
 }
 
 float* Stage::history_slot(int slot, const Layer& l) const {
-    const int which = slot == chat_ ? now_ : chats_[static_cast<size_t>(slot)]->now;
-    const float* base = slot == chat_ ? gdn_history_[which] : chats_[static_cast<size_t>(slot)]->gdn_history[which];
+    const float* base = slot == chat_ ? gdn_history_[now_] : chats_[static_cast<size_t>(slot)]->gdn_history;
     return const_cast<float*>(base) + static_cast<size_t>(l.state) * gdn_.history_floats();
 }
 

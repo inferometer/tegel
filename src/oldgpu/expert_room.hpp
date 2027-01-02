@@ -37,12 +37,15 @@ constexpr int64_t held_in_places(int64_t growth, int64_t lent, int64_t place) { 
 
 /// Where the K/V and the buffers have room beside every expert, they lie there. Else they lie in places. A card that is short of
 /// those gets a shorter ring first; what still lacks then comes out of the reserve, and the experts keep their places.
-constexpr Room deal_room(const RoomAsk& a) {
+/// `allow_whole` false: several conversations whose K/V grows through the places (`every` is their whole backing); the plan
+/// counts one conversation's growth, so that growth is kept and the K/V is not backed whole at start even if all of it fits.
+constexpr Room deal_room(const RoomAsk& a, bool allow_whole = true) {
     Room r;
     const int64_t left = std::max<int64_t>(a.left, 0), n = std::min(left, a.experts);
-    const bool whole = n + a.every <= left;
+    const bool whole = allow_whole && n + a.every <= left;
     r.ring = a.ring, r.lent = a.lent, r.places = n, r.growth = whole ? 0 : a.growth;
-    if (whole && a.lent > 0 && left - a.every - n >= a.lent) {
+    if (allow_whole ? (whole && a.lent > 0 && left - a.every - n >= a.lent)
+                    : (!whole && a.lent > 0 && left - a.growth - n >= a.lent)) {
         r.apart = true;
         return r;
     }
@@ -52,6 +55,10 @@ constexpr Room deal_room(const RoomAsk& a) {
     if (n >= wanted()) return r;
     if (a.experts >= wanted() && wanted() - left <= a.reserve) {
         r.places = wanted(), r.reserve = r.places - left;
+    } else if (!allow_whole) {   // keep one conversation's growth; the reserve covers only what the places lack
+        r.apart = r.lent > 0;
+        r.places = std::min(std::max<int64_t>(left - a.growth - r.lent, 0), a.experts);
+        r.reserve = std::max<int64_t>(a.growth + r.lent - left, 0);
     } else {   // every expert together takes less than they do, or not even the reserve has room for the spare
         r.growth = 0, r.apart = r.lent > 0;
         r.places = std::min(std::max<int64_t>(left - a.every - r.lent, 0), a.experts), r.reserve = std::max<int64_t>(a.every + r.lent - left, 0);

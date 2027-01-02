@@ -204,17 +204,19 @@ public:
     void beside(bool one, bool few) { beside_one_ = one && side_.is_open(), beside_few_ = few && side_.is_open(); }
     /// Room in the K/V for the first `positions` positions (RoutedExperts::hold_kv), with nothing of the stage under way;
     /// moves_kv(): whether anything has to move for it. The dense model's K/V is whole from the start.
-    bool moves_kv(int64_t positions, bool give_back, bool left = false) const { return grows_ && experts_.moves_kv(positions, give_back, &kv_now(), left); }
-    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, bool left = false);
-    /// The same for conversation `slot`'s K/V, whichever conversation the stage works on now.
-    bool hold_kv_slot(int slot, int64_t positions, bool give_back, bool& refused, std::string& err, bool left = false);
+    bool moves_kv(int64_t positions, bool give_back, bool left = false) const { return moves_kv_at(-1, positions, give_back, left); }
+    bool hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, bool left = false) { return hold_kv_at(-1, positions, give_back, refused, err, left); }
+    /// The same for conversation `slot`'s K/V, whichever conversation the stage works on now (`slot` 0 is the first).
+    bool hold_kv_slot(int slot, int64_t positions, bool give_back, bool& refused, std::string& err, bool left = false) {
+        return hold_kv_at(slot, positions, give_back, refused, err, left);
+    }
     bool moves_kv_slot(int slot, int64_t positions, bool give_back, bool left = false) const {
-        if (!grows_) return false;
-        const core::PooledKv& kv = slot == 0 ? kv_ : chats_[static_cast<size_t>(slot)]->kv;
-        return experts_.moves_kv(positions, give_back, &kv, left);
+        return moves_kv_at(slot, positions, give_back, left);
     }
 
 private:
+    bool hold_kv_at(int slot, int64_t positions, bool give_back, bool& refused, std::string& err, bool left);
+    bool moves_kv_at(int slot, int64_t positions, bool give_back, bool left) const;
     static constexpr int kPiece = Dense::kPiece;   ///< rows a layer takes at once
     static constexpr int kDraftVocab = 65536;      ///< the head's first rows, which a draft reads: ids run roughly by frequency
 
@@ -341,8 +343,7 @@ private:
     core::PooledKv kv_;                       ///< the first conversation's K/V; further ones in chats_[i]->kv
     /// A conversation that waits while another runs: its recurrent state, its K/V and the last forward's window fields.
     struct Chat {
-        float *gdn_state[2] = {nullptr, nullptr}, *gdn_history[2] = {nullptr, nullptr};
-        int now = 0;
+        float *gdn_state = nullptr, *gdn_history = nullptr;   ///< one state per conversation: windows are for one conversation
         uint16_t *kv_k = nullptr, *kv_v = nullptr;          ///< dense model's cells
         core::PooledKv kv;                                  ///< routed model's K/V
         std::vector<uint16_t*> head_k, head_v;              ///< its key/value ranges by attention layer and head

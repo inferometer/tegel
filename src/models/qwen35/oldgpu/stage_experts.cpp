@@ -200,6 +200,7 @@ RoutedExperts::Setup Stage::experts_setup() {
     if (!kv_.empty()) e.kv = &kv_, e.kv_pool = &kv_pool_, e.kv_positions = s_.context;
     for (size_t i = 1; i < chats_.size(); ++i)
         if (!chats_[i]->kv.empty()) e.more_kv.push_back(&chats_[i]->kv);
+    e.kv_whole = e.more_kv.empty();   // several conversations keep their first steps and share one conversation's growth (Stage::need counts it)
     if (lends_) e.own_rows = kPiece, e.lent_bytes = routed_rows(nullptr, s_.chunk).bytes;
     for (const auto& [layer, expert] : s_.ranked) {
         if (layer >= s_.first && layer < s_.last) e.ranked.emplace_back(layer - s_.first, expert);
@@ -248,24 +249,21 @@ bool Stage::holds_all(const Setup& s, uint64_t free, bool& all, uint64_t& bytes,
 
 basalt::oldgpu::ExpertTally Stage::tally() const { return moe() ? basalt::oldgpu::tally_of(experts_) : basalt::oldgpu::ExpertTally{}; }
 
-bool Stage::hold_kv_slot(int slot, int64_t positions, bool give_back, bool& refused, std::string& err, bool left) {
-    refused = false;
-    if (!grows_) return true;
-    if (slot < 0 || (slot != 0 && slot >= static_cast<int>(chats_.size()))) return err = "no such conversation's K/V", false;
-    const core::OnDevice on(s_.device);
-    if (!drain(err)) return false;
-    core::PooledKv& kv = slot == 0 ? kv_ : chats_[static_cast<size_t>(slot)]->kv;
-    if (experts_.hold_kv(positions, give_back, refused, err, &kv, left)) return true;
-    if (refused) err = "the K/V could not grow to " + std::to_string(positions) + " tokens on card " + std::to_string(s_.device) + ": " + err;
-    return false;
+bool Stage::moves_kv_at(int slot, int64_t positions, bool give_back, bool left) const {
+    if (!grows_) return false;
+    if (slot >= 0 && slot != 0 && slot >= static_cast<int>(chats_.size())) return false;
+    const core::PooledKv& kv = slot < 0 ? kv_now() : slot == 0 ? kv_ : chats_[static_cast<size_t>(slot)]->kv;
+    return experts_.moves_kv(positions, give_back, &kv, left);
 }
 
-bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, bool left) {
+bool Stage::hold_kv_at(int slot, int64_t positions, bool give_back, bool& refused, std::string& err, bool left) {
     refused = false;
     if (!grows_) return true;
+    if (slot >= 0 && slot != 0 && slot >= static_cast<int>(chats_.size())) return err = "no such conversation's K/V", false;
     const core::OnDevice on(s_.device);
     if (!drain(err)) return false;
-    if (experts_.hold_kv(positions, give_back, refused, err, &kv_now(), left)) return true;
+    core::PooledKv& kv = slot < 0 ? kv_now() : slot == 0 ? kv_ : chats_[static_cast<size_t>(slot)]->kv;
+    if (experts_.hold_kv(positions, give_back, refused, err, &kv, left)) return true;
     if (refused) err = "the K/V could not grow to " + std::to_string(positions) + " tokens on card " + std::to_string(s_.device) + ": " + err;
     return false;
 }

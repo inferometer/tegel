@@ -289,7 +289,8 @@ Each conversation has its own recurrent state (the gated delta-net state and his
 conversation's K/V is its own whole-context allocation, so N conversations reserve N times the K/V cells and the start's memory
 check counts them (a start that does not fit is refused with its numbers). When N > 1 the drafters and multi-token windows are
 off (`--spec` has no effect on them): every conversation decodes single plain rows, and its tokens and logits are the same bits as
-its plain single-conversation decode. Slot 0's allocations and the single-conversation code path are unchanged. `--vision` is
+its plain single-conversation decode on packs without the combined projections of `as_one()` (checked on the Q8_0 test
+packs). Slot 0's allocations and the single-conversation code path are unchanged. `--vision` is
 refused with several conversations: a picture's cells belong to one conversation. On a card that keeps MLPs in host memory a fused
 pass sends all its rows through the hosted MLP together, not one conversation's row at a time. The fused dense path shares its
 Stage/Model code with the routed model and was built here, not run on this model (no 27B pack on the test box).

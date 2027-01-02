@@ -184,7 +184,7 @@ bool RoutedExperts::fill(uint64_t keep_free, std::string& err) {
         }
         ask.lent = static_cast<int64_t>(lent_on(i)), ask.part = static_cast<int64_t>(side.ring_part());
         ask.ring = side.ring(), ask.least_ring = std::min(ask.ring, kLeastRing);
-        const Room room = deal_room(ask);
+        const Room room = deal_room(ask, s_.kv_whole);
         const auto in_mib = [](int64_t bytes) { return static_cast<long long>((bytes + (1 << 20) - 1) >> 20); };
         if (room.reserve > 0 && !s_.more_kv.empty() && i == 0 && ask.growth + room.lent > ask.left)
             return err = "card " + std::to_string(s_.device) + " lacks " + std::to_string(in_mib(room.reserve)) + " MiB for the K/V of " + std::to_string(1 + s_.more_kv.size()) +

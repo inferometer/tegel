@@ -320,6 +320,8 @@ bool Model::feed_slots(std::span<const model::SlotRows> rows) {
     if (chats_.empty()) return err_ = "this start feeds one conversation at a time", false;
     if (split()) return err_ = "fused written passes need one card", false;
     if (rows.empty() || rows.size() > chats_.size()) return err_ = "a fused feed outside its conversations", false;
+    if (rows.size() > static_cast<size_t>(Stage::kFewRows) || rows.size() > static_cast<size_t>(std::min<int64_t>(chunk_, context_)))
+        return err_ = "a fused feed outside the chunk or the context", false;
     if (side_.on()) side_.drop();   // the side queues' trial counts single rows; a fused row pass runs the flags as set
     // the current conversation's fields join the table, so every slot is read and written there
     save_current();
@@ -370,11 +372,11 @@ bool Model::feed_slots(std::span<const model::SlotRows> rows) {
                           rows.size());
     }
     Stage& s = *stages_.front();
+    if (!slot_row_.empty()) std::fill(slot_row_.begin(), slot_row_.end(), kNoLogitsRow);   // until every row of this pass has its logits row
     if (!s.drain(err_) || !embed(tokens.data(), static_cast<int>(tokens.size()), rows_h_)) return false;
     if (!s.take(rows_h_, static_cast<int>(tokens.size()), err_) || !s.forward_slots(static_cast<int>(tokens.size()), at.data(), err_)) return false;
     std::vector<int32_t> best(rows.size());
     if (!last().heads(best.data(), err_)) return false;
-    if (!slot_row_.empty()) std::fill(slot_row_.begin(), slot_row_.end(), kNoLogitsRow);
     for (size_t i = 0; i < pending.size(); ++i) {
         const Pending& p = pending[i];
         Chat& c = chats_[static_cast<size_t>(p.slot)];

@@ -361,12 +361,13 @@ conversation's recurrent state and K/V cells at its own position; no batched mix
 the written pass falls back to the earlier timesliced loop (one conversation's token after another); a helper card that only computes
 experts is one stage and runs the fused pass. Prompts still read one at a time.
 
-Each conversation has its own recurrent state (the gated delta-net state and history) and its own `PooledKv` K/V. On a card
-with room, all conversations' K/V is backed whole at start; otherwise the first 2,048 positions of every conversation's K/V are
-backed at start, and further growth runs through the experts' tier with the `more_kv`/`hold_kv` rule (as NemoChonk and Inkling 2
-Mini do): an active conversation grows into the room it needs, an idle or trimmed one gives room back, and all chats together
-share one whole context's room in the experts' places. The start's fit check counts every
-conversation's first K/V step and its state. When N > 1 the drafters and multi-token windows are off (`--spec` has no effect on them): every
+Each conversation has its own recurrent state (the gated delta-net state and history) and its own `PooledKv` K/V. The first
+2,048 positions (or the whole context, if shorter) of every conversation's K/V are backed at start, and further growth runs
+through the experts' tier with the `more_kv`/`hold_kv` rule (as NemoChonk and Inkling 2 Mini do): an active conversation grows
+into the room it needs, an idle or trimmed one gives room back, and all conversations' growth together shares the room of one
+conversation's growth (from 2,048 to the whole context) in the experts' places, so with every conversation's first step the
+total is one whole context plus the other conversations' first steps. The start's fit check counts every conversation's first
+K/V step, that one growth and its state. When N > 1 the drafters and multi-token windows are off (`--spec` has no effect on them): every
 conversation decodes single plain rows, and its tokens and logits are the same bits as its plain single-conversation decode on packs without the combined projections of `as_one()` (checked on the Q8_0 test packs; NVFP4 was not timed with several conversations).
 Slot 0's allocations and the single-conversation code path are unchanged.
 
