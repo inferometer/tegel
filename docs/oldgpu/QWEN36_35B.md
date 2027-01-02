@@ -367,7 +367,7 @@ backed at start, and further growth runs through the experts' tier with the `mor
 Mini do): an active conversation grows into the room it needs, an idle or trimmed one gives room back, and all chats together
 share one whole context's room in the experts' places. The start's fit check counts every
 conversation's first K/V step and its state. When N > 1 the drafters and multi-token windows are off (`--spec` has no effect on them): every
-conversation decodes single plain rows, and its tokens and logits are the same bits as its plain single-conversation decode.
+conversation decodes single plain rows, and its tokens and logits are the same bits as its plain single-conversation decode on packs without the combined projections of `as_one()` (checked on the Q8_0 test packs; NVFP4 was not timed with several conversations).
 Slot 0's allocations and the single-conversation code path are unchanged.
 
 Checked on an RTX 2070 (8 GB) with UD-IQ2_M, context 8,192, `--kv fp16`, eight conversations of 44 to 1,152 prompt tokens and 8
