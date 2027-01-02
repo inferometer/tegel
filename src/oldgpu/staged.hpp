@@ -186,6 +186,8 @@ public:
         if (second_) (void) second_->settle(dropped);
         pos_ = read_to_ = written_ = 0;
         last_rows_ = decoded_ = 0;
+        unread_ = false, no_logits_ = false;
+        std::fill(first_row_.begin(), first_row_.end(), -1);
         side_.drop();
         for (Stage* s : stages_)
             if (!s->reset(err_)) return false;
