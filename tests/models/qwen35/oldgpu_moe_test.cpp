@@ -56,22 +56,23 @@ struct Run {
     std::string err;
 
     /// `reserve_mib`: what the card keeps free beyond the model (below 0: the model's own).
-    bool open(const std::string& pack, int spec, int reserve_mib = -1, int64_t context = 8192) {
+    bool open(const std::string& pack, int spec, int reserve_mib = -1, int64_t context = 8192, int slots = 1) {
         core::ModelFile file;   // as the program does before it asks a model for a pack: its tensors as a GGUF's
         if (!file.open(pack, err) || !file.load_meta(err) || !file.register_gguf_view(err)) return false;
         model::LoadRequest req;
         req.paths = {pack};
         req.max_context = context;
         req.spec = spec, req.draft = spec > 1;
+        req.sessions = slots;
         req.gpus.cards.resize(1);
         if (reserve_mib >= 0) req.vram_reserve_given = true, req.vram_reserve_mib = reserve_mib;
         core::LoadPlan reads;
         model::Result r = m.plan(req, reads, sessions);
         if (r.ok()) r = m.attach(req, sessions);
         err = r.message;
-        return r.ok() && sessions.size() == 1;
+        return r.ok() && static_cast<int>(sessions.size()) == slots;
     }
-    model::ModelSession& s() { return *sessions.front(); }
+    model::ModelSession& s(int slot = 0) { return *sessions[static_cast<size_t>(slot)]; }
     /// The tokens of a prompt it reads at a time.
     int chunk() {
         const std::string words = s().info_words();
@@ -85,6 +86,14 @@ struct Run {
         r.tokens = t.data() + from, r.n_tokens = n, r.pos = from, r.piece_tokens = piece, r.total_tokens = n;
         if (rows != nullptr) r.row_logits = [&](int, std::vector<float>&& l) { return rows->push_back(std::move(l)), true; };
         const model::Result got = s().prefill_chunk(r);
+        err = got.message;
+        return got.ok();
+    }
+    bool read_slot(int slot, const std::vector<int32_t>& t, int from, int n, int piece, Rows* rows) {
+        model::PrefillRequest r;
+        r.tokens = t.data() + from, r.n_tokens = n, r.pos = from, r.piece_tokens = piece, r.total_tokens = n;
+        if (rows != nullptr) r.row_logits = [&](int, std::vector<float>&& l) { return rows->push_back(std::move(l)), true; };
+        const model::Result got = s(slot).prefill_chunk(r);
         err = got.message;
         return got.ok();
     }
@@ -364,6 +373,73 @@ void drafter(const std::string& dir) {
     check(kept > 0, "some windows kept more than their first row");
 }
 
+/// Several conversations: fused written rows have each chat's bits of an own runtime, prompts and turns.
+void several(const std::string& dir) {
+    for (const char* name : {"/moe.basalt", "/dense.basalt"}) {
+        const std::string pack = dir + name, tag = std::string(name + 1);
+        const std::vector<int32_t> t0 = text(48, 101), t1 = text(55, 202);
+        const int p0 = 30, p1 = 37, steps = 8;
+        Run solo[2], both;
+        bool ok = solo[0].open(pack, 0) && solo[1].open(pack, 0) && both.open(pack, 0, -1, 8192, 2);
+        check(ok, tag + ": one runtime with two conversations opens" + (ok ? std::string() : ": " + solo[0].err + solo[1].err + both.err));
+        if (!ok) continue;
+        Rows prompt[2], written[2], prompt_both[2], written_both[2];
+        ok = solo[0].read(t0, 0, p0, p0, &prompt[0]) && solo[1].read(t1, 0, p1, p1, &prompt[1]) &&
+             both.read_slot(0, t0, 0, p0, p0, &prompt_both[0]) && both.read_slot(1, t1, 0, p1, p1, &prompt_both[1]);
+        check(ok, tag + ": each conversation's prompt is read" + (ok ? std::string() : ": " + solo[0].err + solo[1].err + both.err));
+        if (!ok) continue;
+        check(prompt_both[0] == prompt[0] && prompt_both[1] == prompt[1], tag + ": prompt logits have the bits of each conversation alone");
+        for (int i = 0; i < 2; ++i) {
+            const auto& t = i == 0 ? t0 : t1;
+            const int base = i == 0 ? p0 : p1;
+            for (int k = 0; k <= steps; ++k) {
+                int32_t pick = 0;
+                std::vector<float> l;
+                ok = ok && solo[i].step(&t[static_cast<size_t>(base + k)], 1, base + k, &pick, &l) && (written[i].push_back(std::move(l)), true);
+            }
+        }
+        check(ok, tag + ": the conversations write alone" + (ok ? std::string() : ": " + solo[0].err + solo[1].err));
+        for (int k = 0; k < steps; ++k) {
+            model::DecodeRequest r[2];
+            std::vector<float> l[2];
+            int32_t pick[2] = {0, 0};
+            model::ModelSession* ss[2] = {&both.s(0), &both.s(1)};
+            for (int i = 0; i < 2; ++i) {
+                const auto& t = i == 0 ? t0 : t1;
+                const int base = i == 0 ? p0 : p1;
+                r[i].tokens = &t[static_cast<size_t>(base + k)], r[i].n_tokens = 1, r[i].pos = base + k, r[i].row_tokens = &pick[i];
+                l[i].assign(static_cast<size_t>(both.m.desc().n_vocab), 0.0f);
+                r[i].logits = l[i].data();
+            }
+            const model::Result got = both.s(0).decode_batch(ss, r, 2);
+            ok = got.ok();
+            both.err = got.message;
+            if (!ok) break;
+            written_both[0].push_back(std::move(l[0])), written_both[1].push_back(std::move(l[1]));
+        }
+        check(ok, tag + ": fused written passes run" + (ok ? std::string() : ": " + both.err));
+        if (ok) {
+            const bool same_bits = std::equal(written_both[0].begin(), written_both[0].end(), written[0].begin()) &&
+                                   std::equal(written_both[1].begin(), written_both[1].end(), written[1].begin());
+            check(same_bits, tag + ": fused rows have each conversation's bits alone");
+        }
+        // after the fused pass each conversation writes alone, at its own position, with its own bits
+        for (int i = 0; ok && i < 2; ++i) {
+            const auto& t = i == 0 ? t0 : t1;
+            const int pos = (i == 0 ? p0 : p1) + steps;
+            std::vector<float> l(static_cast<size_t>(both.m.desc().n_vocab), 0.0f);
+            int32_t pick = 0;
+            model::DecodeRequest q;
+            q.tokens = &t[static_cast<size_t>(pos)], q.n_tokens = 1, q.pos = pos, q.row_tokens = &pick, q.logits = l.data();
+            const model::Result got = both.s(i).decode_window(q);
+            ok = got.ok();
+            if (!ok) both.err = got.message;
+            else check(l == written[i][static_cast<size_t>(steps)], tag + ": conversation " + std::to_string(i) + " alone after a fused pass has its bits");
+        }
+        if (ok) check(true, tag + ": both conversations continue alone after fused passes");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -380,6 +456,7 @@ int main(int argc, char** argv) {
     pieces_and_places(dir);
     auto_rule(dir);
     drafter(dir);
+    several(dir);
     std::printf("qwen35_oldgpu_moe_test: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;
 }

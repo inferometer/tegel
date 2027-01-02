@@ -364,7 +364,7 @@ Each conversation has its own recurrent state (the gated delta-net state and his
 2,048 positions of every conversation's K/V are backed at start, and further growth runs through the experts' tier with the
 `more_kv`/`hold_kv` rule (as NemoChonk and Inkling 2 Mini do): an active conversation grows into the room it needs, an idle or
 trimmed one gives room back, and the tier's growth past one whole context's room is refused. The start's fit check counts every
-conversation's first K/V step and its state and state copy. When N > 1 the drafters and multi-token windows are off (`--spec` has no effect on them): every
+conversation's first K/V step and its state. When N > 1 the drafters and multi-token windows are off (`--spec` has no effect on them): every
 conversation decodes single plain rows, and its tokens and logits are the same bits as its plain single-conversation decode.
 Slot 0's allocations and the single-conversation code path are unchanged.
 

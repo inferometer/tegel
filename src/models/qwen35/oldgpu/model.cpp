@@ -256,6 +256,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                           gib(drafter_->bytes()).c_str());
     }
     good_to_ = context_;
+    if (req.vision && chats > 1) return {model::Status::Refused, "qwen35: pictures are read with one conversation: --max-running 1, or without --vision"};
     // Qwen3.6-35B-A3B: its K/V has no end to lend and no picture run of it has been checked (docs/oldgpu/QWEN36_35B.md)
     if (req.vision && moe) return fail("--vision: Qwen3.6-35B-A3B is refused, because no run of it with a picture has passed on this runtime yet; start it without --vision");
     if (req.vision && !open_pictures(req.paths.front())) return fail(err_);
@@ -653,6 +654,7 @@ bool Model::logits(int row, std::vector<float>& out) {
 
 bool Model::likeliest(int row, int32_t& token) {
     if (row < 0 || row >= fed_rows_) return err_ = "a token of a row that was not fed", false;
+    if (!slot_row_.empty() && slot_row_[static_cast<size_t>(chat_)] == kNoLogitsRow) return err_ = "a token of a row that was not fed", false;
     token = fed_prompt_ ? -1 : best_[row];
     return true;
 }
@@ -692,6 +694,7 @@ bool Model::draft(int32_t anchor, int n, const std::function<bool(int, int)>& ne
 
 void Model::restored(int64_t position) {
     (void) end_region();
+    if (!slot_row_.empty()) std::fill(slot_row_.begin(), slot_row_.end(), kNoLogitsRow);
     pos_ = position, fed_rows_ = 0, read_to_ = 0;
     drop_pictures(position);
     for (const auto& s : stages_) s->restored(position);

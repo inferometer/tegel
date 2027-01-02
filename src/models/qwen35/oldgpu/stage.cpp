@@ -260,7 +260,7 @@ bool Stage::buffers(std::string& err) {
     }
     if (host_place_ > 0) {
         beside_ += 2 * (host_place_ + backend::WeightMemory::kPage);
-        if (!host_room(mlp_h_, W * E, err)) return false;
+        if (!host_room(mlp_h_, std::max(W, nchats) * E, err)) return false;
     }
     if (counting_) return true;
     // each position's angles
@@ -522,6 +522,8 @@ bool Stage::recurrent_slots(const Layer& l, float* out, int rows, const SlotRow*
         float* ab_r = ab + static_cast<size_t>(r) * 2 * HV;
         float* st = state_slot(slot, l);
         float* hi = history_slot(slot, l);
+        leaving_.before_write(st, gdn_.state_floats() * 4);
+        leaving_.before_write(hi, gdn_.history_floats() * 4);
         gdn::inputs(gdn_, l.gdn, raw_r, hi, 1, h_r, stream_);
         gdn::history(gdn_, raw_r, hi, 1, hi, stream_);
         gdn::scan(gdn_, l.gdn, h_r, ab_r, st, st, 1, o_r, stream_);
@@ -554,7 +556,7 @@ bool Stage::attention_slots(const Layer& l, float* out, int rows, const SlotRow*
 
 bool Stage::mlp(const Layer& l, float* out, int rows, bool cores, std::string& err) {
     Mlp m = l.mlp;
-    if (l.hosted >= 0 && !cores && rows <= s_.window) {
+    if (l.hosted >= 0 && !cores && rows <= std::max(s_.window, s_.chats)) {
         bool card = false;
         if (!host_.few(l.hosted, rows, stream_, m, card, err)) return false;
         if (!card) {   // kernels move the rows: a copy would wait behind the MLP on the link
