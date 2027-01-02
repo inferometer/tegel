@@ -7,7 +7,7 @@
 // memory into codes for the down matrix: the bytes swiglu_clamped_quantize_exact_mmq_q8_1 writes for them.
 //
 // The order of the weight rows and the SwiGLU at a tile's end are the idea of Basalt's fused kernel (d9915bbc8; v2_kernel in
-// src/models/qwen4exp/prefill/moe_fused_iq_v2.cuh), which Basalt-Ampere (dunkman, MIT, bb67667a2) runs on Ampere cards.
+// that model's own prefill kernel), which Basalt-Ampere (dunkman, MIT, bb67667a2) runs on Ampere cards.
 #pragma once
 
 #include "mmq.cuh"

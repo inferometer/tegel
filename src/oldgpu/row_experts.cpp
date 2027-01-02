@@ -426,9 +426,9 @@ RowExperts::RowExperts(ExpertShape shape, ExpertActivation act, const char* who,
         forms_.push_back(shape_.gated || !down.has_columns() ? nullptr : like != forms_.end() ? *like : std::make_shared<DownByColumn>(down, l.down_at));
     }
     // a card keeps its experts so too where it has the product for every layer's. Q4_0 too on tensor cores: an RTX 3070 alone
-    // read 16,146 tokens of Nemotron 2 to 4 % slower and wrote 256 tokens after them 16 to 18 % faster (against c76186abc);
-    // before, the turns cost more of a prompt than the tokens' gain was worth (on an RTX 3070 with an RTX 2070 SUPER: 2,048
-    // tokens read in 782 ms against 734 ms)
+    // read 16,146 tokens 2 to 4 % slower and wrote 256 tokens after them 16 to 18 % faster than before (c76186abc), measured
+    // with one model; before, the turns cost more of a prompt than the tokens' gain was worth (on an RTX 3070 with an RTX 2070
+    // SUPER: 2,048 tokens read in 782 ms against 734 ms)
     by_column_ = shape_.n_ff <= kMostByColumn;
     for (size_t l = 0; l < shape_.layers.size(); ++l)
         by_column_ = by_column_ && forms_[l] != nullptr && (Products::mxfp4(shape_, shape_.layers[l], act_) || shape_.layers[l].down_type == kQ4_0);
