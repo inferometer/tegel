@@ -1,8 +1,9 @@
 // src/models/gemma4/oldgpu/kernels.cu - see kernels.hpp. One block a row for the glue (sums in row_math.hpp's order), one
-// block a head for prepare(), one block a (part of the keys, key head, row) for attend().
+// block a head for prepare(). attend() is in attend.cu.
 #include "models/gemma4/oldgpu/kernels.hpp"
 
 #include "models/gemma4/oldgpu/row_math.hpp"
+#include "oldgpu/warp_sums.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -14,12 +15,9 @@
 namespace basalt::models::gemma4::oldgpu {
 namespace {
 
-using basalt::backend::expert_math::exp_any;
 using basalt::backend::expert_math::fma32;
 using row::kHeadLanes;
 using row::kLanes;
-using row::kParts;
-using row::kTile;
 
 void launched(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -88,6 +86,36 @@ __global__ void __launch_bounds__(kLanes) router_kernel(const float* __restrict_
     if (threadIdx.x == 0) out[static_cast<size_t>(blockIdx.y) * n_expert + blockIdx.x] = total;
 }
 
+/// The same sums for many rows: a block has a tile of 8 rows and 4 experts, reads a row once for the four, and folds the
+/// lanes' 32 sums together. Every sum has router_kernel's terms and order.
+constexpr int kTileRows = 8, kTileExperts = 4, kManyRows = 32;
+__global__ void __launch_bounds__(kLanes) router_tile_kernel(const float* __restrict__ w, const float* __restrict__ x, int rows, int n_expert, int n, float* __restrict__ out) {
+    constexpr int kSums = kTileRows * kTileExperts;
+    static_assert(kSums == 32, "a lane ends with one row and expert");
+    __shared__ float warp[kLanes / 32][32];
+    const int lane = threadIdx.x & 31, r0 = blockIdx.y * kTileRows, e0 = blockIdx.x * kTileExperts;
+    float s[kSums] = {};
+    for (int i = threadIdx.x; i < n; i += kLanes) {
+        float xv[kTileRows], wv[kTileExperts];
+#pragma unroll
+        for (int r = 0; r < kTileRows; ++r) xv[r] = x[static_cast<size_t>(min(r0 + r, rows - 1)) * n + i];
+#pragma unroll
+        for (int e = 0; e < kTileExperts; ++e) wv[e] = w[static_cast<size_t>(min(e0 + e, n_expert - 1)) * n + i];
+#pragma unroll
+        for (int r = 0; r < kTileRows; ++r)
+#pragma unroll
+            for (int e = 0; e < kTileExperts; ++e) s[r * kTileExperts + e] = fma32(wv[e], xv[r], s[r * kTileExperts + e]);
+    }
+    basalt::oldgpu::warp_scatter_sum<kSums>(s, lane);
+    warp[threadIdx.x >> 5][lane] = s[0];
+    __syncthreads();
+    const int r = r0 + lane / kTileExperts, e = e0 + lane % kTileExperts;
+    if (threadIdx.x >= 32 || r >= rows || e >= n_expert) return;
+    float total = 0.0f;
+    for (int i = 0; i < kLanes / 32; ++i) total += warp[i][lane];
+    out[static_cast<size_t>(r) * n_expert + e] = total;
+}
+
 __global__ void __launch_bounds__(kLanes) ffn_end_kernel(FfnEnd f, int n) {
     __shared__ float warp[kLanes / 32];
     const size_t at = static_cast<size_t>(blockIdx.x) * n;
@@ -127,7 +155,7 @@ unsigned blocks_of(int64_t count, int threads) { return static_cast<unsigned>((c
 __global__ void __launch_bounds__(kHeadLanes) prepare_kernel(Prepare p, int items) {
     __shared__ float warp[kHeadLanes / 32];
     const LayerShape& sh = p.sh;
-    const int item = blockIdx.x, r = blockIdx.y, t = threadIdx.x;
+    const int item = blockIdx.x + (p.cells_only ? sh.n_head : 0), r = blockIdx.y, t = threadIdx.x;
     if (item >= items) return;
     const int hd = sh.hd, h = hd / 2;
     const int64_t pos = p.pos0 + r;
@@ -169,158 +197,6 @@ __global__ void __launch_bounds__(kHeadLanes) prepare_kernel(Prepare p, int item
     }
 }
 
-// grid (part, row * n_kv + key head), 256 threads: thread t is key t of each tile for the scores and the dims t, t + 256
-// for the weighted sum of values. Per query head of the group it keeps the running maximum M, the sum L of exp(score - M)
-// and the sum A of exp(score - M) * V over the part's tiles in rising order, and leaves {M, L, A[hd]} in scratch.
-template <int HD, int G>
-__global__ void __launch_bounds__(kTile) attend_kernel(Attend a, int np, float* __restrict__ scratch) {
-    constexpr int H = HD / 2, DT = HD / kTile;
-    __shared__ float q_s[G * HD];
-    __shared__ float kn_s[HD];
-    __shared__ float p_s[G * kTile];
-    __shared__ float top_s[G * (kTile / 32)];
-    __shared__ float warp[kTile / 32];
-    const LayerShape& sh = a.sh;
-    const int t = threadIdx.x, part = blockIdx.x;
-    const int r = blockIdx.y / sh.n_kv, h = blockIdx.y % sh.n_kv;
-    const row::Parts parts = row::parts_of(a.pos0 + r, a.seen, sh.window);
-    if (part >= parts.n) return;
-    const float* q = a.q + (static_cast<size_t>(r) * sh.n_head + static_cast<size_t>(h) * G) * HD;
-    for (int i = t; i < G * HD; i += kTile) q_s[i] = q[i];
-    if (sh.one)
-        for (int i = t; i < HD; i += kTile) kn_s[i] = a.k_norm[i];
-    __syncthreads();
-    float M[G], L[G], A[G][DT];
-#pragma unroll
-    for (int g = 0; g < G; ++g) {
-        M[g] = -INFINITY, L[g] = 0.0f;
-#pragma unroll
-        for (int d = 0; d < DT; ++d) A[g][d] = 0.0f;
-    }
-    const __half* K = reinterpret_cast<const __half*>(sh.one ? a.kv.v : a.kv.k);
-    const __half* V = reinterpret_cast<const __half*>(a.kv.v);
-    const int64_t tile0 = (parts.part0 + part) * parts.per;
-    for (int ti = 0; ti < parts.per; ++ti) {
-        const int64_t base = (tile0 + ti) * kTile;
-        if (base > parts.last || base + kTile - 1 < parts.first) continue;   // the same for every thread
-        const int64_t cell0 = base % a.kv.cap;
-        const int64_t kp = base + t;
-        const bool valid = kp >= parts.first && kp <= parts.last;
-        float s[G];
-#pragma unroll
-        for (int g = 0; g < G; ++g) s[g] = 0.0f;
-        if (valid) {
-            int64_t cell = cell0 + t;
-            if (cell >= a.kv.cap) cell -= a.kv.cap;
-            const __half* key = K + (cell * sh.n_kv + h) * HD;
-            const float2* lo = reinterpret_cast<const float2*>(a.rope.lo) + static_cast<size_t>(kp & 255) * H;
-            const float2* hi = reinterpret_cast<const float2*>(a.rope.hi) + static_cast<size_t>(kp >> 8) * H;
-            for (int i = 0; i < H; ++i) {
-                float ka = __half2float(key[i]), kb = __half2float(key[i + H]);
-                if (sh.one) {
-                    ka *= kn_s[i], kb *= kn_s[i + H];
-                    if (i < sh.rot) {
-                        float c, sn;
-                        row::angle(hi[i].x, hi[i].y, lo[i].x, lo[i].y, c, sn);
-                        row::turn(ka, kb, c, sn);
-                    }
-                }
-#pragma unroll
-                for (int g = 0; g < G; ++g) {
-                    s[g] = fma32(q_s[g * HD + i], ka, s[g]);
-                    s[g] = fma32(q_s[g * HD + i + H], kb, s[g]);
-                }
-            }
-        }
-#pragma unroll
-        for (int g = 0; g < G; ++g) {
-            float m = valid ? s[g] : -INFINITY;
-#pragma unroll
-            for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-            if ((t & 31) == 0) top_s[g * (kTile / 32) + (t >> 5)] = m;
-        }
-        __syncthreads();
-        float f[G];
-#pragma unroll
-        for (int g = 0; g < G; ++g) {
-            float m = top_s[g * (kTile / 32)];
-#pragma unroll
-            for (int w = 1; w < kTile / 32; ++w) m = fmaxf(m, top_s[g * (kTile / 32) + w]);
-            const float top = fmaxf(M[g], m);
-            f[g] = M[g] == -INFINITY ? 0.0f : exp_any(M[g] - top);
-            M[g] = top;
-            p_s[g * kTile + t] = valid ? exp_any(s[g] - top) : 0.0f;
-        }
-        __syncthreads();
-#pragma unroll
-        for (int g = 0; g < G; ++g) L[g] = fma32(L[g], f[g], block_total(p_s[g * kTile + t], warp));
-        const int j0 = parts.first > base ? static_cast<int>(parts.first - base) : 0;
-        const int j1 = parts.last < base + kTile - 1 ? static_cast<int>(parts.last - base) : kTile - 1;
-#pragma unroll
-        for (int d = 0; d < DT; ++d) {
-            float acc[G];
-#pragma unroll
-            for (int g = 0; g < G; ++g) acc[g] = A[g][d] * f[g];
-            for (int j = j0; j <= j1; ++j) {
-                int64_t cell = cell0 + j;
-                if (cell >= a.kv.cap) cell -= a.kv.cap;
-                const float v = __half2float(V[(cell * sh.n_kv + h) * HD + t + d * kTile]);
-#pragma unroll
-                for (int g = 0; g < G; ++g) acc[g] = fma32(p_s[g * kTile + j], v, acc[g]);
-            }
-#pragma unroll
-            for (int g = 0; g < G; ++g) A[g][d] = acc[g];
-        }
-        __syncthreads();   // before the next tile writes p_s and top_s
-    }
-#pragma unroll
-    for (int g = 0; g < G; ++g) {
-        float* out = scratch + ((static_cast<size_t>(r) * sh.n_head + static_cast<size_t>(h) * G + g) * np + part) * (HD + 2);
-        if (t == 0) out[0] = M[g], out[1] = L[g];
-#pragma unroll
-        for (int d = 0; d < DT; ++d) out[2 + t + d * kTile] = A[g][d];
-    }
-}
-
-// grid (row * n_head): a row's parts joined in rising order, each part's weight exp(M_part - M) computed once.
-__global__ void __launch_bounds__(kTile) join_kernel(Attend a, int np, const float* __restrict__ scratch) {
-    __shared__ float wt[kParts];
-    __shared__ float total;
-    const LayerShape& sh = a.sh;
-    const int hd = sh.hd;
-    const int r = blockIdx.x / sh.n_head;
-    const row::Parts parts = row::parts_of(a.pos0 + r, a.seen, sh.window);
-    const float* part = scratch + static_cast<size_t>(blockIdx.x) * np * (hd + 2);
-    float* out = a.out + static_cast<size_t>(blockIdx.x) * hd;
-    if (threadIdx.x == 0) {
-        float M = -INFINITY;
-        for (int c = 0; c < parts.n; ++c) M = fmaxf(M, part[static_cast<size_t>(c) * (hd + 2)]);
-        float L = 0.0f;
-        for (int c = 0; c < parts.n; ++c) {
-            const float m = part[static_cast<size_t>(c) * (hd + 2)];
-            wt[c] = m == -INFINITY ? 0.0f : exp_any(m - M);
-            L = fma32(part[static_cast<size_t>(c) * (hd + 2) + 1], wt[c], L);
-        }
-        total = L;
-    }
-    __syncthreads();
-    for (int d = threadIdx.x; d < hd; d += kTile) {
-        float A = 0.0f;
-        for (int c = 0; c < parts.n; ++c) A = fma32(part[static_cast<size_t>(c) * (hd + 2) + 2 + d], wt[c], A);
-        out[d] = parts.n > 0 ? A / total : 0.0f;
-    }
-}
-
-template <int HD>
-void launch_attend(const Attend& a, int np, const dim3& grid, float* scratch, cudaStream_t s) {
-    switch (a.sh.n_head / a.sh.n_kv) {
-        case 1: attend_kernel<HD, 1><<<grid, kTile, 0, s>>>(a, np, scratch); break;
-        case 2: attend_kernel<HD, 2><<<grid, kTile, 0, s>>>(a, np, scratch); break;
-        case 4: attend_kernel<HD, 4><<<grid, kTile, 0, s>>>(a, np, scratch); break;
-        default: attend_kernel<HD, 8><<<grid, kTile, 0, s>>>(a, np, scratch); break;
-    }
-}
-
 }  // namespace
 
 bool shape_known(const LayerShape& sh, const char*& why) {
@@ -358,7 +234,9 @@ void softcap_values(float* x, int64_t count, float cap, void* stream) {
 
 void router_logits(const float* w, const float* x, int rows, int n_expert, int n, float* out, void* stream) {
     if (rows <= 0) return;
-    router_kernel<<<dim3(static_cast<unsigned>(n_expert), static_cast<unsigned>(rows)), kLanes, 0, static_cast<cudaStream_t>(stream)>>>(w, x, n_expert, n, out);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (rows < kManyRows) router_kernel<<<dim3(static_cast<unsigned>(n_expert), static_cast<unsigned>(rows)), kLanes, 0, st>>>(w, x, n_expert, n, out);
+    else router_tile_kernel<<<dim3(blocks_of(n_expert, kTileExperts), blocks_of(rows, kTileRows)), kLanes, 0, st>>>(w, x, rows, n_expert, n, out);
     launched("router_logits");
 }
 
@@ -373,35 +251,8 @@ void prepare(const Prepare& p, int rows, void* stream) {
     const char* why = nullptr;
     if (!shape_known(p.sh, why)) throw std::invalid_argument(std::string("gemma4 prepare: this runtime has ") + why);
     const int items = p.q_only ? p.sh.n_head : p.sh.n_head + p.sh.n_kv + (p.sh.one ? 0 : p.sh.n_kv);
-    prepare_kernel<<<dim3(static_cast<unsigned>(items), static_cast<unsigned>(rows)), kHeadLanes, 0, static_cast<cudaStream_t>(stream)>>>(p, items);
+    prepare_kernel<<<dim3(static_cast<unsigned>(items - (p.cells_only ? p.sh.n_head : 0)), static_cast<unsigned>(rows)), kHeadLanes, 0, static_cast<cudaStream_t>(stream)>>>(p, items);
     launched("prepare");
-}
-
-int attend_parts(const Attend& a, int rows) {
-    int n = 0;
-    for (int r = 0; r < rows; ++r) n = std::max(n, row::parts_of(a.pos0 + r, a.seen, a.sh.window).n);
-    return n;
-}
-
-size_t attend_scratch_floats(int rows, int n_head, int hd, int parts) {
-    return static_cast<size_t>(rows) * static_cast<size_t>(n_head) * static_cast<size_t>(std::max(parts, 1)) * static_cast<size_t>(hd + 2);
-}
-
-void attend(const Attend& a, int rows, float* scratch, void* stream) {
-    if (rows <= 0) return;
-    const char* why = nullptr;
-    if (!shape_known(a.sh, why)) throw std::invalid_argument(std::string("gemma4 attend: this runtime has ") + why);
-    if (a.kv.cap < kTile) throw std::invalid_argument("gemma4 attend: a cache of fewer than 256 cells");
-    const cudaStream_t s = static_cast<cudaStream_t>(stream);
-    const int np = attend_parts(a, rows);
-    if (np > 0) {
-        const dim3 grid(static_cast<unsigned>(np), static_cast<unsigned>(rows * a.sh.n_kv));
-        if (a.sh.hd == 256) launch_attend<256>(a, np, grid, scratch, s);
-        else launch_attend<512>(a, np, grid, scratch, s);
-        launched("attend");
-    }
-    join_kernel<<<static_cast<unsigned>(rows * a.sh.n_head), kTile, 0, s>>>(a, std::max(np, 1), scratch);
-    launched("attend's join");
 }
 
 }  // namespace basalt::models::gemma4::oldgpu

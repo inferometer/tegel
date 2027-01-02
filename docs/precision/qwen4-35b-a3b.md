@@ -203,7 +203,7 @@ At 60,000 tokens the arithmetic of `--prompt-attention accurate` (two halves, `-
 On RTX cards the GDN recurrence of such a feed also takes 16 rows at once, its products on the FP16 tensor cores with the state
 in FP32, the hyper-connections' products take rows and weights in FP16 there in place of the integer codes, and the
 products with BF16 matrices run there in FP16 in place of FP32 (the last three rows; with a GTX card in the run every card
-keeps a row after the other, the integer products and FP32). Flash-Next keeps 16 bits, the row form, the integer products and FP32: its outputs with the others are not measured.
+keeps a row after the other, the integer products and FP32). Flash-Next keeps 16 bits, the row form and FP32; `--prompt-products fast` gives it the same but for the recurrence: [its figures](qwen38-flash-next.md#old-gpu-prompts).
 
 ### KV cache
 

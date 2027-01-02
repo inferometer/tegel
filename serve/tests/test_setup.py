@@ -378,23 +378,29 @@ def test_several_chats_are_offered_where_the_runtime_writes_them_together():
     def fields(name, *cards):
         settings = {**table.presets(by_id(name), report(*cards))[0]["settings"], "port": 8080}
         return settings, table.details(by_id(name), cards, settings)
-    assert not any(f["key"] == "max-running" for f in fields("qwen4/UD-IQ4_XS", R3070)[1])
+    assert not any(f["key"] == "max-running" for f in fields("muse/GSQ-RCO-IQ3_S", R3070)[1])
+    qwen = next(f for f in fields("qwen4/UD-IQ4_XS", R3070)[1] if f["key"] == "max-running")
+    assert (qwen["value"], qwen["max"]) == (1, 4) and "0.2 GB" in qwen["label"] and "measured on one 8 GB card" in qwen["label"]
+    def label(*cards, **more):
+        return next(f for f in table.details(by_id("qwen4/UD-IQ4_XS"), cards, {**fields("qwen4/UD-IQ4_XS", *cards)[0], **more}) if f["key"] == "max-running")["label"]
+    assert "the drafter takes room" in label(R3070, mtp="d.basalt") and "the drafter takes room" not in label(R3070) + label(R3070, R2070, mtp="d.basalt")
+    assert "chats" not in table.with_pictures(by_id("qwen4/UD-IQ4_XS"))   # its runtime reads pictures with one chat only
     settings, offered = fields("inkling2/IQ4_NL", R3070)
     field = next(f for f in offered if f["key"] == "max-running")
-    assert (field["value"], field["max"]) == (1, 4) and "0.6 GB" in field["label"]
-    assert "measured" not in field["label"]
+    assert (field["value"], field["max"]) == (1, 8) and "0.3 GB" in field["label"]
+    assert "measured on one 8 GB card with eight chats" in field["label"] and "on two cards no more than four" in field["label"]
     nemo = next(f for f in fields("nemochonk/UD-Q4_K_XL", R3070, R2070)[1] if f["key"] == "max-running")   # a figure of one case says which
     assert nemo["max"] == 4 and "0.1 GB" in nemo["label"] and "measured on two 8 GB cards" in nemo["label"]
     assert "max-running" not in table.changed(settings, offered, {"max-running": 1})
     assert table.changed(settings, offered, {"max-running": 3})["max-running"] == 3
     with pytest.raises(ValueError):
-        table.changed(settings, offered, {"max-running": 5})
+        table.changed(settings, offered, {"max-running": 9})
 
 
 def test_further_chats_count_as_card_memory():
     model, pc = by_id("inkling2/IQ4_NL"), report(R3070)
     settings = {**table.presets(model, pc)[0]["settings"], "max-context": 65536}
-    needs = [table.vram({**model, "takes": {**model["takes"], "card-mib": 1230 + n * 584}}, [R3070], 65536) for n in (0, 3)]
+    needs = [table.vram({**model, "takes": {**model["takes"], "card-mib": 1230 + n * 308}}, [R3070], 65536) for n in (0, 3)]
     tight = {**R3070, "vram_mib": round(sum(needs) / 2 / table.MIB / (1 + table.NEAR)) + table.DRIVER // table.MIB}
     assert table.refused(model, report(tight), settings) is None
     assert table.refused(model, report(tight), {**settings, "max-running": 4})["verdict"] == "vram"
@@ -593,6 +599,7 @@ def test_from_the_check_to_the_settings(pc, tmp_path):
     assert sorted(p.name for p in (tmp_path / "models").iterdir()) == [".setup.lock", "p.basalt"]
     pc.save("longer", {"max-context": 65536, "port": 9000})
     written = json.loads((tmp_path / "basalt_config.json").read_text())
+    assert 2048 < written["models"][0].pop("ram-reserve-mib") <= 64 * 1024 // 10            # 25 of 64 GB free: what the model leaves, a tenth at most
     assert written == {"version": 2, "models": [{"model": "models/p.basalt", "alias": "qwen4-35b-a3b", "gpu": "0", "max-context": 65536}],
                        "server": {"port": 9000}}
     assert pc.view()["state"] == "ready" and pc.launch_command()[1:5] == ["serve", "--config", str(tmp_path / "basalt_config.json"), "--python"]
@@ -915,3 +922,20 @@ def test_a_server_that_ends_says_why_and_the_settings_come_back(pc, tmp_path, mo
     assert "no such card" in arrive(pc, "failed")["error"]
     pc.back()
     assert pc.view()["state"] == "settings"
+
+
+def test_the_reserve_of_ram_is_what_the_model_leaves_up_to_a_tenth():
+    def of(rep, name="qwen4/UD-IQ4_XS"):
+        f = table.fit(by_id(name), rep)
+        return f, table.ram_reserve(rep, f), words.rest({"fit": f, "ram-left": table.ram_reserve(rep, f)})
+    f, leave, text = of(report(R3070))                                    # 64 GB, 50 free, 19 needed: a tenth of the machine
+    assert (f["verdict"], leave) == ("fits", 64 * 1024 // 10) and "stay for other programs" not in text
+    f, leave, text = of(report(R3070, free=25))                           # 64 GB, 25 free: still a tenth beyond the need
+    assert (f["verdict"], leave) == ("fits", 64 * 1024 // 10) and "stay for other programs" not in text
+    f, leave, text = of(report(R3070, free=22))                           # 22 free: what the model and the program's 2 GiB leave
+    assert f["verdict"] == "fits" and 4096 < leave < 64 * 1024 // 10 and leave == (f["ram_free"] - f["ram"]) // table.MIB + 2048
+    f, leave, text = of(report(R3070, ram=32, free=19))                   # 32 GB where it just fits: no expert goes to the SSD for a reserve
+    assert (f["verdict"], leave) == ("fits", 2048) and text.endswith("About 2 GB of RAM stay for other programs")
+    f, leave, text = of(report(R3070, ram=15.5, free=13))                 # too little RAM: the program's own 2 GiB
+    assert (f["verdict"], leave) == ("ssd", 2048)
+    assert table.ram_reserve({}, {"ram_free": 0}) == 2048                 # a fit without a sum of RAM

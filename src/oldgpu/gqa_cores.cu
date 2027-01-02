@@ -11,9 +11,11 @@
 // Products are m16n8k8 with FP32 sums: eight terms each, which sm_75 and sm_86 round alike.
 #include "oldgpu/gqa_cores.hpp"
 
+#include "oldgpu/gqa_cores.cuh"
+#include "oldgpu/gqa_cores_teams.hpp"
+
 #include "basalt/core/device.hpp"
 
-#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -23,40 +25,7 @@
 namespace basalt::oldgpu::gqa {
 namespace {
 
-__device__ __forceinline__ uint32_t pack(float lo, float hi) {
-    const __half2 h = __floats2half2_rn(lo, hi);
-    return *reinterpret_cast<const uint32_t*>(&h);
-}
-__device__ __forceinline__ float2 unpack(uint32_t x) { return __half22float2(*reinterpret_cast<const __half2*>(&x)); }
-
-// Below sm_75 these are empty, and the kernel over them is never launched.
-__device__ __forceinline__ void load4(uint32_t (&r)[4], const void* p) {
-#if __CUDA_ARCH__ >= 750
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(p))));
-#endif
-}
-__device__ __forceinline__ void load4_turned(uint32_t (&r)[4], const void* p) {
-#if __CUDA_ARCH__ >= 750
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(p))));
-#endif
-}
-/// c [16][8] += a [16][8] b [8][8]. Lane (g, l) = (lane / 4, lane % 4) holds a0 = a[g][2l, 2l+1], a1 = a[g+8][2l, 2l+1],
-/// b = b[2l, 2l+1][g], c = {c[g][2l], c[g][2l+1], c[g+8][2l], c[g+8][2l+1]}.
-__device__ __forceinline__ void product(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t b) {
-#if __CUDA_ARCH__ >= 750
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b));
-#endif
-}
-
 constexpr int kJoin = 128, kMostParts = 64;
-/// The parts a few rows' keys are walked in: `keys` each on the grid of positions, `count` from part `first` on.
-struct Parts {
-    int64_t keys = 0, first = 0;
-    int count = 0;
-};
 
 /// HD the head's width, NT a warp's tiles of 8 queries, W the warps, S a step's keys, QS where the queries lie (0 in
 /// registers; 1 in shared memory; 2 in the queries' own place of the output, in the order the cores' registers take them,
@@ -106,33 +75,40 @@ __global__ void __launch_bounds__(W * 32) cores_kernel(Cores a, int rows, Parts 
     // ---- the queries ----
     uint32_t qr[QS ? 1 : NT][QS ? 1 : HD / 8];   // registers: tile nt's query g, values 8 d + 2 l and the next
     uint32_t qr2[QS || !TWO ? 1 : NT][QS || !TWO ? 1 : HD / 8];
-    /// The block's query h, values col and col + 1, as both terms.
-    const auto query_terms = [&](int h, int col, uint32_t& hi, uint32_t& lo) {
-        float2 x = make_float2(0.0f, 0.0f);
-        if (first + h < all) {
-            x = *reinterpret_cast<const float2*>(a.q + place(first + h) + col);
-            if (ONE && col % H >= ROT) {   // a key's plain values are V * k_weight: the weight goes into the query
-                const float2 n = *reinterpret_cast<const float2*>(a.k_weight + col);
-                x.x *= n.x, x.y *= n.y;
-            }
-        }
-        split(x.x, x.y, hi, lo);
-    };
-    if constexpr (QS != 0) {
+    if constexpr (QS == 1) {
         for (int i = t; i < QB * (HD / 4); i += T) {
             const int h = i / (HD / 4), col = i % (HD / 4) * 4;
-            uint2 hi, lo;
-            query_terms(h, col, hi.x, lo.x), query_terms(h, col + 2, hi.y, lo.y);
-            if constexpr (QS == 1) {
-                *reinterpret_cast<uint2*>(qs + h * LD + col) = hi;
-                if constexpr (TWO) *reinterpret_cast<uint2*>(qs2 + h * LD + col) = lo;
-            } else if (first + h < all) {
-                // as load4 hands a tile out: values 32 n + 8 m + 2 l and the next are word 16 n + 4 l + m, the second terms H words on
-                // (the blocks of a few rows' parts each write the same words there, before they read them)
-                uint32_t* const to = reinterpret_cast<uint32_t*>(a.out + place(first + h)) + col / 32 * 16 + col % 32 / 8;
-                to[col % 8 * 2] = hi.x, to[col % 8 * 2 + 4] = hi.y;
-                if constexpr (TWO) to[H + col % 8 * 2] = lo.x, to[H + col % 8 * 2 + 4] = lo.y;
+            float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (first + h < all) {
+                x = *reinterpret_cast<const float4*>(a.q + place(first + h) + col);
+                if (ONE && col % H >= ROT) {   // a key's plain values are V * k_weight: the weight goes into the query
+                    const float4 n = *reinterpret_cast<const float4*>(a.k_weight + col);
+                    x.x *= n.x, x.y *= n.y, x.z *= n.z, x.w *= n.w;
+                }
             }
+            uint2 hi, lo;
+            split(x.x, x.y, hi.x, lo.x), split(x.z, x.w, hi.y, lo.y);
+            *reinterpret_cast<uint2*>(qs + h * LD + col) = hi;
+            if constexpr (TWO) *reinterpret_cast<uint2*>(qs2 + h * LD + col) = lo;
+        }
+    } else if constexpr (QS == 2) {
+        // This form has code of its own, apart from the one above: written as one loop with it, the compiler made a slower
+        // kernel of the form above (5 % on an RTX 3070 in two terms), with the same plan and the same bits.
+        for (int i = t; i < QB * (HD / 4); i += T) {
+            const int h = i / (HD / 4), col = i % (HD / 4) * 4;
+            if (first + h >= all) continue;
+            float4 x = *reinterpret_cast<const float4*>(a.q + place(first + h) + col);
+            if (ONE && col % H >= ROT) {   // a key's plain values are V * k_weight: the weight goes into the query
+                const float4 n = *reinterpret_cast<const float4*>(a.k_weight + col);
+                x.x *= n.x, x.y *= n.y, x.z *= n.z, x.w *= n.w;
+            }
+            uint2 hi, lo;
+            split(x.x, x.y, hi.x, lo.x), split(x.z, x.w, hi.y, lo.y);
+            // as load4 hands a tile out: values 32 n + 8 m + 2 l and the next are word 16 n + 4 l + m, the second terms H words on
+            // (the blocks of a few rows' parts each write the same words there, before they read them)
+            uint32_t* const to = reinterpret_cast<uint32_t*>(a.out + place(first + h)) + col / 32 * 16 + col % 32 / 8;
+            to[col % 8 * 2] = hi.x, to[col % 8 * 2 + 4] = hi.y;
+            if constexpr (TWO) to[H + col % 8 * 2] = lo.x, to[H + col % 8 * 2 + 4] = lo.y;
         }
     } else {
 #pragma unroll
@@ -527,6 +503,7 @@ void launch_512(const Cores& a, int rows, const Parts& parts, float* scratch, cu
 }
 /// A few rows: two terms.
 void launch_few(const Cores& a, int rows, const Parts& parts, float* scratch, cudaStream_t s) {
+    if (attend_in_teams(a, rows, parts, scratch, s)) return;
     const size_t most = shared_room();
     if (a.sh.hd == 128) (void) launch<128, 1, 16, 64, 0, false, true>(a, rows, parts, scratch, most, s);
     else if (a.sh.hd == 256) (void) launch<256, 1, 8, 32, 0, false, true>(a, rows, parts, scratch, most, s);

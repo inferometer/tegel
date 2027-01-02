@@ -86,6 +86,7 @@ struct Prepare {
     Cells kv;
     float* q_out = nullptr;        ///< [rows][n_head][hd]
     bool q_only = false;           ///< the queries alone: a drafter reading the model's caches
+    bool cells_only = false;       ///< the cells alone: rows whose attention nobody reads; q, q_norm and q_out unused
 };
 void prepare(const Prepare& p, int rows, void* stream);
 /// The same on the host with the card's bits: cells and q_out in host memory.
@@ -94,7 +95,7 @@ void prepare_host(const Prepare& p, int rows);
 /// Attention of rows at positions pos0 + r over the layer's cells (prepare() wrote them, these rows' included): a window
 /// layer's positions (pos - window, pos], a full layer's [0, pos]; scores q . k unscaled, softmax and sums in FP32.
 /// The keys lie in tiles of 256 on the grid of positions and the tiles in parts (row_math.hpp parts_of): a block takes one
-/// part of one key head for the head's whole group of queries, a second kernel joins a row's parts in their order.
+/// part of one key head for the queries of up to 32 heads and rows, a second kernel joins a row's parts in their order.
 struct Attend {
     const float* q = nullptr;      ///< [rows][n_head][hd], prepared
     int64_t pos0 = 0;
@@ -105,13 +106,17 @@ struct Attend {
     Cells kv;
     float* out = nullptr;          ///< [rows][n_head][hd]
 };
-/// The most parts a row of the call has, and the floats of scratch for `rows` rows of at most `parts` parts each (a
-/// window layer's rows have up to 5, a full layer's up to 64 at any depth).
-int attend_parts(const Attend& a, int rows);
-size_t attend_scratch_floats(int rows, int n_head, int hd, int parts);
+/// Of `rows` rows, how many a call may take with `floats` of scratch: at least one, for which attend_scratch_floats() is enough.
+int attend_rows_at_once(const Attend& a, int rows, size_t floats);
+size_t attend_scratch_floats(const LayerShape& sh);
+/// A row has the same bits alone and beside others, on every card, and in attend_host().
 void attend(const Attend& a, int rows, float* scratch, void* stream);
+/// The same with the card's bits: everything in host memory.
+void attend_host(const Attend& a, int rows);
 /// A plain reference in double precision over cells in host memory: one softmax a head over all its keys.
 void attend_reference(const Attend& a, int rows);
+/// The key of position `kp` as that reference has it: [hd], cells in host memory.
+void reference_key(const Attend& a, int64_t kp, int kvh, double* key);
 
 /// Whether the shape has kernels here; else `why` says what is missing.
 bool shape_known(const LayerShape& sh, const char*& why);

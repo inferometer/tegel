@@ -2,17 +2,21 @@
 // drafter projects at once writes nothing behind its buffer for a tap, and leaves the cells of the same rows given piece by piece,
 // also where the caller lends no room for them.
 // With all taps from this card, and with the first ones from another. A down matrix is cut only where one product takes its parts. A ring
-// little longer than the window gives the drafts of a long one. A head's columns without a token are never drafted. On every visible card; exit 77 without one.
+// little longer than the window gives the drafts of a long one. A head's columns without a token are never drafted. A pass over the rows of two
+// conversations waits for a checkpoint of either. On every visible card; exit 77 without one.
 #include "basalt/kernels/f16_bits.hpp"
 #include "oldgpu/dflash2.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <random>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -249,6 +253,132 @@ void short_ring(int device, int type) {
     cudaStreamDestroy(stream);
 }
 
+/// Two conversations in one drafter, a forward of one in between and rows of both in one forward, leave the contexts and make
+/// the drafts that a drafter of its own has for each.
+void two_chats(int device, int type) {
+    const std::string name = std::string(type == kHalf ? "BF16" : "Q8_0") + ", two conversations: ";
+    constexpr int kLong = 128, kTogether = 40, kAll = kLong + kTogether + 8;
+    cudaStream_t stream = nullptr;
+    cu(cudaStreamCreate(&stream), "stream");
+    std::vector<float*> taps[2];
+    for (std::vector<float*>& of : taps)
+        for (int j = 0; j < kTaps; ++j) {
+            const std::vector<float> x = normal(static_cast<size_t>(kAll) * E, 1.0f);
+            cu(cudaMalloc(reinterpret_cast<void**>(&of.emplace_back()), x.size() * 4), "rows");
+            cu(cudaMemcpy(of.back(), x.data(), x.size() * 4, cudaMemcpyHostToDevice), "rows");
+        }
+    {
+        const Weights w(type);
+        std::string err;
+        Memory own;
+        Matrix head;
+        own.device = device;
+        must(own.matrix(setup(w, device, stream, 0).pack, "head.weight", kVocab, E, head, err), "the head: " + err);
+        Dflash2 both, alone[2];
+        for (Dflash2* d : {&both, &alone[0], &alone[1]}) {
+            Dflash2::Setup s = setup(w, device, stream, 0);
+            s.head = &head, s.hold = 64, s.chats = d == &both ? 2 : 1;
+            must(d->open(s, err), name + "open: " + err);
+        }
+        const auto rows = [&](Dflash2& d, int chat, int at, int n) {
+            must(d.begin(n, false, nullptr, nullptr, 0, err), "begin: " + err);
+            for (int j = 0; j < kTaps; ++j) must(d.tap(j, taps[chat][static_cast<size_t>(j)] + static_cast<size_t>(at) * E, 0, n, false, nullptr, 0, err), "tap: " + err);
+            must(d.commit(n, at, false, err), "commit: " + err);
+        };
+        for (const int c : {0, 1}) {   // the second starts later: its positions are others
+            const int first = 32 * c;
+            both.select(c);
+            for (Dflash2* d : {&both, &alone[c]}) d->forget(first), rows(*d, c, first, kLong - first);
+        }
+        for (int at = kLong; at < kLong + kTogether; ++at) {
+            must(both.begin(2, false, nullptr, nullptr, 0, err), "begin: " + err);
+            for (int j = 0; j < kTaps; ++j)
+                for (const int c : {0, 1}) must(both.tap(j, taps[c][static_cast<size_t>(j)] + static_cast<size_t>(at) * E, c, 1, false, nullptr, 0, err), "tap: " + err);
+            must(both.commit({{0, at}, {1, at}}, false, err), "commit: " + err);
+            for (const int c : {0, 1}) rows(alone[c], c, at, 1);
+        }
+        // the first one's window loses its last rows, with rows of the other waiting beside it
+        both.select(0);
+        for (Dflash2* d : {&both, &alone[0]}) rows(*d, 0, kLong + kTogether, 8), d->drop(kLong + kTogether + 3);
+        both.select(1);
+        for (Dflash2* d : {&both, &alone[1]}) rows(*d, 1, kLong + kTogether, 8);
+        for (const int c : {0, 1}) {
+            const int pos = kLong + kTogether + (c == 0 ? 3 : 8);
+            int32_t ids[2][8] = {};
+            float chance[2][8] = {};
+            int made[2] = {};
+            both.select(c);
+            must(both.settle(err) && alone[c].settle(err), "settle: " + err);
+            check(context(both, stream) == context(alone[c], stream), name + "the context of number " + std::to_string(c + 1));
+            must(both.draft(7, pos, 7, ids[0], chance[0], made[0], err) && alone[c].draft(7, pos, 7, ids[1], chance[1], made[1], err), "draft: " + err);
+            check(made[0] == 7 && made[1] == 7 && std::memcmp(ids[0], ids[1], sizeof ids[0]) == 0 && std::memcmp(chance[0], chance[1], sizeof chance[0]) == 0,
+                  name + "the drafts of number " + std::to_string(c + 1));
+        }
+    }
+    for (std::vector<float*>& of : taps)
+        for (float* t : of) cudaFree(t);
+    cudaStreamDestroy(stream);
+}
+
+/// While a checkpoint of one conversation's context waits to leave the card, a pass writes a row of both, and the other one is the
+/// current: the checkpoint has the context as it was at the call. `hold`: the rows join when the waiting ones are settled.
+void checkpoint_beside_a_pass(int device, int hold) {
+    constexpr int kFirst = 64;
+    cudaStream_t stream = nullptr;
+    cu(cudaStreamCreate(&stream), "stream");
+    std::vector<float*> taps(kTaps);
+    for (float*& t : taps) {
+        const std::vector<float> x = normal(static_cast<size_t>(kFirst) * E, 1.0f);
+        cu(cudaMalloc(reinterpret_cast<void**>(&t), x.size() * 4), "rows");
+        cu(cudaMemcpy(t, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "rows");
+    }
+    {
+        const Weights w(kHalf);
+        std::string err;
+        Memory own;
+        Matrix head;
+        basalt::core::LeavingState leaving;
+        Dflash2 d;
+        Dflash2::Setup s = setup(w, device, stream, 0);
+        own.device = device;
+        must(own.matrix(s.pack, "head.weight", kVocab, E, head, err), "the head: " + err);
+        s.head = &head, s.hold = hold, s.chats = 2, s.leaving = &leaving;
+        must(d.open(s, err), "open: " + err);
+        const auto tap = [&](int rows) {
+            must(d.begin(rows, false, nullptr, nullptr, 0, err), "begin: " + err);
+            for (int j = 0; j < kTaps; ++j) must(d.tap(j, taps[static_cast<size_t>(j)], 0, rows, false, nullptr, 0, err), "tap: " + err);
+        };
+        for (const int c : {0, 1}) {
+            d.select(c), tap(kFirst);
+            must(d.commit(kFirst, 0, false, err), "commit: " + err);
+        }
+        int64_t at = kFirst;
+        for (const int saved : {0, 1}) {
+            d.select(saved);
+            const std::vector<uint8_t> was = context(d, stream);
+            std::vector<basalt::core::DeviceRegion> regions;
+            d.rings(regions);
+            uint8_t* host = nullptr;
+            cu(cudaHostAlloc(reinterpret_cast<void**>(&host), was.size(), cudaHostAllocDefault), "the checkpoint");
+            std::atomic<bool> shut{true};
+            cu(cudaLaunchHostFunc(leaving.stream(err), [](void* p) { while (static_cast<std::atomic<bool>*>(p)->load()) std::this_thread::yield(); }, &shut), "the hold");
+            must(leaving.start({host, regions}, stream, err), "the checkpoint: " + err);
+            std::thread opens([&] { std::this_thread::sleep_for(std::chrono::milliseconds(200)), shut.store(false); });
+            d.select(1 - saved), tap(2);
+            const bool ran = d.commit({{0, at}, {1, at}}, false, err) && d.settle(err);
+            opens.join();
+            must(ran && leaving.finish(err), "a pass of both: " + err);
+            d.select(saved);
+            check(context(d, stream) != was && std::memcmp(host, was.data(), was.size()) == 0,
+                  "a checkpoint of number " + std::to_string(saved + 1) + " beside a pass of both" + (hold > 0 ? ", whose rows wait" : ""));
+            cudaFreeHost(host);
+            ++at;
+        }
+    }
+    for (float* t : taps) cudaFree(t);
+    cudaStreamDestroy(stream);
+}
+
 /// A score whose columns are the vocabulary and more that name no token, with the highest logits of all: the vocabulary's drafts.
 void columns_without_token(int device) {
     constexpr int kTop = gqa::kTopRow / 2, kPast = gqa::kTopRow - kTop, kAll = kVocab + kPast;   // both fit the list of the best
@@ -309,6 +439,8 @@ int main() {
         for (const int type : {kHalf, kQ8_0})
             for (const int crossing : {0, 2, kTaps}) long_forwards(c, type, crossing);
         for (const int type : {kHalf, kQ8_0}) short_ring(c, type);
+        for (const int type : {kHalf, kQ8_0}) two_chats(c, type);
+        for (const int hold : {0, 64}) checkpoint_beside_a_pass(c, hold);
         columns_without_token(c);
         for (const int type : {kHalf, kQ8_0})
             for (const bool half_cores : {false, true})

@@ -107,16 +107,20 @@ bool SessionRuntime::reserve_checkpoints() {
                               "per slot can fill the pool and force later turns to reread context",
                               check_pool, (long long) o.batch, check_pool < asked ? "host RAM" : "--checkpoint-pool-mib");
     }
-    basalt::core::RunningState rs;   // each card of a split model keeps a spare of its own part
+    basalt::core::RunningState rs;   // each card of a split model keeps a spare of its own part, where a save does not leave from the state itself
     const bool split = session().running_state(0, false, rs).ok() && !rs.peer_regions.empty();
     size_t later_bytes = split ? basalt::core::RunningState::sum(rs.peer_regions) : 0;
     for (const basalt::core::RunningState::LaterCard& later : rs.further) later_bytes += basalt::core::RunningState::sum(later.regions);
-    if (std::string e; !ckd.reserve(bytes - std::min(bytes, later_bytes), e))
+    // a state that leaves from where it lies needs a stream, any other the spare
+    const auto open = [](basalt::core::CheckpointDeferral& d, basalt::core::LeavingState* leaving, size_t n, std::string& e) {
+        return leaving != nullptr ? leaving->stream(e) != nullptr : d.reserve(n, e);
+    };
+    if (std::string e; !open(ckd, rs.leaving, bytes - std::min(bytes, later_bytes), e))
         basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
     if (split) {
         const basalt::core::OnDevice on(rs.peer_device);
         ckd_peer_dev = rs.peer_device;
-        if (std::string e; !ckd_peer.reserve(basalt::core::RunningState::sum(rs.peer_regions), e))
+        if (std::string e; !open(ckd_peer, rs.peer_leaving, basalt::core::RunningState::sum(rs.peer_regions), e))
             basalt::log::warn("basalt serve", "deferred checkpoint copy off on the second card: %s", e.c_str());
     }
     int fi = 0;
@@ -125,7 +129,7 @@ bool SessionRuntime::reserve_checkpoints() {
         if (fi >= kFurtherCkpt) break;
         const basalt::core::OnDevice on(later.device);
         ckd_further_dev[fi] = later.device;
-        if (std::string e; !ckd_further[fi].reserve(basalt::core::RunningState::sum(later.regions), e))
+        if (std::string e; !open(ckd_further[fi], later.leaving, basalt::core::RunningState::sum(later.regions), e))
             basalt::log::warn("basalt serve", "deferred checkpoint copy off on CUDA%d: %s", later.device, e.c_str());
         ++fi;
     }

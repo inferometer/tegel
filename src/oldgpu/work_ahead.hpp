@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <vector>
 
 namespace basalt::oldgpu {
 
@@ -49,6 +51,18 @@ public:
         t = t > 0.0 ? t + kNew * (ms - t) : ms;
     }
     void drafting_took(double ms) { draft_ = draft_ > 0.0 ? draft_ + kNew * (ms - draft_) : ms; }
+    /// The times learned so far, for a file that keeps them, and handed back to a start that does not take them; false: not such a list.
+    std::vector<double> times() const {
+        std::vector<double> v{draft_};
+        for (const auto& card : took_) v.insert(v.end(), card.begin() + 1, card.end());
+        return v;
+    }
+    bool times(const std::vector<double>& v) {
+        if (v.size() != 1 + 2 * static_cast<size_t>(kRows)) return false;
+        draft_ = v[0];
+        for (size_t card = 0; card < 2; ++card) std::copy_n(v.begin() + 1 + static_cast<std::ptrdiff_t>(card * kRows), kRows, took_[card].begin() + 1);
+        return true;
+    }
     /// A draft stated at `chance`, after drafts that held, was the text's next token or not.
     void judged(float chance, bool held) {
         Bin& b = bins_[bin(chance)];

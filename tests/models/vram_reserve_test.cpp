@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
     struct Want { const VramReserveDefault* d; int mib; int split; };
     const Want want[] = {{&kQwen4expReserve, 700, 700}, {&kQwen4A3bReserve, 544, 544}, {&kGemma4Reserve, 1024, 1024}, {&kInkling2Reserve, 1024, 1024},
                          {&kHy4flashReserve, 1536, 512}, {&kGlm5nextReserve, 0, 0}, {&kDeepseek41Reserve, 0, 0},
-                         {&kErnie55Reserve, 0, 0}, {&kMistral5Reserve, 512, 512}, {&kNemotronhReserve, 512, 512},
+                         {&kErnie55Reserve, 0, 0}, {&kMistral5Reserve, 512, 512}, {&kNemotronhReserve, 300, 300},
                          {&kQwen35Reserve, 0, 0}, {&kQwen35MoeReserve, 512, 512}};
     for (const Want& w : want) {
         const std::string n = w.d->arch;
@@ -43,8 +43,8 @@ int main(int argc, char** argv) {
     check(old_gpu_reserve_mib(kQwen35MoeReserve.mib, false) == 512 && old_gpu_reserve_mib(kQwen35MoeReserve.mib, true) == 700,
           "qwen35moe on an old GPU: 512, and 700 where the driver pages");
     for (const VramReserveDefault* d : {&kMistral5Reserve, &kNemotronhReserve, &kQwen35MoeReserve})
-        check(old_gpu_reserve_bytes(false, 0, d->mib, false) == uint64_t{512} << 20 && old_gpu_reserve_bytes(false, 0, d->mib, true) == uint64_t{700} << 20,
-              std::string(d->arch) + " on an old GPU: 512 MiB, and 700 where the driver pages");
+        check(old_gpu_reserve_bytes(false, 0, d->mib, false) == uint64_t{d->mib} << 20 && old_gpu_reserve_bytes(false, 0, d->mib, true) == uint64_t{700} << 20,
+              std::string(d->arch) + " on an old GPU: its default, and 700 where the driver pages");
     for (const bool pages : {false, true})
         check(old_gpu_reserve_bytes(true, 0, 512, pages) == 0 && old_gpu_reserve_bytes(true, 333, 512, pages) == uint64_t{333} << 20 &&
               old_gpu_reserve_bytes(true, -1, 512, pages) == 0,

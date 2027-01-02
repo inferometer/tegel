@@ -1,5 +1,6 @@
 // tests/oldgpu/pictures_parity.cpp - a drawn picture's rows from the card encoder (Tegel's products, no cuBLAS) against the
 // CPU encoder's, with a tower's projector file: oldgpu_pictures_parity MMPROJ.gguf [TOKENS ...] (default 256 and 1024).
+// Qwen's tower also takes WxH in cells (16x32): a grid that is not square.
 // Qwen's tower, or the class-token tower of Inkling 2 (a picture at its own size; above 2,048 cells the card alone,
 // unless the size is written with a c after it: 4096c).
 // Prints both times; a row may differ by the rounding of the products' sums.
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -41,7 +43,7 @@ basalt::vision::Image drawn(int side) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: oldgpu_pictures_parity MMPROJ.gguf [TOKENS | TOKENSc | PICTURE.png ...]\n");
+        std::fprintf(stderr, "usage: oldgpu_pictures_parity MMPROJ.gguf [TOKENS | WxH | TOKENSc | PICTURE.png ...]\n");
         return 2;
     }
     std::vector<int> sizes;
@@ -117,12 +119,23 @@ int main(int argc, char** argv) {
         }
         return failures;
     }
-    sizes.push_back(-256);   // a video group of two frames
-    for (const int size : sizes) {
-        const int tokens = std::abs(size);
-        const int cells = static_cast<int>(std::lround(std::sqrt(static_cast<double>(tokens))));
+    // Qwen's tower: TOKENS is a square grid, WxH (cells, as 16x32) one that is not square; a video group of two frames at the end
+    struct Grid {
+        int nx, ny, size;
+    };
+    std::vector<Grid> grids;
+    for (int i = 2; i < argc; ++i) {
+        const char* by = std::strchr(argv[i], 'x');
+        const int side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(std::abs(std::atoi(argv[i]))))));
+        if (by != nullptr && std::atoi(argv[i]) > 0 && std::atoi(by + 1) > 0) grids.push_back({std::atoi(argv[i]), std::atoi(by + 1), 1});
+        else grids.push_back({side, side, std::atoi(argv[i])});
+    }
+    if (grids.empty()) grids = {{16, 16, 256}, {32, 32, 1024}};
+    grids.push_back({16, 16, -256});
+    for (const Grid& grid : grids) {
+        const int size = grid.size;
         const basalt::vision::Geometry geo;
-        const basalt::vision::Size canvas{cells * geo.patch * geo.merge, cells * geo.patch * geo.merge};
+        const basalt::vision::Size canvas{grid.nx * geo.patch * geo.merge, grid.ny * geo.patch * geo.merge};
         std::vector<float> planar, patches, card, cpu;
         if (size > 0) {
             basalt::vision::normalize_planar(basalt::vision::to_canvas(drawn(700), canvas), planar);
@@ -153,7 +166,8 @@ int main(int argc, char** argv) {
         }
         const double rel = norm2 > 0.0 ? std::sqrt(diff2 / norm2) : 1.0;
         ok = ok && finite && rel < 2e-2;
-        std::printf("%s %d tokens: %zu values, largest difference %.4g, relative %.3g -> %s%s\n", size > 0 ? "picture" : "video group", cells * cells, card.size(), worst, rel,
+        std::printf("%s %d x %d = %d tokens: %zu values, largest difference %.4g, relative %.3g -> %s%s\n", size > 0 ? "picture" : "video group", grid.nx, grid.ny,
+                    grid.nx * grid.ny, card.size(), worst, rel,
                     ok ? "ok" : "FAILED   <-- WRONG", err.empty() ? "" : (" (" + err + ")").c_str());
         failures |= !ok;
     }

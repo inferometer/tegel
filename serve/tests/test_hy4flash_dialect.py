@@ -116,6 +116,18 @@ class Controls(unittest.TestCase):
             self.assertEqual(self.prompt(reasoning_effort=level), self.head + "high" + self.tail + self.open, level)
         self.assertEqual(self.prompt(reasoning_effort="max"), self.head + "max" + self.tail + self.open)
 
+    def test_max_is_high_where_the_template_stops_there(self):
+        """Hy4.1-flash's template takes no_think and high only, and refuses any other word."""
+        d = Hy4Flash()
+        source = OFFICIAL.replace("['max', 'high', 'no_think']", "['high', 'no_think']")
+        self.assertNotEqual(source, OFFICIAL)
+        svc = Service(self.svc.engine, HyTokenizer(), d.template(source), model_name="hy", dialect=d)
+        for body in ({"reasoning_effort": "max"}, {"reasoning_effort": "xhigh"}, {"reasoning_budget": -1}, {"reasoning_effort": "high"}):
+            msgs, tools, kwargs = openai_to_messages({"messages": self.msgs, **body})
+            self.assertEqual(svc.render_prompt(msgs, tools, kwargs), self.head + "high" + self.tail + self.open, body)
+        d.template(OFFICIAL)     # another pack's template has it again
+        self.assertEqual(d.effort_level("max"), "max")
+
     def test_off_is_no_think_with_an_empty_think(self):
         self.assertEqual(self.prompt(enable_thinking=False), self.head + "no_think" + self.tail + self.empty)
 

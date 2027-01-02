@@ -58,6 +58,10 @@ struct DeviceRates {
 };
 DeviceRates device_rates(int ordinal);
 
+// What a time measured on the device goes with, in words: its name and bus id, the driver's version, the power limit that applies
+// and the PCIe link's width. What the driver's management library does not say is left out.
+std::string device_state_words(int ordinal);
+
 // The free and total memory of `ordinal`'s card (negative: the current one). On failure `why` names the call, the error
 // and the card: "cudaMemGetInfo: out of memory (code 2), device 0 of 2".
 bool device_memory(int ordinal, uint64_t& free_bytes, uint64_t& total_bytes, std::string& why);
@@ -82,6 +86,8 @@ int plan_sms(int ordinal = -1);
 bool device_tensor_cores(int ordinal = -1);
 // The choice for a run on these cards (all_have_tensor_cores): whoever splits a model asks this once, for all of them.
 bool devices_tensor_cores(const std::vector<int>& ordinals);
+// The lowest compute capability among these cards, as 10 * major + minor (86: RTX 30); 0 when the runtime cannot say for one.
+int devices_least_cc(const std::vector<int>& ordinals);
 
 // Throws when there is no CUDA device.  The engine targets one architecture and must say so rather than
 // run slowly on something else: `CMakeLists.txt` refuses to COMPILE for another architecture, and

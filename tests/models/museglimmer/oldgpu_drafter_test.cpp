@@ -68,7 +68,7 @@ Made made(int convs, int selector, int rest = kQ4_K) {
     return m;
 }
 
-bool planned(const Made& m, uint64_t& bytes, std::string& err) {
+bool planned(const Made& m, uint64_t& bytes, std::string& err, uint64_t* context = nullptr) {
     const DraftGeometry& g = m.pack.geo.draft;
     Dflash2::Setup s;
     basalt::oldgpu::Dflash2Shape& sh = s.shape;
@@ -76,7 +76,7 @@ bool planned(const Made& m, uint64_t& bytes, std::string& err) {
     sh.conv_group = g.conv_group, sh.rank = g.rank, sh.top_k = g.top_k, sh.taps = kTaps, sh.rope_base = g.rope_base, sh.width = E, sh.vocab = kVocab;
     s.pack = [all = oldgpu::tensors(m.pack, m.file.data())](const std::string& name, basalt::oldgpu::PackTensor& out) { return all("dflash." + name, out); };
     s.context = 256, s.chunk = 64;
-    return Dflash2::need(s, bytes, err);
+    return Dflash2::need(s, bytes, err, context);
 }
 
 void codebook(int type) {
@@ -169,8 +169,8 @@ void filled_up() {
 
 int main() {
     std::string err;
-    uint64_t q4 = 0, bf16 = 0, q8 = 0, none = 0;
-    check(planned(made(kQ4_K, kQ4_K), q4, err), "all in Q4_K: " + err);
+    uint64_t q4 = 0, bf16 = 0, q8 = 0, none = 0, rings = 0, longer = 0;
+    check(planned(made(kQ4_K, kQ4_K), q4, err, &rings), "all in Q4_K: " + err);
     check(planned(made(kBf16, kBf16), bf16, err), "convolutions and selector in BF16: " + err);
     check(planned(made(kQ8_0, kQ8_0), q8, err), "convolutions and selector in Q8_0: " + err);
     check(q4 < bf16, "the plan counts the wider matrices");
@@ -178,9 +178,11 @@ int main() {
     Made wide = made(kQ4_K, kQ4_K);
     const DraftGeometry was = wide.pack.geo.draft;
     wide.pack.geo.draft.window += 1024;
-    check(planned(wide, none, err), "a longer window: " + err);
+    check(planned(wide, none, err, &longer), "a longer window: " + err);
     const uint64_t scratch = oldgpu::attend_scratch_bytes(was.block, was.window + 1024 + was.block, was.n_kv) - oldgpu::attend_scratch_bytes(was.block, was.window + was.block, was.n_kv);
-    check(none - q4 - scratch == 2 * (1024 * 128 * 2 * 2), "the plan counts the rings twice, once for the server's copy");
+    constexpr uint64_t kMore = 1024 * 128 * 2 * 2;
+    check(none - q4 - scratch == kMore, "the plan counts the rings once");
+    check(longer - rings == kMore, "and names them, for a model that keeps a copy");
     check(!planned(made(kQ4_K, 99), none, err) && err.find("selector") != std::string::npos, "an unknown type is refused by the tensor's name: " + err);
     for (const int type : {kQ4_K, kBf16, kQ8_0}) codebook(type);
     embedding();

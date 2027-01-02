@@ -1,5 +1,5 @@
 // src/program/serve/session_engine.cpp - the session server's start: its model and slots, the info lines, the memory
-// commands, and run_session.
+// commands.
 #include "session_runtime.hpp"
 
 namespace basalt::program::serve {
@@ -17,7 +17,9 @@ int SessionRuntime::init_before_input() {
     if (const int all = session().every_window_to(); all > 0) policy->whole_tiles_above(all), bpolicy->whole_tiles_above(all);
     double check[basalt::spec::DraftPolicy::kMaxT], rest[basalt::spec::DraftPolicy::kMaxT];
     const int priced = session().window_shape(check, rest, basalt::spec::DraftPolicy::kMaxT);
-    if (priced > 0) policy->shape({check, static_cast<size_t>(priced)}, {rest, static_cast<size_t>(priced)});   // a batch's rounds cost otherwise
+    if (priced > 0) policy->shape({check, static_cast<size_t>(priced)}, {rest, static_cast<size_t>(priced)});
+    // a batch's rounds cost otherwise, but for a model whose long windows run alone there too
+    if (priced > 0 && session().batch_session_rows() > 0) bpolicy->shape({check, static_cast<size_t>(priced)}, {rest, static_cast<size_t>(priced)});
     if (session().policy_window() > 1) {
         std::string steps;
         char one[32];
@@ -158,6 +160,7 @@ int SessionRuntime::init_after_input() {
             return 1;
         }
     note_free_vram();
+    note_ram_left();
     start_guard();
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own
     if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
@@ -232,17 +235,6 @@ void SessionRuntime::sleep_command(bool down, std::string& e, std::string& reply
         return;
     }
     model_reply(-1, slots, &reply);
-}
-
-int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
-                basalt::model::Started& started) {
-    basalt::core::progress_at("starting the session");
-    std::string err;
-    SessionRuntime runtime(o, file, err, started);
-    const basalt::core::GpuLeftRunningExit left_running;
-    runtime.pre_ = adapter.pretokenizer();
-    runtime.pres_ = adapter.pretokenizers();
-    return runtime.execute();
 }
 
 }  // namespace basalt::program::serve

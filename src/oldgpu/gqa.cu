@@ -119,29 +119,40 @@ __device__ __forceinline__ void read_ahead(int first, int step, int from, int to
     }
 }
 
-/// Block (row and key head, chunk of kKeys positions from chunk c0 on).
+/// Block (row and key head, chunk of kKeys positions from chunk c0 on). What a block waits for is its reads, of the cache and
+/// of its own shared memory, more than its sums. With 8 or 16 query heads a key head the queries stay in registers, and a
+/// thread of the value sums takes four values of a key in one read and a quarter of the query heads, so that one read of the
+/// weights serves 8 or 16 sums. With four there are more blocks than the card runs at once, which fill each other's waits,
+/// and that form is slower: the queries lie in shared memory and a thread sums one value for the four heads. Either way a
+/// sum takes the same terms in the same order.
 template <int G>
 __global__ void attend_kernel(Attend a, int64_t c0, int chunks, Part<G>* __restrict__ parts) {
-    __shared__ float4 sq[G][kDim / 4];
     __shared__ __align__(16) float p[kKeys][G];
     __shared__ float part[kThreads], top_of[G];
-    __shared__ __align__(16) float half[kDim][G];
+    __shared__ __align__(16) float half[G][kDim];
+    __shared__ float4 held[G == 4 ? G : 1][kDim / 4];   // the queries of four heads
+    constexpr bool kFour = G == 4;
+    static_assert(kThreads == 2 * (kDim / 4) * 4 && G % 4 == 0);
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31, n_kv = a.sh.n_kv;
     const size_t r = blockIdx.x / n_kv, head = blockIdx.x % n_kv;
     const int64_t k0 = (c0 + blockIdx.y) * kKeys;
     const Span see = span_of(a, r);
     const int from = static_cast<int>(max(see.lo - k0, int64_t{0})), to = static_cast<int>(min(see.hi - k0, static_cast<int64_t>(kKeys)));
     if (from >= to) return;
-    for (int i = t; i < G * kDim / 4; i += kThreads)
-        sq[i / (kDim / 4)][i % (kDim / 4)] = reinterpret_cast<const float4*>(a.q + (r * a.sh.n_head + head * G) * kDim)[i];
+    const float4* queries = reinterpret_cast<const float4*>(a.q + (r * a.sh.n_head + head * G) * kDim);
+    [[maybe_unused]] float4 sq[G];   // the query heads' values 4 lane .. 4 lane + 3
+    if constexpr (kFour) {
+        for (int i = t; i < G * kDim / 4; i += kThreads) held[i / (kDim / 4)][i % (kDim / 4)] = queries[i];
+    } else {
+#pragma unroll
+        for (int g = 0; g < G; ++g) sq[g] = queries[g * (kDim / 4) + lane];
+    }
     const size_t cell = static_cast<size_t>(k0 % a.kv.cap);
     const __half* keys = static_cast<const __half*>(a.kv.k) + (cell * n_kv + head) * kDim;
     const __half* values = static_cast<const __half*>(a.kv.v) + (cell * n_kv + head) * kDim;
-    __syncthreads();
+    if constexpr (kFour) __syncthreads();
 
-    // Most of a block's time is the wait for its reads.  With four query heads a key head there are more blocks than the card
-    // runs at once, and they fill each other's waits.
-    constexpr int kAhead = G == 4 ? 1 : 4, kValues = G == 4 ? 1 : 8;
+    constexpr int kAhead = kFour ? 1 : 4, kValues = kFour ? 1 : 8;   // keys read ahead
     // scores: a warp a key, lane l the key's values 4 l .. 4 l + 3
     const auto four = [=](int i) { return reinterpret_cast<const uint2*>(keys + static_cast<size_t>(i) * n_kv * kDim)[lane]; };
     read_ahead<kAhead>(warp, kWarps, from, to, four, [&](int i, const uint2& raw) {
@@ -149,7 +160,7 @@ __global__ void attend_kernel(Attend a, int64_t c0, int chunks, Part<G>* __restr
         float s[G];
 #pragma unroll
         for (int g = 0; g < G; ++g) {
-            const float4 q = sq[g][lane];
+            const float4 q = kFour ? held[g][lane] : sq[g];
             s[g] = fmaf(q.w, y.y, fmaf(q.z, y.x, fmaf(q.y, x.y, q.x * x.x)));
         }
         warp_scatter_sum<G>(s, lane);
@@ -183,30 +194,70 @@ __global__ void attend_kernel(Attend a, int64_t c0, int chunks, Part<G>* __restr
         for (int i = t; i < kThreads; i += G) sum += part[i];
         out.m[t] = top, out.l[t] = sum;
     }
-    // values: thread t value t % 128 of the even keys, or of the odd ones
-    const int d = t % kDim;
-    float o[G];
+    if constexpr (kFour) {
+        // values: thread t value t % 128 of the even keys, or of the odd ones
+        const int d = t % kDim;
+        float o[G];
 #pragma unroll
-    for (int j = 0; j < G; ++j) o[j] = 0.0f;
-    const auto value = [=](int i) { return static_cast<__half>(values[static_cast<size_t>(i) * n_kv * kDim + d]); };
-    read_ahead<kValues>(t / kDim, 2, from, to, value, [&](int i, const __half& raw) {
-        const float v = __half2float(raw);
+        for (int j = 0; j < G; ++j) o[j] = 0.0f;
+        const auto value = [=](int i) { return static_cast<__half>(values[static_cast<size_t>(i) * n_kv * kDim + d]); };
+        read_ahead<kValues>(t / kDim, 2, from, to, value, [&](int i, const __half& raw) {
+            const float v = __half2float(raw);
 #pragma unroll
-        for (int j = 0; j < G / 4; ++j) {
-            const float4 w = reinterpret_cast<const float4*>(p[i])[j];
-            o[4 * j] = fmaf(w.x, v, o[4 * j]);
-            o[4 * j + 1] = fmaf(w.y, v, o[4 * j + 1]);
-            o[4 * j + 2] = fmaf(w.z, v, o[4 * j + 2]);
-            o[4 * j + 3] = fmaf(w.w, v, o[4 * j + 3]);
-        }
-    });
-    if (t >= kDim)
+            for (int j = 0; j < G / 4; ++j) {
+                const float4 w = reinterpret_cast<const float4*>(p[i])[j];
+                o[4 * j] = fmaf(w.x, v, o[4 * j]);
+                o[4 * j + 1] = fmaf(w.y, v, o[4 * j + 1]);
+                o[4 * j + 2] = fmaf(w.z, v, o[4 * j + 2]);
+                o[4 * j + 3] = fmaf(w.w, v, o[4 * j + 3]);
+            }
+        });
+        if (t >= kDim)
 #pragma unroll
-        for (int j = 0; j < G; ++j) half[d][j] = o[j];
-    __syncthreads();
-    if (t < kDim)
+            for (int j = 0; j < G; ++j) half[j][d] = o[j];
+        __syncthreads();
+        if (t < kDim)
 #pragma unroll
-        for (int j = 0; j < G; ++j) out.o[j][d] = o[j] + half[d][j];
+            for (int j = 0; j < G; ++j) out.o[j][d] = o[j] + half[j][d];
+    } else {
+        // values: thread t values 4 d .. 4 d + 3 of the even keys, or of the odd ones, for query heads j0 .. j0 + kMine - 1; a
+        // sum takes its keys in rising order
+        constexpr int kMine = G / 4;
+        const int d = t % (kDim / 4), j0 = t / (2 * (kDim / 4)) * kMine;
+        const bool odd = t / (kDim / 4) % 2;
+        float o[kMine][4];
+#pragma unroll
+        for (int j = 0; j < kMine; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+        const auto value = [=](int i) { return reinterpret_cast<const uint2*>(values + static_cast<size_t>(i) * n_kv * kDim)[d]; };
+        read_ahead<kValues>(odd ? 1 : 0, 2, from, to, value, [&](int i, const uint2& raw) {
+            const float2 x = __half22float2(*reinterpret_cast<const __half2*>(&raw.x)), y = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+            float w[kMine];
+            if constexpr (kMine == 4) {
+                const float4 all = *reinterpret_cast<const float4*>(p[i] + j0);
+                w[0] = all.x, w[1] = all.y, w[2] = all.z, w[3] = all.w;
+            } else {
+#pragma unroll
+                for (int j = 0; j < kMine; ++j) w[j] = p[i][j0 + j];
+            }
+#pragma unroll
+            for (int j = 0; j < kMine; ++j) {
+                o[j][0] = fmaf(w[j], x.x, o[j][0]);
+                o[j][1] = fmaf(w[j], x.y, o[j][1]);
+                o[j][2] = fmaf(w[j], y.x, o[j][2]);
+                o[j][3] = fmaf(w[j], y.y, o[j][3]);
+            }
+        });
+        if (odd)
+#pragma unroll
+            for (int j = 0; j < kMine; ++j) *reinterpret_cast<float4*>(&half[j0 + j][4 * d]) = make_float4(o[j][0], o[j][1], o[j][2], o[j][3]);
+        __syncthreads();
+        if (!odd)
+#pragma unroll
+            for (int j = 0; j < kMine; ++j) {
+                const float4 h = *reinterpret_cast<const float4*>(&half[j0 + j][4 * d]);
+                *reinterpret_cast<float4*>(&out.o[j0 + j][4 * d]) = make_float4(o[j][0] + h.x, o[j][1] + h.y, o[j][2] + h.z, o[j][3] + h.w);
+            }
+    }
 }
 
 int64_t chunks_of(int64_t keys) { return (keys + kKeys - 1) / kKeys + 1; }   // the first may start anywhere in its chunk

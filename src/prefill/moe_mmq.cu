@@ -1,9 +1,10 @@
 // src/prefill/moe_mmq.cu - see include/basalt/prefill/moe_mmq.hpp.  llama.cpp's MMQ (ggml-cuda, MIT) lives in
 // src/prefill/mmq/; mmq_host.cu supplies the host symbols it references.
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/core/prompt_weights.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
-#include "mmq/mmq.cuh"
+#include "mmq/mmq_pair.cuh"
 #include "mmq/quantize.cuh"
 
 #include <cstdio>
@@ -165,10 +166,25 @@ __global__ void gather_q8_kernel(const uint4* __restrict__ src, int64_t src_rows
 
 unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
 
-// f(std::integral_constant<ggml_type, t>) for a type `supported` names.
+// The type of a matrix's tiles: its own, or for Q2_K, IQ2_XS and IQ2_S with --prompt-weights bytes the one whose loader
+// rounds the weights to bytes (mmq_common.cuh). The weights' bytes and sizes stay those of `t`.
+ggml_type tile_type(int t) {
+    if (!core::prompt_weights::bytes().load(std::memory_order_relaxed)) return (ggml_type) t;
+    switch ((ggml_type) t) {
+        case GGML_TYPE_Q2_K: return MMQ_TYPE_Q2_K_BYTES;
+        case GGML_TYPE_IQ2_XS: return MMQ_TYPE_IQ2_XS_BYTES;
+        case GGML_TYPE_IQ2_S: return MMQ_TYPE_IQ2_S_BYTES;
+        default: return (ggml_type) t;
+    }
+}
+
+// f(std::integral_constant<ggml_type, t>) for a type `supported` names, or the byte tiles' type of one.
 template <class F>
 void with_type(ggml_type t, F&& f) {
     switch (t) {
+        case MMQ_TYPE_Q2_K_BYTES: f(std::integral_constant<ggml_type, MMQ_TYPE_Q2_K_BYTES>{}); break;
+        case MMQ_TYPE_IQ2_XS_BYTES: f(std::integral_constant<ggml_type, MMQ_TYPE_IQ2_XS_BYTES>{}); break;
+        case MMQ_TYPE_IQ2_S_BYTES: f(std::integral_constant<ggml_type, MMQ_TYPE_IQ2_S_BYTES>{}); break;
         case GGML_TYPE_Q2_0: f(std::integral_constant<ggml_type, GGML_TYPE_Q2_0>{}); break;
         case GGML_TYPE_IQ1_S: f(std::integral_constant<ggml_type, GGML_TYPE_IQ1_S>{}); break;
         case GGML_TYPE_IQ1_M: f(std::integral_constant<ggml_type, GGML_TYPE_IQ1_M>{}); break;
@@ -244,7 +260,7 @@ bool fits(int t, int64_t w_rows) {
         const size_t smpbo = info.devices[id].smpbo;
         bool any = false;
         for (int J = 8; J <= 128 && !any; J += 8) {
-            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, fallback);
+            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config(tile_type(t), J, fallback);
             any = c.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(c, /*wide=*/true, smpbo) <= smpbo;
         }
         if (!any) {
@@ -271,7 +287,7 @@ size_t read_past_bytes(int t, int64_t cols) {
     return per > 1 ? (size_t) ((per - blocks % per) % per) * ggml_type_size((ggml_type) t) : 0;
 }
 
-bool keeps_sums(int t) { return t != kMxfp8 && mmq_get_q8_1_ds_layout((ggml_type) t) != MMQ_Q8_1_DS_LAYOUT_D4; }
+bool keeps_sums(int t) { return t != kMxfp8 && mmq_get_q8_1_ds_layout(tile_type(t)) != MMQ_Q8_1_DS_LAYOUT_D4; }
 
 size_t gu_slot_bytes(int gate_type, int up_type, int64_t n_ff, int64_t n_embd) {
     if (up_type == gate_type) return matrix_bytes(gate_type, 2 * n_ff, n_embd);
@@ -294,21 +310,34 @@ size_t q8_bytes(int64_t rows, int64_t cols) {
 
 int64_t q8_blocks(int64_t cols) { return pad512(cols) / (4 * QK8_1); }
 
-int activation_layout(int t) { return t == kMxfp8 ? -1 : (int) mmq_get_q8_1_ds_layout((ggml_type) t); }
+int activation_layout(int t) { return t == kMxfp8 ? -1 : (int) mmq_get_q8_1_ds_layout(tile_type(t)); }
 
 void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream,
-              void* xq_low) {
+              void* xq_low, bool relu2) {
     if (rows <= 0) return;
     if (t == kMxfp8) {
-        if (xq_low != nullptr) {
-            basalt::log::error("basalt", "prefill mmq: MXFP8 activations have no 16-bit codes");
+        if (xq_low != nullptr || relu2) {
+            basalt::log::error("basalt", "prefill mmq: MXFP8 activations have no 16-bit codes and are not squared here");
             std::exit(1);
         }
         return mxfp8::quantize_rows(x, ids, rows, cols, ld, xq, stream);
     }
-    quantize_mmq_q8_1_cuda(x, ids, xq, xq_low, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
-                           (cudaStream_t) stream);
+    quantize_mmq_q8_1_cuda(x, ids, xq, xq_low, tile_type(t), cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
+                           (cudaStream_t) stream, relu2);
     ck(cudaGetLastError(), "quantize");
+}
+
+bool quantize_swiglu(const float* gate, const float* up, void* xq, int t, int64_t rows, int64_t cols, void* stream) {
+    if (t == kMxfp8 || !swiglu_quantize_mmq_q8_1_cuda(gate, up, xq, tile_type(t), cols, pad512(cols), rows, (cudaStream_t) stream)) return false;
+    ck(cudaGetLastError(), "quantize_swiglu");
+    return true;
+}
+
+bool quantize_gated_norm(const float* y, const float* z, const float* norm_w, void* xq, int t, int64_t rows, int64_t heads, bool gate_silu, float eps,
+                         void* stream) {
+    if (t == kMxfp8 || heads % 4 != 0 || !gated_norm_quantize_mmq_q8_1_cuda(y, z, norm_w, xq, tile_type(t), rows, heads, gate_silu, eps, (cudaStream_t) stream)) return false;
+    ck(cudaGetLastError(), "quantize_gated_norm");
+    return true;
 }
 
 Context::Context() {
@@ -352,14 +381,14 @@ void Context::run(const Product& p, void* stream) {
     const int64_t qk = ggml_blck_size(t), bpr = p.w_cols / qk;
     // the grid always covers max_rows; opt_rows only picks the tile width
     const int64_t opt = p.opt_rows > 0 && p.opt_rows < p.max_rows ? p.opt_rows : p.max_rows;
-    const mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst,
+    const mmq_args a = {(const char*) p.w, tile_type(p.type), (const int*) p.xq, p.ids, p.bounds, p.dst,
                         p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
                         p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
                         1, 1, 0, 0, 0,
                         p.max_rows, opt, (const char* const*) p.w_ptrs, (const int*) p.xq_low};
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
-    with_tiles(t, [&](auto c, auto dots) { mul_mat_q_case<decltype(c)::value, decltype(dots)::value>(ctx, a, s); });
+    with_tiles(a.type_x, [&](auto c, auto dots) { mul_mat_q_case<decltype(c)::value, decltype(dots)::value>(ctx, a, s); });
     ck(cudaGetLastError(), "mul_mat_q");
 }
 
@@ -375,18 +404,44 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
     }
     const ClampedTails t = tails ? *tails : ClampedTails{};
     if (exact_exp) {
-        swiglu_clamped_quantize_exact_mmq_q8_1_cuda(gate, up, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, limit,
+        swiglu_clamped_quantize_exact_mmq_q8_1_cuda(gate, up, xq, tile_type(d_type), n_ff, pad512(n_ff), rows, limit,
                                                     t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (cudaStream_t) stream);
     } else {
-        swiglu_clamped_quantize_mmq_q8_1_cuda(gate, up, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, limit,
+        swiglu_clamped_quantize_mmq_q8_1_cuda(gate, up, xq, tile_type(d_type), n_ff, pad512(n_ff), rows, limit,
                                               t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (cudaStream_t) stream);
     }
     ck(cudaGetLastError(), "swiglu_clamped_quantize");
 }
 
+bool pair_covers(int t, int down, int64_t w_cols, int64_t n_ff, int n) {
+    const auto plain = [](int f) { return supported(f) && f != kMxfp8 && f != GGML_TYPE_NVFP4; };
+    const int id = ggml_cuda_get_device();
+    return ggml_cuda_info().devices[id].cc >= 75 && !ggml_cuda_takes_dots() && plain(t) && plain(down) && w_cols % MMQ_ITER_K == 0 && n_ff % QK8_1_MMQ == 0 && n <= kPairExperts && fits(t, 2 * n_ff);
+}
+
+void run_pair(const Pair& p, void* stream) {
+    if (p.n <= 0 || p.total_rows <= 0) return;
+    const mmq_pair::Args a = {(const char* const*) p.w_ptrs, p.xq, p.rows, p.bounds, p.out, p.n, (int) p.total_rows, (int) p.xq_rows,
+                              (int) p.w_cols, (int) p.n_ff, (int) q8_blocks(p.n_ff), mmq_get_q8_1_ds_layout(tile_type(p.down_type))};
+    with_type(tile_type(p.type), [&](auto c) {
+        if constexpr (decltype(c)::value != GGML_TYPE_NVFP4) mmq_pair_run<decltype(c)::value>(a, (cudaStream_t) stream);
+    });
+    ck(cudaGetLastError(), "gate, up and SwiGLU");
+}
+
+void load_pair(int t) {
+    with_type(tile_type(t), [&](auto c) {
+        if constexpr (decltype(c)::value != GGML_TYPE_NVFP4) mmq_pair_load<decltype(c)::value>();
+    });
+}
+
 void load(int t, int64_t w_rows, bool pointer_weights, bool wide) {
     if (t == kMxfp8) return;   // mxfp8::run raises its shared memory at its first launch on a card
-    with_tiles((ggml_type) t, [&](auto c, auto dots) { mul_mat_q_load<decltype(c)::value, decltype(dots)::value>(w_rows, pointer_weights, wide); });
+    const ggml_type tiles = tile_type(t);
+    if (tiles != (ggml_type) t && !core::prompt_weights::taken().exchange(true))
+        basalt::log::warn("basalt", "--prompt-weights bytes: long prompt parts read this pack's Q2_K, IQ2_XS and IQ2_S matrices from weights "
+                                    "rounded to bytes, which changes the output a little");
+    with_tiles(tiles, [&](auto c, auto dots) { mul_mat_q_load<decltype(c)::value, decltype(dots)::value>(w_rows, pointer_weights, wide); });
 }
 
 void gather_native(const void* gate, const void* up, size_t gate_bytes, const void* down, size_t d_bytes,

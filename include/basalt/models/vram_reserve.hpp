@@ -84,8 +84,8 @@ inline constexpr VramReserveDefault kMistral5Reserve = {
     "512 MiB on Mistral 5 Nano"};
 
 inline constexpr VramReserveDefault kNemotronhReserve = {
-    "nemotronh", 512, 512, "the room the expert tier never grows into: the kernels loaded at their first launch and the prompt products' pools",
-    "512 MiB on Nemotron Cascade 3"};
+    "nemotronh", 300, 300, "other programs, and the code of the kernels loaded at their first launch: every buffer is allocated before the expert tier",
+    "300 MiB on Nemotron Cascade 3"};
 
 inline constexpr VramReserveDefault kQwen35Reserve = {
     "qwen35", 0, 0, "nothing: the model's plan counts what it allocates", ""};

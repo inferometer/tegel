@@ -70,6 +70,10 @@ public:
     bool helper() const { return s_.helper; }
     int device() const { return s_.device; }
     int ring() const { return s_.parts; }        ///< the upload ring's parts beside a long chunk
+    size_t ring_part() const { return part(s_); }
+    uint64_t lent_bytes() const { return lent_bytes(s_); }
+    /// Fewer parts of the lent ring, before lend().
+    void shorten(int parts) { s_.parts = std::clamp(parts, own_parts(s_), s_.parts); }
     cudaStream_t stream() const { return s_.stream; }
 
     /// A new layer: the work launched before has run.

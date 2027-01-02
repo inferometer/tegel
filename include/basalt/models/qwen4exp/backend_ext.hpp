@@ -180,6 +180,7 @@ struct LinearPlan {
 struct LinearArgs {
     const float* x = nullptr;    ///< device [rows][in_cols] FP32
     float* out = nullptr;        ///< device [rows][out_rows] FP32
+    const LinearPlan* before = nullptr;   ///< optional: the product launched last on this stream read the same x; its rounding of x is used again where it fits
     int rows = 0;
     backend::Scratch scratch;
     backend::Stream stream;
@@ -273,6 +274,14 @@ struct HcReadArgs {
     float* lo = nullptr;             ///< device [rows][hc_lr] output
     float* rs = nullptr;             ///< device [rows][hc] output
     float* inject_out = nullptr;     ///< optional device [rows][hc] output (null on the final mixer)
+    /// Optional, where cuda::prompt_hc_sums() says so: the last routed_add() of bo_prev, which stays as it is, its sum going into R alone.
+    /// The read takes `v`, `items`, `weights`, `gate` and `bounds`, here one for every row of the read and the end of the last.
+    const struct RoutedAddArgs* sum = nullptr;
+    /// Optional, with `sum`: R stays as it is, and bo_prev with its sum goes to `kept` [rows][n_embd], for the next read of R to write both.
+    float* kept = nullptr;
+    /// Optional, where a read takes sums: what the read before kept, and its inj_prev; written to R before bo_prev is.
+    const float* bo_kept = nullptr;
+    const float* inj_kept = nullptr;
     int rows = 0;
     backend::Scratch scratch;
     backend::Stream stream;
@@ -585,6 +594,8 @@ inline constexpr uint64_t qsa_attn_scratch_bytes(int64_t rows, const QsaShape& s
     return (static_cast<uint64_t>(rows * s.n_head * tiles * qsa_attn_record(s.head_dim)) * 4ull + 255ull) & ~255ull;
 }
 
+/// A prompt call without `attn` and `attn_gated` appends the rows' K/V and computes nothing else: it takes new_k, new_v, the pools,
+/// steps and rows, and needs no q, ids, cap or scratch. The pools are then those of the full call, bit for bit.
 struct QsaAttnArgs {
     const float* q = nullptr;           ///< device [rows][n_head][head_dim] FP32 (query half, normed+rotated)
     const float* q_full = nullptr;      ///< optional device [rows][n_head][2*head_dim] (for gate; null if ungated)
@@ -720,8 +731,8 @@ struct PromptProductsArgs {
     int64_t rows = 0;    ///< the most rows of one dense product
     int64_t items = 0;   ///< the most items of one PromptExpertsArgs
     int64_t cols = 0;    ///< the most columns of a matrix
-    std::vector<std::pair<backend::QuantFormat, int64_t>> matrices;   ///< the dense matrices' formats and rows
-    std::vector<RoutedExpertsPlan> experts;                           ///< the layers' experts
+    std::vector<std::pair<backend::QuantFormat, int64_t>> matrices{}; ///< the dense matrices' formats and rows
+    std::vector<RoutedExpertsPlan> experts{};                         ///< the layers' experts
     QsaKvMode kv_mode = QsaKvMode::F16;                               ///< QsaAttnPlan's, as are fp32 and one_rounding
     bool fp32 = false;
     bool one_rounding = false;

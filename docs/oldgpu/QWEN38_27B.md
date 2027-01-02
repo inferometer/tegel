@@ -64,13 +64,20 @@ of the speed of IQ4_XS ([tensor types](TENSOR_TYPES.md)).
 The arithmetic goes by how many prompt tokens are read in one go, which is what a request adds after the cached beginning of its
 conversation; the server also stops at its checkpoints, so the last few tokens of a long prompt are often read by themselves.
 
-- Up to 64 tokens, and every generated token, are computed with FP32 products, and the bits are the same on every card,
+- Up to 64 tokens, and every generated token, are computed with FP32 products unless their inputs are rounded (`--row-inputs`,
+  below, the default on RTX 30 cards that hold the whole model), and with FP32 products the bits are the same on every card,
   wherever the layers are cut, and with or without drafting. `--row-inputs int8` is the faster form for a model that lies wholly
   on RTX 20 or RTX 30 cards: the matrices of the types IQ1 to IQ4 and Q2_K to Q6_K, the head among them, meet activations of
   8 bits, a scale every 32 values, and add up in integers
   ([40](TECHNIQUES.md#40-written-rows-in-8-bits-read-where-the-weights-lie)). It **changes the output** and is not the default:
-  it passed on chats (below) and failed on long texts. `--row-inputs int16` rounds to 16 bits instead and has no
-  accuracy test for this model yet. With MLPs in host memory or a GeForce 10 or 16 card in the run every product is FP32
+  it passed on chats (below) and failed on long texts. `--row-inputs int16` rounds to 16 bits instead, every matrix of the layers and the
+  head: on an RTX A4000 it wrote 43.6 ms a token where FP32 rows take 54.3 and `int8` 40.6 (20.1, 31.6 and 18.0 with the drafter),
+  wrote FP32's text in every timed line, and lost nothing that was found on 72 chats and on six long texts after 16,000 and 32,000
+  tokens ([46](TECHNIQUES.md#46-written-tokens-with-inputs-in-16-bits)). That run used UD-IQ3_XXS alone, a file with 70 % of its
+  matrices' bytes in the types IQ1 to IQ3. So it is the default (`auto`) only for files led by those types (UD-IQ1_S to UD-IQ3_S,
+  UD-Q2_K_XL), where every card of the run is an RTX 30 and the whole model lies on the cards; UD-Q3_K_XL (40 %), UD-IQ4_XS and the
+  Q4 to Q8 files keep FP32 until they have a run of their own, and take `int16` by the flag. It is not timed on
+  RTX 20, where `auto` stays FP32, and `--row-inputs fp32` is the way back. With MLPs in host memory or a GeForce 10 or 16 card in the run every product is FP32
   whatever the flag says. Windows of 16 copied tokens need the rounded rows on RTX 30 cards; with FP32 rows a copy window has
   the drafter's 8.
 
@@ -108,6 +115,23 @@ conversation; the server also stops at its checkpoints, so the last few tokens o
   conversations: KL divergence 0.05646 against 0.05624, bound of the difference +0.00037; first choice right 90.99 and 91.06 %,
   bound -0.18 points; the 5 conversations of 16,000 tokens and more: bound -0.00047 and -0.07 points. The gate ran on UD-IQ3_XXS:
   a type that only another file of this model holds passed the kernel test and no gate of its own.
+- The NVFP4 pack is a quantization-aware file: QUASAR trained it with weights and the inputs of every projection in 4 bits (W4A4;
+  its `config.json` names `input_activations` of 4 bits, groups of 16 values, a float8 scale each, like the weights). Basalt on the
+  newer cards reads prompts that way and writes with 16-bit activations. These cards have no product for 4-bit activations: a prompt
+  of more than 64 tokens meets the NVFP4 matrices with activations of 8 bits, a scale every 32 values (the integer products below),
+  and up to 64 tokens and every written token meet them in FP32. Both are finer than what the file was trained with.
+  `--row-inputs int8` sends the written tokens to the NVFP4 matrices in 8 bits as well (400 matrices, 49 stay FP32). It
+  **changes the output** and is off by default. Measured on two RTX A4000 at 140 W, layers split, FP16 keys and values, prompts
+  read cold, 128 tokens written, against the FP32 rows (b993340c9a02 and 5cd6b08a5833): 58.84 to 47.94 ms a token after 2,048
+  tokens, 61.42 to 50.47 after 16,384 (-18 %); with the drafter after 2,048 tokens 33.66 to 27.54 (one prompt). Its price, on 72
+  conversations whose replies are Muse's words, 9,216 rows, KL divergence to the BF16 model against the FP32 rows: 0.01342
+  against 0.01330, bound of the difference +0.00019 (limit +0.002); first choice right 95.15 and 95.27 %, bound -0.26 points
+  (limit -0.3). The 5 conversations of 16,000 tokens and more missed the limit: first choice 95.78 against 96.56 %, bound -1.14
+  points (5 rows of 640, each near a tie). The same first token as the FP32 rows in 99.44 % of the rows. It has no depth test:
+  the file needs two cards of 16 GB. `--row-inputs int16`, the default on RTX 30 cards, has no rows for NVFP4 matrices: no
+  run measured them in 16 bits. With this file the written rows are therefore FP32 by default, and each card's start line says
+  for how many of its matrices a form holds and which types its rows read (`row inputs int8 for N of M matrices, the rest FP32:
+  its rows read IQ1 to IQ3, IQ4, Q2_K to Q6_K and NVFP4`). `int8` has no rows for Q8_0, `int16` has.
 - More than 64 tokens round the activations to 8 bits for the integer products, and use FP16 tensor cores for attention and for BF16 and
   MXFP8 matrices. This holds for all of them, whatever the chunk size and wherever an MLP sits. When a GTX 10 or GTX 16 card takes part, no
   card uses the FP16 cores.
@@ -254,7 +278,7 @@ measured on other RTX cards. With this file its logits were not compared with a 
 
 ## Not there yet
 
-One conversation at a time, no images, `--kv fp16` only, no `--kv-resident`, no rope scaling, and at most two cards.
+One conversation at a time, `--kv fp16` only, no `--kv-resident`, no rope scaling, and at most two cards.
 
 `--kv int8` is refused for this model on these cards. The attention it shares with Qwen3.6-35B-A3B has 8-bit cells (codes with a scale
 for each 32 values, 272 bytes a cell instead of 512), and there they are measured
@@ -264,3 +288,28 @@ A long prompt read in one piece and the same prompt cut by the conversation cach
 the rest) have different last digits, because a long piece's rounding depends on the rows it holds. That is the server's and this runtime's
 shared code; it was measured with Qwen3.6-35B-A3B ([there](QWEN36_35B.md#on-the-real-model): mean KLD 0.00133 between the two, both level
 against llama.cpp), not with this model.
+
+## Pictures and video
+
+**Pictures: tested; video: not tested.**
+
+`--vision` with a pack that holds the model's projector (`mmproj-BF16.gguf` of the GGUF's repository,
+0.93 GB; `tools/convert/convert.py --mmproj FILE --into PACK --undo-dir DIR`). The tower's weights wait in RAM. A request's pictures are
+encoded on the first card, on every card family and without cuBLAS: in its free memory when 256 MiB more than the encoder needs are
+free, else in the end of the KV cache, whose cells of the conversation wait in RAM meanwhile and come back before the model runs; a KV
+cache smaller than the encoder's need leaves the CPU encoder. The tower's layers stream through the region, so the need follows the
+picture (about 245 MiB for 250 to 300 cells, measured below). Picture cells take the three-axis rotary positions of the release, and a saved
+conversation names its pictures, so states of a start with `--vision` and of one without do not mix. Video comes as groups of two frames
+through the same encoder.
+
+Measured on an RTX A4000 (UD-IQ3_XXS, context 32,768): three drawn pictures with known answers (counted shapes, a number and a word
+to read, the tallest of four bars) answered right in three placements each, a picture of 250 to 300 cells encoded on the card in 93 to
+95 ms with 240 to 249 MiB borrowed, and the text's logits the same bits with and without `--vision` at 4,000 and at 64 tokens. Before
+the tower's layers streamed the same pictures took 166 to 186 ms and 1,105 MiB. Not run yet: video, a saved conversation with
+pictures, the loan from the KV cache (the card had the memory free), a GTX 10 card.
+
+What the model itself misreads: a drawing of four lines of capitals and digits 64 pixels high (TEGEL / 4172 / code word: / WALNUT) in
+pictures of 400 to 640 cells was read with a digit lost and the word changed, on each of seven grids. llama.cpp (b13040, UD-Q3_K_XL,
+the same projector, on the CPU) misread the pictures of 400, 512 and 640 cells in the same way. The same drawing with letters of 128
+pixels in 800 cells, and one line with the same number in 250 cells, were read right (the second by llama.cpp too). Tegel's encoder rows for these pictures
+differ from llama.cpp's by 0.004 in the median cell and 0.10 in the worst (relative), so this is the model's reading, not the engine's.

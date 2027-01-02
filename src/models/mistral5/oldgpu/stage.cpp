@@ -304,12 +304,7 @@ bool Stage::buffers(std::string& err) {
             (!counting_ && !good(cudaMemsetAsync(chat.state, 0, state * sizeof(float), stream_), "clearing a further conversation's state", err)))
             return false;
     }
-    if (s_.window > 1) {
-        const size_t records = static_cast<size_t>(n_gdp_) * s_.window;
-        if (!(take(before_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float), "a window's state", err) && take(rec_in_, records * cc, "a window's state", err) &&
-              take(rec_conv_, records * cc, "a window's state", err) && take(rec_ab_, records * d.heads * (1 + d.n), "a window's state", err)))
-            return false;
-    }
+    if (s_.window > 1 && !take(before_, static_cast<size_t>(n_gdp_) * state_at_.block() * sizeof(float), "a window's state", err)) return false;
     if (before_ != nullptr && s_.last - s_.first < static_cast<int>(g_.blocks.size())) {
         // of two cards: a second copy set aside, so that checkpoints at two chunk ends in a row both have one. need() counts
         // it; a card that refuses it all the same goes on with one.
@@ -322,11 +317,15 @@ bool Stage::buffers(std::string& err) {
     // the attention's rows: enough scores for one row over the whole context
     score_cap_ = std::max<int64_t>(s_.context, int64_t{4} << 20);
     const int own = s_.lends ? kPiece : s_.chunk;
-    if (!(take(own_rows_, chunk_rows(nullptr, own).bytes, what, err) && take(proj_, P * widest, what, err) && take(conv_, P * cc, what, err) &&
-          take(ab_, P * d.heads * (1 + d.n), what, err) && take(mix_, P * std::max(q, static_cast<size_t>(d.out_cols())) * 2, what, err) &&
+    // what the recurrence read of a window (keep) lies in a piece's rows behind those a decoded feed uses: 32 mixers with 16 rows
+    // each need 16 rows more than a piece has, the blocks of one of two cards none
+    const size_t decoded = static_cast<size_t>(logit_rows(s_)), Q = s_.window > 1 ? std::max(P, decoded + static_cast<size_t>(n_gdp_) * s_.window) : P;
+    if (!(take(own_rows_, chunk_rows(nullptr, own).bytes, what, err) && take(proj_, Q * widest, what, err) && take(conv_, Q * cc, what, err) &&
+          take(ab_, Q * d.heads * (1 + d.n), what, err) && take(mix_, P * std::max(q, static_cast<size_t>(d.out_cols())) * 2, what, err) &&
           (counting_ || dense_.open(dense_room_, err))))
         return false;
     use_rows(chunk_rows(own_rows_, own));
+    rec_in_ = conv_ + decoded * cc, rec_conv_ = proj_ + decoded * widest, rec_ab_ = ab_ + decoded * d.heads * (1 + d.n);
     codes_ = mix_ + P * std::max(q, static_cast<size_t>(d.out_cols()));
     piece_[0].proj = proj_, piece_[0].conv = conv_, piece_[0].ab = ab_, piece_[0].mix = mix_, piece_[0].codes = codes_;
     if (n_sdsa_ > 0) {
@@ -412,8 +411,7 @@ RoutedExperts::Setup Stage::experts_setup() {
     e.log = "basalt mistral5";
     e.half_life = kUseHalfLife;
     e.max_rows = s_.chunk;
-    // the server's own copy of each conversation's state, which a checkpoint leaves by, and the drafter
-    e.later_bytes = static_cast<uint64_t>(n_gdp_) * state_at_.block() * sizeof(float) * static_cast<uint64_t>(std::max(1, s_.chats)) + drafter_bytes(false);
+    e.later_bytes = drafter_bytes(false);
     e.helper_later_bytes = drafter_bytes(true);
     if (s_.lends) e.own_rows = kPiece, e.lent_bytes = chunk_rows(nullptr, s_.chunk).bytes;
     e.full_chunks = s_.context > s_.chunk;
@@ -437,10 +435,10 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     if (!t.load(err) || !t.buffers(err)) return false;
     const RoutedExperts::Setup e = t.experts_setup();
     n.main = t.counted_.bytes() + backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0), n.helper = RoutedExperts::bytes(e, 1) + e.helper_later_bytes;
-    // what fill() keeps free for the server, and what the driver rounds each of the tier's allocations up to. One
-    // conversation whose chunks do not borrow is planned without them, as it always was: fill() takes them from the reserve
+    // the drafter, and what the driver rounds each of the tier's allocations up to. One conversation whose chunks do not
+    // borrow is planned without that, as it always was: fill() takes it from the reserve
     constexpr uint64_t kRounding = 8 * backend::WeightMemory::kPage;
-    n.main += s.lends || s.chats > 1 ? e.later_bytes + kRounding : t.drafter_bytes(false);
+    n.main += e.later_bytes + (s.lends || s.chats > 1 ? kRounding : 0);
     return true;
 }
 
@@ -472,6 +470,7 @@ bool Stage::reset(std::string& err) {
     decoded_ = 0;
     std::vector<core::DeviceRegion> r;
     running_state(r);
+    leaving_.before_write(r);
     for (const core::DeviceRegion& x : r)
         if (x.bytes > 0 && !good(cudaMemsetAsync(x.dev, 0, x.bytes, stream_), "clearing the state", err)) return false;
     return true;
@@ -572,6 +571,7 @@ bool Stage::gdp_in(const Block& b, const Piece& p, float* in_copy, const float* 
     const GdpShape& d = g_.gdp;
     const int64_t width = b.gdp_in.n_out;
     float* conv = gdp_state_ + state_at_.history_at(b.state);
+    leaving_.before_write(gdp_state_ + state_at_.scan_at(b.state), state_at_.block() * sizeof(float));   // the recurrence's part too
     if (!product(b.gdp_in, x, p.proj, rows, cores, err) ||
         !dense_.run(stream_, b.gdp_ab, x, p.ab, rows, cores, err, true))
         return false;
@@ -766,6 +766,8 @@ bool Stage::forward(int rows, int64_t pos0, bool prompt, bool cores, std::string
 bool Stage::copy_state(bool back, std::string& err) {
     std::vector<core::DeviceRegion> now;
     running_state(now);
+    if (back) leaving_.before_write(now);
+    else leaving_.before_write(before_, core::RunningState::sum(now));
     return good(basalt::oldgpu::copy_state(now, before_, back, stream_), "a window's state", err);
 }
 
@@ -773,7 +775,9 @@ bool Stage::set_aside(int copy, std::string& err) {
     const core::OnDevice on(s_.device);
     std::vector<core::DeviceRegion> now;
     running_state(now);
-    return good(basalt::oldgpu::copy_state(now, copy == 0 ? before_ : aside_, false, stream_), "a state set aside", err);
+    uint8_t* const to = copy == 0 ? before_ : aside_;
+    leaving_.before_write(to, core::RunningState::sum(now));
+    return good(basalt::oldgpu::copy_state(now, to, false, stream_), "a state set aside", err);
 }
 
 void Stage::aside_state(int copy, std::vector<core::DeviceRegion>& r) const {

@@ -139,6 +139,9 @@ struct Options : CommonOptions {
     /// --prompt-attention on an old-GPU build: how a long prompt part's attention rounds queries and softmax weights on RTX
     /// cards. fast: to FP16 once; accurate: as two FP16 halves; auto: the model's own (docs/precision/qwen4-35b-a3b.md)
     std::string prompt_attention = "auto";
+    /// --prompt-products fast on an old-GPU build: Flash-Next's long prompt parts take 8-bit rows in the dense products and
+    /// FP16 rows and weights in the BF16 ones on RTX cards (docs/precision/qwen38-flash-next.md has the price)
+    bool products_fast = false;
     /// --serve on an old-GPU build: a copy from the conversation that has held takes windows of up to N tokens, which are
     /// read as a prompt is (0 = off)
     int copy_window = model::flag_default::copy_window;

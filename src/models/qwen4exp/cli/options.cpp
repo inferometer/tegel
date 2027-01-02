@@ -22,7 +22,10 @@ std::string profile_key(const basalt::core::Json& meta) {
     const basalt::core::Json* nl = kv->get(arch->s + ".block_count");
     const basalt::core::Json* ne = kv->get(arch->s + ".expert_count");
     if (nl == nullptr || ne == nullptr || nl->type != T::Int || ne->type != T::Int || nl->neg || ne->neg) return {};
-    return arch->s + "-" + std::to_string(nl->u64()) + "x" + std::to_string(ne->u64());
+    // a pack with its MTP block counts that block among the layers and says how many such it has: the profile is the trunk's
+    const basalt::core::Json* extra = kv->get(arch->s + ".nextn_predict_layers");
+    const uint64_t drafting = extra != nullptr && extra->type == T::Int && !extra->neg && extra->u64() < nl->u64() ? extra->u64() : 0;
+    return arch->s + "-" + std::to_string(nl->u64() - drafting) + "x" + std::to_string(ne->u64());
 }
 
 std::vector<std::string> shipped_profiles(const std::string& key) {

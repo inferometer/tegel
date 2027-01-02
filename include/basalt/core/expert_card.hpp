@@ -23,7 +23,8 @@ namespace basalt::core {
 class ExpertCard {
 public:
     static constexpr int kPartExperts = 16;      ///< most of a part
-    static constexpr int kUploads = 4;           ///< experts on their way into places beside decoded tokens
+    static constexpr int kUploads = 24;          ///< experts on their way into places beside decoded tokens
+    static constexpr int kLeaving = 4;           ///< places in RAM kept free for experts that leave the card beside them and have none
 
     using Size = ExpertSize;
     struct Setup {
@@ -36,6 +37,9 @@ public:
         /// Experts that arrive in the other form than their part's are turned from the link's buffer into the part, on a
         /// stream of their own; false: copied into the part and turned there, behind the copy.
         bool straight = false;
+        /// The owner's products of decoded tokens read RAM's form, so an expert that comes out of RAM beside them keeps it; false:
+        /// it is turned to the file's behind its copy, before the place holds it.
+        bool reads_ram_form = true;
     };
     /// An expert's bytes in host memory. `pinned`: in the RAM tier, in its form there, where the card's link can read them.
     struct Source {
@@ -87,8 +91,9 @@ public:
     /// Whether place `p` holds the expert last sent there.
     bool holds(int32_t p) const { return uploads_.holds(p); }
     ExpertUploads& uploads() { return uploads_; }
-    /// uploads().start() for place `p`: its expert leaves in the form it has, and the place takes `blob` as it lies.
-    void upload(int32_t p, const uint8_t* blob, const Size& size, bool blob_ram_form, const LeavingExpert& leaving = {});
+    /// uploads().start() for place `p`: its expert leaves in the form it has, and the place takes `blob` in the form that
+    /// Setup::reads_ram_form says. `in_ram`: that is in page-locked RAM, in RAM's form, else as the file has it, which stays.
+    void upload(int32_t p, const uint8_t* blob, const Size& size, bool in_ram, const LeavingExpert& leaving = {});
 
     /// The experts of a size that a part holds.
     int fit(const Size& s) const { return static_cast<int>(std::min<size_t>(kPartExperts, s_.part_bytes / stride(s))); }

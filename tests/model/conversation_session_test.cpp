@@ -1,10 +1,13 @@
 // tests/model/conversation_session_test.cpp - the logits a prompt read hands out, over a conversation that only counts.
 #include "model/conversation_session.hpp"
 #include "model/conversation_slots.hpp"
+#include "model/window_prices.hpp"
 #include "../platform/address_limit.hpp"
 
 #include "basalt/core/conversation_memory.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -553,6 +556,10 @@ static void copies_end() {
         Copying c;
         const auto s = make_conversation_session(c, "none");
         check(s->max_lookup_window() == 16 && s->lookup_held(), "the session offers the copies' windows");
+        check(s->policy_window() == s->max_window(), "the draft policy does not choose a window that is read as a prompt");
+        Counting plain;
+        const auto same = make_conversation_session(plain, "none");
+        check(same->max_lookup_window() == same->max_window() && same->policy_window() == same->max_window(), "without a width of their own copies are as wide as drafted windows");
         // the copy says 3 where single rows say 0 and a prompt's rows 2
         check(run(c, *s, window(12, 3), -1, false) && c.cuts == 1 && kept == 6 && c.position() == 6 && picks[5] == 0,
               "a copy that ends inside a window: the token behind it comes from single rows");
@@ -1144,8 +1151,60 @@ void window_prices() {
     }
 }
 
+// The times taken at a load, kept in a file for the next one of the same.
+void kept_prices() {
+    struct Timed final : Counting {
+        int feeds = 0;
+        bool feed(const int32_t* t, int n, bool prompt) override { return ++feeds, Counting::feed(t, n, prompt); }
+    } c;
+    const std::string file = basalt::platform::temp_dir() + "/basalt_window_prices_" + std::to_string(basalt::platform::process_id());
+    const auto text = [&](const char* mode, const std::string& put) {
+        std::string all(4096, '\0');
+        std::FILE* f = basalt::platform::open_file_utf8(file, mode);
+        if (f == nullptr) return std::string();
+        if (put.empty()) all.resize(std::fread(all.data(), 1, all.size(), f));
+        else std::fwrite(put.data(), 1, put.size(), f), all = put;
+        std::fclose(f);
+        return all;
+    };
+    WindowPrices first, p;
+    check(window_prices(c, 4, "", "one", first) && c.feeds > 0 && !first.kept && first.check.size() == 4 && c.position() == 0, "without a file the windows are timed");
+    first.check = {10.0, 12.5, 13.0, 20.25}, first.draft = 3.5;
+    check(!read_prices(file, "one", 4, p) && write_prices(file, "one", first), "a file is made where there is none");
+    c.feeds = 0;
+    check(window_prices(c, 4, file, "one", p) && c.feeds == 0 && p.kept && p.check == first.check && p.draft == 3.5, "a second start of the same reads them and feeds nothing");
+    check(window_prices(c, 4, file, "two", p) && c.feeds > 0 && p.kept, "another card, limit, placement or program times them again");
+    check(read_prices(file, "one", 4, p) && p.check == first.check && read_prices(file, "two", 4, p), "and both stand in the file");
+    // what the model learned beside the prices
+    int filled = 0, taken = 0;
+    const auto learned = [&](std::vector<double>& more, bool read) {
+        if (read) return more == std::vector<double>{0.0, 7.25} && ++taken > 0;
+        return more = {0.0, 7.25}, ++filled > 0;
+    };
+    c.feeds = 0;
+    check(window_prices(c, 4, file, "two", p, learned) && c.feeds > 0 && filled == 1 && taken == 0, "a line without the model's own numbers is timed again");
+    c.feeds = 0;
+    check(window_prices(c, 4, file, "two", p, learned) && c.feeds == 0 && filled == 1 && taken == 1 && p.check.size() == 4, "and then has them");
+    check(!read_prices(file, "one", 5, p), "a table of other widths is none");
+    std::string all = text("rb", "");
+    all[all.find("12.5 ")] = '9';
+    text("wb", all);
+    check(!read_prices(file, "one", 4, p) && read_prices(file, "two", 4, p), "a damaged line is none, the others stay");
+    text("wb", all.substr(0, all.size() - 9));
+    check(!read_prices(file, "two", 4, p), "nor is one cut short");
+    text("wb", "something else\n");
+    c.feeds = 0;
+    check(window_prices(c, 4, file, "one", p) && c.feeds > 0 && read_prices(file, "one", 4, p), "a file of something else is replaced");
+    for (int i = 0; i < kKeptLines; ++i) write_prices(file, "of " + std::to_string(i), first);
+    check(!read_prices(file, "one", 4, p) && read_prices(file, "of 0", 4, p) && read_prices(file, "of " + std::to_string(kKeptLines - 1), 4, p), "the oldest makes room");
+    basalt::platform::remove_file(file);
+    p = {};
+    check(window_prices(c, 4, file + "/no/folder", "one", p) && !p.kept && p.check.size() == 4, "where nothing can be written they are timed all the same");
+}
+
 int main() {
     window_prices();
+    kept_prices();
     pictures();
     refusals();
     copies_end();

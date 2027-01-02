@@ -292,6 +292,65 @@ listed tokens' rows on the card: the whole codebooks stay in pinned host memory,
 values, so the same drafts). It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
 
+### Several chats at once on GTX 10 to RTX 30 cards
+
+The old-GPU runtime runs one request at a time unless a server gets `--max-running N`; the others wait in line. With it, N chats
+have their recurrent state on the cards and can write at the same time. It is not a default: every further chat takes
+room from the experts, also while one chat writes alone.
+
+- **How they run:** chats that write at the same time go through the weights together, a token of each in a pass, up to 8 a
+  pass. The products, the experts and the output run once for all rows, the recurrent layers and the attention for each chat on its
+  own memory. A prompt is read in one piece, and the others wait for it.
+- **Drafts:** with the block drafter or lookup, each chat drafts from its own text, and a chat that writes alone drafts as without the flag.
+  Where several write, they share a pass with a token of each, and a chat's drafted window runs alone, before or after it, only where its
+  tokens cost less than the chat's row in the shared pass: by the times this server measured of both, and by how many of the
+  drafts are likely to hold. That is mostly a chat that writes existing text out again. The drafter rests for a chat whose windows do not save
+  more time than it takes, and tries again after 32 windows, then 64, up to 512. With `--reproducible`, which goes by no
+  time, every chat has its drafted window. The draft layer as a pack of its own (`--mtp-only`),
+  `--copy-window` and `--vision` work with one chat only: the start refuses them with `--max-running` 2 or more.
+- **Same output:** the texts, and the logits of every written token, are those of the same chats one after the other without the flag, and
+  without drafts. Checked at commit 7e71c0cbb with UD-IQ4_XS and `--kv fp16` on an RTX 3070, an RTX 2070 SUPER, both together and a GTX
+  1080: up to 8 chats at once, more chats than slots, chats that begin, end and leave while others write, and chats that wait in RAM
+  between two turns; not every case on every card. One chat without the flag, with the drafter, has the logits it had before this was built.
+- **Memory:** on an RTX 3070 at 32,768 tokens of context a further chat takes about 116 of the 2,821 experts off the card (188 MiB), with the
+  drafter about 125 (204 MiB). The chats' K/V together has one context's room: past that a chat that is not running waits in RAM.
+
+Writing speed of all chats together, in tok/s. Without drafts, 256 tokens each after prompts of 1,127 to 2,553 tokens, each chat from
+a page of text, two starts a side (commit 9a5c88b39 against c8917cf9e, where chats took turns):
+
+| Cards | Chats | In turn | Together |
+|---|---|---|---|
+| RTX 3070 (220 W) | 1 | 86.4 | 86.5 |
+| RTX 3070 (220 W) | 2 | 87.0 | 129.1 |
+| RTX 3070 (220 W) | 4 | 83.4 | 156.4 |
+| RTX 3070 (220 W) | 8 | 75.4 | 152.0 |
+| RTX 3070 + RTX 2070 SUPER (220 W, 240 W) | 1 | 101.8 | 101.7 |
+| RTX 3070 + RTX 2070 SUPER (220 W, 240 W) | 2 | 102.0 | 149.7 |
+| RTX 3070 + RTX 2070 SUPER (220 W, 240 W) | 4 | 102.1 | 194.5 |
+| RTX 3070 + RTX 2070 SUPER (220 W, 240 W) | 8 | 100.6 | 218.2 |
+
+Four tasks of a coding day (a test program for a class, a file written out again with changes, an introduction in prose, a question about
+a text), 384 tokens each after prompts of 3,971, 773, 3,502 and 3,674
+tokens, two starts a side at commit 7e71c0cbb, each task's text the same on every start of the same cards. "One by
+one" is one chat after the other on a server without the flag, with the drafter and lookup:
+
+| Cards | Chats at once | No drafts | With the drafter and lookup |
+|---|---|---|---|
+| RTX 3070 (220 W) | one by one | | 117.9, 118.6 |
+| RTX 3070 (220 W) | one by one, `--max-running 4` | | 111.4, 111.6 |
+| RTX 3070 (220 W) | 2: test program, file | 105.7, 105.0 | 127.5, 129.0 |
+| RTX 3070 (220 W) | 2: prose, question | 132.8, 132.5 | 123.7, 122.3 |
+| RTX 3070 (220 W) | 4 | 121.8, 123.3 | 117.4, 116.8 |
+| RTX 3070 + RTX 2070 SUPER (220 W, 240 W) | one by one | | 138.9, 140.0 |
+| RTX 3070 + RTX 2070 SUPER (220 W, 240 W) | one by one, `--max-running 4` | | 139.5, 139.3 |
+| RTX 3070 + RTX 2070 SUPER (220 W, 240 W) | 2: test program, file | 147.5, 146.9 | 157.3, 152.1 |
+| RTX 3070 + RTX 2070 SUPER (220 W, 240 W) | 2: prose, question | 149.2, 148.9 | 145.2, 146.8 |
+| RTX 3070 + RTX 2070 SUPER (220 W, 240 W) | 4 | 186.2, 186.0 | 182.5, 181.6 |
+
+So on two cards several chats at once write a third more in all than one after the other. On one 8 GB card with the drafter four
+chats at once write no more than one after the other: there the gain is that nobody waits in line. Where drafts do not pay, the
+drafter costs 1 to 8 %: it takes the place of 174 of the 2,821 experts on the RTX 3070 with two chats.
+
 ## Speed
 
 Decode windows run the experts on the card with 16-bit activations on the tensor-core tiles, with or without experts spilled,

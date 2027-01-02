@@ -5,6 +5,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/log.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/json_scan.hpp"
@@ -12,6 +13,9 @@
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
 #include "models/hy4flash/meta.hpp"
 #include "models/hy4flash/model.hpp"
+#if defined(BASALT_TEGEL_OLDGPU)
+#include "models/hy4flash/oldgpu/model.hpp"
+#endif
 
 #include <string_view>
 
@@ -91,11 +95,32 @@ public:
     const char* arch() const override { return kArch; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
+#if defined(BASALT_TEGEL_OLDGPU)   // sm_61, sm_75, sm_86: Tegel's runtime (src/models/hy4flash/oldgpu)
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<oldgpu::Model>(); }
+    bool before_sm80() const override { return true; }
+    std::vector<model::Flag> unread_flags() const override {
+        using F = model::Flag;
+        // one conversation at a time; the prompt chunk is the layout's (lay.hpp), not --diag-rows
+        return {F::max_running, F::resident_budget_gib, F::diag_rows};
+    }
+    bool shares_prompt_experts() const override { return true; }
+#else
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Hy4Model>(); }
+#endif
+
+    std::string profile_key_override(const core::Json& meta, const std::string& given_key) const override {
+        // a pack made from a GGUF carries the architecture under the GGUF's name of it
+        const std::string base_key = given_key == "hy_v4_flash-42x512" ? "hy4flash-42x512" : given_key;
+        if (base_key != "hy4flash-42x512") return base_key;
+        const core::Json* hc = meta.get("hf_config");
+        const core::Json* rank = hc ? hc->get("dfly_logit_correction_rank") : nullptr;
+        if (rank && rank->is_number() && rank->i64() == 128) return "hy41flash-42x512";
+        return base_key;
+    }
 
     // the routing order of the experts: decode routing over prose, code, conversation, structured output and agent turns
     std::vector<std::string> shipped_profiles(const std::string& key) const override {
-        if (key != "hy4flash-42x512") return {};
+        if (key != "hy4flash-42x512" && key != "hy41flash-42x512") return {};
         return {key + ".prof"};
     }
 
@@ -116,6 +141,13 @@ public:
     }
 
     PreTokenizer pretokenizer() const override { return {"hy_v4", pretok_hy4}; }
+#if defined(BASALT_TEGEL_OLDGPU)
+    int max_slots() const override { return 1; }
+    program::GpuModes gpu_modes() const override { return {2, 2, 0, true, false, true}; }   // peer: the second card holds and computes experts; split: the later layers
+    void plan_memory(const model::MemoryAsk&, model::MemoryPlan& out) const override { out.reason = "hy4flash: no dry run for this card's runtime"; }
+    // the sparse layers' latent rows: FP16 as the checkpoint has no K/V rounding; fp8 is vLLM's serving row, a flag
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}}; }
+#else
     int max_slots() const override { return kBatchRows; }   // one row each of a batch window
     // the latent caches and the slots' state back from each card's KV pool (--kv-pool full|N holds a floor of it)
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
@@ -127,6 +159,12 @@ public:
     // --kv (the sparse layers' latent rows, fp16 by default, fp8 or f32), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's
 
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"f32"}}; }
+#endif
+
+    // --prefill: the longest prompt chunk, on the old-card runtime
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue&, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
+        return row.id == model::Flag::prefill && model::read_prompt_chunk(row, args, o.prompt_chunk, code);
+    }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt hy4flash")) return code;
@@ -134,7 +172,9 @@ public:
             basalt::log::error("basalt hy4flash", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
             return 2;
         }
+#if !defined(BASALT_TEGEL_OLDGPU)   // the old-card runtime has no drafter yet
         dfly_finish_flags(o);
+#endif
         int top_k = 0;
         if (o.route.tail_skip != 0 || o.route.prior != 0.0f) {   // the routed experts per token, from the pack
             core::ModelFile file;

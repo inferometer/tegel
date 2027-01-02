@@ -24,9 +24,8 @@ public:
     ~Drafter();
     /// Maps the file and checks it against the model.
     bool find(const std::string& path, const Pack& pack, std::string& err);
-    /// What it takes on its card, with prompt chunks of up to `chunk` rows and a copy of its context for
-    /// each of `chats` conversations' checkpoints; `context_bytes`: such a copy's.
-    bool need(int chunk, int64_t context, int chats, uint64_t& bytes, uint64_t& context_bytes, std::string& err);
+    /// What it takes on its card, with prompt chunks of up to `chunk` rows; `context_bytes`: its context's part of a saved state.
+    bool need(int chunk, int64_t context, uint64_t& bytes, uint64_t& context_bytes, std::string& err);
     /// On card `device`, that of `last`, the stage with the last block, or its helper; `file`: the model's pack in host memory.
     bool open(const Stage& last, int device, const uint8_t* file, int chunk, int64_t context, bool half_cores, std::string& err);
 
@@ -91,6 +90,8 @@ private:
     bool half_cores_ = false;
     int device_ = 0;
     bool apart_ = false;                  ///< on the helper, not on the last stage's card
+    core::LeavingState* leaving_ = nullptr;   ///< the last stage's, or on the helper this one's own
+    mutable core::LeavingState own_leaving_;
     cudaStream_t stream_ = nullptr;       ///< the last stage's, or apart from it one of its own
     cudaEvent_t given_[2] = {}, taken_[2] = {};   ///< apart: by slot, a forward's taps lie in host memory, and are read there
     int turn_ = 0;                        ///< apart: the next forward's slot

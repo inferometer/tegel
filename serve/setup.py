@@ -240,6 +240,8 @@ class Setup:
             if answer is None and (no := table.refused(self.model, self.report, settings)):
                 raise SetupError(words.verdict(no))
         settings |= self._chats_kept(chats)
+        if "ram-reserve-mib" not in settings and (leave := self._chosen(preset)["ram-left"]) != 2048:    # a desktop's share; the program's own default needs no line
+            settings["ram-reserve-mib"] = leave
         if self.config.exists():
             if existing not in ("replace", "beside"):
                 raise ConfigExists(words.config_exists(str(self.config), "")["text"])
@@ -501,7 +503,16 @@ class Setup:
         return plan.ask(self.engine_bin, self._named(self._pack()), settings, self.config.parent, self.report)
 
     def _presets(self) -> list[dict]:
-        return table.confirmed(self.model, self.report, table.presets(self.model, self.report), self._answers)
+        """The choices of settings, each with `ram-left`: the MiB of RAM its start leaves to other programs (--ram-reserve-mib)."""
+        offered = table.confirmed(self.model, self.report, table.presets(self.model, self.report), self._answers)
+        return [{**p, "ram-left": table.ram_reserve(self.report, p["fit"])} for p in offered]
+
+    def _chosen(self, preset: str) -> dict:
+        presets = self._presets()
+        found = presets[0] if preset == OWN else next((p for p in presets if p["id"] == preset), None)
+        if found is None:
+            raise SetupError("there is no such choice of settings")
+        return found
 
     def _download(self, part: dict) -> None:
         source = part["source"]
@@ -604,10 +615,7 @@ class Setup:
         self.state = RUNNING
 
     def _settings(self, preset: str) -> dict:
-        presets = self._presets()
-        found = presets[0] if preset == OWN else next((p for p in presets if p["id"] == preset), None)
-        if found is None:
-            raise SetupError("there is no such choice of settings")
+        found = self._chosen(preset)
         drafter = self.model.get("drafter", {}).get("on" if self.drafts else "off", {})
         drafter = {k: self._named(self.models_dir / v) if k == "mtp" else v for k, v in drafter.items()}
         return {**found["settings"], **drafter, **({"vision": "dynamic"} if self.pictures else {}), "port": self.port}

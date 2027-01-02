@@ -95,6 +95,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::short_read: o.short_read = value.number; break;
     case Flag::row_inputs: o.row_inputs = text; break;
     case Flag::prompt_attention: o.prompt_attention = text; break;
+    case Flag::prompt_products: o.products_fast = text == "fast"; break;
     case Flag::copy_window: o.copy_window = (int) value.number; break;
     case Flag::side_queues: o.side_queues = text; break;
     case Flag::drafter: o.drafter = text; break;

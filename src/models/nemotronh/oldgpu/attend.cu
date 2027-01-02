@@ -1,5 +1,5 @@
 // src/models/nemotronh/oldgpu/attend.cu - the attention without positions: a decoded row's keys divided over blocks, and a
-// long prompt chunk's rows on the FP16 tensor cores; see kernels.hpp.
+// long prompt's rows in FP32 or on the FP16 tensor cores; see kernels.hpp.
 #include "models/nemotronh/oldgpu/kernels.hpp"
 
 #include "backend/common/expert_math.hpp"
@@ -7,6 +7,8 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+
+#include <cfloat>
 
 namespace basalt::models::nemotronh::oldgpu {
 namespace {
@@ -160,6 +162,173 @@ __global__ void merge_kernel(int64_t pos0, int kv_heads, int parts, const Part* 
 }
 
 int parts_of(int64_t keys) { return static_cast<int>((keys + kKeysPart - 1) / kKeysPart); }
+
+// ---- a long prompt's rows, FP32 ----------------------------------------------------------------------------------------
+
+constexpr int kStepRows = 4;   ///< rows a block takes, which share the reads of the cells
+constexpr int kStepKeys = 32;  ///< keys a step takes
+constexpr int kStepBlocks = 2; ///< blocks a processor holds: its registers' worth, and on sm_75 all its 64 KiB of shared memory
+
+struct Sum {
+    __device__ __forceinline__ float operator()(float a, float b) const { return a + b; }
+};
+struct Most {
+    __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); }
+};
+
+/// The eight halves at `from`.
+__device__ __forceinline__ void eight(const uint16_t* from, float (&x)[8]) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(from);
+    const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 y = __half22float2(*reinterpret_cast<const __half2*>(&w[i]));
+        x[2 * i] = y.x, x[2 * i + 1] = y.y;
+    }
+}
+__device__ __forceinline__ void eight(const float* from, float (&x)[8]) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float4 y = reinterpret_cast<const float4*>(from)[i];
+        x[4 * i] = y.x, x[4 * i + 1] = y.y, x[4 * i + 2] = y.z, x[4 * i + 3] = y.w;
+    }
+}
+
+/// Folds N values over 2 O neighbouring lanes, each into its own 2 O / N of them: lane l ends with value l N / (2 O) in v[0].
+/// A lane's v[i] is value i ^ (l N / (2 O)) from the start, so that none has to choose what it sends.
+template <int N, int O, class F>
+__device__ __forceinline__ void fold_turned(float* v, F f) {
+    if constexpr (N > 1) {
+#pragma unroll
+        for (int i = 0; i < N / 2; ++i) v[i] = f(v[i], __shfl_xor_sync(0xffffffffu, v[i + N / 2], O));
+        fold_turned<N / 2, O / 2>(v, f);
+    } else if constexpr (O > 0) {
+        v[0] = f(v[0], __shfl_xor_sync(0xffffffffu, v[0], O));
+        fold_turned<1, O / 2>(v, f);
+    }
+}
+
+/// A block walks the keys for kStepRows rows of one KV head, two warps a row, and what a product needs over and over stays
+/// in registers: the first warp's queries, eight heads by eight values a lane, and the second's sums of the values. While
+/// the first multiplies a step's keys, the second makes the softmax weights of the step before and adds its values: about as
+/// much work. A key a row does not see weighs exactly zero, so a row's bits do not depend on the rows beside it; the
+/// exponential is of FMAs, so every card has them.
+__global__ void __launch_bounds__(64 * kStepRows, kStepBlocks) walk_kernel(const float* __restrict__ q, int kv_heads, int pos0, int rows, const uint16_t* __restrict__ kv, float* __restrict__ out) {
+    constexpr int N = kStepKeys, kMine = N * kDim / (64 * kStepRows * 4);   // reads of four halves a thread stages
+    static_assert(N == 32 && kHeads == 16 && kStepRows == 4, "in the softmax a lane is a key");
+    __shared__ __align__(16) uint16_t keys[N][kDim], values[N][kDim];
+    __shared__ __align__(16) float p[2][kStepRows][N][kHeads];   // the scores of a step, the weights of the one before
+    static_assert(sizeof(keys) + sizeof(values) + sizeof(p) == 65536 / kStepBlocks);
+    // the four first warps before the four second ones: every scheduler of a processor has one of each
+    const int t = threadIdx.x, lane = t & 31, row = t >> 5 & 3, half = lane >> 4 << 3, dims = (lane & 15) * 8;
+    const bool adds = t >> 7;
+    const int g = blockIdx.x, r0 = blockIdx.y * kStepRows, r = min(r0 + row, rows - 1), own = pos0 + r;
+    const int last = pos0 + min(r0 + kStepRows, rows) - 1, steps = last / N + 1;
+    const size_t head = (static_cast<size_t>(r) * kv_heads + g) * kHeads + half;
+    float m[8][8];   // [head][value]: a first warp's queries, head h ^ (lane & 7) for the fold; a second's sums
+    if (adds) {
+#pragma unroll
+        for (int h = 0; h < 8; ++h)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) m[h][i] = 0.0f;
+    } else {
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            eight(q + (head + (h ^ (lane & 7))) * kDim + dims, m[h]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) m[h][i] *= kScale;
+        }
+    }
+    const size_t cell = static_cast<size_t>(kv_heads) * 2 * kDim;
+    const int key = t * kMine * 4 / kDim, at = t * kMine * 4 % kDim;
+    uint2 next_keys[kMine], next_values[kMine];   // read from the cache a step ahead
+    const auto read = [&](uint2 (&x)[kMine], int s, int from) {
+        const uint2* c = reinterpret_cast<const uint2*>(kv + static_cast<size_t>(min(s * N + key, last)) * cell + static_cast<size_t>(g) * 2 * kDim + from + at);
+#pragma unroll
+        for (int i = 0; i < kMine; ++i) x[i] = c[i];
+    };
+    float top = -FLT_MAX, all = 0.0f;   // a second warp's, of head lane / 2: the largest score and the sum of the weights
+    read(next_keys, 0, 0);
+    for (int s = 0; s <= steps; ++s) {
+        if (s < steps)
+#pragma unroll
+            for (int i = 0; i < kMine; ++i) reinterpret_cast<uint2*>(keys[key] + at)[i] = next_keys[i];
+        if (s > 0)
+#pragma unroll
+            for (int i = 0; i < kMine; ++i) reinterpret_cast<uint2*>(values[key] + at)[i] = next_values[i];
+        __syncthreads();
+        if (s + 1 < steps) read(next_keys, s + 1, 0);
+        if (s < steps) read(next_values, s, kDim);
+        if (!adds && s < steps) {
+            const int odd = lane >> 3 & 1;
+#pragma unroll 1   // by two it is no faster
+            for (int k = 0; k < N; k += 2) {
+                float v[16];   // [key][head]
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    float x[8];
+                    eight(keys[k + (c ^ odd)] + dims, x);
+#pragma unroll
+                    for (int h = 0; h < 8; ++h) {
+                        float y = m[h][0] * x[0];
+#pragma unroll
+                        for (int i = 1; i < 8; ++i) y = fmaf(m[h][i], x[i], y);
+                        v[8 * c + h] = y;
+                    }
+                }
+                fold_turned<16, 8>(v, Sum());
+                p[s & 1][row][k + odd][(half + (lane & 7)) ^ (k + odd) >> 1] = v[0];   // turned for the softmax's folds
+            }
+        } else if (adds && s > 0) {
+            float (&w)[N][kHeads] = p[~s & 1][row];
+            float fade;   // what a step's larger maximum leaves of the sums before it
+            {   // the softmax: a lane a key, in x[i] and y[i] of head i ^ turn; two lanes end with a head
+                const int turn = lane >> 1;
+                const bool sees = (s - 1) * N + lane <= own;
+                float x[kHeads], y[kHeads];
+#pragma unroll
+                for (int h = 0; h < kHeads; h += 8) eight(w[lane] + h, *reinterpret_cast<float (*)[8]>(x + h));
+#pragma unroll
+                for (int h = 0; h < kHeads; ++h) y[h] = x[h] = sees ? x[h] : -FLT_MAX;
+                fold_turned<kHeads, 16>(y, Most());
+                const float high = fmaxf(top, y[0]);
+                fade = exp_below(top - high);
+                top = high;
+#pragma unroll
+                for (int h = 0; h < kHeads; ++h) {
+                    const float its = h ? __shfl_xor_sync(0xffffffffu, high, 2 * h) : high;
+                    w[lane][h ^ turn] = y[h] = sees ? exp_below(x[h] - its) : 0.0f;
+                }
+                fold_turned<kHeads, 16>(y, Sum());
+                all = fmaf(all, fade, y[0]);
+            }
+            __syncwarp();
+#pragma unroll
+            for (int h = 0; h < 8; ++h) {
+                const float by = __shfl_sync(0xffffffffu, fade, 2 * (half + h));
+#pragma unroll
+                for (int i = 0; i < 8; ++i) m[h][i] *= by;
+            }
+#pragma unroll 2
+            for (int k = 0; k < N; ++k) {
+                float x[8], y[8];
+                eight(w[k] + half, y), eight(values[k] + dims, x);
+#pragma unroll
+                for (int h = 0; h < 8; ++h)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) m[h][i] = fmaf(y[h], x[i], m[h][i]);
+            }
+        }
+        __syncthreads();
+    }
+    if (!adds || r0 + row >= rows) return;
+#pragma unroll
+    for (int h = 0; h < 8; ++h) {
+        const float sum = __shfl_sync(0xffffffffu, all, 2 * (half + h));
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out[(head + h) * kDim + dims + i] = m[h][i] / sum;
+    }
+}
 
 // ---- a long chunk's rows, FP16 tensor cores ---------------------------------------------------------------------------
 
@@ -343,6 +512,20 @@ void attend_prompt(const float* q, int kv_heads, int64_t pos0, int rows, const u
     const dim3 grid(static_cast<unsigned>(kv_heads), static_cast<unsigned>((rows + kWarps - 1) / kWarps));
     prompt_kernel<<<grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(q, kv_heads, pos0, rows, kv, out);
     launched("attend_prompt");
+}
+
+void attend_prompt_fp32(const float* q, int kv_heads, int64_t pos0, int rows, const uint16_t* kv, float* out, void* stream) {
+    if (rows <= 0) return;
+    const dim3 grid(static_cast<unsigned>(kv_heads), static_cast<unsigned>((rows + kStepRows - 1) / kStepRows));
+    walk_kernel<<<grid, 64 * kStepRows, 0, static_cast<cudaStream_t>(stream)>>>(q, kv_heads, static_cast<int>(pos0), rows, kv, out);
+    launched("attend_prompt_fp32");
+}
+
+int attend_prompt_fp32_rows(int most, int kv_heads, int device) {
+    int processors = 1;
+    cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device);
+    const int blocks = most / kStepRows * kv_heads, round = processors * kStepBlocks;
+    return blocks < round ? most : blocks / round * round / kv_heads * kStepRows;
 }
 
 int compute_capability(int device) {

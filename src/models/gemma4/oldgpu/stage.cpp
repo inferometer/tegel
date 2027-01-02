@@ -113,7 +113,7 @@ bool Stage::load(std::string& err) {
     for (int i = s_.first; i < s_.last; ++i) {
         const std::string b = "blk." + std::to_string(i) + ".";
         Layer l;
-        l.sh = g_.shape(i);
+        l.sh = g_.shape(i), l.at = layers_.size();
         const int64_t qd = static_cast<int64_t>(l.sh.n_head) * l.sh.hd, kd = static_cast<int64_t>(l.sh.n_kv) * l.sh.hd;
         const auto m = [&](const char* name, int64_t n_out, int64_t n_in, Matrix& to) { return mem_.matrix(pack_, b + name + ".weight", n_out, n_in, to, err); };
         const auto n = [&](const char* name, int64_t count, const float*& to) { return f32(b + name + ".weight", count, to, err); };
@@ -160,38 +160,47 @@ bool Stage::buffers(std::string& err) {
     if (window && !rope(g_.hd_swa, g_.hd_swa / 2, g_.rope_base_swa, rope_window_, err)) return false;
     if (full && !rope(g_.hd_full, static_cast<int>(g_.partial_rotary * static_cast<float>(g_.hd_full) / 2.0f), g_.rope_base, rope_full_, err)) return false;
     const bool grows = n_moe_ > 0;   // the full layers' cells take the experts' last places as the conversation grows
-    for (Layer& l : layers_) {
-        const size_t cell = static_cast<size_t>(l.sh.n_kv) * l.sh.hd;
-        l.rope = l.sh.window > 0 ? rope_window_ : rope_full_;
-        if (l.sh.window > 0) {
-            const int64_t cap = l.sh.window + kRingPast;
-            if (!mem_.cells(l.kv, cap, cell, err)) return false;
-            ring_bytes_ += 4 * static_cast<uint64_t>(cap) * cell;
-            continue;
-        }
-        l.kv.cap = kv_positions_;
-        for (void** c : {&l.kv.k, &l.kv.v}) {
-            if (c == &l.kv.k && l.sh.one) continue;
-            const uint64_t bytes = static_cast<uint64_t>(kv_positions_) * cell * 2;
-            whole_kv_bytes_ += bytes;
-            if (grows && mem_.counting) {
-                counted_kv_ += (bytes + kPage - 1) / kPage * kPage;
-                counted_kv_start_ += (static_cast<uint64_t>(std::min(basalt::oldgpu::kKvStep, kv_positions_)) * cell * 2 + kPage - 1) / kPage * kPage;
-            } else if (grows) {
-                if ((*c = kv_.add(cell * 2, kv_positions_, err)) == nullptr) return false;
-            } else {
-                uint16_t* whole = nullptr;
-                if (!mem_.take(whole, bytes / 2, "the KV cache", err)) return false;
-                *c = whole;
+    const int64_t at_start = std::min(basalt::oldgpu::kKvStep, kv_positions_);
+    for (Layer& l : layers_) l.rope = l.sh.window > 0 ? rope_window_ : rope_full_;
+    chats_.resize(static_cast<size_t>(std::max(1, s_.chats)));
+    for (std::unique_ptr<Chat>& mine : chats_) {
+        mine = std::make_unique<Chat>();
+        mine->cells.resize(layers_.size());
+        ring_bytes_ = whole_kv_bytes_ = counted_kv_ = counted_kv_start_ = 0;
+        for (const Layer& l : layers_) {
+            Cells& kv = mine->cells[l.at];
+            const size_t cell = static_cast<size_t>(l.sh.n_kv) * l.sh.hd;
+            if (l.sh.window > 0) {
+                const int64_t cap = l.sh.window + kRingPast;
+                if (!mem_.cells(kv, cap, cell, err)) return false;
+                ring_bytes_ += 4 * static_cast<uint64_t>(cap) * cell;
+                continue;
+            }
+            kv.cap = kv_positions_;
+            for (void** c : {&kv.k, &kv.v}) {
+                if (c == &kv.k && l.sh.one) continue;
+                const uint64_t bytes = static_cast<uint64_t>(kv_positions_) * cell * 2;
+                whole_kv_bytes_ += bytes;
+                if (grows && mem_.counting) {
+                    counted_kv_ += (bytes + kPage - 1) / kPage * kPage;
+                    counted_kv_start_ += (static_cast<uint64_t>(at_start) * cell * 2 + kPage - 1) / kPage * kPage;
+                } else if (grows) {
+                    if ((*c = mine->kv.add(cell * 2, kv_positions_, err)) == nullptr) return false;
+                } else {
+                    uint16_t* whole = nullptr;
+                    if (!mem_.take(whole, bytes / 2, "the KV cache", err)) return false;
+                    *c = whole;
+                }
             }
         }
     }
-    if (!kv_.empty()) {
+    if (!chat().kv.empty()) {   // all of them alike
         kv_pool_.pool.set_budget(UINT64_MAX);
         std::string none;
         bool refused = false;
         (void) kv_pool_.open_reservoir(none);   // without virtual memory the caches are whole from the start
-        if (!kv_.back(std::min(basalt::oldgpu::kKvStep, kv_positions_), kv_pool_, stream_, refused, err)) return false;
+        for (const std::unique_ptr<Chat>& mine : chats_)
+            if (!mine->kv.back(at_start, kv_pool_, stream_, refused, err)) return false;
     }
     if (!(mem_.take(q_, P * qd, what, err) && mem_.take(qp_, P * qd, what, err) && mem_.take(k_, P * kd, what, err) && mem_.take(v_, P * kd, what, err) &&
           mem_.take(gate_, P * static_cast<size_t>(g_.n_ff), what, err) && mem_.take(up_, P * static_cast<size_t>(g_.n_ff), what, err) &&
@@ -199,7 +208,7 @@ bool Stage::buffers(std::string& err) {
         return false;
     if (head_.w != nullptr || (mem_.counting && s_.last == g_.n_layers)) {
         const size_t listed = static_cast<size_t>(basalt::oldgpu::top_room(basalt::oldgpu::kMostTop));
-        if (!mem_.take(logits_, static_cast<size_t>(s_.window) * static_cast<size_t>(g_.n_vocab), "the logits", err) || !mem_.take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) ||
+        if (!mem_.take(logits_, static_cast<size_t>(std::max(s_.window, s_.chats)) * static_cast<size_t>(g_.n_vocab), "the logits", err) || !mem_.take_host(logits_h_, static_cast<size_t>(g_.n_vocab), err) ||
             !mem_.take(list_.scratch, static_cast<size_t>(basalt::oldgpu::kTopScratch), "the logits", err) || !mem_.take(list_.card, listed, "the logits", err) ||
             !mem_.take_host(list_.host, listed, err))
             return false;
@@ -257,7 +266,6 @@ bool Stage::experts_setup(RoutedExperts::Setup& e, std::string& err) {
     e.log = "basalt gemma4";
     e.max_rows = s_.chunk;
     e.ring = s_.ring;
-    e.later_bytes = ring_bytes_;             // the server's own copy of the rings, which a checkpoint leaves by
     e.rounds = s_.least_cc >= prefill::mmq::kLeastCc;
     e.full_chunks = s_.context > s_.chunk;
     e.device = s_.device;
@@ -284,13 +292,13 @@ bool Stage::need(const Setup& s, Need& n, std::string& err) {
     if (!t.buffers(err)) return false;
     RoutedExperts::Setup e;
     if (!t.experts_setup(e, err)) return false;
-    const uint64_t rings = t.ring_bytes_, whole = t.n_moe_ > 0 ? 0 : t.whole_kv_bytes_;   // what take() counted of the K/V
-    n.kv = rings + whole + t.counted_kv_;
-    n.kv_start = rings + whole + t.counted_kv_start_;
-    n.kv_token = t.kv_positions_ > 0 ? t.whole_kv_bytes_ / static_cast<uint64_t>(t.kv_positions_) : 0;
-    n.buffers = t.mem_.counted() - n.weights - rings - whole + t.mem_.room.bytes() + t.chunk_rows(nullptr, t.lends_ ? kPiece : s.chunk).bytes +
+    const uint64_t chats = t.chats_.size(), taken = chats * (t.ring_bytes_ + (t.n_moe_ > 0 ? 0 : t.whole_kv_bytes_));   // what take() counted of the K/V
+    // the caches that grow share one whole context's room, beside a first step each (RoutedExperts::hold_kv)
+    n.kv = taken + t.counted_kv_ + (chats - 1) * t.counted_kv_start_;
+    n.kv_start = taken + chats * t.counted_kv_start_;
+    n.kv_token = t.kv_positions_ > 0 ? (t.n_moe_ > 0 ? 1 : chats) * t.whole_kv_bytes_ / static_cast<uint64_t>(t.kv_positions_) : 0;
+    n.buffers = t.mem_.counted() - n.weights - taken + t.mem_.room.bytes() + t.chunk_rows(nullptr, t.lends_ ? kPiece : s.chunk).bytes +
                 2 * backend::WeightMemory::kBlock + RoutedExperts::bytes(e, 0);
-    n.later = e.later_bytes;
     n.experts = static_cast<int64_t>(e.ranked.size());
     for (const auto& [layer, expert] : e.ranked) n.expert_bytes += t.expert_model_->shape().layers[static_cast<size_t>(layer)].bytes;
     return true;
@@ -300,7 +308,6 @@ bool Stage::residents(const Setup& s, uint64_t left, uint64_t helper_free, Resid
     Stage t;
     RoutedExperts::Setup e;
     r = {};
-    // buffers() counts the rings, which experts_setup() hands the tier as what the server takes later
     if (!t.count(s, err) || !t.buffers(err) || !t.experts_setup(e, err)) return false;
     if (t.n_moe_ == 0) return true;
     const auto room = [](uint64_t bytes) { return static_cast<int64_t>(bytes > core::ExpertCache::kReadPast ? bytes - core::ExpertCache::kReadPast : 0); };
@@ -325,7 +332,7 @@ bool Stage::open(const Setup& s, std::string& err) {
     for (const Layer& l : layers_) {
         basalt::oldgpu::gqa::Cores c;
         const char* why = nullptr;
-        c.sh.n_head = l.sh.n_head, c.sh.n_kv = l.sh.n_kv, c.sh.hd = l.sh.hd, c.sh.rot = l.sh.rot, c.sh.window = l.sh.window, c.kv = l.kv;
+        c.sh.n_head = l.sh.n_head, c.sh.n_kv = l.sh.n_kv, c.sh.hd = l.sh.hd, c.sh.rot = l.sh.rot, c.sh.window = l.sh.window, c.kv = chat().cells[l.at];
         c.k_weight = l.k_norm, c.rope = l.rope;
         if (cores_ && !basalt::oldgpu::gqa::cores_can(c, why)) {   // never silently: FP32 attention reads a long prompt several times slower
             basalt::log::warn("basalt gemma4", "card %d: the attention stays FP32 though the card has tensor cores: %s", s.device, why);
@@ -339,7 +346,10 @@ bool Stage::open(const Setup& s, std::string& err) {
     if (head_.w != nullptr) dense_.load(head_);
     RoutedExperts::Setup e;
     if (!experts_setup(e, err)) return false;
-    if (!kv_.empty()) e.kv = &kv_, e.kv_pool = &kv_pool_, e.kv_positions = kv_positions_;
+    if (core::PooledKv& kv = chats_.front()->kv; !kv.empty()) {
+        e.kv = &kv, e.kv_pool = &kv_pool_, e.kv_positions = kv_positions_;
+        for (size_t c = 1; c < chats_.size(); ++c) e.more_kv.push_back(&chats_[c]->kv);
+    }
     const int own = lends_ ? kPiece : s_.chunk;
     if (!mem_.take(own_rows_, chunk_rows(nullptr, own).bytes, "the chunk's buffers", err)) return false;
     use_rows(chunk_rows(own_rows_, own));
@@ -351,29 +361,40 @@ bool Stage::reset(std::string& err) {
     decoded_ = logit_rows_ = 0;
     std::vector<core::DeviceRegion> r;
     running_state(r);
+    leaving_.before_write(r);
     for (const core::DeviceRegion& x : r)
         if (!good(cudaMemsetAsync(x.dev, 0, x.bytes, stream_), "clearing the state", err)) return false;
     return true;
 }
 
+std::array<core::DeviceRegion, 2> Stage::ring(const Layer& l, const Chat& c) {
+    const Cells& kv = c.cells[l.at];
+    const size_t bytes = l.sh.window == 0 ? 0 : static_cast<size_t>(kv.cap) * static_cast<size_t>(l.sh.n_kv) * static_cast<size_t>(l.sh.hd) * 2;
+    return {{{kv.k, bytes}, {kv.v, bytes}}};
+}
+
 void Stage::running_state(std::vector<core::DeviceRegion>& r) const {
-    for (const Layer& l : layers_) {
-        if (l.sh.window == 0) continue;
-        const size_t bytes = static_cast<size_t>(l.kv.cap) * static_cast<size_t>(l.sh.n_kv) * static_cast<size_t>(l.sh.hd) * 2;
-        r.push_back({l.kv.k, bytes}), r.push_back({l.kv.v, bytes});
-    }
+    for (const Layer& l : layers_)
+        for (const core::DeviceRegion& x : ring(l, chat()))
+            if (x.bytes > 0) r.push_back(x);
+}
+
+uint64_t Stage::kv_bytes() const {
+    uint64_t n = 0;
+    for (const std::unique_ptr<Chat>& c : chats_) n += ring_bytes_ + (c->kv.empty() ? whole_kv_bytes_ : c->kv.cell_backing());
+    return n;
 }
 
 std::vector<Stage::FullCells> Stage::full_cells() const {
     std::vector<FullCells> all;
     for (const Layer& l : layers_)
-        if (l.sh.window == 0) all.push_back({l.kv.k, l.kv.v, l.sh.n_kv, l.sh.hd});
+        if (const Cells& kv = chat().cells[l.at]; l.sh.window == 0) all.push_back({kv.k, kv.v, l.sh.n_kv, l.sh.hd});
     return all;
 }
 
-bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err) {
+bool Stage::hold_kv(int64_t positions, bool give_back, bool& refused, std::string& err, bool left) {
     const core::OnDevice on(s_.device);
-    if (experts_.hold_kv(positions, give_back, refused, err)) return true;
+    if (experts_.hold_kv(positions, give_back, refused, err, &chats_[chat_]->kv, left)) return true;
     if (refused) err = "the K/V could not grow to " + std::to_string(positions) + " tokens on CUDA" + std::to_string(s_.device) + ": " + err;
     return false;
 }
@@ -405,8 +426,43 @@ bool Stage::give_rows(float* host, int rows, std::string& err) {
 
 bool Stage::drain(std::string& err) { return good(cudaStreamSynchronize(stream_), "the stage's work", err); }
 
-bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::string& err) {
+void Stage::attend_rows(const Layer& l, const Cells& kv, float* q, const float* k, const float* v, int at, int rows, int64_t pos0, bool one_pass, bool cells) {
     const LayerShape& sh = l.sh;
+    const size_t qd = static_cast<size_t>(sh.n_head) * sh.hd, kd = static_cast<size_t>(sh.n_kv) * sh.hd;
+    for (const int end = at + rows; at < end;) {
+        Attend a;
+        a.pos0 = pos0, a.k_norm = l.k_norm, a.rope = l.rope, a.sh = sh, a.kv = kv;
+        // as many rows as the scratch holds of their parts; a window layer's ring holds kRingPast rows beyond the window
+        int group = std::min(end - at, sh.window > 0 ? kRingPast : end - at);
+        a.q = qp_ + static_cast<size_t>(at) * qd;
+        basalt::oldgpu::gqa::Cores c;
+        c.q = a.q, c.pos0 = a.pos0, c.k_weight = a.k_norm, c.rope = a.rope, c.kv = a.kv;
+        c.sh.n_head = sh.n_head, c.sh.n_kv = sh.n_kv, c.sh.hd = sh.hd, c.sh.rot = sh.rot, c.sh.window = sh.window;
+        if (!cores_) group = attend_rows_at_once(a, group, kScratch / 4);
+        else if (!one_pass)   // one pass has no scratch
+            group = static_cast<int>(std::clamp<size_t>(kScratch / 4 / basalt::oldgpu::gqa::cores_scratch_floats(c, 1), 1, static_cast<size_t>(group)));
+        Prepare p;
+        p.q = q + static_cast<size_t>(at) * qd, p.k = k + static_cast<size_t>(at) * kd, p.v = v + static_cast<size_t>(at) * kd;
+        p.q_norm = l.q_norm, p.k_norm = l.k_norm, p.eps = g_.rms_eps, p.pos0 = a.pos0, p.rope = l.rope, p.sh = sh, p.kv = kv;
+        p.q_out = qp_ + static_cast<size_t>(at) * qd, p.cells_only = cells;
+        prepare(p, group, stream_);
+        a.out = q + static_cast<size_t>(at) * qd;   // over the projection's rows, which prepare() has read
+        c.out = a.out;
+        at += group, pos0 += group;
+        if (cells) continue;
+        if (one_pass) basalt::oldgpu::gqa::attend_on_cores(c, group, !s_.prompt_once, stream_);
+        else if (cores_) basalt::oldgpu::gqa::attend_few_on_cores(c, group, scratch_, stream_);
+        else attend(a, group, scratch_, stream_);
+    }
+}
+
+bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, bool cells, std::span<const ChatRows> chats, std::string& err) {
+    const LayerShape& sh = l.sh;
+    const auto written = [&](const Chat& c) {
+        for (const core::DeviceRegion& x : ring(l, c)) leaving_.before_write(x.dev, x.bytes);
+    };
+    if (chats.empty()) written(chat());
+    for (const ChatRows& c : chats) written(*chats_[static_cast<size_t>(c.chat)]);
     const size_t E = static_cast<size_t>(g_.n_embd), qd = static_cast<size_t>(sh.n_head) * sh.hd, kd = static_cast<size_t>(sh.n_kv) * sh.hd;
     // Where every card of the run has FP16 tensor cores (a run's cards round alike) the attention runs on them: a long
     // prompt's rows share one pass over their keys, rounded once; every other row takes two FP16 terms, within FP32's
@@ -419,35 +475,15 @@ bool Stage::attention(const Layer& l, int rows, int64_t pos0, bool cores, std::s
         const bool one = rows == 1 && !cores && l.qkv.w != nullptr;
         float *q = one ? one_ : q_, *k = one ? one_ + qd : k_, *v = one ? one_ + qd + kd : v_;
         if (one ? !dense_.run(stream_, l.qkv, x, one_, 1, false, err)
-                : !dense_.run(stream_, l.q, x, q_, n, cores, err) || !dense_.run(stream_, l.k, x, k_, n, cores, err, true) ||
+                : (!cells && !dense_.run(stream_, l.q, x, q_, n, cores, err)) || !dense_.run(stream_, l.k, x, k_, n, cores, err, !cells) ||
                       (!sh.one && !dense_.run(stream_, l.v, x, v_, n, cores, err, true)))
             return false;
-        for (int at = 0; at < n;) {
-            Attend a;
-            a.pos0 = pos0 + r0 + at, a.k_norm = l.k_norm, a.rope = l.rope, a.sh = sh, a.kv = l.kv;
-            // as many rows as the scratch holds of their parts; a window layer's ring holds kRingPast rows beyond the window
-            int group = std::min(n - at, sh.window > 0 ? kRingPast : n);
-            a.q = qp_ + static_cast<size_t>(at) * qd;
-            basalt::oldgpu::gqa::Cores c;
-            c.q = a.q, c.pos0 = a.pos0, c.k_weight = a.k_norm, c.rope = a.rope, c.kv = a.kv;
-            c.sh.n_head = sh.n_head, c.sh.n_kv = sh.n_kv, c.sh.hd = sh.hd, c.sh.rot = sh.rot, c.sh.window = sh.window;
-            if (!one_pass) {   // one pass has no scratch
-                const size_t a_row = cores_ ? basalt::oldgpu::gqa::cores_scratch_floats(c, 1) : attend_scratch_floats(1, sh.n_head, sh.hd, attend_parts(a, group));
-                group = static_cast<int>(std::clamp<size_t>(kScratch / 4 / a_row, 1, static_cast<size_t>(group)));
-            }
-            Prepare p;
-            p.q = q + static_cast<size_t>(at) * qd, p.k = k + static_cast<size_t>(at) * kd, p.v = v + static_cast<size_t>(at) * kd;
-            p.q_norm = l.q_norm, p.k_norm = l.k_norm, p.eps = g_.rms_eps, p.pos0 = a.pos0, p.rope = l.rope, p.sh = sh, p.kv = l.kv;
-            p.q_out = qp_ + static_cast<size_t>(at) * qd;
-            prepare(p, group, stream_);
-            a.out = q + static_cast<size_t>(at) * qd;   // over the projection's rows, which prepare() has read
-            c.out = a.out;
-            if (one_pass) basalt::oldgpu::gqa::attend_on_cores(c, group, !s_.prompt_once, stream_);
-            else if (cores_) basalt::oldgpu::gqa::attend_few_on_cores(c, group, scratch_, stream_);
-            else attend(a, group, scratch_, stream_);
-            at += group;
+        if (chats.empty()) attend_rows(l, chat().cells[l.at], q, k, v, 0, n, pos0 + r0, one_pass, cells);
+        for (int at = 0; const ChatRows& c : chats) {   // all their rows are in this one piece
+            attend_rows(l, chats_[static_cast<size_t>(c.chat)]->cells[l.at], q, k, v, at, c.rows, c.pos, one_pass, cells);
+            at += c.rows;
         }
-        if (!dense_.run(stream_, l.o, q, y_ + static_cast<size_t>(r0) * E, n, cores, err)) return false;
+        if (!cells && !dense_.run(stream_, l.o, q, y_ + static_cast<size_t>(r0) * E, n, cores, err)) return false;
     }
     return true;
 }
@@ -486,7 +522,7 @@ bool Stage::run_experts(const Layer& l, int rows, Rows how, std::string& err) {
     for (core::SpinWait wait; (e = cudaEventQuery(routed_ev_)) == cudaErrorNotReady;) wait();
     if (!good(e, "the routes", err)) return false;
     RoutedExperts::Call c;
-    c.layer = l.moe, c.rows = rows, c.prompt = how != Rows::decoded, c.rounded = how == Rows::long_prompt;
+    c.layer = l.moe, c.rows = rows, c.prompt = how != Rows::decoded, c.rounded = how == Rows::long_prompt || how == Rows::long_unread;
     c.ids = ids_h_, c.x = expert_in_, c.host_x = h_h_, c.out = pairs_, c.host_out = pairs_h_, c.off = off_h_;
     if (!experts_.run(c, err)) return false;
     // every block of the sum asks where its row's pairs are: for many rows that is asked on the card, where no block waits for the link
@@ -497,20 +533,30 @@ bool Stage::run_experts(const Layer& l, int rows, Rows how, std::string& err) {
     return true;
 }
 
-bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err) try {
+bool Stage::forward(int rows, int64_t pos0, Rows how, std::string& err, std::span<const ChatRows> chats) try {
     const core::OnDevice on(s_.device);
-    if (rows < 1 || rows > rows_ || pos0 + rows > s_.context) return err = "rows outside the stage's chunk or context", false;
-    const bool prompt = how != Rows::decoded, cores = how == Rows::long_prompt;
+    if (rows < 1 || rows > rows_ || (chats.empty() && pos0 + rows > s_.context)) return err = "rows outside the stage's chunk or context", false;
+    const bool prompt = how != Rows::decoded, cores = how == Rows::long_prompt || how == Rows::long_unread;
     if (!cores && rows > kFewRows) return err = "more rows than are computed one by one", false;
-    if (!prompt && rows > s_.window) return err = "more decoded rows than the window holds", false;
+    if (!prompt && chats.empty() && rows > s_.window) return err = "more decoded rows than the window holds", false;
+    int of_chats = 0;
+    for (const ChatRows& c : chats) {
+        if (c.chat < 0 || c.chat >= std::ssize(chats_) || c.rows < 1 || c.pos + c.rows > s_.context) return err = "a conversation's rows outside the context or the stage's conversations", false;
+        of_chats += c.rows;
+    }
+    if (!chats.empty() && (prompt || of_chats != rows || rows > std::ssize(chats_))) return err = "rows of several conversations are a written one of each", false;
     if (!drain(err) || !experts_.begin(prompt, cores, err)) return false;
     decoded_ = prompt ? 0 : rows, logit_rows_ = 0;
-    const auto ahead = [&](int moe) { return !prompt || moe >= n_moe_ || experts_.read_ahead(moe, rows, err); };
+    // of a prompt's rows nobody reads the last layer leaves its cells alone
+    const size_t whole = layers_.size() - (how == Rows::long_unread && s_.last == g_.n_layers ? 1 : 0);
+    const int moe_end = whole < layers_.size() && layers_.back().moe >= 0 ? layers_.back().moe : n_moe_;
+    const auto ahead = [&](int moe) { return !prompt || moe >= moe_end || experts_.read_ahead(moe, rows, err); };
     if (!ahead(0)) return false;
     norm_rows(x_, layers_.front().attn_norm, rows, g_.n_embd, g_.rms_eps, in_, stream_);
     for (size_t i = 0; i < layers_.size(); ++i) {
         const Layer& l = layers_[i];
-        if (!attention(l, rows, pos0, cores, err)) return false;
+        if (!attention(l, rows, pos0, cores, i >= whole, chats, err)) return false;
+        if (i >= whole) break;
         AfterAttention a;
         a.x = x_, a.y = y_, a.w_post = l.post_attn, a.ffn_norm = l.ffn_norm, a.mlp_in = in_, a.eps = g_.rms_eps;
         if (l.moe >= 0) a.pre_ffw2 = l.pre_ffw2, a.router_in = routed_, a.expert_in = expert_in_;

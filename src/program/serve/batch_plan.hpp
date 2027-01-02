@@ -141,14 +141,15 @@ inline int pipeline_share_slots(int job_slots, int total_slots, bool full_draft)
 /// order: each group starts at the first window not yet taken and takes every later one that still fits. Any window
 /// larger than `cap` runs alone in its own group rather than being dropped.
 inline std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& rows, int cap,
-                                                     size_t max_segs = basalt::kernels::kWindowSegsMax) {
+                                                     size_t max_segs = basalt::kernels::kWindowSegsMax, int part = 0) {
     std::vector<std::vector<size_t>> out;
     const size_t seg_cap = std::max<size_t>(1, max_segs);
     std::vector<bool> taken(rows.size(), false);
     for (size_t first = 0; first < rows.size(); ++first) {
         if (taken[first]) continue;
         std::vector<size_t> group;
-        if (rows[first] > cap) {
+        const int most = part > 0 ? part : cap;
+        if (rows[first] > most) {
             group.push_back(first);
             taken[first] = true;
             out.push_back(std::move(group));
@@ -156,7 +157,7 @@ inline std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& row
         }
         int n = 0;
         for (size_t i = first; i < rows.size() && group.size() < seg_cap; ++i)
-            if (!taken[i] && n + rows[i] <= cap) {
+            if (!taken[i] && rows[i] <= most && n + rows[i] <= cap) {
                 group.push_back(i);
                 taken[i] = true;
                 n += rows[i];
@@ -395,6 +396,102 @@ private:
 class SpecPolicy : public RoundArms {
 public:
     bool draft(int slots) { return first(slots); }
+};
+
+/// What a pass that takes a row of each of several slots costs by its rows, from the passes run: a mean for each number of
+/// rows, and the line that lies nearest to them all. For a model whose drafted windows run alone (batch_session_rows).
+class SharedPass {
+public:
+    static constexpr int kRows = 64;
+    void observe(int rows, double ms) {
+        if (rows < 1 || rows > kRows || !(ms > 0.0) || !std::isfinite(ms)) return;
+        double& mean = ms_[rows];
+        mean += std::max(kRate, 1.0 / (double) ++n_[rows]) * (ms - mean);
+        fit();
+    }
+    /// The time of `rows` rows in passes of at most `cap`; 0 before any was measured.
+    double ms(int rows, int cap) const {
+        if (rows < 1 || a_ + b_ <= 0.0) return 0.0;
+        const int full = rows / std::max(1, cap), rest = rows % std::max(1, cap);
+        return full * (a_ + b_ * cap) + (rest > 0 ? a_ + b_ * rest : 0.0);
+    }
+    std::string describe() const {
+        char s[64];
+        std::snprintf(s, sizeof s, "%.1f ms and %.1f a row", a_, b_);
+        return s;
+    }
+private:
+    static constexpr double kRate = 0.1;
+    // the least squares of the relative errors, neither part below 0; one number of rows alone: all of it by the row
+    void fit() {
+        double w = 0, x = 0, y = 0, xx = 0, xy = 0;
+        int seen = 0;
+        for (int r = 1; r <= kRows; ++r) {
+            if (n_[r] == 0) continue;
+            const double u = 1.0 / (ms_[r] * ms_[r]);
+            ++seen, w += u, x += u * r, y += u * ms_[r], xx += u * r * r, xy += u * r * ms_[r];
+        }
+        b_ = seen > 1 ? std::max(0.0, (w * xy - x * y) / (w * xx - x * x)) : xy / xx;
+        a_ = (y - b_ * x) / w;
+        if (a_ < 0.0 || seen == 1) a_ = 0.0, b_ = xy / xx;
+    }
+    double ms_[kRows + 1] = {};
+    int64_t n_[kRows + 1] = {};
+    double a_ = 0.0, b_ = 0.0;
+};
+
+constexpr int kOwnRetry = 256;   ///< rounds without a window alone before own_windows() retries one
+
+/// Which slots of a round run a window of their own, one after the other, while the others share a pass with a row each.
+/// `cost[i]`: the ms a token costs slot i in its own window, by the tokens that window is expected to keep; 0: it has none. Taken is
+/// what gives a token of every slot in the least time: the windows with the cheapest tokens, as many as pay against the shared pass.
+/// `row_ms`: what a slot with a window of its own saves the shared pass. `retry`: the cheapest window runs alone whatever its price,
+/// which is old or was never measured.
+inline std::vector<bool> own_windows(const std::vector<double>& cost, const SharedPass& pass, int cap, double& row_ms, bool retry = false) {
+    const int n = (int) cost.size();
+    std::vector<size_t> by;
+    for (size_t i = 0; i < cost.size(); ++i)
+        if (cost[i] > 0.0) by.push_back(i);
+    std::stable_sort(by.begin(), by.end(), [&](size_t x, size_t y) { return cost[x] < cost[y]; });
+    const double all = pass.ms(n, cap);
+    double own = 0.0, best = all;
+    size_t take = 0;
+    for (size_t k = 1; k <= by.size() && all > 0.0; ++k) {
+        own += cost[by[k - 1]];
+        if (const double ms = own + pass.ms(n - (int) k, cap); ms < best || (retry && k == 1)) best = ms, take = k;
+    }
+    row_ms = take > 0 ? (all - pass.ms(n - (int) take, cap)) / (double) take : 0.0;
+    std::vector<bool> out(cost.size(), false);
+    for (size_t k = 0; k < take; ++k) out[by[k]] = true;
+    return out;
+}
+
+/// Whether the drafter runs for a slot beside others that write. A trial of kTrial windows adds up what the slot's own windows
+/// saved against its row in the shared pass, less the drafter's passes; drafting goes on while the sum, whose older windows fade, is
+/// above 0. Else the slot rests: kRest windows, twice as many after each trial in a row that lost, kRestMost at most.
+class SlotDrafts {
+public:
+    static constexpr int kTrial = 4, kRest = 32, kRestMost = 512;
+    bool on() const { return rest_ == 0; }
+    /// A window of a drafting slot saved so many ms (below 0: lost).
+    void observe(double saved_ms) {
+        if (!on()) return;
+        saved_ = kKeep * saved_ + saved_ms;
+        if (++n_ < kTrial) return;
+        if (saved_ > 0.0) {
+            wait_ = kRest;
+            return;
+        }
+        rest_ = wait_;
+        wait_ = std::min(2 * wait_, kRestMost);
+        saved_ = 0.0, n_ = 0;
+    }
+    /// A window without the drafter has run.
+    void rested() { rest_ = std::max(0, rest_ - 1); }
+private:
+    static constexpr double kKeep = 0.9;
+    double saved_ = 0.0;
+    int n_ = 0, rest_ = 0, wait_ = kRest;
 };
 
 /// How many draft rows a batch round takes (for full_draft_windows or measured MoE models), from a calibrated cost of a

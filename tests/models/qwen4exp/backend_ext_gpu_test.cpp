@@ -11,6 +11,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "backend/common/cpu_expert_run.hpp"
 #include "basalt/backend/stages/cpu.hpp"
+#include "models/qwen4exp/backend_ext_hc_chunk.hpp"
 #include "models/qwen4exp/backend_ext_internal.hpp"
 #include "models/qwen4exp/backend_ext_math.cuh"
 #include "models/qwen4exp/backend_ext_prompt.hpp"
@@ -1444,6 +1445,13 @@ void compare_rounded(const std::string& what, const std::vector<float>& got, con
     check(rms_error(what, got, want, most) >= least, what + " ran on rounded activations");
 }
 
+uint64_t hash_of(const std::vector<std::vector<float>>& parts) {
+    uint64_t h = 1469598103934665603ull;
+    for (const std::vector<float>& v : parts)
+        for (const float f : v) h = (h ^ std::bit_cast<uint32_t>(f)) * 1099511628211ull;
+    return h;
+}
+
 double micros(const std::function<void()>& f, int reps) {
     f();
     cu(cudaStreamSynchronize(stream), "warm");
@@ -1454,12 +1462,12 @@ double micros(const std::function<void()>& f, int reps) {
 }
 
 /// The hyper-connection read in the prompt arithmetic against the same rows out of it.  Runs with the prompt products ready.
-/// `coarse`: 8-bit codes.
-void test_prompt_hc(bool coarse, bool cores = false) {
+/// `coarse`: 8-bit codes.  `bf16`: Flash-Next's matrices, else the 35B-A3B's.
+void test_prompt_hc(bool coarse, bool cores = false, bool bf16 = false) {
     inputs_of("prompt hc");
-    const int rows = cores ? 300 : 130, hc = 4, N = 2048, LR = 256, D = hc * N;
-    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR),
-               inj = mat(QuantFormat::Q8_0, hc, D);
+    const int rows = cores ? 300 : 130, hc = 4, N = bf16 ? 2560 : 2048, LR = bf16 ? 320 : 256, D = hc * N;
+    const QuantFormat wide = bf16 ? QuantFormat::BF16 : QuantFormat::Q8_0;
+    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(wide, LR, D), up = mat(bf16 ? wide : QuantFormat::Q6_K, D, LR), inj = mat(wide, hc, D);
     float* R = dev(randn(static_cast<size_t>(rows * D)));
     const uint64_t sb = ext::hc_scratch_bytes(rows, hc, N);
     ext::HcPlan p;
@@ -1502,15 +1510,31 @@ void test_prompt_hc(bool coarse, bool cores = false) {
         // the worst value too: 1.4e-3 measured, on `mixed`, where the errors of two products meet
         compare(what, got[i], want[i], 2e-3);
     }
+    if (!cores) {   // the inject matrix right behind the down matrix: one launch for both, the same bits
+        std::vector<uint8_t> both = down->raw;
+        both.insert(both.end(), inj->raw.begin(), inj->raw.end());
+        const uint8_t* w = dev(both);
+        ext::detail::MatView d, j;
+        std::string why;
+        check(ext::detail::make_plan_view(p.down, d, why, "down") && ext::detail::make_plan_view(p.inject, j, why, "inject"), "views of the matrices");
+        check(!ext::cuda::prompt_hc_in_one(d, j, rows), "matrices apart take two launches");
+        p.down.data = w, p.inject.data = w + down->raw.size();
+        d.data = w, j.data = w + down->raw.size();
+        check(ext::cuda::prompt_hc_in_one(d, j, rows), "matrices side by side take one launch");
+        for (const int step : {rows, 35, 3}) {
+            const auto one = read(step);
+            for (size_t i = 0; i < 3; ++i) same("prompt hc_read in one launch, " + std::to_string(step) + " rows, " + names[i], one[i], got[i]);
+        }
+    }
     free_all();
 }
 
 /// `coarse`: the dense products take 8-bit codes (PromptProductsArgs::dense8), else 16-bit ones.
-/// A piece's read of the hyper-connections at the 35B-A3B's sizes.
-void bench_prompt_hc(const char* how, int rows = 512, bool pending = false) {
-    const int hc = 4, N = 2048, LR = 256, D = hc * N;
-    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR),
-               inj = mat(QuantFormat::Q8_0, hc, D);
+/// A piece's read of the hyper-connections at the 35B-A3B's sizes, or with `bf16` Flash-Next's.
+void bench_prompt_hc(const char* how, int rows = 512, bool pending = false, bool bf16 = false) {
+    const int hc = 4, N = bf16 ? 2560 : 2048, LR = bf16 ? 320 : 256, D = hc * N;
+    const QuantFormat wide = bf16 ? QuantFormat::BF16 : QuantFormat::Q8_0;
+    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(wide, LR, D), up = mat(bf16 ? wide : QuantFormat::Q6_K, D, LR), inj = mat(wide, hc, D);
     const uint64_t sb = ext::hc_scratch_bytes(rows, hc, N);
     ext::HcPlan p;
     p.norm = norm->d, p.down = down->d, p.up = up->d, p.inject = inj->d;
@@ -1524,12 +1548,181 @@ void bench_prompt_hc(const char* how, int rows = 512, bool pending = false) {
     a.bo_prev = dev_zero<float>(static_cast<size_t>(rows) * N), a.inj_prev = dev_zero<float>(static_cast<size_t>(rows) * hc);
     ext::cuda::prompt_arithmetic(true);
     const double us = micros([&] { ops->hc_read(*device, p, a); }, rows > 512 ? 60 : 20);
-    uint64_t bits = 1469598103934665603ull;
-    for (const std::vector<float>& v : {fetch(a.mixed, static_cast<size_t>(rows) * N), fetch(a.lo, static_cast<size_t>(rows) * LR), fetch(a.inject_out, static_cast<size_t>(rows) * hc)})
-        for (const float f : v) bits = (bits ^ std::bit_cast<uint32_t>(f)) * 1099511628211ull;
-    std::printf("  bench prompt hc_read %d rows, %s: %9.1f us, bits %016llx\n", rows, how, us, static_cast<unsigned long long>(bits));
+    const uint64_t bits = hash_of({fetch(a.mixed, static_cast<size_t>(rows) * N), fetch(a.lo, static_cast<size_t>(rows) * LR), fetch(a.inject_out, static_cast<size_t>(rows) * hc)});
+    std::printf("  bench prompt hc_read %d rows of %d, %s: %9.1f us, bits %016llx\n", rows, N, how, us, static_cast<unsigned long long>(bits));
+    // the calls above find the weights decoded; in a chunk the first piece of every read decodes them
+    const auto weights = [](const Mat& m) { return static_cast<const uint8_t*>(m.d.data); };
+    if (!bf16 && ext::cuda::prompt_hc_half(stream, weights(*down), weights(*inj), weights(*up), hc, N, LR, rows) != nullptr) {
+        uint16_t* const to = dev_zero<uint16_t>(static_cast<size_t>(ext::cuda::hc_chunk_halves(hc, N, LR)));
+        std::printf("  bench prompt hc_read, decoding its weights, once a chunk: %9.1f us\n",
+                    micros([&] { ext::cuda::hc_chunk_decode(stream, weights(*down), weights(*inj), weights(*up), to, hc, N, LR); }, 60));
+    }
     ext::cuda::prompt_arithmetic(false);
     free_all();
+}
+
+/// The hyper-connection products on weights decoded beforehand against the tiles that decode them: the same bits for every
+/// number of rows, with and without the injection.
+void test_hc_chunk_half() {
+    if (!core::device_tensor_cores() || !ext::cuda::hc_half_tiles(device->caps().cc_major)) return;
+    inputs_of("hc chunk half");
+    cu(ext::cuda::load_hc_chunk(false, true), "load_hc_chunk");
+    const int most = 2048, hc = 4, N = 2048, LR = 256, D = hc * N;
+    const auto down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR), inj = mat(QuantFormat::Q8_0, hc, D);
+    std::vector<uint16_t> normed(static_cast<size_t>(most) * D);
+    const std::vector<float> values = randn(normed.size());
+    std::ranges::transform(values, normed.begin(), kernels::f16_from_f32);
+    float *mixed = dev_zero<float>(static_cast<size_t>(most) * N), *lo = dev_zero<float>(static_cast<size_t>(most) * LR), *io = dev_zero<float>(static_cast<size_t>(most) * hc);
+    ext::cuda::HcChunkArgs a{static_cast<const uint8_t*>(down->d.data), nullptr, static_cast<const uint8_t*>(up->d.data), dev(normed), lo, nullptr, mixed,
+                             dev_zero<float>(static_cast<size_t>(most) * D), most, hc, N, LR, false, false};
+    uint16_t* const half = dev_zero<uint16_t>(static_cast<size_t>(ext::cuda::hc_chunk_halves(hc, N, LR)));
+    const auto products = [&](int rows, const uint16_t* weights) {
+        a.rows = rows, a.half = weights;
+        for (const auto& [p, width] : {std::pair(mixed, N), std::pair(lo, LR), std::pair(io, hc)}) cu(cudaMemset(p, 0x7f, static_cast<size_t>(most) * width * sizeof(float)), "fill");
+        ext::cuda::hc_chunk_products(stream, a);
+        cu(cudaStreamSynchronize(stream), "hc_chunk_products");
+        cu(cudaGetLastError(), "hc_chunk_products");
+        // a row more than asked for, which must stay as it was
+        const size_t n = static_cast<size_t>(std::min(rows + 1, most));
+        return std::vector<std::vector<float>>{fetch(mixed, n * N), fetch(lo, n * LR), fetch(io, n * hc)};
+    };
+    const char* names[] = {"mixed", "lo", "inject"};
+    for (const bool injects : {true, false}) {
+        a.inject = injects ? static_cast<const uint8_t*>(inj->d.data) : nullptr, a.inject_out = injects ? io : nullptr;
+        ext::cuda::hc_chunk_decode(stream, a.down, a.inject, a.up, half, hc, N, LR);
+        for (const int rows : {1, 3, 64, 130, 300, most}) {
+            const auto want = products(rows, nullptr), got = products(rows, half);
+            for (size_t i = 0; i < 3; ++i)
+                check(std::memcmp(got[i].data(), want[i].data(), want[i].size() * sizeof(float)) == 0,
+                      std::string("hc products on decoded weights, ") + std::to_string(rows) + " rows" + (injects ? ", with the injection, " : ", ") + names[i] + ": the other tiles' bits");
+        }
+    }
+    free_all();
+}
+
+/// A piece long enough for decoded weights against the same rows in shorter ones, which decode their own; two layers' reads in
+/// turn, so that a read's weights are replaced and asked for again.
+void test_prompt_hc_half() {
+    const int rows = 2048, hc = 4, N = 2048, LR = 256, D = hc * N;
+    ext::PromptProductsArgs sizes{rows, rows, 2560};
+    sizes.dense8 = sizes.hc_cores = true;
+    if (!core::device_tensor_cores() || !ops->prompt_products(*device, sizes).ok()) return;
+    inputs_of("prompt hc half");
+    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f);
+    const std::vector<float> R = randn(static_cast<size_t>(rows) * D);
+    const uint64_t sb = ext::hc_scratch_bytes(rows, hc, N);
+    float *const dR = dev(R), *const mixed = dev_zero<float>(static_cast<size_t>(rows) * N), *const lo = dev_zero<float>(static_cast<size_t>(rows) * LR),
+                *const rs = dev_zero<float>(static_cast<size_t>(rows) * hc), *const io = dev_zero<float>(static_cast<size_t>(rows) * hc);
+    const float *const bo = dev(randn(static_cast<size_t>(rows) * N)), *const pending = dev(randn(static_cast<size_t>(rows) * hc));
+    void* const scr = dev_zero<uint8_t>(sb);
+    struct Read { std::unique_ptr<Mat> down, up, inject; };
+    std::vector<Read> reads;
+    for (int i = 0; i < 3; ++i) reads.push_back({mat(QuantFormat::Q8_0, LR, D), mat(QuantFormat::Q6_K, D, LR), i == 1 ? nullptr : mat(QuantFormat::Q8_0, hc, D)});
+    const auto read = [&](const Read& w, bool write, int step) {
+        put(dR, R);
+        ext::HcPlan p;
+        p.norm = norm->d, p.down = w.down->d, p.up = w.up->d;
+        if (w.inject) p.inject = w.inject->d;
+        p.hc = hc, p.n_embd = N, p.hc_lr = LR, p.eps = 1e-6f;
+        for (int r = 0; r < rows; r += step) {
+            ext::HcReadArgs a;
+            a.R = dR + static_cast<size_t>(r) * D, a.mixed = mixed + static_cast<size_t>(r) * N, a.lo = lo + static_cast<size_t>(r) * LR, a.rs = rs + r * hc;
+            if (w.inject) a.inject_out = io + r * hc;
+            if (write) a.apply = true, a.bo_prev = bo + static_cast<size_t>(r) * N, a.inj_prev = pending + r * hc;
+            a.rows = std::min(step, rows - r), a.scratch = {scr, sb}, a.stream = bstream();
+            run(ops->hc_read(*device, p, a), "hc_read of a long piece");
+        }
+        std::vector<std::vector<float>> out{fetch(mixed, static_cast<size_t>(rows) * N), fetch(lo, static_cast<size_t>(rows) * LR)};
+        if (w.inject) out.push_back(fetch(io, static_cast<size_t>(rows) * hc));
+        return out;
+    };
+    ext::cuda::prompt_arithmetic(true);
+    const auto half = [&](const Read& w, int n) {
+        return ext::cuda::prompt_hc_half(stream, static_cast<const uint8_t*>(w.down->d.data), w.inject ? static_cast<const uint8_t*>(w.inject->d.data) : nullptr,
+                                         static_cast<const uint8_t*>(w.up->d.data), hc, N, LR, n);
+    };
+    check((half(reads[0], rows) != nullptr) == ext::cuda::hc_half_tiles(device->caps().cc_major), "a long piece takes decoded weights where the card has their tiles");
+    check(half(reads[0], 512) == nullptr, "a short piece decodes its own weights");
+    for (const int i : {0, 1, 0, 2, 1, 0})
+        for (const bool write : {false, true}) {
+            const auto whole = read(reads[static_cast<size_t>(i)], write, rows), parts = read(reads[static_cast<size_t>(i)], write, 512);
+            for (size_t o = 0; o < whole.size(); ++o) same("hc_read of 2,048 rows, weights " + std::to_string(i) + (write ? ", after a write" : "") + ", output " + std::to_string(o), whole[o], parts[o]);
+        }
+    ext::cuda::prompt_arithmetic(false);
+    free_all();
+    // the decoded weights are known by their addresses, which the next case may use again
+    (void) ops->prompt_products(*device, {});
+}
+
+/// A long piece's read that takes the last sum of the write before it along, against routed_add() and then the read: the same bits, in the
+/// outputs and in the residual. Rows of no, one and many experts, with and without the shared expert's gate. Then a layer's two reads of
+/// which only the second writes the residual, against two that do. `timed`: both ways' times.
+void test_prompt_hc_sum(bool timed) {
+    const int rows = timed ? 2048 : 150, hc = 4, N = 2048, LR = 256, D = hc * N;
+    ext::PromptProductsArgs sizes{2048, 2048, 2560};
+    sizes.dense8 = sizes.hc_cores = true;
+    if (!ops->prompt_products(*device, sizes).ok()) return;
+    inputs_of("prompt hc sum");
+    const auto norm = mat(QuantFormat::F32, hc, N, 1.0f), down = mat(QuantFormat::Q8_0, LR, D), up = mat(QuantFormat::Q6_K, D, LR), inj = mat(QuantFormat::Q8_0, hc, D);
+    ext::HcPlan p;
+    p.norm = norm->d, p.down = down->d, p.up = up->d, p.inject = inj->d, p.hc = hc, p.n_embd = N, p.hc_lr = LR, p.eps = 1e-6f;
+    ext::cuda::prompt_arithmetic(true);
+    check(ext::cuda::prompt_hc_sums(p), "a long chunk's read takes a sum along");
+    std::vector<int32_t> bounds{5}, every(static_cast<size_t>(rows));   // the tables of a chunk's other sums lie before
+    std::iota(every.begin(), every.end(), 0);
+    for (int r = 0; r < rows; ++r) bounds.push_back(bounds.back() + (timed ? 2 + r % 2 : r % 7 == 3 ? 0 : r % 7 == 5 ? 8 : 1 + r % 3));
+    const auto n = static_cast<size_t>(bounds.back());
+    std::vector<int32_t> items(n);
+    std::iota(items.begin(), items.end(), 0);
+    std::shuffle(items.begin(), items.end(), rng);
+    const size_t all = static_cast<size_t>(rows);
+    const std::vector<float> R = randn(all * D), out = randn(all * N);
+    const uint64_t sb = ext::hc_scratch_bytes(rows, hc, N);
+    float *const dR = dev(R), *const acc = dev(out);
+    ext::RoutedAddArgs sum{dev(randn(n * N)), dev(every), dev(bounds), dev(items), dev(randn(n, 0.3f)), acc, rows, N, nullptr, bstream()};
+    ext::HcReadArgs a;
+    a.R = dR, a.bo_prev = acc, a.inj_prev = dev(randn(all * hc)), a.apply = true, a.mixed = dev_zero<float>(all * N), a.lo = dev_zero<float>(all * LR), a.rs = dev_zero<float>(all * hc);
+    a.inject_out = dev_zero<float>(all * hc), a.rows = rows, a.scratch = {dev_zero<uint8_t>(sb), sb}, a.stream = bstream();
+    const auto two = [&] { a.sum = nullptr, run(ops->routed_add(*device, sum), "routed_add"), run(ops->hc_read(*device, p, a), "hc_read after a sum"); };
+    const auto one = [&] { a.sum = &sum, run(ops->hc_read(*device, p, a), "hc_read with a sum"); };
+    for (const float* gate : {static_cast<const float*>(nullptr), static_cast<const float*>(dev(randn(all)))}) {
+        sum.gate = gate;
+        std::vector<std::vector<float>> got[2];
+        for (const int i : {0, 1}) {
+            put(dR, R), put(acc, out);
+            i == 0 ? two() : one();
+            got[i] = {fetch(dR, all * D), fetch(a.mixed, all * N), fetch(a.lo, all * LR), fetch(a.rs, all * hc), fetch(a.inject_out, all * hc)};
+        }
+        for (size_t o = 0; o < got[0].size(); ++o) bits("hc_read with the last sum" + std::string(gate != nullptr ? " and the gate" : "") + ", output " + std::to_string(o), got[1][o], got[0][o]);
+    }
+    sum.gate = nullptr;
+    // the next read of the same rows, behind a block's output of its own
+    ext::HcReadArgs b = a;
+    b.sum = nullptr, b.bo_prev = dev(randn(all * N)), b.inj_prev = dev(randn(all * hc)), b.mixed = dev_zero<float>(all * N);
+    const float* const kept_inject = a.inj_prev;
+    float* const kept = dev_zero<float>(all * N);
+    const auto both_write = [&] { a.sum = &sum, a.kept = nullptr, b.bo_kept = b.inj_kept = nullptr, run(ops->hc_read(*device, p, a), "the first read"), run(ops->hc_read(*device, p, b), "the second read"); };
+    const auto second_writes = [&] {
+        a.sum = &sum, a.kept = kept, b.bo_kept = kept, b.inj_kept = kept_inject;
+        run(ops->hc_read(*device, p, a), "a read that keeps its write"), run(ops->hc_read(*device, p, b), "a read with a kept write");
+    };
+    std::vector<std::vector<float>> got[2];
+    for (const int i : {0, 1}) {
+        put(dR, R), put(acc, out);
+        i == 0 ? both_write() : second_writes();
+        got[i] = {fetch(dR, all * D), fetch(a.mixed, all * N), fetch(b.mixed, all * N), fetch(b.lo, all * LR), fetch(b.rs, all * hc), fetch(b.inject_out, all * hc)};
+    }
+    for (size_t o = 0; o < got[0].size(); ++o) bits("two reads and one write, output " + std::to_string(o), got[1][o], got[0][o]);
+    if (timed) {
+        double a0 = micros(both_write, 60), b0 = micros(second_writes, 60), b1 = micros(second_writes, 60), a1 = micros(both_write, 60);
+        std::printf("  a layer's two reads of 2,048 rows: %.1f and %.1f us, with one write %.1f and %.1f\n", a0, a1, b0, b1);
+        a.kept = nullptr;
+        a0 = micros(two, 60), b0 = micros(one, 60), b1 = micros(one, 60), a1 = micros(two, 60);
+        std::printf("  a sum of %zu outputs and the read of 2,048 rows: %.1f and %.1f us, in one %.1f and %.1f\n", n, a0, a1, b0, b1);
+    }
+    ext::cuda::prompt_arithmetic(false);
+    free_all();
+    (void) ops->prompt_products(*device, {});   // its decoded weights are known by their addresses
 }
 
 /// The hyper-connections' products of a long prompt on the FP16 tensor cores.
@@ -1540,6 +1733,10 @@ void test_prompt_hc_cores() {
     if (!ops->prompt_products(*device, sizes).ok()) return;
     test_prompt_hc(true, true);
     bench_prompt_hc("FP16 rows on the tensor cores");
+    test_prompt_hc(true, true, true);
+    bench_prompt_hc("FP16 rows and BF16 weights on the tensor cores", 512, false, true);
+    sizes.hc_cores = false;
+    if (ops->prompt_products(*device, sizes).ok()) bench_prompt_hc("FP32", 512, false, true);
 }
 
 /// A long prompt's products with BF16 matrices on the FP16 tensor cores: few outputs (the inputs divided among blocks)
@@ -1646,6 +1843,227 @@ void test_prompt_gdn(int HK, int HV) {
     free_all();
 }
 
+/// What the dense stages of a long prompt share between their products, against the same products each on its own: the GDN's
+/// and the shared expert's, whose operands stay in the scratch.  `first`, `second`: the formats of the two matrices that read
+/// the same rows, whose rounding is made once where they round alike.
+void test_prompt_stages(QuantFormat first, QuantFormat second, QuantFormat last, bool coarse) {
+    const std::string name = std::string("prompt stages ") + backend::quant_format_name(first) + " " + backend::quant_format_name(second) + " " + backend::quant_format_name(last) + (coarse ? ", 8 bits" : ", 16 bits");
+    inputs_of(name);
+    const int rows = 150, N = 2048, S = 128, HK = 16, HV = 32, V = HV * S, C = (2 * HK + HV) * S, F = 512;
+    ext::PromptProductsArgs sizes{512, 4096, V};   // the items make the activations large enough for BF16 products on the cores
+    sizes.dense8 = coarse, sizes.gdn_chunks = sizes.bf16_cores = true;
+    if (!ops->prompt_products(*device, sizes).ok()) return;
+    ext::cuda::prompt_arithmetic(true);
+    const float* const x = dev(randn(static_cast<size_t>(rows) * N));
+    const auto alone = [&](const Mat& w, const float* from) {
+        float* to = dev_zero<float>(static_cast<size_t>(rows) * static_cast<size_t>(w.d.rows));
+        ext::LinearPlan p;
+        p.weight = w.d, p.in_cols = static_cast<int>(w.d.cols), p.out_rows = static_cast<int>(w.d.rows);
+        ext::LinearArgs a;
+        a.x = from, a.out = to, a.rows = rows, a.stream = bstream();
+        run(ops->linear(*device, p, a), "a product on its own");
+        return fetch(to, static_cast<size_t>(rows) * static_cast<size_t>(w.d.rows));
+    };
+    {
+        const auto qkv = mat(first, C, N), gate = mat(second, V, N), out = mat(last, N, V), al = mat(QuantFormat::BF16, HV, N), be = mat(QuantFormat::BF16, HV, N),
+                   conv = mat(QuantFormat::F32, C, 4, 0.5f);
+        ext::GdnPlan p;
+        p.qkv = qkv->d, p.gate = gate->d, p.out = out->d, p.alpha = al->d, p.beta = be->d, p.conv = conv->d;
+        p.norm_w = dev(randn(S)), p.dt_bias = dev(randn(HV)), p.ssm_a = dev(std::vector<float>(HV, -0.07f));
+        p.n_embd = N, p.conv_channels = C, p.k_heads = HK, p.v_heads = HV, p.state_size = S, p.conv_kernel = 4, p.eps = 1e-6f;
+        const uint64_t sb = ext::gdn_scratch_bytes(rows, C, HV, S);
+        ext::GdnArgs a;
+        float* const scr = reinterpret_cast<float*>(dev_zero<uint8_t>(sb));
+        a.x = x, a.out = dev_zero<float>(static_cast<size_t>(rows) * N), a.state = dev(randn(static_cast<size_t>(S * HV * S + C * 3), 0.1f)), a.rows = rows;
+        a.scratch = {scr, sb}, a.stream = bstream();
+        run(ops->gdn_chunk(*device, p, a), "gdn of a prompt");
+        const float* const z = scr + static_cast<size_t>(rows) * C;
+        bits(name + ", gdn gate", fetch(z, static_cast<size_t>(rows) * V), alone(*gate, x));
+        const float* const alpha = z + 2 * static_cast<size_t>(rows) * V;
+        bits(name + ", gdn alpha", fetch(alpha, static_cast<size_t>(rows) * HV), alone(*al, x));
+        bits(name + ", gdn beta", fetch(alpha + static_cast<size_t>(rows) * HV, static_cast<size_t>(rows) * HV), alone(*be, x));
+        ext::detail::MatView av, bv;
+        std::string why;
+        check(ext::detail::make_plan_view(p.alpha, av, why, "alpha") && ext::detail::make_plan_view(p.beta, bv, why, "beta"), "views of the gates");
+        float *const a2 = dev_zero<float>(static_cast<size_t>(rows) * HV), *const b2 = dev_zero<float>(static_cast<size_t>(rows) * HV);
+        check(ext::cuda::prompt_bf16_two(stream, av, bv, x, a2, b2, rows) == (coarse && core::device_tensor_cores()), name + ": the gates share a launch on the cores alone");
+        // with 8-bit codes the last step writes them in place of its FP32 rows, so the scratch still has what it read
+        float* const y = dev(fetch(z + static_cast<size_t>(rows) * V, static_cast<size_t>(rows) * V));
+        if (coarse) ext::cuda::gdn_close(stream, y, z, p.norm_w, static_cast<int64_t>(rows) * HV, p.gate_silu, p.eps);
+        bits(name + ", gdn out", fetch(a.out, static_cast<size_t>(rows) * N), alone(*out, y));
+    }
+    {
+        const auto gate = mat(first, F, N), up = mat(second, F, N), down = mat(last, N, F), gv = mat(QuantFormat::BF16, 1, N);
+        ext::SharedExpertGatedPlan p;
+        p.gate = gate->d, p.up = up->d, p.down = down->d, p.gate_vec = gv->d, p.n_embd = N, p.n_ff = F;
+        const uint64_t sb = ext::shared_expert_scratch_bytes(rows, F);
+        ext::SharedExpertGatedArgs a;
+        float* const scr = reinterpret_cast<float*>(dev_zero<uint8_t>(sb));
+        a.x = x, a.out = dev_zero<float>(static_cast<size_t>(rows) * N), a.gate = dev_zero<float>(rows), a.rows = rows, a.scratch = {scr, sb}, a.stream = bstream();
+        run(ops->shared_expert_gated(*device, p, a), "shared expert of a prompt");
+        const float* const u = scr + static_cast<size_t>(rows) * F;
+        bits(name + ", shared up", fetch(u, static_cast<size_t>(rows) * F), alone(*up, x));
+        float* const h = dev(fetch(scr, static_cast<size_t>(rows) * F));
+        if (coarse) ext::cuda::swiglu(stream, h, u, static_cast<int64_t>(rows) * F);
+        bits(name + ", shared down", fetch(a.out, static_cast<size_t>(rows) * N), alone(*down, h));
+    }
+    ext::cuda::prompt_arithmetic(false);
+    free_all();
+}
+
+/// The rows two stages round as they compute them, against the stage in FP32 and quantize() behind it: the same bytes.  Groups
+/// of zeros, of an infinite value, of a NaN, and of values so small or so large that their scale leaves FP32's or FP16's range.
+/// `timed`: at a long piece's size, with the times and the bytes' hashes.
+void test_rounded_in_place(bool timed) {
+    namespace mmq = basalt::prefill::mmq;
+    constexpr int kHeads = 32, kHead = 128;
+    inputs_of("rounded in place");
+    const float norm_eps = 1e-6f;
+    const auto bytes = [](const void* p, size_t n) {
+        std::vector<float> v(n / 4);
+        cu(cudaMemcpy(v.data(), p, n, cudaMemcpyDeviceToHost), "readback");
+        return v;
+    };
+    const auto compare_bytes = [&](const std::string& what, size_t n, void* apart, void* joined, const std::function<void()>& two, const std::function<bool()>& one) {
+        for (void* p : {apart, joined}) cu(cudaMemset(p, 0x55, n), "fill");
+        two();
+        check(one(), what + " is rounded in place");
+        cu(cudaStreamSynchronize(stream), what.c_str());
+        const std::vector<float> a = bytes(apart, n), b = bytes(joined, n);
+        check(std::memcmp(a.data(), b.data(), n) == 0, what + ": the bytes of two launches");
+        if (!timed) return;
+        const double before = micros(two, 100), now = micros([&] { (void) one(); }, 100);
+        std::printf("  bench %s: %8.1f us in two launches, %8.1f us in one, bytes %016llx %016llx\n", what.c_str(), before, now, static_cast<unsigned long long>(hash_of({a})),
+                    static_cast<unsigned long long>(hash_of({b})));
+    };
+    /// values of a normal distribution; where not timed, every third group of 32 is an odd one
+    const auto values = [&](size_t n) {
+        std::vector<float> v = randn(n);
+        const float odd[] = {0.0f, -84.0f, -86.5f, -88.0f, -95.0f, -200.0f, 1e6f, 3e7f, 1e12f, 1e-20f, 1e-37f, 1e-42f};
+        if (!timed)
+            for (size_t g = 0; g + 32 <= n; g += 96) {
+                const size_t kind = rng() % (std::size(odd) + 3);
+                if (kind < std::size(odd))
+                    for (size_t i = g; i < g + 32; ++i) v[i] = odd[kind] * (1.0f + 0.01f * static_cast<float>(i - g));
+                else v[g + rng() % 32] = kind == std::size(odd) ? INFINITY : kind == std::size(odd) + 1 ? -INFINITY : NAN;
+            }
+        return v;
+    };
+    for (const QuantFormat f : {QuantFormat::Q8_0, QuantFormat::Q5_K})   // scales alone, and with sums
+        for (const int rows : timed ? std::vector<int>{2048} : std::vector<int>{1, 3, 130}) {
+            const int type = static_cast<int>(f);
+            const std::string size = std::string(" ") + backend::quant_format_name(f) + ", " + std::to_string(rows) + " rows";
+            for (const bool silu : {true, false}) {
+                const size_t n = static_cast<size_t>(rows) * kHeads * kHead, packed = mmq::q8_bytes(rows, kHeads * kHead);
+                const std::vector<float> y = values(n);
+                float *const from = dev(y), *const closed = dev(y);
+                const float *const z = dev(values(n)), *const norm = dev(randn(kHead));
+                void *const apart = dev_zero<uint8_t>(packed), *const joined = dev_zero<uint8_t>(packed);
+                compare_bytes("rounded gdn close" + std::string(silu ? ", silu" : ", sigmoid") + size, packed, apart, joined,
+                              [&] {
+                                  ext::cuda::gdn_close(stream, closed, z, norm, static_cast<int64_t>(rows) * kHeads, silu, norm_eps);
+                                  mmq::quantize(closed, nullptr, apart, type, kHeads * kHead, kHeads * kHead, rows, stream);
+                              },
+                              [&] { return mmq::quantize_gated_norm(from, z, norm, joined, type, rows, kHeads, silu, norm_eps, stream); });
+                free_all();
+            }
+            for (const int F : {512, 768}) {   // the second is no multiple of the codes' 512
+                const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(F), packed = mmq::q8_bytes(rows, F);
+                const std::vector<float> g = values(n);
+                float *const from = dev(g), *const gated = dev(g);
+                const float* const up = dev(values(n));
+                void *const apart = dev_zero<uint8_t>(packed), *const joined = dev_zero<uint8_t>(packed);
+                compare_bytes("rounded swiglu of " + std::to_string(F) + size, packed, apart, joined,
+                              [&] {
+                                  ext::cuda::swiglu(stream, gated, up, static_cast<int64_t>(n));
+                                  mmq::quantize(gated, nullptr, apart, type, F, F, rows, stream);
+                              },
+                              [&] { return mmq::quantize_swiglu(from, up, joined, type, rows, F, stream); });
+                free_all();
+            }
+        }
+    check(!mmq::quantize_swiglu(nullptr, nullptr, nullptr, static_cast<int>(QuantFormat::Q2_K), 1, 512, stream), "Q2_K's groups of 64 values are left to quantize()");
+}
+
+/// Two BF16 matrices of few outputs in one launch on the tensor cores against a launch for each: the same bits.
+void test_prompt_bf16_two(bool timed) {
+    if (!core::device_tensor_cores()) return;
+    ext::PromptProductsArgs sizes{2048, 4096, 4096};
+    sizes.dense8 = sizes.bf16_cores = true;
+    if (!ops->prompt_products(*device, sizes).ok()) return;
+    ext::cuda::prompt_arithmetic(true);
+    const int N = 2048;
+    for (const int outs : timed ? std::vector<int>{32} : std::vector<int>{32, 24, 1})
+        for (const int rows : timed ? std::vector<int>{2048} : std::vector<int>{1, 130, 512}) {
+            inputs_of("prompt bf16 two " + std::to_string(outs) + " " + std::to_string(rows));
+            const auto w = mat(QuantFormat::BF16, outs, N), w2 = mat(QuantFormat::BF16, outs, N);
+            const float* const x = dev(randn(static_cast<size_t>(rows) * N));
+            const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(outs);
+            float* out[4];   // each alone, then the two together, with a row more that must stay as it was
+            for (float*& p : out) p = dev(std::vector<float>(n + 64, 7.0f));
+            ext::detail::MatView a, b;
+            std::string why;
+            check(ext::detail::make_plan_view(w->d, a, why, "first") && ext::detail::make_plan_view(w2->d, b, why, "second"), "views of the matrices");
+            const auto apart = [&] { ext::cuda::prompt_bf16_product(stream, a, x, out[0], rows), ext::cuda::prompt_bf16_product(stream, b, x, out[1], rows); };
+            const auto together = [&] { return ext::cuda::prompt_bf16_two(stream, a, b, x, out[2], out[3], rows); };
+            apart();
+            check(together(), "two BF16 matrices of few outputs take one launch");
+            cu(cudaStreamSynchronize(stream), "two BF16 matrices");
+            const std::string name = "two BF16 matrices of " + std::to_string(outs) + " outputs, " + std::to_string(rows) + " rows";
+            const std::vector<float> want[2] = {fetch(out[0], n + 64), fetch(out[1], n + 64)}, got[2] = {fetch(out[2], n + 64), fetch(out[3], n + 64)};
+            check(want[0] != want[1], name + " differ");
+            for (int i = 0; i < 2; ++i) bits(name + ", matrix " + std::to_string(i), got[i], want[i]);
+            if (timed) {
+                const double before = micros(apart, 100), now = micros([&] { (void) together(); }, 100);
+                std::printf("  bench %s: %8.1f us in two launches, %8.1f us in one, bits %016llx %016llx\n", name.c_str(), before, now,
+                            static_cast<unsigned long long>(hash_of({want[0], want[1]})), static_cast<unsigned long long>(hash_of({got[0], got[1]})));
+            }
+            free_all();
+        }
+    const auto wide = mat(QuantFormat::BF16, 48, N);
+    ext::detail::MatView v;
+    std::string why;
+    check(ext::detail::make_plan_view(wide->d, v, why, "wide") && !ext::cuda::prompt_bf16_two(stream, v, v, dev_zero<float>(N), nullptr, nullptr, 1), "matrices that fill more than half a tile keep a launch each");
+    ext::cuda::prompt_arithmetic(false);
+    free_all();
+}
+
+void test_prompt_stages() {
+    for (const bool coarse : {false, true}) {
+        test_prompt_stages(QuantFormat::Q5_K, QuantFormat::Q5_K, QuantFormat::Q5_K, coarse);
+        test_prompt_stages(QuantFormat::IQ4_XS, QuantFormat::Q8_0, QuantFormat::Q6_K, coarse);   // two formats that round alike
+        test_prompt_stages(QuantFormat::Q5_K, QuantFormat::Q8_0, QuantFormat::IQ4_XS, coarse);   // and two that do not
+    }
+    test_rounded_in_place(false);
+    test_prompt_bf16_two(false);
+}
+
+/// A sparse layer's five products of one input, each with a rounding of its own and with the first one's.
+void bench_products_of_one_input() {
+    const int rows = 2048, cols = 2048;
+    ext::PromptProductsArgs sizes{rows, rows, 2560};
+    sizes.dense8 = true;
+    if (!ops->prompt_products(*device, sizes).ok()) return;
+    std::vector<ext::LinearPlan> plans;
+    for (const int outs : {2048, 512, 512, 128, 128}) {
+        ext::LinearPlan p;
+        p.weight = mat(QuantFormat::Q8_0, outs, cols)->d, p.in_cols = cols, p.out_rows = outs;
+        plans.push_back(p);
+    }
+    ext::LinearArgs a;
+    a.x = dev(randn(static_cast<size_t>(rows) * cols)), a.out = dev_zero<float>(static_cast<size_t>(rows) * 2048), a.rows = rows, a.stream = bstream();
+    const auto all = [&](bool one) {
+        for (size_t i = 0; i < plans.size(); ++i) {
+            a.before = one && i > 0 ? &plans[i - 1] : nullptr;
+            run(ops->linear(*device, plans[i], a), "a product of a sparse layer");
+        }
+    };
+    ext::cuda::prompt_arithmetic(true);
+    const double a0 = micros([&] { all(false); }, 60), b0 = micros([&] { all(true); }, 60), b1 = micros([&] { all(true); }, 60), a1 = micros([&] { all(false); }, 60);
+    ext::cuda::prompt_arithmetic(false);
+    std::printf("  five products of 2,048 rows: %.1f and %.1f us, with one rounding %.1f and %.1f\n", a0, a1, b0, b1);
+}
+
 void test_prompt_products(bool coarse) {
     const int rows = 130, cols = 2048, outs = 256, most = 2048;
     const bool covered = 10 * device->caps().cc_major + device->caps().cc_minor >= basalt::prefill::mmq::kLeastCc;
@@ -1690,6 +2108,21 @@ void test_prompt_products(bool coarse) {
             same(name, fetch(a.out, all.size()), all);
         }
         a.rows = rows;
+        // another matrix over the same rows, which takes their rounding where its format has the same
+        for (const QuantFormat g : {f, QuantFormat::Q8_0, QuantFormat::Q5_K}) {
+            const auto other = mat(g, outs, cols);
+            ext::LinearPlan q = p;
+            q.weight = other->d;
+            ext::LinearArgs b = a;
+            b.out = dev_zero<float>(want.size());
+            run(ops->linear(*device, q, b), "another product");
+            const std::vector<float> alone = fetch(b.out, want.size());
+            run(ops->linear(*device, p, a), "prompt linear");
+            b.before = &p;
+            put(b.out, std::vector<float>(want.size(), 0.0f));
+            run(ops->linear(*device, q, b), "a product behind another");
+            same(name + " and " + backend::quant_format_name(g) + " behind it", fetch(b.out, want.size()), alone);
+        }
         ext::cuda::prompt_arithmetic(false);
         run(ops->linear(*device, p, a), "linear out of the prompt arithmetic");
         compare(name + " off", fetch(a.out, want.size()), want, 2e-5);
@@ -1851,6 +2284,77 @@ void test_prompt_products(bool coarse) {
                     backend::quant_format_name(f), wide, cols, n, coarse ? 8 : 16, us[1], us[0]);
         free_all();
     }
+}
+
+/// A long chunk's launch of experts, IQ4_XS gate/up and Q4_K down of 2048 x 512, its rows drawn from 8,192 that are rounded once: the time of each step.
+void bench_prompt_experts() {
+    namespace mmq = basalt::prefill::mmq;
+    constexpr int kRows = 8192, N = 2048, F = 512;
+    constexpr int gu_type = static_cast<int>(QuantFormat::IQ4_XS), down_type = static_cast<int>(QuantFormat::Q4_K);
+    const std::vector<int> a{1, 17, 63, 64, 65, 127, 128, 129, 190, 256, 300, 480, 700, 1576};
+    std::vector<int> twice = a;
+    twice.insert(twice.end(), a.begin(), a.end());
+    const std::pair<const char*, std::vector<int>> cases[] = {
+        {"4,096 items in 14 experts", a}, {"8,192 items in 28 experts", twice},
+        {"8,192 items in 40 experts", {1,   3,   9,   17,  33,  40,  63,  64,  65,  70,  90,  100, 110, 127, 128, 129, 140, 150, 160, 170,
+                                       180, 190, 200, 210, 220, 230, 240, 250, 256, 260, 280, 300, 320, 340, 360, 400, 480, 560, 700, 547}},
+        {"4,096 items in 16 experts of 256", std::vector<int>(16, 256)}};
+    ext::PromptProductsArgs sizes{2048, kRows, N};
+    sizes.dense8 = true;
+    if (!ops->prompt_products(*device, sizes).ok()) return;
+    inputs_of("prompt experts bench");
+    std::vector<const void*> gate_up(40), down(40);
+    for (size_t e = 0; e < gate_up.size(); ++e) gate_up[e] = dev(expert_rows(QuantFormat::IQ4_XS, 2 * F, N)), down[e] = dev(expert_rows(QuantFormat::Q4_K, N, F));
+    void *const rounded = dev_zero<uint8_t>(mmq::q8_bytes(kRows, N)), *const codes = dev_zero<uint8_t>(mmq::q8_bytes(kRows, N));
+    mmq::quantize(dev(randn(static_cast<size_t>(kRows) * N, 0.05f)), nullptr, rounded, gu_type, N, N, kRows, stream);
+    float *const gu = dev_zero<float>(static_cast<size_t>(kRows) * 2 * F), *const out = dev_zero<float>(static_cast<size_t>(kRows) * N);
+    int32_t* const own = dev_zero<int32_t>(kRows);
+    mmq::iota(own, kRows, stream);
+    mmq::Context context;
+    for (const auto& [name, counts] : cases) {
+        std::vector<int32_t> rows, bounds{0}, all(kRows);
+        std::iota(all.begin(), all.end(), 0);
+        for (const int n : counts) {
+            std::vector<int32_t> some;
+            std::sample(all.begin(), all.end(), std::back_inserter(some), n, rng);
+            rows.insert(rows.end(), some.begin(), some.end());
+            bounds.push_back(static_cast<int32_t>(rows.size()));
+        }
+        const auto items = static_cast<int64_t>(rows.size());
+        ext::PromptExpertsArgs args;
+        args.rounded = rounded, args.x_rows = kRows;
+        args.rows = dev(rows), args.bounds = dev(bounds), args.gate_up = dev(gate_up), args.down = dev(down), args.out = out;
+        args.n_experts = static_cast<int>(counts.size()), args.n_items = items, args.max_rows = *std::max_element(counts.begin(), counts.end());
+        args.scratch = {gu, static_cast<size_t>(items) * 2 * F * sizeof(float)};
+        args.stream = bstream();
+        mmq::Product p;
+        p.n = args.n_experts, p.xq = codes, p.bounds = args.bounds, p.ids = own, p.total_rows = items, p.max_rows = args.max_rows;
+        const auto product = [&](int type, int w_rows, int w_cols, const void* const* w, float* dst) {
+            p.type = type, p.w_rows = w_rows, p.w_cols = w_cols, p.expert_bytes = mmq::matrix_bytes(type, w_rows, w_cols), p.w_ptrs = w, p.dst = dst, p.ld_dst = w_rows;
+            context.run(p, stream);
+        };
+        const auto time = [&](const char* what, const std::function<void()>& f) { std::printf("  %-34s %-12s %8.1f us\n", name, what, micros(f, 60)); };
+        time("gather", [&] { mmq::gather_q8(rounded, kRows, args.rows, codes, items, N, stream); });
+        time("gate/up", [&] { product(gu_type, 2 * F, N, args.gate_up, gu); });
+        time("SwiGLU", [&] { mmq::swiglu_clamped_quantize(gu, nullptr, codes, down_type, items, F, 0.0f, stream, nullptr, true); });
+        time("down", [&] { product(down_type, N, F, args.down, out); });
+        time("whole", [&] { run(ops->prompt_experts(*device, {QuantFormat::IQ4_XS, QuantFormat::Q4_K, N, F}, args), "prompt_experts"); });
+        for (const size_t calls : {size_t{2}, size_t{3}}) {   // the same experts in several launches
+            if (items <= 4096) break;
+            std::vector<ext::PromptExpertsArgs> parts;
+            for (size_t c = 0, e = 0; c < calls; ++c) {
+                const size_t from = e;
+                while (e < counts.size() && (c + 1 == calls || bounds[e + 1] * static_cast<int64_t>(calls) <= items * static_cast<int64_t>(c + 1))) ++e;
+                std::vector<int32_t> own_bounds;
+                for (size_t k = from; k <= e; ++k) own_bounds.push_back(bounds[k] - bounds[from]);
+                ext::PromptExpertsArgs& a = parts.emplace_back(args);
+                a.rows += bounds[from], a.bounds = dev(own_bounds), a.gate_up += from, a.down += from, a.out += static_cast<int64_t>(bounds[from]) * N;
+                a.n_experts = static_cast<int>(e - from), a.n_items = bounds[e] - bounds[from], a.max_rows = *std::max_element(counts.begin() + static_cast<std::ptrdiff_t>(from), counts.begin() + static_cast<std::ptrdiff_t>(e));
+            }
+            time(calls == 2 ? "in two" : "in three", [&] { for (const auto& a : parts) run(ops->prompt_experts(*device, {QuantFormat::IQ4_XS, QuantFormat::Q4_K, N, F}, a), "prompt_experts"); });
+        }
+    }
+    free_all();
 }
 
 ext::RowProduct product(const Mat& m, const float* x, float* out, int tokens = 1, ext::RowPost post = ext::RowPost::Plain) {
@@ -2768,11 +3272,31 @@ int main(int argc, char** argv) {
         return fails == 0 ? 0 : 1;
     }
     if (argc > 2 && std::string(argv[2]) == "prompt-hc") {   // a long piece's read of the hyper-connections alone
-        ext::PromptProductsArgs sizes{2048, 2048, 2560};
-        sizes.dense8 = sizes.hc_cores = true;
-        if (!ops->prompt_products(*device, sizes).ok()) return 77;
-        for (int i = 0; i < 2; ++i) bench_prompt_hc("FP16 rows on the tensor cores", 2048, true);
+        for (int i = 0; i < 2; ++i)
+            for (const int rows : {512, 1024, 2048})
+                for (const bool half : {false, true}) {
+                    // the room for decoded weights is made where the products' rows are many enough
+                    ext::PromptProductsArgs sizes{half ? 2048 : 512, 2048, 2560};
+                    sizes.dense8 = sizes.hc_cores = true;
+                    if (!ops->prompt_products(*device, sizes).ok()) return 77;
+                    inputs_of("prompt hc bench");
+                    bench_prompt_hc(half ? "weights decoded once where that is used" : "weights decoded in the tiles", rows, true);
+                }
         return 0;
+    }
+    if (argc > 2 && std::string(argv[2]) == "hc-sum") {   // a layer's last sum of experts and the next one's read, apart and in one
+        for (int i = 0; i < 2; ++i) test_prompt_hc_sum(true);
+        return fails == 0 ? 0 : 1;
+    }
+    if (argc > 2 && std::string(argv[2]) == "prompt-experts") {   // a long chunk's launches of experts alone
+        for (int i = 0; i < 2; ++i) bench_prompt_experts();
+        return fails == 0 ? 0 : 1;
+    }
+    if (argc > 2 && std::string(argv[2]) == "prompt-stages") {   // the launches a long piece's dense stages share, then timed
+        test_prompt_stages();
+        for (int i = 0; i < 2; ++i) test_rounded_in_place(true), test_prompt_bf16_two(true), bench_products_of_one_input();
+        std::printf("RESULT: %s (%d checks, %d failed)\n", fails == 0 ? "PASS" : "FAIL", checks, fails);
+        return fails == 0 ? 0 : 1;
     }
     if (argc > 2 && std::string(argv[2]) == "route-rows") {   // a chunk's routes alone, then their test
         bench_route_rows();
@@ -2802,7 +3326,11 @@ int main(int argc, char** argv) {
     }
     for (const bool coarse : {false, true}) test_prompt_products(coarse);
     test_prompt_hc_cores();
+    test_hc_chunk_half();
+    test_prompt_hc_half();
+    test_prompt_hc_sum(false);
     test_prompt_bf16_cores();
+    test_prompt_stages();
     test_prompt_gdn(16, 32);
     test_prompt_gdn(8, 24);
     test_row_products();

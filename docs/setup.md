@@ -26,9 +26,10 @@ browser, as long as there is no `basalt_config.json` in Tegel's folder; with one
 5. **Settings.** Three choices, and a fourth to set the values yourself. *Recommended* gives a chat up to 128K tokens (131,072), *Longer
    context* up to 256K (262,144) where the model and the memory allow it. *Leave room for other programs* keeps the 128K, but leaves 1 GB of
    each card free where it can, and unloads the model after 10 minutes without a question. By hand you can change the context, the cards,
-   the memory left free, the port and, for Inkling 2 Mini and NemoChonk Nano, how many chats write at the same time, up to 4
-   ([Inkling 2 Mini](oldgpu/INKLING2_KV.md#several-chats-at-once), [NemoChonk](models/mistral5.md#on-rtx-20-and-rtx-30-cards): `max-running`). More than one was run with chats
-   up to 32K only, and with NemoChonk only two at a time on two 8 GB cards. The settings are written to `basalt_config.json`. A file that is there already is never replaced without
+   the memory left free, the port and, for Inkling 2 Mini, NemoChonk Nano and Qwen4-35B-A3B without pictures, how many chats write at the same time, up to 4, with Inkling up to 8
+   ([Inkling 2 Mini](oldgpu/INKLING2_KV.md#several-chats-at-once), [NemoChonk](models/mistral5.md#on-rtx-20-and-rtx-30-cards),
+   [Qwen4](models/qwen4-35b-a3b.md#several-chats-at-once-on-gtx-10-to-rtx-30-cards): `max-running`). More than one was run with chats
+   up to 32K only, with NemoChonk only two at a time on two 8 GB cards, and with Inkling more than four only on one card. The settings are written to `basalt_config.json`. A file that is there already is never replaced without
    asking, and the old one is kept beside it.
 6. **Start.** Setup shows the command to start Tegel later, and starts it now if you like. Before that it offers to [tune](#tune), where there
    is something to tune; Enter alone means later. The page only shows the command for it. Tune asks before it keeps a setting that
@@ -163,7 +164,11 @@ that changes nothing on this PC, is not run again.
 
 - **Coding and a mix:** a question with about 4,000 new tokens in a chat of about 16,000. With `--full` it is 12,000 new tokens in a chat of
   60,000, which is what agents send most. For a mix it is one turn each of code, chat and story, and the last two bring about 300 tokens.
-- **Chat and stories:** a new chat of about 2,000 tokens.
+- **Chat and stories:** the next turn of about 300 tokens in a chat of about 4,000, which is what a chat mostly consists of, and a new
+  chat of about 2,000 tokens.
+- **The four settings about cards:** the first reading of the kept chat counts in the turn too, read anew by every start: 16,000 tokens
+  for coding and a mix (60,000 with `--full`), 4,000 for chat and stories. Two cards can read a short prompt slower than one of them
+  and a long one or a next turn faster ([measured](oldgpu/SPEED.md) on an unequal pair).
 - It writes 256 tokens after each, fewer on a slow PC, and 480 with `--full`.
 - **N-gram table:** each start first reads about 30,000 tokens of other text, so that the system's page cache holds what earlier chats leave
   there. The result says how much RAM the table keeps.
@@ -259,6 +264,7 @@ It is off unless you turn it on, and setup says first what it costs:
 - for every drive with enough free room: its kind (NVMe SSD, SATA SSD, hard disk, USB drive), how long a chat of 100,000 tokens takes to
   come back at the usual speed of such a drive, and how many years of such writing an SSD of this size is rated for. Makers of common
   ones rate them for 600 TB for each TB; your drive's own figure is on its data sheet
+- a chat of less than 8,192 tokens is not saved: after a restart it is read again
 - the files hold the chats, not encrypted. On Linux only your account can read them, on Windows only below your user folder. For another
   folder there, and for a drive with a Windows file system on Linux, setup says that other accounts of the PC may be able to
 

@@ -122,6 +122,9 @@ public:
     double drafting_rate() const { return d_ms_ > 0 ? d_tok_ / d_ms_ : 0.0; }   // tokens per ms of drafted rounds
     double plain_rate() const;                                                 // tokens per ms of plain rounds
 
+    /// The tokens a window of `t` rows is expected to commit: of a drafter's drafts with these chances, of a copy behind such a match.
+    double drafter_tokens(const float* chance, int t) const;
+    double copy_tokens(int t, int match, bool sampled = false) const;
     double lookup_rate(int match, bool sampled = false) const;   // current q for a match length
     double chance_rate(float chance) const;   // current q for a draft stated at `chance`
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
@@ -141,7 +144,6 @@ private:
     bool retry_pays(float chance) const;   // a retry is due and one draft stated at `chance` would pay at that price
     double mtp_tokens(int t) const;
     Pick lookup_over(int t, double rate, int lookup_k, int match, bool sampled) const;   // the lookup window, if it beats `rate` at t
-    double drafter_tokens(const float* chance, int t) const;               // expected tokens of a drafter window of t
 
     bool offered(int t, int most, double e) const;   // a width to weigh, where `most` rows can be had and `e` tokens are expected of t
     void observe_tile(int t, double round_ms);
@@ -187,22 +189,18 @@ private:
     int probe_n_ = 0;
 };
 
-/// How wide one request may copy where a wide copy has to be earned (earned()).
+/// How wide one request may copy: the width is earned by its own copies.
 ///
 /// A copy is verified row by row against the pick of that row's own draw, so its width changes nothing in the output. It
-/// only costs time: a sampled or constrained reply leaves its source sooner than a greedy one, and the rows behind that
-/// point were run for nothing; and a model that states its prices (DraftPolicy::priced) pays for a window above the
-/// drafter's whether the copy holds or not. So the width starts at the neural window, doubles while copies hold, and
-/// halves as soon as a wide one breaks off early, with a few rounds at the neural width behind it. The state is the
-/// request's own: the policies above outlive requests and are shared by the slots. Any other request takes the full
-/// width at once (SuffixDrafter::lookup_rows) and neither asks nor trains this.
+/// only costs time: the rows behind the point where the reply leaves its source were run for nothing. So the width starts
+/// at the neural window, doubles while copies hold, and halves as soon as a wide one breaks off early, with a few rounds
+/// at the neural width behind it. The state is the request's own: the policies above outlive requests and are shared by
+/// the slots.
 class WideCopy {
 public:
     static constexpr int kCooldown = 2;       // rounds at the neural width after a wide miss
     static constexpr int kSeriesMisses = 3;   // wide series that broke off in a row before the request proposes no more
 
-    /// Whether the request's copies earn their width: it samples, a grammar constrains it, or the model states prices.
-    static constexpr bool earned(bool greedy, bool constrained, bool priced) { return !greedy || constrained || priced; }
     /// The widest window for a copy behind a match of `match` tokens. `neural`: the drafter's widest window; `lookup`: the
     /// verifier's. At most `neural` means no wide window.
     int cap(int neural, int lookup, int match) const;

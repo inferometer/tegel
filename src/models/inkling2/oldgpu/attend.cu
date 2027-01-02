@@ -27,20 +27,15 @@ __device__ __forceinline__ float warp_max(float x) {
 }
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 
-constexpr int AT_DIM = kHeadDim, AT_PER = kPerGroup, AT_KEYS = 32, AT_MAX_REL = 32;
-constexpr int AT_REL = 16;                       // the model's relative projections: attend() takes no other count
-// The unsplit path's block. A GTX 1080 has no counters to say what holds a kernel up, so these come from its times and its
-// instructions, with the same bits each (docs/oldgpu/INKLING2.md): 128 threads waited for every cache read they used, and
-// 384 or 768 threads, or 4 or 12 tokens a block, were slower than this. A cell's address is a sum, not a 64-bit product,
-// which that card computes in ten instructions; a key is read four values at a time; and the relative table's rows
-// for a tile's distances are staged, where every lane of a warp read another row of it from the card's memory.
-// The staged keys stay as the cache has them, a quarter or half of their size as numbers, so that three blocks run on
-// a GTX 10's processor where two did; and the staged table lies like the keys, a warp's reads beside each other,
-// where 16 of its lanes waited for the same bank of shared memory.
+constexpr int AT_DIM = kHeadDim, AT_PER = kPerGroup, AT_GROUPS = 8, AT_MAX_REL = 32;
+constexpr int AT_REL = 16;                       // the model's relative projections, as AT_GROUPS its key/value heads: attend() takes no other count
+// The unsplit path's block. A GTX 1080 has no counters to say what holds a kernel up, so its shape comes from its times and its
+// instructions, with the same bits each (docs/oldgpu/INKLING2.md): fewer warps wait for their reads, and a warp with more rows
+// needs registers that other warps then lack.
 constexpr int AT_TOKENS = 8;                     // a block's tokens
-constexpr int AT_PARTS = 2;                      // threads a dimension: each has a block's rows / AT_PARTS
-constexpr int AT_THREADS = AT_DIM * AT_PARTS;
-constexpr int AT_AHEAD = 8;                      // values a thread reads from the cache before it uses the first
+constexpr int AT_WARPS = 8;                      // each has whole tokens of its own
+constexpr int AT_STEP = 3 * WARP;                 // the keys of a step, in tiles of 32
+constexpr int AT_BLOCKS = 2;                     // side by side on a processor: the compiler leaves them the registers
 constexpr int AT_MIN_SPLIT = 32;   // the smallest split: short contexts still fill the card
 constexpr int AT_SPLITS = 64;      // a row's keys go in at most this many, and one more for a window's offset
 
@@ -59,239 +54,227 @@ struct AttnArgs {
     float* work;
 };
 
-// Ks holds the tile's keys as the cache has them, four values a quad, at (d/4) * AT_KEYS + key, so a thread's four
-// consecutive dims of its own key are one read and the warp's 32 keys are 32 neighbouring ones; a key that is none
-// is a quad of zero bits, which are zeros in both kinds of cell. Bs holds the table likewise. Ps holds the
-// tile's scores key-major ([KEYS][R]) so the values' pass reads a row of them at a time.  The values are not staged:
-// each is used once, and a block reads them coalesced.
-constexpr int AT_SCALES = 2 * AT_KEYS * kScales;   // the scales of a tile's keys, then of its values, for cells that have them
+// A block's shared memory: the queries, a step's cells, its weights (before them, in the same place, the relative table's rows
+// for the step's distances), the queries' relative projections, and the scales of cells that have them.
+constexpr int AT_ROWS = AT_TOKENS * AT_PER, AT_QUADS = AT_DIM / 4;
+constexpr int AT_DISTS = AT_STEP + AT_TOKENS - 1;   // the distances between a step's keys and the block's tokens
+constexpr int AT_WEIGHTS = AT_ROWS * AT_STEP > AT_DISTS * AT_REL ? AT_ROWS * AT_STEP : AT_DISTS * AT_REL;
 template <class Cells>
-constexpr size_t attn_smem(int tq) {
-    const int r = tq * AT_PER;
-    return AT_KEYS * (AT_DIM / 4) * sizeof(typename Cells::Quad) +
-           sizeof(float) * (size_t(r) * AT_DIM + size_t(r) * AT_KEYS + size_t(r) * AT_REL +
-                            3 * r + AT_SCALES + size_t(AT_KEYS + tq - 1) * AT_REL);
-}
+constexpr size_t attn_smem = sizeof(float) * (AT_ROWS * AT_DIM + AT_WEIGHTS + AT_ROWS * AT_REL + (Cells::kScaled ? 2 * AT_STEP * kScales : 0)) +
+                             sizeof(typename Cells::Quad) * AT_STEP * AT_QUADS;
 
-// The unsplit path: a block takes TQ tokens from blockIdx.z * TQ, the PER heads of group blockIdx.y, and all of
-// the tokens' keys.  The keys go in tiles of AT_KEYS counted from position 0; a row's online softmax only takes
-// the keys the row attends, so a key the row does not see changes nothing (its weight is exactly 0 and the row's
-// max stays).  A block's shared memory lets two blocks run on a GTX 10's processor at once, so a block has AT_PARTS
-// threads a dimension, each with its own rows, and a thread asks for all the cache cells of a step before it uses the
-// first.  Every score and every output is still one thread's sum in the keys' and dimensions' order, whatever AT_PARTS,
-// AT_TOKENS and AT_AHEAD are.
-template <class Cells, int TQ>
-__global__ void __launch_bounds__(AT_THREADS) attn_kernel(AttnArgs a) {
-    constexpr int R = TQ * AT_PER, WARPS = AT_THREADS / WARP;
-    constexpr int RPT = (R + WARPS - 1) / WARPS;   // scores a thread per tile
-    constexpr int MINE = R / AT_PARTS;             // rows whose values a thread sums
-    constexpr int QUADS = AT_DIM / 4;              // a key's reads of four values: a warp's
-    constexpr int MY_QUADS = AT_KEYS * QUADS / AT_THREADS;   // those a thread brings of a tile
-    constexpr int DISTS = AT_KEYS + TQ - 1;        // the distances between a tile's keys and the block's tokens
-    static_assert(R % AT_PARTS == 0 && MINE % 4 == 0, "a thread's rows are whole reads of four");
-    static_assert(QUADS == WARP && AT_KEYS * QUADS % AT_THREADS == 0 && DISTS * (AT_REL / 4) <= AT_THREADS, "the threads' shares of a tile");
+/// A step's keys: kt and on, of which [from, to) are the block's; the others weigh nothing, whatever their cells hold.
+struct AttnStep {
+    long long kt, first;   // the first key and its cache row
+    int lim, from, to;     // from key `lim` on they are a ring's first cells, or lie past the block's last key, which is read for them
+};
+
+// The unsplit path: a block takes AT_TOKENS tokens from blockIdx.z * AT_TOKENS, the PER heads of group blockIdx.y, and all of the
+// tokens' keys, AT_STEP at a time, counted from position 0 in tiles of 32. A warp has MINE rows of its own from their scores to
+// their outputs: only the cells, which the block shares, need barriers. For the scores a lane has a key of each tile, for the
+// values four dimensions, so a read of four of a query's values serves every tile and one of four weights four sums. The next cells
+// are on their way from the cache while a warp computes. A row's online softmax goes from tile to tile and takes only the keys the
+// row attends: a key it does not see weighs exactly 0 and leaves the row's max. Every score and every output is one thread's sum in
+// the dimensions' and the keys' order, whatever the block's shape is.
+template <class Cells>
+__global__ void __launch_bounds__(AT_WARPS * WARP, AT_BLOCKS) attn_kernel(AttnArgs a) {
+    typedef typename Cells::Quad Quad;
+    constexpr int THREADS = AT_WARPS * WARP, TILES = AT_STEP / WARP, MINE_T = AT_TOKENS / AT_WARPS, MINE = MINE_T * AT_PER;
+    constexpr int BRING = AT_STEP / AT_WARPS;   // quads of the step's cells that a thread brings
+    constexpr int STRIDE = AT_GROUPS * int(Cells::kHeadBytes);
+    static_assert(MINE_T * AT_WARPS == AT_TOKENS && BRING * AT_WARPS == AT_STEP && AT_QUADS == WARP, "a warp has whole tokens, and whole keys to bring");
     extern __shared__ __align__(16) float smem[];
-    float* Qs = smem;                        // [R][DIM]
-    float* Ps = Qs + R * AT_DIM;             // [KEYS][R]
-    float* Rs = Ps + R * AT_KEYS;            // [R][REL]
-    float* Ms = Rs + R * AT_REL;             // [R]
-    float* Ls = Ms + R;                      // [R]
-    float* As = Ls + R;                      // [R]
-    float* Ss = As + R;                      // [2][KEYS][kScales]
-    float* Bs = Ss + AT_SCALES;              // [REL / 4][DISTS][4]: the table's rows for the distances from d0 on
-    auto* Ks = reinterpret_cast<typename Cells::Quad*>(Bs + DISTS * AT_REL);   // [DIM / 4][KEYS]
+    float4* const Qs = reinterpret_cast<float4*>(smem);              // [ROWS][QUADS]
+    float* const Ps = smem + AT_ROWS * AT_DIM;                       // [ROWS][STEP]: the weights
+    float4* const Bs = reinterpret_cast<float4*>(Ps);                // [REL / 4][DISTS]: the table, read before the weights are written
+    float4* const Rs = reinterpret_cast<float4*>(Ps + AT_WEIGHTS);   // [ROWS][REL / 4]
+    Quad* const Cs = reinterpret_cast<Quad*>(Rs + AT_ROWS * AT_REL / 4);   // the keys as [QUADS][STEP], then the values as [STEP][QUADS]: a warp's reads lie side by side
+    float* const Ss = reinterpret_cast<float*>(Cs + AT_STEP * AT_QUADS);   // [2][STEP][kScales]: the keys', then the values'
 
     const int tid = threadIdx.x, lane = tid % WARP, warp = tid / WARP;
-    const int dim = tid % AT_DIM, part = tid / AT_DIM, r0 = part * MINE;
-    const int g = blockIdx.y, t0 = blockIdx.z * TQ;
-    const int nt = min(TQ, a.rows - t0);
-    const long long p0 = a.pos + t0, plast = p0 + nt - 1;
-    const long long kb = a.window > 0 && p0 >= a.window ? p0 - a.window + 1 : 0, ke = plast + 1;
-    // A key outside [kb, ke) counts as zeros: its cache row may be anything, or lie past the cache, where the block's last key
-    // is read for it. A tile's keys lie one after the other from its first; from key `lim` on they are a ring's first cells,
-    // or those past the block's last key. Bytes from the tile's first key: `stride` a key, and for key `lim` `turn`, from
-    // where it is `turn_step` a key.
-    const int stride = a.kv_heads * int(Cells::kHeadBytes), turn_step = a.ring > 0 ? stride : 0;
-    const uint8_t *const kc = Cells::head(a.kc, 0, a.kv_heads, g), *const vc = Cells::head(a.vc, 0, a.kv_heads, g);
-    int lim = AT_KEYS, turn = 0;
-    uint32_t live = 0;   // bit j: the tile's key j is one
-    const auto cell = [&](const uint8_t* at, int j) { return at + (j < lim ? j * stride : turn + (j - lim) * turn_step); };
+    const int own = warp * MINE_T, r0 = own * AT_PER;   // the warp's first token and row
+    const int g = blockIdx.y, t0 = blockIdx.z * AT_TOKENS, nt = min(AT_TOKENS, a.rows - t0);
+    const long long p0 = a.pos + t0, ke = p0 + nt, kb = a.window > 0 && p0 >= a.window ? p0 - a.window + 1 : 0;
+    const uint8_t *const kc = Cells::head(a.kc, 0, AT_GROUPS, g), *const vc = Cells::head(a.vc, 0, AT_GROUPS, g);
+    const auto row_of = [&](int r) { return (size_t(t0) + r / AT_PER) * a.n_head + g * AT_PER + r % AT_PER; };
+    for (int i = tid; i < AT_ROWS * AT_QUADS; i += THREADS)
+        Qs[i] = i / AT_QUADS < nt * AT_PER ? reinterpret_cast<const float4*>(a.q + row_of(i / AT_QUADS) * AT_DIM)[i % AT_QUADS] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int i = tid; i < AT_ROWS * AT_REL; i += THREADS)
+        reinterpret_cast<float*>(Rs)[i] = i / AT_REL < nt * AT_PER ? a.rel.r[row_of(i / AT_REL) * AT_REL + i % AT_REL] : 0.0f;
 
-    // the queries, their relative-position projections; the rows' running max, sum and output
-    for (int i = tid; i < R * AT_DIM; i += AT_THREADS) {
-        const int r = i / AT_DIM, d = i % AT_DIM, t = r / AT_PER, h = g * AT_PER + r % AT_PER;
-        Qs[i] = t < nt ? a.q[((size_t(t0) + t) * a.n_head + h) * AT_DIM + d] : 0.0f;
-    }
-    for (int i = tid; i < R * AT_REL; i += AT_THREADS) {
-        const int r = i / AT_REL, j = i % AT_REL, t = r / AT_PER, h = g * AT_PER + r % AT_PER;
-        Rs[i] = t < nt ? a.rel.r[((size_t(t0) + t) * a.n_head + h) * AT_REL + j] : 0.0f;
-    }
-    if (tid < R) {
-        Ms[tid] = -INFINITY;
-        Ls[tid] = 0.0f;
-    }
-    float acc[MINE];
+    const auto step_at = [&](long long kt, long long first) {
+        const int lim = int(min((long long) AT_STEP, a.ring > 0 ? a.ring - first : ke - kt));
+        return AttnStep{kt, first, lim, int(max(0LL, kb - kt)), int(min((long long) AT_STEP, ke - kt))};
+    };
+    const auto cell = [&](const AttnStep& s, int j) { return s.first + (j < s.lim ? j : a.ring > 0 ? j - a.ring : s.lim - 1); };
+    Quad bring[BRING];
+    const auto ask = [&](const AttnStep& s, const uint8_t* cells) {
+        if (s.lim == AT_STEP) {
+            const uint8_t* const at = cells + (s.first + warp) * STRIDE;
 #pragma unroll
-    for (int r = 0; r < MINE; ++r) acc[r] = 0.0f;
-    __syncthreads();
-
-    const long long kt0 = kb < ke ? kb / AT_KEYS * AT_KEYS : ke;
-    long long first = a.ring > 0 ? kt0 % a.ring : kt0;   // the cache row of a tile's first key
-    for (long long kt = kt0; kt < ke; kt += AT_KEYS) {
-        const uint8_t *const tk = kc + first * stride, *const tv = vc + first * stride;
-        lim = int(min((long long) AT_KEYS, a.ring > 0 ? a.ring - first : plast - kt + 1));
-        turn = a.ring > 0 ? (lim - a.ring) * stride : (lim - 1) * stride;
-        {
-            const int from = int(max(0LL, kb - kt)), to = int(min((long long) AT_KEYS, ke - kt));   // kt < ke, and kb < kt + AT_KEYS
-            live = (to == AT_KEYS ? 0xffffffffu : (1u << to) - 1) & ~((1u << from) - 1);
+            for (int i = 0; i < BRING; ++i) bring[i] = Cells::quad(at + i * (AT_WARPS * STRIDE), 4 * lane);
+        } else {
+#pragma unroll
+            for (int i = 0; i < BRING; ++i) bring[i] = Cells::quad(cells + cell(s, warp + i * AT_WARPS) * STRIDE, 4 * lane);
         }
-        // the tile's keys; a key outside [kb, ke) is zeros. All of a thread's reads are on their way before the first is
-        // used: a warp waits for each read it uses.
-        {
-            typename Cells::Quad k[MY_QUADS];
+    };
+    const auto put = [&](const AttnStep& s, int key, int quad) {   // Cs' distance from a key to the next, and from a quad
 #pragma unroll
-            for (int u = 0; u < MY_QUADS; ++u) k[u] = Cells::quad(cell(tk, warp + u * WARPS), 4 * lane);
+        for (int i = 0; i < BRING; ++i) {
+            const int j = warp + i * AT_WARPS;
+            Cs[j * key + lane * quad] = j >= s.from && j < s.to ? bring[i] : Quad{};
+        }
+    };
+
+    float acc[MINE][4], m[MINE], l[MINE];   // a row's output, running max and sum
 #pragma unroll
-            for (int u = 0; u < MY_QUADS; ++u) {
-                const int j = warp + u * WARPS;
-                Ks[lane * AT_KEYS + j] = live >> j & 1 ? k[u] : typename Cells::Quad{};
+    for (int i = 0; i < MINE; ++i) {
+        m[i] = -INFINITY, l[i] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    }
+    const long long kt0 = kb / WARP * WARP;
+    AttnStep now = step_at(kt0, a.ring > 0 ? kt0 % a.ring : kt0);
+    ask(now, kc);
+    while (now.kt < ke) {
+        put(now, 1, AT_STEP);
+        const int d0 = int(min(p0 - now.kt - (AT_STEP - 1), (long long) a.rel.extent));   // the smallest distance; past the extent all are alike
+        const bool near = d0 < a.rel.extent;
+        if (near)
+            for (int i = tid; i < AT_DISTS * (AT_REL / 4); i += THREADS) {
+                const int e = i / (AT_REL / 4), quad = i % (AT_REL / 4), d = d0 + e;
+                if (d >= 0 && d < a.rel.extent) Bs[quad * AT_DISTS + e] = reinterpret_cast<const float4*>(a.rel.table)[d * (AT_REL / 4) + quad];
             }
-        }
-        // the table's rows for the distances the tile has, p0 + t - (kt + key), from the smallest; what lies outside it is not read
-        const long long d0 = p0 - kt - (AT_KEYS - 1);
-        if (tid < DISTS * (AT_REL / 4)) {
-            const long long d = d0 + tid / (AT_REL / 4);
-            const int quad = tid % (AT_REL / 4);
-            if (d >= 0 && d < a.rel.extent) *reinterpret_cast<float4*>(Bs + 4 * (quad * DISTS + tid / (AT_REL / 4))) = *reinterpret_cast<const float4*>(a.rel.table + d * AT_REL + 4 * quad);
-        }
-        if constexpr (Cells::kScaled) {
-            if (tid < AT_SCALES) {
-                const int j = tid / kScales % AT_KEYS;
-                Ss[tid] = live >> j & 1 ? __half2float(Cells::scales(cell(tid / kScales < AT_KEYS ? tk : tv, j))[tid % kScales]) : 0.0f;
+        if constexpr (Cells::kScaled)
+            for (int i = tid; i < 2 * AT_STEP * kScales; i += THREADS) {
+                const int j = i / kScales % AT_STEP;
+                const uint8_t* const cells = i / kScales < AT_STEP ? kc : vc;
+                Ss[i] = j >= now.from && j < now.to ? __half2float(Cells::scales(cells + cell(now, j) * STRIDE)[i % kScales]) : 0.0f;
             }
-        }
-        __syncthreads();
+        ask(now, vc);
+        __syncthreads();   // the keys are there
 
-        // scores: a thread has key `lane` of the tile and the rows warp, warp + WARPS, ...; four dims a read on both
-        // sides (Qs' row is contiguous, Ks' key is), which is a quarter of the shared-memory reads of one
-        float s[RPT], scaled[RPT];
+        float s[MINE][TILES], scaled[MINE][TILES];
 #pragma unroll
-        for (int i = 0; i < RPT; ++i) s[i] = 0.0f, scaled[i] = 0.0f;
+        for (int i = 0; i < MINE; ++i)
+#pragma unroll
+            for (int u = 0; u < TILES; ++u) s[i][u] = scaled[i][u] = 0.0f;
 #pragma unroll 4
-        for (int d4 = 0; d4 < AT_DIM / 4; ++d4) {
-            const float4 kv = Cells::values(Ks[d4 * AT_KEYS + lane]);
+        for (int d4 = 0; d4 < AT_QUADS; ++d4) {
+            float4 k[TILES];
 #pragma unroll
-            for (int i = 0; i < RPT; ++i) {
-                const int r = warp + i * WARPS;
-                if (r < R) {
-                    const float4 q = *reinterpret_cast<const float4*>(Qs + r * AT_DIM + 4 * d4);
-                    s[i] += q.x * kv.x;
-                    s[i] += q.y * kv.y;
-                    s[i] += q.z * kv.z;
-                    s[i] += q.w * kv.w;
-                }
+            for (int u = 0; u < TILES; ++u) k[u] = Cells::values(Cs[d4 * AT_STEP + u * WARP + lane]);
+#pragma unroll
+            for (int i = 0; i < MINE; ++i) {
+                const float4 q = Qs[(r0 + i) * AT_QUADS + d4];
+#pragma unroll
+                for (int u = 0; u < TILES; ++u) s[i][u] = fmaf(q.w, k[u].w, fmaf(q.z, k[u].z, fmaf(q.y, k[u].y, fmaf(q.x, k[u].x, s[i][u]))));
             }
-            if constexpr (Cells::kScaled) {
-                if ((d4 + 1) % (kKvGroup / 4) == 0) {   // the end of a scale's values
-                    const float by = Ss[lane * kScales + d4 / (kKvGroup / 4)];
+            if constexpr (Cells::kScaled)
+                if ((d4 + 1) % (kKvGroup / 4) == 0)   // the end of a scale's values
 #pragma unroll
-                    for (int i = 0; i < RPT; ++i) scaled[i] = __fmaf_rn(s[i], by, scaled[i]), s[i] = 0.0f;
-                }
-            }
+                    for (int u = 0; u < TILES; ++u) {
+                        const float by = Ss[(u * WARP + lane) * kScales + d4 / (kKvGroup / 4)];
+#pragma unroll
+                        for (int i = 0; i < MINE; ++i) scaled[i][u] = fmaf(s[i][u], by, scaled[i][u]), s[i][u] = 0.0f;
+                    }
         }
-        if constexpr (Cells::kScaled) {
 #pragma unroll
-            for (int i = 0; i < RPT; ++i) s[i] = scaled[i];
-        }
-        const long long kp = kt + lane;
+        for (int t = 0; t < MINE_T; ++t) {
+            float bias[AT_PER][TILES];
 #pragma unroll
-        for (int i = 0; i < RPT; ++i) {
-            const int r = warp + i * WARPS;
-            if (r >= R) continue;
-            const int t = r / AT_PER;
-            const long long p = p0 + t;
-            const long long dist = p - kp;
-            const bool seen = t < nt && kp >= kb && kp < ke && dist >= 0 && (a.window <= 0 || dist < a.window);
-            float v = -INFINITY;
-            if (seen) {
-                float bias = 0.0f;
-                if (dist < a.rel.extent) {
-                    const float *tb = Bs + 4 * (t + AT_KEYS - 1 - lane), *rr = Rs + r * AT_REL;
+            for (int h = 0; h < AT_PER; ++h)
 #pragma unroll
-                    for (int j = 0; j < AT_REL; j += 4) {
-                        const float4 x = *reinterpret_cast<const float4*>(tb + j * DISTS), y = *reinterpret_cast<const float4*>(rr + j);
-                        bias += x.x * y.x;
-                        bias += x.y * y.y;
-                        bias += x.z * y.z;
-                        bias += x.w * y.w;
+                for (int u = 0; u < TILES; ++u) bias[h][u] = 0.0f;
+            if (near)
+#pragma unroll
+                for (int j = 0; j < AT_REL / 4; ++j) {
+                    float4 x[TILES];
+#pragma unroll
+                    for (int u = 0; u < TILES; ++u) x[u] = Bs[j * AT_DISTS + own + t + AT_STEP - 1 - (u * WARP + lane)];
+#pragma unroll
+                    for (int h = 0; h < AT_PER; ++h) {
+                        const float4 y = Rs[(r0 + t * AT_PER + h) * (AT_REL / 4) + j];
+#pragma unroll
+                        for (int u = 0; u < TILES; ++u) bias[h][u] = fmaf(x[u].w, y.w, fmaf(x[u].z, y.z, fmaf(x[u].y, y.y, fmaf(x[u].x, y.x, bias[h][u]))));
                     }
                 }
-                v = s[i] * a.scale + bias;
-            }
-            Ps[lane * R + r] = v;
-        }
-        __syncthreads();
-
-        // the online softmax: a warp a row
-        for (int r = warp; r < R; r += WARPS) {
-            const float s = Ps[lane * R + r];
-            const float m_old = Ms[r];
-            const float m_new = fmaxf(m_old, warp_max(s));
-            const float p = s == -INFINITY ? 0.0f : expf(s - m_new);
-            const float sum = warp_sum(p);
-            Ps[lane * R + r] = p;
-            if (lane == 0) {
-                const float alpha = m_old == -INFINITY ? 0.0f : expf(m_old - m_new);
-                As[r] = alpha;
-                Ms[r] = m_new;
-                Ls[r] = Ls[r] * alpha + sum;
-            }
-        }
-        __syncthreads();
-
-        // the values: a thread has a dimension and MINE of the rows; a key's weights for them are read four at a time
+            // the token's keys of the step, and those near enough for a bias
+            const int behind = int(min(p0 - now.kt, 1LL << 30)) + own + t;
+            const int first = a.window > 0 ? max(now.from, behind - a.window + 1) : now.from, end = own + t < nt ? min(now.to, behind + 1) : 0;
 #pragma unroll
-        for (int r = 0; r < MINE; ++r) acc[r] *= As[r0 + r];
-        const typename Cells::Raw* const mine = &Cells::at(tv, dim);   // the thread's value of the tile's first key
-        int straight = 0, turned = turn - lim * turn_step;             // key j's bytes from there, before `lim` and from it
-        for (int j0 = 0; j0 < AT_KEYS; j0 += AT_AHEAD) {
-            typename Cells::Raw ahead[AT_AHEAD];
+            for (int u = 0; u < TILES; ++u) {
+                const int j = u * WARP + lane;
+                const bool seen = j >= first && j < end, biased = behind - j < a.rel.extent;
 #pragma unroll
-            for (int u = 0; u < AT_AHEAD; ++u) {
-                ahead[u] = *reinterpret_cast<const typename Cells::Raw*>(reinterpret_cast<const uint8_t*>(mine) + (j0 + u < lim ? straight : turned));
-                straight += stride, turned += turn_step;
-            }
-#pragma unroll
-            for (int u = 0; u < AT_AHEAD; ++u) {
-                float v = live >> (j0 + u) & 1 ? Cells::value(ahead[u]) : 0.0f;
-                if constexpr (Cells::kScaled) v *= Ss[(AT_KEYS + j0 + u) * kScales + dim / kKvGroup];
-                const float* pr = Ps + (j0 + u) * R + r0;
-#pragma unroll
-                for (int r = 0; r < MINE; r += 4) {
-                    const float4 w = *reinterpret_cast<const float4*>(pr + r);
-                    acc[r] += w.x * v;
-                    acc[r + 1] += w.y * v;
-                    acc[r + 2] += w.z * v;
-                    acc[r + 3] += w.w * v;
+                for (int h = 0; h < AT_PER; ++h) {
+                    const int i = t * AT_PER + h;
+                    s[i][u] = seen ? fmaf(Cells::kScaled ? scaled[i][u] : s[i][u], a.scale, biased ? bias[h][u] : 0.0f) : -INFINITY;
                 }
             }
         }
-        first += AT_KEYS;
-        if (a.ring > 0 && first >= a.ring) first -= a.ring;
-        __syncthreads();
+        __syncthreads();   // the keys and the table are read
+        put(now, AT_QUADS, 1);
+        AttnStep next = now;
+        next.kt = now.kt + AT_STEP;
+        if (next.kt < ke) {
+            const long long first = now.first + AT_STEP;
+            next = step_at(next.kt, a.ring > 0 && first >= a.ring ? first - a.ring : first);
+            ask(next, kc);
+        }
+        // the online softmax, a tile after the other
+        float fade[MINE][TILES];
+#pragma unroll
+        for (int i = 0; i < MINE; ++i)
+#pragma unroll
+            for (int u = 0; u < TILES; ++u) {
+                const float high = fmaxf(m[i], warp_max(s[i][u]));
+                const float p = s[i][u] == -INFINITY ? 0.0f : expf(s[i][u] - high);
+                fade[i][u] = m[i] == -INFINITY ? 0.0f : expf(m[i] - high);
+                l[i] = fmaf(l[i], fade[i][u], warp_sum(p)), m[i] = high;
+                Ps[(r0 + i) * AT_STEP + u * WARP + lane] = p;
+            }
+        __syncthreads();   // the values are there
+
+#pragma unroll
+        for (int u = 0; u < TILES; ++u) {
+#pragma unroll
+            for (int i = 0; i < MINE; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] *= fade[i][u];
+#pragma unroll 2
+            for (int k = u * WARP; k < (u + 1) * WARP; k += 4) {
+                float4 v[4];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    v[c] = Cells::values(Cs[(k + c) * AT_QUADS + lane]);
+                    if constexpr (Cells::kScaled) {
+                        const float by = Ss[(AT_STEP + k + c) * kScales + lane / (kKvGroup / 4)];
+                        v[c].x *= by, v[c].y *= by, v[c].z *= by, v[c].w *= by;
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < MINE; ++i) {
+                    const float4 w = *reinterpret_cast<const float4*>(Ps + (r0 + i) * AT_STEP + k);
+                    acc[i][0] = fmaf(w.w, v[3].x, fmaf(w.z, v[2].x, fmaf(w.y, v[1].x, fmaf(w.x, v[0].x, acc[i][0]))));
+                    acc[i][1] = fmaf(w.w, v[3].y, fmaf(w.z, v[2].y, fmaf(w.y, v[1].y, fmaf(w.x, v[0].y, acc[i][1]))));
+                    acc[i][2] = fmaf(w.w, v[3].z, fmaf(w.z, v[2].z, fmaf(w.y, v[1].z, fmaf(w.x, v[0].z, acc[i][2]))));
+                    acc[i][3] = fmaf(w.w, v[3].w, fmaf(w.z, v[2].w, fmaf(w.y, v[1].w, fmaf(w.x, v[0].w, acc[i][3]))));
+                }
+            }
+        }
+        now = next;
+        __syncthreads();   // the values are read
     }
 
 #pragma unroll
     for (int i = 0; i < MINE; ++i) {
-        const int r = r0 + i, t = r / AT_PER, h = g * AT_PER + r % AT_PER;
-        if (t >= nt) continue;
-        const size_t tok = size_t(t0) + t;
-        const float m = Ms[r], l = Ls[r];
-        const float sink = a.sinks ? a.sinks[tok * a.n_head + h] : -INFINITY;
-        const float mx = fmaxf(m, sink);
-        const float f = m == -INFINITY ? 0.0f : expf(m - mx);
-        const float denom = l * f + (sink == -INFINITY ? 0.0f : expf(sink - mx));
-        a.out[(tok * a.n_head + h) * AT_DIM + dim] = acc[i] * f / denom;
+        if (own + i / AT_PER >= nt) continue;
+        const size_t th = row_of(r0 + i);
+        const float sink = a.sinks ? a.sinks[th] : -INFINITY, mx = fmaxf(m[i], sink);
+        const float f = m[i] == -INFINITY ? 0.0f : expf(m[i] - mx);
+        const float denom = l[i] * f + (sink == -INFINITY ? 0.0f : expf(sink - mx));
+        reinterpret_cast<float4*>(a.out + th * AT_DIM)[lane] = make_float4(acc[i][0] * f / denom, acc[i][1] * f / denom, acc[i][2] * f / denom, acc[i][3] * f / denom);
     }
 }
 
@@ -774,8 +757,7 @@ void attend_cells(AttnArgs& a, const Attend& c, Way way, cudaStream_t st) {
     } else if (way == Way::Cores) {
         attn_mma_kernel<Cells><<<dim3(static_cast<unsigned>((a.rows + MMA_TOKENS - 1) / MMA_TOKENS), groups), MMA_WARPS * WARP, 0, st>>>(a);
     } else {
-        constexpr int TQ = AT_TOKENS;
-        attn_kernel<Cells, TQ><<<dim3(1, groups, static_cast<unsigned>((a.rows + TQ - 1) / TQ)), AT_THREADS, attn_smem<Cells>(TQ), st>>>(a);
+        attn_kernel<Cells><<<dim3(1, groups, static_cast<unsigned>((a.rows + AT_TOKENS - 1) / AT_TOKENS)), AT_WARPS * WARP, attn_smem<Cells>, st>>>(a);
     }
     check("inkling2 attend");
 }
@@ -789,7 +771,7 @@ size_t attend_work_floats(int rows, int n_head) {
 void attend(const Attend& c, const float* q, const RelBias& rel, const float* sinks, const float* gate, int64_t pos, int rows,
             float* out, float* work, Way way, cudaStream_t st) {
     if (rows <= 0) return;
-    if (c.n_head != c.kv_heads * AT_PER || rel.n_rel != AT_REL || reinterpret_cast<uintptr_t>(rel.table) % 16 != 0) throw std::invalid_argument("inkling2 attend: not the model's shape");
+    if (c.kv_heads != AT_GROUPS || c.n_head != c.kv_heads * AT_PER || rel.n_rel != AT_REL || reinterpret_cast<uintptr_t>(rel.table) % 16 != 0) throw std::invalid_argument("inkling2 attend: not the model's shape");
     if (static_cast<int64_t>(c.ring) * static_cast<int64_t>(kv_cell_bytes(c.kv, c.kv_heads)) > INT32_MAX) throw std::invalid_argument("inkling2 attend: a window's ring is longer than the kernel's 32-bit offsets reach");
     AttnArgs a{};
     a.q = q, a.kc = c.k, a.vc = c.v;

@@ -6,6 +6,7 @@
 
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +51,8 @@ public:
 
     /// The `n` tokens from `pos` on of the conversation `seq`: names their rows and asks for them, on this thread.
     void name(const std::vector<int32_t>& seq, int64_t pos, int n);
+    /// The same for a token of each of several conversations: the two before it, -1 where there is none, and the token.
+    void name(std::span<const std::array<int32_t, 3>> each);
     /// Reads the rows named last, on this thread.
     bool read(std::string& err) { return fetch(now_, true, false, err) && read_rows(err); }
 

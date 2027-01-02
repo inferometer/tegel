@@ -46,8 +46,18 @@ int activation_layout(int ggml_type);
 /// q8_1 activations for MMQ against weights of `ggml_type`: row i of the output is row ids[i] of x (or row i when
 /// ids is null); `x` has `ld` floats per row.  With `xq_low` the codes have 16 bits, 256 times
 /// finer: xq takes their high halves and xq_low, as large, the low ones, for Product::xq_low (not for Q2_K and MXFP8).
+/// With `relu2` the values rounded are max(x, 0)^2, x staying as it is (8-bit codes, not for MXFP8).
 void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows,
-              void* stream, void* xq_low = nullptr);
+              void* stream, void* xq_low = nullptr, bool relu2 = false);
+
+/// Rows that a stage computes, straight into the 8-bit codes quantize() makes of them: the same bytes, without a pass through
+/// memory in FP32. False, and nothing launched, for the types whose rows these kernels do not round (Q2_K, MXFP8).
+/// silu(gate) * up of [rows][cols] each, cols a multiple of 4:
+bool quantize_swiglu(const float* gate, const float* up, void* xq, int ggml_type, int64_t rows, int64_t cols, void* stream);
+/// y of [rows][heads][128]: a head over the root of its mean square, times norm_w [128], times silu(z) or sigmoid(z); false too
+/// where `heads` is no multiple of 4:
+bool quantize_gated_norm(const float* y, const float* z, const float* norm_w, void* xq, int ggml_type, int64_t rows, int64_t heads,
+                         bool gate_silu, float eps, void* stream);
 
 /// Rows ids[0..rows) of `xq` (`src_rows` rows quantized for MMQ, `cols` values each) into `dst` as `rows` rows: the same
 /// bytes `quantize` writes when given those ids.
@@ -91,6 +101,29 @@ struct ClampedTails {
 /// quantized for weights of `d_type`. Set `exact_exp = true` for IEEE `expf` (and unclamped when `limit <= 0`).
 void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
                              float limit, void* stream, const ClampedTails* tails = nullptr, bool exact_exp = false);
+
+/// The gate and up products of n experts and the exact SwiGLU between them and the down product, in one kernel: row i of `out` gets
+/// row rows[i] of `xq` (`xq_rows` rows quantized for `type`) times its expert's [2 n_ff, w_cols] matrix, gated and quantized for
+/// `down_type` - the bytes gather_q8, Context::run and swiglu_clamped_quantize (no limit, exact_exp) leave.
+struct Pair {
+    const void* const* w_ptrs = nullptr;   // as Product's
+    int type = -1, down_type = -1;
+    int64_t w_cols = 0, n_ff = 0;
+    int n = 0;
+    const void* xq = nullptr;
+    int64_t xq_rows = 0;
+    const int32_t* rows = nullptr;
+    const int32_t* bounds = nullptr;
+    int64_t total_rows = 0;
+    void* out = nullptr;
+};
+constexpr int kPairExperts = 256;   // the most of one launch
+/// Whether run_pair takes these on the current device, which needs int8 tensor cores: not the types with scales of their own behind an expert (NVFP4, MXFP8), nor more than 256 experts,
+/// nor hidden values that leave a block of 128 codes half full.
+bool pair_covers(int type, int down_type, int64_t w_cols, int64_t n_ff, int n);
+void run_pair(const Pair& p, void* stream);
+/// Readies its kernel for `type` on the current device, as load().
+void load_pair(int type);
 
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on

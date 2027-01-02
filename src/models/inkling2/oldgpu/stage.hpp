@@ -14,6 +14,7 @@
 #include "oldgpu/zha.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/leaving_state.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
 
@@ -140,6 +141,7 @@ public:
     /// The convolutions' inputs and the windows' rings, layer by layer and pass by pass: a saved chat's bytes do not depend on
     /// where the cards divide the layers.
     void running_state(std::vector<core::DeviceRegion>& r) const;
+    core::LeavingState* leaving() const { return &leaving_; }
     /// The caches outside it, a cell a position, and the bytes of a cell: the full layers' keys and values.
     struct Cells {
         int slot = 0;                      ///< the visit's
@@ -179,6 +181,7 @@ private:
         int ring = 0;
         int index = -1;                                        ///< the visit's layer in the index, k and v then are a piece's rows on their way there
         float *k_conv = nullptr, *v_conv = nullptr, *out_conv = nullptr, *ffn_conv = nullptr;
+        core::DeviceRegion state;                              ///< all that a forward writes of it in the running state
     };
 
     template <class T>
@@ -224,7 +227,7 @@ private:
     ChunkRows chunk_rows(uint8_t* at, int rows) const;
     static ChunkRows rows_at(const Geometry& g, uint8_t* at, int rows);
     void use_rows(const ChunkRows& c);
-    /// Before a feed of `rows` rows, with no work on the stream: one over kPiece rows has its rows in places the experts lend,
+    /// Before a feed of `rows` rows, with no work on the stream: one over kFewRows rows has its rows in places the experts lend,
     /// a shorter one in the stage's own.
     bool ready(int rows, std::string& err);
     uint64_t lent_bytes(int held) const;   ///< what a chunk whose buffers hold `held` rows borrows of the experts' places
@@ -269,11 +272,12 @@ private:
     core::PooledKv& kv_now() { return chat_ == 0 ? kv_ : chats_[static_cast<size_t>(chat_)]->kv; }
     const core::PooledKv& kv_now() const { return chat_ == 0 ? kv_ : chats_[static_cast<size_t>(chat_)]->kv; }
     size_t state_bytes_ = 0;
+    mutable core::LeavingState leaving_;   ///< its way to the host
     uint64_t rings_bytes_ = 0;
     int64_t kv_positions_ = 0;           ///< that the full layers' caches back at the full context
 
     // a chunk's rows (use_rows)
-    uint8_t* own_rows_ = nullptr;        ///< the stage's own: a chunk's, or kPiece where the longer ones are lent
+    uint8_t* own_rows_ = nullptr;        ///< the stage's own: a chunk's, or kFewRows where the longer ones are lent
     bool lends_ = false;
     int chunk_rows_ = 0;                 ///< rows the buffers in use hold
     float* rows_[kRows] = {};

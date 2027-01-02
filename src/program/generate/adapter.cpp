@@ -1,16 +1,20 @@
 // src/program/generate/adapter.cpp - models served by their adapter session: the CLI path and the --serve line protocol.
 #include "run.hpp"
+#include "basalt_version.h"
 #include "session_model.hpp"
 #include "../cli/tokens.hpp"
 #include "../serve/session_engine.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/conversation_store.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/shipped_profile.hpp"
 #include "basalt/model/batch_check.hpp"
 #include "basalt/model/gpu_check.hpp"
 #include "basalt/model/kv_formats.hpp"
@@ -21,6 +25,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/program/options.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/protocol.hpp"
 #include "basalt/spec/draft_policy.hpp"
@@ -46,29 +51,6 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 namespace cli = basalt::program::cli;
-
-// The name of the engine's expert profile for a model (data/profiles/<key>.prof).
-std::string profile_key(const basalt::core::Json& meta) {
-    using T = basalt::core::Json::Type;
-    const basalt::core::Json* kv = meta.get("gguf_kv");
-    const basalt::core::Json* arch = kv ? kv->get("general.architecture") : nullptr;
-    if (arch == nullptr || !arch->is_string() || arch->s.empty()) return {};
-    // the counts under the architecture's own prefix, or under the one other prefix a converter wrote them with
-    std::string prefix = arch->s;
-    if (kv->get(prefix + ".block_count") == nullptr) {
-        prefix.clear();
-        for (const auto& [name, v] : kv->members) {
-            const size_t at = name.size() > 12 ? name.size() - 12 : std::string::npos;
-            if (at == std::string::npos || name.compare(at, 12, ".block_count") != 0) continue;
-            if (!prefix.empty()) return {};
-            prefix = name.substr(0, at);
-        }
-    }
-    const basalt::core::Json* nl = kv->get(prefix + ".block_count");
-    const basalt::core::Json* ne = kv->get(prefix + ".expert_count");
-    if (nl == nullptr || ne == nullptr || nl->type != T::Int || ne->type != T::Int || nl->neg || ne->neg) return {};
-    return arch->s + "-" + std::to_string(nl->u64()) + "x" + std::to_string(ne->u64());
-}
 
 int fatal_start_error(const std::string& text) {
     basalt::log::error("basalt", "%s", text.c_str());
@@ -410,6 +392,22 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
     return 0;
 }
 
+// LoadRequest::timed_on. The program goes by its file's size and date, so that a build of one's own counts as another too.
+static std::string timed_on(const basalt::program::CommonOptions& o) {
+    char file[32];
+    std::snprintf(file, sizeof file, "%016llx", (unsigned long long) basalt::core::conversation_store_hash_file(o.model, 1));
+    std::string words = std::string("model ") + file + "; Tegel " + BASALT_VERSION;
+    const std::string program = basalt::platform::module_path();
+    const size_t cut = program.find_last_of("/\\");
+    std::vector<basalt::platform::DirFile> beside;
+    if (cut != std::string::npos && basalt::platform::list_files(program.substr(0, cut), beside))
+        for (const basalt::platform::DirFile& f : beside)
+            if (f.name == program.substr(cut + 1)) words += " of " + std::to_string(f.bytes) + " B at " + std::to_string(f.mtime);
+    if (o.gpus.cards.empty()) words += "; " + basalt::core::device_state_words(0);
+    for (const basalt::model::GpuCards::Card& c : o.gpus.cards) words += "; " + basalt::core::device_state_words(c.device);
+    return words + "; " + basalt::kernels::cpu::cpu_name() + ", " + std::to_string(o.pool_workers) + " workers, affinity " + std::to_string((int) o.pool_affinity);
+}
+
 bool load_request(const basalt::program::CommonOptions& o, const basalt::core::ModelFile& model_file,
                   const basalt::model::ModelAdapter& adapter, basalt::model::LoadRequest& lreq, std::string& err) {
     lreq.paths = o.native_shards;
@@ -422,23 +420,9 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.vision = o.vision;
     lreq.image_full_size = o.image_full_size;
     lreq.expert_profile = o.expert_profile;
-    const std::string key = profile_key(model_file.meta());
-    {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
-        std::vector<std::string> need;
-        for (const std::string& name : adapter.shipped_profiles(key)) {
-            if (!(name == key + ".prof" && !o.expert_profile.empty())) need.push_back(name);
-        }
-        const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/data/profiles", need);
-        if (!miss.empty()) {
-            err = miss;
-            return false;
-        }
-    }
-    if (lreq.expert_profile.empty()) {   // the engine's own for this model, when it ships one
-        const std::string prof = basalt::platform::install_root() + "/data/profiles/" + key + ".prof";
-        uint64_t bytes = 0;
-        if (!key.empty() && basalt::platform::file_size(prof, bytes) && bytes > 0) lreq.expert_profile = prof;
-    }
+    if (!basalt::model::resolve_shipped_profile(model_file.meta(), adapter, basalt::platform::install_root() + "/data/profiles",
+                                                lreq.expert_profile, err))
+        return false;
     lreq.expert_cache = o.expert_cache;
     lreq.resident_budget = o.resident_budget;
     lreq.prefill_cpu_share = o.prefill_cpu_share_given ? o.prefill_cpu_share : -1.0;
@@ -457,9 +441,11 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
     lreq.vram_reserve_given = o.vram_reserve_given;
     lreq.spec = o.spec;
+    lreq.reproducible = o.reproducible;
+    lreq.window_prices = o.window_prices;
+    if (!o.window_prices.empty()) lreq.timed_on = timed_on(o);
     lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
     lreq.drafter_file = o.mtp;
-    lreq.reproducible = o.reproducible;
     lreq.drafter_device = o.drafter_device;
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     lreq.draft_experts = o.draft_experts;

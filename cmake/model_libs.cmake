@@ -291,6 +291,11 @@ if(BUILD_TESTING)
   add_executable(qwen4exp_oldgpu_table_check_test tests/models/qwen4exp/oldgpu_table_check_test.cpp)
   target_include_directories(qwen4exp_oldgpu_table_check_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME qwen4exp_oldgpu_table_check_test COMMAND qwen4exp_oldgpu_table_check_test)
+  # when a prompt chunk's rows leave the last layer at the keys and values (host only)
+  add_executable(qwen4exp_oldgpu_unread_rule_test tests/models/qwen4exp/oldgpu_unread_rule_test.cpp)
+  target_include_directories(qwen4exp_oldgpu_unread_rule_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_oldgpu_unread_rule_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_oldgpu_unread_rule_test COMMAND qwen4exp_oldgpu_unread_rule_test)
   # host scalar reference for every implemented Qwen4 extension op (CPU-only; links the arch registries only in
   # old-GPU profiles, where backend_ext.cpp registers the Phase 1 CUDA table)
   add_executable(qwen4exp_backend_ext_host_test tests/models/qwen4exp/backend_ext_host_test.cpp
@@ -338,6 +343,15 @@ if(BUILD_TESTING)
     list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_oldgpu_history_test)
     basalt_gpu_test(NAME qwen4exp_oldgpu_history_test COMMAND qwen4exp_oldgpu_history_test)
     set_tests_properties(qwen4exp_oldgpu_history_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    # a prompt's K/V appended alone against the append of the full attention and the host's
+    add_executable(qwen4exp_oldgpu_append_test tests/models/qwen4exp/oldgpu_append_test.cpp src/models/qwen4exp/backend_ext.cpp
+      src/models/qwen4exp/backend_ext_host.cpp src/models/qwen4exp/backend_ext_qsa_host.cpp)
+    target_include_directories(qwen4exp_oldgpu_append_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+    target_link_libraries(qwen4exp_oldgpu_append_test PRIVATE basalt_backend_common warnings model_qwen4exp_oldgpu_ext)
+    list(APPEND BASALT_BACKEND_EXTRA_LINK_TARGETS qwen4exp_oldgpu_append_test)
+    basalt_gpu_test(NAME qwen4exp_oldgpu_append_test COMMAND qwen4exp_oldgpu_append_test)
+    set_tests_properties(qwen4exp_oldgpu_append_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # host scalar reference tests for the Phase 2 QSA extension ops (indexer append/pool, block top-k, paged
   # F16/INT8 attention, prompt/decode parity, refusals) - CPU-only, no arch libs or CUDA kernels needed
@@ -427,6 +441,22 @@ target_include_directories(hy4flash_dfly_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_D
 target_link_libraries(hy4flash_dfly_kernels PUBLIC ${_gpu_runtime_target})
 target_sources(model_hy4flash PRIVATE src/models/hy4flash/dfly.cpp src/models/hy4flash/dfly_meta.cpp)
 target_link_libraries(model_hy4flash PUBLIC hy4flash_dfly_kernels)
+if(BASALT_TEGEL_OLDGPU)   # Tegel's runtime for cards without FP8 tensor cores (sm_61, sm_75, sm_86): src/models/hy4flash/oldgpu
+  # a library of its own, for every card of the profile: hy4flash_kernels holds Basalt's kernels, which a profile compiles for its Ampere cards alone
+  add_library(hy4flash_oldgpu STATIC src/models/hy4flash/oldgpu/kernels.cu src/models/hy4flash/oldgpu/kernels_host.cpp)
+  target_include_directories(hy4flash_oldgpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(hy4flash_oldgpu PUBLIC tegel_oldgpu ${_gpu_runtime_target})
+  set_target_properties(hy4flash_oldgpu PROPERTIES TEGEL_KEEP_PROFILE_ARCHS TRUE CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+  target_sources(model_hy4flash PRIVATE src/models/hy4flash/oldgpu/model.cpp src/models/hy4flash/oldgpu/stage.cpp)
+  target_link_libraries(model_hy4flash PUBLIC hy4flash_oldgpu tegel_oldgpu engine_session basalt_backend_common)
+  if(BUILD_TESTING)
+    add_executable(hy4flash_oldgpu_parity src/models/hy4flash/oldgpu/kernels_parity.cpp)
+    target_include_directories(hy4flash_oldgpu_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/tests/oldgpu)
+    target_link_libraries(hy4flash_oldgpu_parity PRIVATE hy4flash_oldgpu basalt_backend_common ${_gpu_runtime_target})
+    basalt_gpu_test(MUST_RUN NAME hy4flash_oldgpu_parity COMMAND hy4flash_oldgpu_parity)
+    set_tests_properties(hy4flash_oldgpu_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+endif()
 if(BUILD_TESTING)
   add_executable(hy4flash_dfly_test src/models/hy4flash/dfly_test.cpp src/models/hy4flash/dfly_meta.cpp)
   target_include_directories(hy4flash_dfly_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

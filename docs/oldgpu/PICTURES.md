@@ -2,7 +2,8 @@
 
 Qwen4-35B-A3B and Qwen3.8-Flash-Next read pictures and video on these cards, and this page is about those two. Inkling 2 Mini
 reads pictures with a tower of its own, answered right on RTX A4000 cards and not yet run on a GTX 10 or RTX 20
-([its page](INKLING2.md#pictures)). NemoChonk's pictures are written and have not run with the model
+([its page](INKLING2.md#pictures)). Qwen3.8-27B and Muse Glimmer 1.5 read pictures with the code on their own pages, answered right on an RTX A4000; their video
+is not tested ([27B](QWEN38_27B.md#pictures-and-video), [Muse](../models/museglimmer.md#cards-without-fp4-tensor-cores)). NemoChonk's pictures are written and have not run with the model
 ([its page](../models/mistral5.md#on-rtx-20-and-rtx-30-cards)). The other models of an old-GPU build read text only. Video needs
 FFmpeg's libraries on the machine ([video](../running.md#video)). What a picture is and how a client sends one: [vision](../running.md#vision---vision).
 
@@ -50,6 +51,14 @@ cards; `cpu` and a GPU number start Basalt's separate encoder program, which no 
 Measured with `oldgpu_pictures_parity` on a drawn picture, the second of two runs. A picture of 448
 by 640 pixels is 280 tokens. The card's rows differ from the CPU's by 1 % (relative L2), as Basalt's encoder with cuBLAS
 does (0.7 % on another picture): the card rounds activations to BF16 and attention inputs to FP16.
+
+### Pictures in a chat that goes on
+
+A picture is encoded once and read once as long as the chat only grows: the server knows a picture by its bytes, and a kept chat
+by its tokens and by the pictures at their places. So send the same bytes each time (do not compress a screenshot anew for every
+request), append new turns, and do not edit what stands before a picture: a changed system line or a dropped old turn makes the
+model read every picture after it again, at the price of as many prompt tokens as the picture has cells. This follows from the
+code and is not timed yet.
 
 ## What was tested
 

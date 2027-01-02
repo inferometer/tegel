@@ -229,14 +229,14 @@ public:
                 if (!gated_values(s, product, hidden_, m.total_rows, s_.n_ff, act_, err)) return false;
             } else
                 mmq::swiglu(product, hidden_, m.total_rows, s_.n_ff, false, s, tail != 0 ? reinterpret_cast<const float*>(lowest + scales_at) : nullptr, nullptr, 0, f);
-        } else if (!relu2_values(s, hidden_, m.total_rows * s_.n_ff, act_.up_softcap, err)) {
+        } else if (!relu2_rounded(at) && !relu2_values(s, hidden_, m.total_rows * s_.n_ff, act_.up_softcap, err)) {
             return false;
         }
         m.type = at.down_type;
         m.w_rows = s_.n_in, m.w_cols = s_.n_ff, m.expert_bytes = at.bytes - at.down_at;
         m.w_ptrs = down;
         m.ids = to, m.dst = l.out, m.ld_dst = s_.n_in;
-        return run(s, m, hidden_, nullptr, err);
+        return run(s, m, hidden_, nullptr, err, relu2_rounded(at));
     }
 
     int beside_pairs(int layer) const override { return beside_[static_cast<size_t>(layer)] ? static_cast<int>(b_most_) : 0; }
@@ -304,10 +304,10 @@ public:
             } else
                 mmq::swiglu(b_prod_, b_hidden_, n, s_.n_ff, false, own_, nullptr, nullptr, 0, f);
             hidden = b_hidden_;
-        } else if (!relu2_values(own_, b_prod_, n * s_.n_ff, act_.up_softcap, err)) {
+        } else if (!relu2_rounded(at) && !relu2_values(own_, b_prod_, n * s_.n_ff, act_.up_softcap, err)) {
             return false;
         }
-        mmq::quantize(hidden, nullptr, b_xq_, at.down_type, s_.n_ff, s_.n_ff, n, own_);
+        mmq::quantize(hidden, nullptr, b_xq_, at.down_type, s_.n_ff, s_.n_ff, n, own_, nullptr, relu2_rounded(at));
         if (!step()) return false;
         products(true);
         land_rows(b_out_, b_to_, b_pair_, static_cast<int>(n), s_.n_in, own_);
@@ -320,13 +320,17 @@ public:
     }
 
 private:
-    /// The product m of x's rows `from` (null: in order), first rounded; x null: as the product before it had them.
-    bool run(cudaStream_t s, const mmq::Product& m, const float* x, const int32_t* from, std::string& err) {
+    /// Whether the kernel that rounds a layer's hidden rows also takes their squared relu, and no kernel before it.
+    bool relu2_rounded(const ExpertLayer& at) const { return !s_.gated && !(act_.up_softcap > 0.0f) && at.down_type != kMxfp8; }
+
+    /// The product m of x's rows `from` (null: in order), first rounded, `relu2`: as max(x, 0)^2; x null: as the product
+    /// before it had them.
+    bool run(cudaStream_t s, const mmq::Product& m, const float* x, const int32_t* from, std::string& err, bool relu2 = false) {
         const int cols = static_cast<int>(m.w_cols), rows = static_cast<int>(m.total_rows);
         if (m.type != kMxfp8) {
             const bool once = x != nullptr && x == once_of_ && from != nullptr && mmq::activation_layout(m.type) == once_layout_;
             if (once) mmq::gather_q8(once_, once_n_, from, rounded_, rows, cols, s);
-            else if (x != nullptr) mmq::quantize(x, from, rounded_, m.type, cols, cols, rows, s);
+            else if (x != nullptr) mmq::quantize(x, from, rounded_, m.type, cols, cols, rows, s, nullptr, relu2);
             products_->run(m, s);
             return true;
         }
@@ -419,13 +423,12 @@ RowExperts::RowExperts(ExpertShape shape, ExpertActivation act, const char* who,
     for (const ExpertLayer& l : shape_.layers) {   // behind a squared ReLU most hidden values are zero
         const DownShape down{l.down_type, shape_.n_in, shape_.n_ff};
         const auto like = std::find_if(forms_.begin(), forms_.end(), [&](const auto& f) { return f != nullptr && f->is(down, l.down_at); });
-        // Q4_0 by columns only for a run without tensor cores: with them a long prompt's products are so quick that turning
-        // the experts to rows for them and back cost more of a prompt than the tokens' gain was worth (on an RTX 3070 with
-        // an RTX 2070 SUPER: 2,048 tokens read in 782 ms against 734 ms)
-        const bool turned = l.down_type != kQ4_0 || !half_cores_;
-        forms_.push_back(shape_.gated || !turned || !down.has_columns() ? nullptr : like != forms_.end() ? *like : std::make_shared<DownByColumn>(down, l.down_at));
+        forms_.push_back(shape_.gated || !down.has_columns() ? nullptr : like != forms_.end() ? *like : std::make_shared<DownByColumn>(down, l.down_at));
     }
-    // a card keeps its experts so too where it has the product for every layer's
+    // a card keeps its experts so too where it has the product for every layer's. Q4_0 too on tensor cores: an RTX 3070 alone
+    // read 16,146 tokens of Nemotron 2 to 4 % slower and wrote 256 tokens after them 16 to 18 % faster (against c76186abc);
+    // before, the turns cost more of a prompt than the tokens' gain was worth (on an RTX 3070 with an RTX 2070 SUPER: 2,048
+    // tokens read in 782 ms against 734 ms)
     by_column_ = shape_.n_ff <= kMostByColumn;
     for (size_t l = 0; l < shape_.layers.size(); ++l)
         by_column_ = by_column_ && forms_[l] != nullptr && (Products::mxfp4(shape_, shape_.layers[l], act_) || shape_.layers[l].down_type == kQ4_0);

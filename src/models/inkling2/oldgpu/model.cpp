@@ -13,6 +13,7 @@
 #include "models/inkling2/vision.hpp"
 #include "oldgpu/card_rates.hpp"
 #include "oldgpu/cells.hpp"
+#include "oldgpu/expert_ranking.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -27,7 +28,10 @@ namespace basalt::models::inkling2::oldgpu {
 namespace {
 
 constexpr int64_t kContext = 32768;   // without --max-context
-constexpr int kReserveMib = 512;      // a card leaves free without --vram-reserve-mib, more on Windows and WSL2 (models::old_gpu_reserve_bytes)
+// A card leaves free without --vram-reserve-mib, for other programs: this one asks the driver for nothing more once it is loaded. On an
+// RTX 3070 the memory in use moved by 2 MiB at most after seven starts, through reads of 33,000 tokens and 1,300 written ones each.
+// On Windows and WSL2, whose driver pages device memory, models::old_gpu_reserve_bytes raises it to 700.
+constexpr int kReserveMib = 300;
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 // What begins a conversation's running state. A state stored with another layout has another size or another number here;
 // the layout before this one had no number (and all convolution inputs before all rings), so its size differs.
@@ -40,6 +44,7 @@ bool rank_experts(const std::string& profile, const Geometry& g, std::vector<std
     std::vector<std::pair<int32_t, int32_t>> listed;
     int64_t slots = 0;
     if (!profile.empty() && !core::read_expert_profile(core::FileRange(profile), g.n_layers, g.n_expert, listed, slots, err)) return false;
+    basalt::oldgpu::say_ranking(profile, listed.size());
     std::vector<uint8_t> seen(static_cast<size_t>(g.n_layers) * static_cast<size_t>(g.n_expert), 0);
     const auto add = [&](int32_t l, int32_t e) {
         uint8_t& s = seen[static_cast<size_t>(l) * static_cast<size_t>(g.n_expert) + static_cast<size_t>(e)];
@@ -476,11 +481,11 @@ void Model::running_state(core::RunningState& s) const {
     s.head.resize(sizeof kStateLayout);
     std::memcpy(s.head.data(), &kStateLayout, sizeof kStateLayout);
     first_->running_state(s.regions);
-    s.stream = first_->stream();
+    s.stream = first_->stream(), s.leaving = first_->leaving();
     if (!second_) return;
     second_->stage.running_state(s.peer_regions);
     s.peer_stream = second_->stage.stream();
-    s.peer_device = second_->stage.device();
+    s.peer_device = second_->stage.device(), s.peer_leaving = second_->stage.leaving();
 }
 
 std::vector<model::ConversationCells> Model::cells(int64_t positions) const {

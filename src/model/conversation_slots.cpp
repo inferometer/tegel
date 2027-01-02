@@ -28,6 +28,12 @@ public:
     bool gains_ahead() const override { return c_.gains_ahead(); }
     int window_shape(double* check, double* rest, int n) const override { return c_.window_shape(check, rest, n); }
     WeightPlaces weight_places() const override { return c_.weight_places(); }
+    /// The runtime's figure is that of all its conversations, and a server adds up its sessions': the first slot has it, the others none.
+    std::vector<ModelSession::CardKv> card_kv() const override {
+        std::vector<ModelSession::CardKv> v = c_.card_kv();
+        for (ModelSession::CardKv& k : v) k.bytes = slot_ == 0 ? k.bytes : 0;
+        return v;
+    }
     const std::string& error() const override { return c_.error(); }
     /// Bytes between host memory and cells that cells() named: they are this slot's wherever the runtime works now.
     bool copy_cells(int device, void* to, const void* from, size_t bytes, bool to_host) override {
@@ -80,7 +86,6 @@ public:
     bool hold(int64_t positions) override { return on() && c_.hold(positions); }
     void trim(int64_t positions) override { if (on()) c_.trim(positions); }
     bool refused() const override { return on() && c_.refused(); }
-    std::vector<ModelSession::CardKv> card_kv() const override { return on() ? c_.card_kv() : std::vector<ModelSession::CardKv>{}; }
 
 private:
     bool on() const { return slots_.select(slot_); }

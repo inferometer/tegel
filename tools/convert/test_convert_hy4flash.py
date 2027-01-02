@@ -274,5 +274,19 @@ class Hy4FlashTest(unittest.TestCase):
             self.assertTrue(new_m.verify(sec), sec)
 
 
+class DefaultNameTest(unittest.TestCase):
+    def test_the_model_and_its_quant(self):
+        import arch
+        a = arch.for_architecture("hy_v4_flash")
+        for file, general, want in (("Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf", "Huggingface", "Hy4.1-flash GSQ-RCO-IQ2_XXS"),
+                                    ("Hy4.1-flash-64.5G-IQ3_XXS-00001-of-00002.gguf", None, "Hy4.1-flash 64.5G-IQ3_XXS"),
+                                    ("Hy4-flash-Q4_K_M-00001-of-00004.gguf", None, "Hy4-flash Q4_K_M"),
+                                    ("Hy4-flash-Q4_K_M.gguf", None, "Hy4-flash Q4_K_M"),
+                                    ("Hy4.1-flash.gguf", None, "Hy4.1-flash"),
+                                    ("model-00001-of-00002.gguf", "Hy4.1 Flash", "Hy4.1-flash"),
+                                    ("model.gguf", None, "Hy4-flash")):
+            self.assertEqual(a.default_name(file, {"general.name": general} if general else {}), want, file)
+
+
 if __name__ == "__main__":
     unittest.main()

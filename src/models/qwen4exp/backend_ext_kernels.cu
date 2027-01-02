@@ -90,7 +90,9 @@ Result linear_op(backend::Device&, const LinearPlan& plan, const LinearArgs& arg
     if (args.rows < 0) return err("linear: negative rows");
     if (args.rows == 0) return {};
     if (args.x == nullptr || args.out == nullptr) return err("linear: null x/out");
-    return cuda::gemm(static_cast<cudaStream_t>(args.stream.handle), w, args.x, args.out, args.rows, "linear");
+    MatView before;
+    if (args.before != nullptr && !view_of(args.before->weight, before, "linear weight before", e)) return e;
+    return cuda::gemm(static_cast<cudaStream_t>(args.stream.handle), w, args.x, args.out, args.rows, "linear", args.before != nullptr ? &before : nullptr);
 }
 
 // ---- rms_norm / add_rows --------------------------------------------------------------------------------------
@@ -179,6 +181,11 @@ struct HcNormKernelArgs {
     uint16_t* half;   ///< takes xn in FP16 in place of `xn`, when not null
     int64_t hc, n_embd, D;
     float eps;
+    // hc_norm_row_kernel's: HcReadArgs has them too
+    RoutedAddArgs sum;
+    float* kept;
+    const float* bo_kept;
+    const float* inj_kept;
 };
 
 /// One block per (row, stream): R takes the pending write, then xn[t][c][d] = R[t][c][d] * norm[c][d] * rs[t][c], in FP32 or
@@ -212,6 +219,9 @@ constexpr int kHcNormPer = 8;   ///< values of a stream a thread of hc_norm_row_
 
 /// The same for a row's streams in one block, 256 threads a stream, with FP32 norm weights: a thread keeps its values in
 /// registers between the two passes, and the sums are added in hc_norm_kernel's order, so the bits are its bits.
+/// kSum: the pending write's last experts are added first, as routed_add_kernel does it, two values a thread; with `kept` the residual is
+/// left for the next read, which takes both writes (kBoth).
+template <bool kSum, bool kBoth>
 __global__ void __launch_bounds__(1024) hc_norm_row_kernel(HcNormKernelArgs a) {
     __shared__ float sums[4][8];
     const int64_t t = blockIdx.x;
@@ -220,6 +230,26 @@ __global__ void __launch_bounds__(1024) hc_norm_row_kernel(HcNormKernelArgs a) {
     float* rt = a.R + t * a.D + c * a.n_embd;
     const float* bot = a.apply ? a.bo_prev + t * a.n_embd : nullptr;
     const float* norm = reinterpret_cast<const float*>(a.norm.data) + c * a.n_embd;
+    if constexpr (kSum) {
+        __shared__ float2 whole[1024];
+        const int i = threadIdx.x;
+        float2 s = reinterpret_cast<const float2*>(bot)[i];
+        if (a.sum.gate != nullptr) {
+            const float gate = math::sigmoid(a.sum.gate[t]);
+            s = make_float2(s.x * gate, s.y * gate);
+        }
+        const float2* const v = reinterpret_cast<const float2*>(a.sum.v) + i;
+        const int32_t end = a.sum.bounds[t + 1];
+        for (int32_t k = a.sum.bounds[t]; k < end; ++k) {
+            const float w = a.sum.weights[k];
+            const float2 x = v[static_cast<int64_t>(a.sum.items[k]) * 1024];
+            s = make_float2(fmaf(w, x.x, s.x), fmaf(w, x.y, s.y));
+        }
+        whole[i] = s;
+        if (a.kept != nullptr) reinterpret_cast<float2*>(a.kept + t * a.n_embd)[i] = s;
+        __syncthreads();
+        bot = reinterpret_cast<const float*>(whole);
+    }
     float r[kHcNormPer], part = 0.0f;
 #pragma unroll
     for (int k = 0; k < kHcNormPer; ++k) r[k] = rt[g + k * 256];
@@ -227,8 +257,17 @@ __global__ void __launch_bounds__(1024) hc_norm_row_kernel(HcNormKernelArgs a) {
         float b[kHcNormPer];
 #pragma unroll
         for (int k = 0; k < kHcNormPer; ++k) b[k] = bot[g + k * 256];
+        if constexpr (kBoth) {
+            const float first = 2.0f * math::sigmoid(a.inj_kept[t * a.hc + c] / static_cast<float>(a.hc));
+            const float* const before = a.bo_kept + t * a.n_embd;
 #pragma unroll
-        for (int k = 0; k < kHcNormPer; ++k) rt[g + k * 256] = r[k] = fmaf(b[k], gw, r[k]);
+            for (int k = 0; k < kHcNormPer; ++k) r[k] = fmaf(before[g + k * 256], first, r[k]);
+        }
+#pragma unroll
+        for (int k = 0; k < kHcNormPer; ++k) r[k] = fmaf(b[k], gw, r[k]);
+        if (!kSum || a.kept == nullptr)
+#pragma unroll
+            for (int k = 0; k < kHcNormPer; ++k) rt[g + k * 256] = r[k];
     }
 #pragma unroll
     for (int k = 0; k < kHcNormPer; ++k) {
@@ -257,6 +296,15 @@ __global__ void hc_lo_kernel(float* lo, float inv_hc, int64_t total) {
     if (i < total) lo[i] = math::silu(lo[i] * inv_hc);
 }
 
+/// The same for rows that hold the inject product's values behind lo's: both go to their own places.
+__global__ void hc_lo_split_kernel(const float* both, float* lo, float* inject, int64_t lr, int64_t hc, float inv_hc, int64_t total) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t t = i / (lr + hc), c = i - t * (lr + hc);
+    if (c < lr) lo[t * lr + c] = math::silu(both[i] * inv_hc);
+    else inject[t * hc + c - lr] = both[i];
+}
+
 /// mixed[t][d] = sum_c xn[t][c][d] * sigmoid(up[t][c][d]) / hc.
 __global__ void hc_mix_kernel(const float* xn, const float* up, float* mixed, int64_t hc, int64_t n_embd, float inv_hc,
                               int64_t total) {
@@ -270,6 +318,13 @@ __global__ void hc_mix_kernel(const float* xn, const float* up, float* mixed, in
         s += xn[at] * math::sigmoid(up[at]);
     }
     mixed[i] = s * inv_hc;
+}
+
+/// The plans whose long chunks take hc_norm_row_kernel.
+bool hc_by_row(const HcPlan& plan) {
+    MatView norm;
+    Result e;
+    return plan.hc == 4 && plan.n_embd == 256 * kHcNormPer && view_of(plan.norm, norm, "hc norm weight", e) && norm.fmt == QuantFormat::F32;
 }
 
 Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) {
@@ -313,27 +368,46 @@ Result hc_read_op(backend::Device&, const HcPlan& plan, const HcReadArgs& args) 
     if (!grid_blocks(rows * N, kThreads, mix_blocks, e, "hc_read mix")) return e;
 
     cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
-    // a long prompt on FP16 tensor cores: the normalized rows in FP16, the weights' own codes
-    const bool cores = cuda::prompt_hc_cores() && cuda::hc_chunk_covers(hc, N, LR) && down.fmt == QuantFormat::Q8_0 && up.fmt == QuantFormat::Q6_K &&
-                       (!has_inject || inject.fmt == QuantFormat::Q8_0) && down.row_bytes == math::row_bytes(down.fmt, D) &&
+    // a long prompt on FP16 tensor cores: the normalized rows in FP16, the weights as they lie
+    const bool bf16 = down.fmt == QuantFormat::BF16 && up.fmt == QuantFormat::BF16 &&
+                      (reinterpret_cast<uintptr_t>(down.data) | reinterpret_cast<uintptr_t>(up.data) | reinterpret_cast<uintptr_t>(has_inject ? inject.data : nullptr)) % 16 == 0;
+    const bool cores = cuda::prompt_hc_cores() && cuda::hc_chunk_covers(hc, N, LR, bf16) && (bf16 || (down.fmt == QuantFormat::Q8_0 && up.fmt == QuantFormat::Q6_K)) &&
+                       (!has_inject || inject.fmt == down.fmt) && down.row_bytes == math::row_bytes(down.fmt, D) &&
                        up.row_bytes == math::row_bytes(up.fmt, LR) && (!has_inject || inject.row_bytes == down.row_bytes);
-    HcNormKernelArgs na{norm, args.R, args.bo_prev, args.inj_prev, args.apply, args.rs, xn, cores ? reinterpret_cast<uint16_t*>(xn) : nullptr, hc, N, D, plan.eps};
-    if (cuda::prompt_arithmetic() && hc == 4 && N == 256 * kHcNormPer && norm.fmt == QuantFormat::F32)
-        hc_norm_row_kernel<<<static_cast<unsigned>(rows), static_cast<unsigned>(hc) * 256, 0, stream>>>(na);
+    HcNormKernelArgs na{norm, args.R, args.bo_prev, args.inj_prev, args.apply, args.rs, xn, cores ? reinterpret_cast<uint16_t*>(xn) : nullptr, hc, N, D, plan.eps, {}, args.kept, args.bo_kept, args.inj_kept};
+    if (args.sum != nullptr) {
+        const RoutedAddArgs& s = na.sum = *args.sum;
+        if (!args.apply || args.bo_kept != nullptr || !cuda::prompt_hc_sums(plan) || s.v == nullptr || s.bounds == nullptr || s.items == nullptr || s.weights == nullptr) return err("hc_read: a sum it cannot take");
+        hc_norm_row_kernel<true, false><<<static_cast<unsigned>(rows), static_cast<unsigned>(hc) * 256, 0, stream>>>(na);
+    } else if (args.kept != nullptr || args.bo_kept != nullptr) {
+        if (args.kept != nullptr || !args.apply || args.inj_kept == nullptr || !cuda::prompt_hc_sums(plan)) return err("hc_read: a kept write it cannot take");
+        hc_norm_row_kernel<false, true><<<static_cast<unsigned>(rows), static_cast<unsigned>(hc) * 256, 0, stream>>>(na);
+    } else if (cuda::prompt_hc_sums(plan))
+        hc_norm_row_kernel<false, false><<<static_cast<unsigned>(rows), static_cast<unsigned>(hc) * 256, 0, stream>>>(na);
     else
         hc_norm_kernel<<<dim3(static_cast<unsigned>(rows), static_cast<unsigned>(hc)), kThreads,
                          static_cast<size_t>(N) * sizeof(float), stream>>>(na);
     if (Result r = launch_check("hc_read norm"); !r.ok()) return r;
     if (cores) {
         const bool injects = has_inject && args.inject_out != nullptr;
+        const uint16_t* half = bf16 ? nullptr : cuda::prompt_hc_half(stream, down.data, has_inject ? inject.data : nullptr, up.data, hc, N, LR, rows);
         cuda::hc_chunk_products(stream, {down.data, injects ? inject.data : nullptr, up.data, na.half, args.lo, injects ? args.inject_out : nullptr, args.mixed, upv,
-                                         static_cast<int>(rows), static_cast<int>(hc), static_cast<int>(N), static_cast<int>(LR), cuda::prompt_hc_tall()});
+                                         static_cast<int>(rows), static_cast<int>(hc), static_cast<int>(N), static_cast<int>(LR), cuda::prompt_hc_tall(), bf16, half});
         return launch_check("hc_read on the cores");
     }
-    if (Result r = cuda::gemm(stream, down, xn, args.lo, rows, "hc_read down"); !r.ok()) return r;
-    if (has_inject && args.inject_out != nullptr)
-        if (Result r = cuda::gemm(stream, inject, xn, args.inject_out, rows, "hc_read inject", &down); !r.ok()) return r;
-    hc_lo_kernel<<<lo_blocks, kThreads, 0, stream>>>(args.lo, inv_hc, rows * LR);
+    if (has_inject && args.inject_out != nullptr && cuda::prompt_hc_in_one(down, inject, rows)) {
+        MatView both = down;
+        both.rows = LR + hc;
+        if (Result r = cuda::prompt_product(stream, both, xn, upv, rows, nullptr); !r.ok()) return r;
+        unsigned split_blocks = 0;
+        if (!grid_blocks(rows * both.rows, kThreads, split_blocks, e, "hc_read split")) return e;
+        hc_lo_split_kernel<<<split_blocks, kThreads, 0, stream>>>(upv, args.lo, args.inject_out, LR, hc, inv_hc, rows * both.rows);
+    } else {
+        if (Result r = cuda::gemm(stream, down, xn, args.lo, rows, "hc_read down"); !r.ok()) return r;
+        if (has_inject && args.inject_out != nullptr)
+            if (Result r = cuda::gemm(stream, inject, xn, args.inject_out, rows, "hc_read inject", &down); !r.ok()) return r;
+        hc_lo_kernel<<<lo_blocks, kThreads, 0, stream>>>(args.lo, inv_hc, rows * LR);
+    }
     if (Result r = cuda::gemm(stream, up, args.lo, upv, rows, "hc_read up"); !r.ok()) return r;
     hc_mix_kernel<<<mix_blocks, kThreads, 0, stream>>>(xn, upv, args.mixed, hc, N, inv_hc, rows * N);
     return launch_check("hc_read mix");
@@ -539,13 +613,14 @@ Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
     float* alpha_buf = y_buf + rows * V;
     float* beta_buf = alpha_buf + rows * HV;
     if (Result r = cuda::gemm(stream, qkv, args.x, qkv_buf, rows, "gdn qkv"); !r.ok()) return r;
-    if (Result r = cuda::gemm(stream, gate, args.x, z_buf, rows, "gdn gate"); !r.ok()) return r;
-    if (Result r = cuda::gemm(stream, alpha, args.x, alpha_buf, rows, "gdn alpha"); !r.ok()) return r;
-    if (Result r = cuda::gemm(stream, beta, args.x, beta_buf, rows, "gdn beta"); !r.ok()) return r;
-    unsigned conv_blocks = 0, norm_blocks = 0, close_blocks = 0;
+    if (Result r = cuda::gemm(stream, gate, args.x, z_buf, rows, "gdn gate", &qkv); !r.ok()) return r;
+    if (!cuda::prompt_bf16_two(stream, alpha, beta, args.x, alpha_buf, beta_buf, rows)) {
+        if (Result r = cuda::gemm(stream, alpha, args.x, alpha_buf, rows, "gdn alpha"); !r.ok()) return r;
+        if (Result r = cuda::gemm(stream, beta, args.x, beta_buf, rows, "gdn beta"); !r.ok()) return r;
+    }
+    unsigned conv_blocks = 0, norm_blocks = 0;
     if (!grid_blocks(C, kThreads, conv_blocks, e, "gdn conv")) return e;
     if (!grid_blocks(rows * 2 * HK, kWarps, norm_blocks, e, "gdn norm")) return e;
-    if (!grid_blocks(rows * HV, kWarps, close_blocks, e, "gdn close")) return e;
     if (cuda::prompt_gdn_chunks() && basalt::oldgpu::gdn_chunk_covers(static_cast<int>(S), static_cast<int>(HK), static_cast<int>(HV)) && K == 4) {
         static_assert(gdn_scratch_bytes(16, 64 * 128, 32, 128) - gdn_scratch_bytes(0, 64 * 128, 32, 128) ==
                           16 * (64 * 128 + 2 * 32 * 128 + 2 * 32) * 4 + basalt::oldgpu::gdn_chunk_bytes(16, 16, 32),
@@ -562,10 +637,10 @@ Result gdn_forward(backend::Device&, const GdnPlan& plan, const GdnArgs& args) {
         const dim3 grid(static_cast<unsigned>(kGdnState / kGdnColumns), static_cast<unsigned>(HV));
         gdn_recurrence_kernel<kGdnState><<<grid, kGdnColumns, 0, stream>>>(ra);
     }
-    gdn_close_kernel<<<close_blocks, kThreads, 0, stream>>>(y_buf, z_buf, plan.norm_w, S, rows * HV, plan.gate_silu,
-                                                            plan.eps);
+    const bool rounded = cuda::prompt_round_gdn(stream, out, y_buf, z_buf, plan.norm_w, rows, plan.gate_silu, plan.eps);
+    if (!rounded) cuda::gdn_close(stream, y_buf, z_buf, plan.norm_w, rows * HV, plan.gate_silu, plan.eps);
     if (Result r = launch_check("gdn"); !r.ok()) return r;
-    return cuda::gemm(stream, out, y_buf, args.out, rows, "gdn out");
+    return rounded ? cuda::prompt_rounded_product(stream, out, args.out, rows) : cuda::gemm(stream, out, y_buf, args.out, rows, "gdn out");
 }
 
 Result gdn_step_op(backend::Device& d, const GdnPlan& plan, const GdnArgs& args) { return gdn_forward(d, plan, args); }
@@ -781,14 +856,14 @@ Result shared_expert_gated_op(backend::Device&, const SharedExpertGatedPlan& pla
     float* h = static_cast<float*>(args.scratch.data);
     float* u = h + rows * F;
     float* g = args.gate != nullptr ? args.gate : u + rows * F;
-    unsigned act_blocks = 0, out_blocks = 0;
-    if (!grid_blocks(rows * F, kThreads, act_blocks, e, "shared_expert_gated")) return e;
+    unsigned out_blocks = 0;
     if (!grid_blocks(rows * N, kThreads, out_blocks, e, "shared_expert_gated")) return e;
     if (Result r = cuda::gemm(stream, gate, args.x, h, rows, "shared gate"); !r.ok()) return r;
-    if (Result r = cuda::gemm(stream, up, args.x, u, rows, "shared up"); !r.ok()) return r;
+    if (Result r = cuda::gemm(stream, up, args.x, u, rows, "shared up", &gate); !r.ok()) return r;
     if (Result r = cuda::gemm(stream, gv, args.x, g, rows, "shared gate_vec"); !r.ok()) return r;
-    swiglu_kernel<<<act_blocks, kThreads, 0, stream>>>(h, u, rows * F);
-    if (Result r = cuda::gemm(stream, down, h, args.out, rows, "shared down"); !r.ok()) return r;
+    const bool rounded = cuda::prompt_round_swiglu(stream, down, h, u, rows);
+    if (!rounded) cuda::swiglu(stream, h, u, rows * F);
+    if (Result r = rounded ? cuda::prompt_rounded_product(stream, down, args.out, rows) : cuda::gemm(stream, down, h, args.out, rows, "shared down"); !r.ok()) return r;
     if (args.gate == nullptr) row_gate_kernel<<<out_blocks, kThreads, 0, stream>>>(args.out, g, N, rows * N);
     return launch_check("shared_expert_gated");
 }
@@ -1039,10 +1114,20 @@ Result fetch_table(cudaStream_t stream, void* dst, const void* host, size_t byte
     return fetch_table_words(stream, static_cast<uint32_t*>(dst), static_cast<const uint32_t*>(host), static_cast<int64_t>(bytes / 4));
 }
 
+void gdn_close(cudaStream_t stream, float* y, const float* z, const float* norm_w, int64_t heads, bool gate_silu, float eps) {
+    gdn_close_kernel<<<static_cast<unsigned>((heads + kWarps - 1) / kWarps), kThreads, 0, stream>>>(y, z, norm_w, kGdnState, heads, gate_silu, eps);
+}
+
+void swiglu(cudaStream_t stream, float* gate, const float* up, int64_t total) {
+    swiglu_kernel<<<static_cast<unsigned>((total + kThreads - 1) / kThreads), kThreads, 0, stream>>>(gate, up, total);
+}
+
+bool prompt_hc_sums(const HcPlan& plan) { return prompt_arithmetic() && hc_by_row(plan); }
+
 const Ops& phase1_ops() { return portable_ops(); }
 
 void load_block_kernels() {
-    oldgpu::load_kernels(rms_norm_kernel, hc_norm_kernel, hc_norm_row_kernel, hc_lo_kernel, hc_mix_kernel, hc_write_kernel, gdn_conv_kernel,
+    oldgpu::load_kernels(rms_norm_kernel, hc_norm_kernel, hc_norm_row_kernel<false, false>, hc_norm_row_kernel<true, false>, hc_norm_row_kernel<false, true>, hc_lo_kernel, hc_mix_kernel, hc_write_kernel, gdn_conv_kernel,
                          gdn_qk_norm_kernel, gdn_recurrence_kernel<kGdnState>, gdn_close_kernel, fetch_table_kernel, ple_gate_kernel,
                          ple_conv_kernel, ple_history_kernel, swiglu_kernel, row_gate_kernel, routed_add_kernel, route_rows_kernel<8>, route_rows_kernel<kRouteLane>);
 }

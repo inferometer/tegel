@@ -110,7 +110,7 @@ bool ExpertSide::open(const Setup& s, std::string& err) {
     // 11.4 s on the way in and 12.3 s behind; an RTX 3070 with an RTX 2070 SUPER as helper read 2,000 new tokens of a
     // larger one in 1.68 s on the way in and 1.62 s behind, and on the way in a split of the two read 3,000 tokens 3 %
     // slower than without a form per place.
-    if (!card.open({s.device, s_.stream, room(s), own_parts(s), part(s), scratch(s), !core::device_tensor_cores(s.device)}, err)) return false;
+    if (!card.open({s.device, s_.stream, room(s), own_parts(s), part(s), scratch(s), !core::device_tensor_cores(s.device), s.model->ram_form_on_card()}, err)) return false;
     if (s.helper) {
         const auto event = [&](cudaEvent_t& e) { return good(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "an event", err); };
         const auto stream = [&](cudaStream_t& c) { return good(cudaStreamCreateWithFlags(&c, cudaStreamNonBlocking), "a stream", err); };

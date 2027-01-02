@@ -1,4 +1,5 @@
 // tests/models/qwen4exp/oldgpu_prompt_rows_test.cpp - which n-gram rows a prompt's chunks ask for, and when.
+#include "basalt/core/progress.hpp"
 #include "models/qwen4exp/oldgpu_prompt_rows.hpp"
 
 #include <algorithm>
@@ -119,6 +120,25 @@ static void chunks(int from) {
     rows.coming({});
 }
 
+/// The stall guard sees every group of rows that landed, and nothing where none did.
+static void heartbeat() {
+    const auto beats = [](bool fails) {
+        Drive d;
+        d.fails = fails;
+        PromptRows rows;
+        d.open(rows);
+        const std::vector<int32_t> t = text(400, 5);
+        const uint64_t before = core::progress().beats.load();
+        std::string err;
+        rows.coming(t);
+        rows.begin(t, 0, 400);
+        check(rows.land(err) != fails, "a chunk lands unless its rows cannot be read");
+        return core::progress().beats.load() - before;
+    };
+    check(beats(false) >= 400 / 16, "a heartbeat for each 16 tokens' rows");
+    check(beats(true) == 0, "none for rows that did not land");
+}
+
 static void cancelled() {
     Drive d;
     d.wait = kSlow;
@@ -220,6 +240,7 @@ int main() {
     chunks(0);
     chunks(1);
     chunks(37);
+    heartbeat();
     cancelled();
     soon_and_once(false);
     soon_and_once(true);

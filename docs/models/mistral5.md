@@ -41,15 +41,19 @@ a GTX 10 card.
   encoder's kernels agree with plain loops on a small made-up tower (RTX 3070). On the release's weights the card's rows and the
   CPU's differ by at most 0.3 % of the largest value for a picture of 24 cells and 1.7 % for one of 108 cells (RTX 3070, noise as
   the picture, commit 63f92af94; the test allows 2 %). `--vision` warns at the start that pictures are untested with this model.
-- **Lookup windows:** the server verifies up to 4 tokens a pass where a
+- **Lookup windows:** the server verifies several tokens a pass where a
   reply repeats text of its conversation (prompt lookup), a file written out again for example; the tokens are those of plain
-  decoding. `--spec N` sets the window (2 to 8), `--spec 0` or `--suffix-draft 0` turns it off.
+  decoding. A request's copies start at up to `--spec N` rows (2 to 8, default 4), or at 8 behind a match of 8 or more tokens, and
+  widen up to 16 while they hold; a periodic series may start at 16. `--spec 0` or `--suffix-draft 0` turns the windows off. Beside
+  their logits these rows take no VRAM of their own. The logits
+  of 96 tokens behind 4,000 are the same in windows of 1, 4, 16 and 32 rows (RTX 3070 and RTX 2070 SUPER with the blocks divided, a trial
+  build of 801f4d4af that takes 32).
 - **Drafter:** the pack holds none, and without `--mtp` nothing is drafted by a model. `--mtp FILE` takes one from a file of its own, which you
   make from the public DFlash 2 drafter
   ([tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2), Mistral 5 Ecosystem
   Open-Weight License, as the model) as the [model file](../model-file/mistral5.md#a-drafter-for-the-gguf-pack) page says. It
   proposes up to 3 tokens a pass, which the model checks in one window of up to 4; a copy the lookup finds may take the window
-  instead, a wider one with `--spec 8`. The tokens stay those of plain decoding: a row of a window has the bits of a single row,
+  instead, as wide as above. The tokens stay those of plain decoding: a row of a window has the bits of a single row,
   and the recurrent state goes back to the last token that held. A kept chat keeps the drafter's context; a checkpoint taken
   inside a long prompt on the split has none, and drafts then begin with the tokens that follow it. With `--max-running` it drafts
   for a chat that writes alone.
@@ -78,9 +82,8 @@ a GTX 10 card.
     gained as here or more, and chat came out between 2 % slower and 4 % faster.
 - **Several chats at once:** one request runs at a time unless `--max-running N` (2 to 4, with `--serve`) asks for more; a
   larger N runs 4, with a warning. Each
-  chat then has its own recurrent state on the cards (30 MiB), and as much is kept free for its checkpoint; the start line says
-  the size. Each chat's K/V grows with it, and all of them together have one context's room on the cards: past that a chat that
-  is not running waits in RAM. Chats that write at the same time go through the blocks together, a token of each a pass: the
+  chat then has its own recurrent state on the cards (30 MiB); the start line says the size. Each chat's K/V grows with it, and
+  all of them together have one context's room on the cards: past that a chat that is not running waits in RAM. Chats that write at the same time go through the blocks together, a token of each a pass: the
   recurrent blocks and the attention run each chat's row on its own state and caches, everything else once for all rows; with
   the blocks divided over two cards all rows cross in one transfer. A chat that writes alone has its lookup windows as before;
   while several write there are none. A prompt is read in one piece, and the others wait for it. Pictures are read with one
@@ -94,8 +97,8 @@ a GTX 10 card.
   - **Without the flag:** one chat of 2,048 tokens read and 32 written has the logits and the experts on the cards that it
     had before several chats were built, with fp16 and with fp8.
   - **Memory:** on that pair a second chat takes 39 of the 2,608 experts off the cards at the start (20 and 19, 0.13 GiB,
-    with fp8): its state, the room kept for its checkpoint and the first 2,048 positions of its caches. One card, more
-    than two chats and longer contexts were not measured. The server holds 18 checkpoints of 30 MiB in RAM with two chats,
+    with fp8): its state, the first 2,048 positions of its caches, and room for its checkpoint (30 MiB), which is not
+    kept any more; what it takes without was not measured. One card, more than two chats and longer contexts were not measured. The server holds 18 checkpoints of 30 MiB in RAM with two chats,
     6 with one.
 - **First read after a start:** a little slower than later ones, once: the CPU's part of the experts goes by measured times, and the first
   prompt has none yet. 601 tokens took 1,203 ms, against 1,172 ms with the fixed rule before (RTX 3070 with an RTX 2070 SUPER, 8b0b0b82f).

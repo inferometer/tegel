@@ -13,6 +13,7 @@
 #include "backend/common/weight_memory.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/leaving_state.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
@@ -24,6 +25,7 @@
 #include "oldgpu/gdn.hpp"
 #include "oldgpu/gdn_chunk.hpp"
 #include "oldgpu/host_mlp.hpp"
+#include "oldgpu/lent_cells.hpp"
 #include "oldgpu/read_stop.hpp"
 #include "oldgpu/row_experts.hpp"
 #include "oldgpu/staged.hpp"
@@ -104,7 +106,6 @@ public:
     struct Need {
         uint64_t main = 0, helper = 0;       ///< on the stage's card (the K/V of the whole context included) and on its helper
         uint64_t kv = 0;                     ///< of main, the K/V
-        uint64_t later = 0;                  ///< what the server takes on the stage's card afterwards
         int64_t experts = 0;                 ///< of the stage's layers
         uint64_t expert_bytes = 0;           ///< theirs in the pack
     };
@@ -145,8 +146,18 @@ public:
     /// Goes on from drafted() with its token's embedding, in cell `cell`.
     bool chain(const float* next, int64_t cell, std::string& err);
 
+    // pictures
+    /// Memory of the card for a picture's encoder until give_back(): free memory that leaves `spare` free, else the end of
+    /// the KV cache, whose cells below `positions` wait in host memory meanwhile. Null: neither has `bytes`.
+    uint8_t* lend(uint64_t bytes, uint64_t spare, int64_t positions);
+    bool lent() const { return lent_.lent(); }
+    bool give_back(std::string& err);
+    /// The angles of positions [from, end): `rows` [end - from][rot / 2][2], as buffers() makes them for a text.
+    bool turns(int64_t from, int64_t end, const float* rows, std::string& err);
+
     /// Layer after layer, so that a saved state has the same bytes wherever the cards divide the layers.
     void running_state(std::vector<core::DeviceRegion>& r) const;
+    core::LeavingState* leaving() const { return &leaving_; }
     /// The keys and values of each head of each attention layer, the one-layer drafter's last: a position after the other from 0 on.
     std::vector<basalt::oldgpu::attention::Cache> caches() const;
     cudaStream_t stream() const { return stream_; }
@@ -158,6 +169,10 @@ public:
     float* spare_rows() const { return update_; }
     int layers() const { return s_.last - s_.first; }
     const Matrix& head_matrix() const { return head_; }
+    /// The types --row-inputs int8 rounds for: the K types, IQ4 and NVFP4 too, which this model's files were measured with
+    /// (docs/oldgpu/QWEN38_27B.md).
+    static constexpr uint64_t kInt8Types = basalt::oldgpu::kFewLow | basalt::oldgpu::kFewMore | basalt::oldgpu::few_types({backend::QuantFormat::NVFP4});
+    const basalt::oldgpu::Dense::Room& dense_room() const { return dense_room_; }
     uint64_t kv_bytes() const { return kv_bytes_; }
     /// Of the MLPs in host memory.
     uint64_t hosted_bytes() const { return host_.held(); }
@@ -258,7 +273,7 @@ private:
     uint8_t* arena_ = nullptr;               ///< every weight and buffer room() gives
     size_t arena_bytes_ = 0, used_ = 0;
     uint64_t beside_ = 0;                    ///< device bytes the parts below take themselves
-    uint64_t later_ = 0;                     ///< with routed experts: what the server takes afterwards, which they leave free
+    mutable core::LeavingState leaving_;     ///< running_state()'s way to the host
     basalt::oldgpu::ReadStop stop_;
     basalt::oldgpu::InvalidFlag invalid_;   ///< raised by a row of the residual
     cudaStream_t stream_ = nullptr;
@@ -286,6 +301,7 @@ private:
     basalt::oldgpu::attention::Cells cells_form() const { return s_.int8_kv ? basalt::oldgpu::attention::Cells::int8 : basalt::oldgpu::attention::Cells::fp16; }
     uint16_t *kv_k_ = nullptr, *kv_v_ = nullptr;
     uint64_t kv_bytes_ = 0;
+    basalt::oldgpu::LentCells lent_;         ///< the cache's end with a picture's encoder
     // the routed-expert variant's K/V: a range a head, backed as the conversation grows
     bool grows_ = false;
     std::vector<uint16_t*> head_k_, head_v_;   ///< [attention layer][key/value head]

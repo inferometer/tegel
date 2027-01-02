@@ -56,8 +56,8 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
     s.file = file;
     s.last = g.n_layers;
     s.context = context;
-    s.chunk = static_cast<int>(std::min<int64_t>(req.prompt_chunk > 0 ? req.prompt_chunk : kChunk, context));
-    s.window = std::clamp(req.spec, 1, kWindow);
+    s.chunk = static_cast<int>(std::min<int64_t>(req.prompt_chunk > 0 ? req.prompt_chunk : usual_chunk(devices.size()), context));
+    s.window = windows(req.spec).copies;
     s.cpu_share = req.prefill_cpu_share;
     const uint64_t reserve = models::old_gpu_reserve_bytes(req.vram_reserve_given, req.vram_reserve_mib, models::kNemotronhReserve.mib, platform::gpu_memory_pages());
     s.keep_free = reserve + core::pin_mapping_bytes(pack.experts_range.bytes);   // the tables of the experts held in page-locked RAM
@@ -73,9 +73,12 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
         out.stages[1].head_rows = HeadPart::first(g.n_vocab);
         out.head = HeadPart::bytes(Stage::output_matrix(pack, file, s.window));
     }
-    // the longest prompt chunk with which every card holds its layers: a shorter one's buffers take less, and a long prompt more time
+    // the longest prompt chunk with which every card holds its layers: a shorter one's buffers take less, and a long prompt more time.
+    // Only a chunk that was asked for, or one of kChunk, is worth a shorter upload ring: short turns are read slower with it
     bool read = true;
     (void) basalt::oldgpu::chunk_to_fit(s.chunk, Stage::kPiece, {RoutedExperts::kRing, RoutedExperts::kRing / 2}, [&](int rows, int parts) {
+        const bool longer = req.prompt_chunk == 0 && rows > kChunk;
+        if (longer && parts < RoutedExperts::kRing) return false;
         out.needs.clear(), out.why.clear();
         for (size_t i = 0; i < devices.size() && read && out.why.empty(); ++i) {
             Stage::Setup& t = out.stages[i];
@@ -84,9 +87,11 @@ bool Model::lay(const model::LoadRequest& req, const Pack& pack, const uint8_t* 
             // the count leaves out what the driver rounds each of the tier's allocations up to
             const auto room = [&](const Stage::Need& n) { return n.all() + (i == 0 ? out.head : 0) + 8 * backend::WeightMemory::kPage + t.keep_free; };
             Stage::Need& n = out.needs.emplace_back();
-            // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone
-            for (const bool lends : {rows > Stage::kPiece, false}) {
-                t.lends = lends;
+            // lending takes rows of the stage's own beside a long chunk's: a card without room for both keeps the chunk's alone,
+            // which leaves hardly a place for the experts of written tokens, so a chunk over kChunk rows only lends
+            for (const int piece : {Stage::kLongPiece, Stage::kPiece, 0}) {
+                if (piece > 0 ? rows <= Stage::kPiece : longer) continue;
+                t.lent_piece = piece;
                 read = read && Stage::need(t, n = {}, err);
                 if (!read || room(n) <= free[i]) break;
             }
@@ -126,7 +131,7 @@ void Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         model::CardMemory& c = p.cards.emplace_back();
         c.device = s.device, c.role = i == 0 ? "main" : "split";
         c.free = free[i], c.total = ask.cards[i].total, c.reserve = s.keep_free;
-        c.weights = n.weights + (i == 0 ? laid.head : 0), c.kv = c.kv_full = n.kv, c.workspace = n.buffers + n.later;
+        c.weights = n.weights + (i == 0 ? laid.head : 0), c.kv = c.kv_full = n.kv, c.workspace = n.buffers;
         c.kv_per_token = n.kv / static_cast<uint64_t>(p.context);
         const uint64_t taken = c.used() + c.reserve;
         if (!Stage::residents(s, taken < c.free ? c.free - taken : 0, c.experts, c.expert_bytes, err)) return (void) (p.reason = "nemotronh: " + err);
@@ -178,22 +183,23 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     const Stage::Setup& s = laid.stages.front();
     const int64_t asked = std::min<int64_t>(req.prompt_chunk, context_);
     if (s.chunk < asked) basalt::log::warn("basalt nemotronh", "--prefill %lld does not fit: prompt chunks of %d tokens", static_cast<long long>(asked), s.chunk);
-    if (req.prompt_chunk == 0 && s.chunk < std::min<int64_t>(kChunk, context_))
+    const int usual = usual_chunk(laid.stages.size());
+    if (req.prompt_chunk == 0 && s.chunk < std::min<int64_t>(usual, context_))
         basalt::log::warn("basalt nemotronh", "a context of %lld tokens leaves VRAM for %d tokens of a prompt at a time, not %d: a longer prompt takes longer; a smaller --max-context keeps the speed",
-                          static_cast<long long>(context_), s.chunk, kChunk);
+                          static_cast<long long>(context_), s.chunk, usual);
     for (size_t i = 0; i < laid.stages.size(); ++i) {   // near a card's limit a few dozen MiB decide it
         const Stage::Setup& t = laid.stages[i];
         const uint64_t need = laid.needs[i].all() + (i == 0 ? laid.head : 0) + 8 * backend::WeightMemory::kPage + t.keep_free;
         basalt::log::info("basalt nemotronh", "card %d: prompt chunks of %d tokens, %s, %lld MiB needed, %lld MiB free, with the whole K/V and the reserve", t.device, t.chunk,
-                          t.lends ? "borrowed from the experts" : "memory of its own", static_cast<long long>((need + (1 << 20) - 1) >> 20), static_cast<long long>(free[i] >> 20));
+                          t.lends() ? "borrowed from the experts" : "memory of its own", static_cast<long long>((need + (1 << 20) - 1) >> 20), static_cast<long long>(free[i] >> 20));
     }
-    chunk_ = s.chunk, window_ = s.window;
+    chunk_ = s.chunk, windows_ = windows(req.spec);
     if (laid.stages.size() > 1) {
         int moe = 0;
         for (int l = 0; l < s.last; ++l) moe += g.kind(l) == 'E';
         two_cards_ = "split:" + std::to_string(moe) + "/" + std::to_string(g.moe_layers());
         head_rest_ = std::make_unique<HeadPart>();
-        if (!head_rest_->open(Stage::output_matrix(pack_, map_.data(), window_), s.device, err_)) return fail(err_);
+        if (!head_rest_->open(Stage::output_matrix(pack_, map_.data(), windows_.copies), s.device, err_)) return fail(err_);
     }
     first_ = std::make_unique<Stage>();
     if (!first_->open(s, err_)) return fail(err_);
@@ -229,7 +235,7 @@ bool Model::reset() {
 
 bool Model::feed(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
-    if (!prompt && n > window_) return err_ = "this runtime decodes up to " + std::to_string(window_) + " tokens at a time", false;
+    if (!prompt && n > windows_.copies) return err_ = "this runtime decodes up to " + std::to_string(windows_.copies) + " tokens at a time", false;
     const Stage::Rows how = prompt ? how_ : Stage::Rows::decoded;
     if (!first_->embed(tokens, n, err_) || !first_->forward(n, pos_, how, err_)) return false;
     if (second_) {
@@ -270,11 +276,11 @@ bool Model::shortlist(int row, int n, float temperature, model::ShortList& out) 
 
 void Model::running_state(core::RunningState& s) const {
     first_->running_state(s.regions);
-    s.stream = first_->stream();
+    s.stream = first_->stream(), s.leaving = first_->leaving();
     if (!second_) return;
     second_->stage.running_state(s.peer_regions);
     s.peer_stream = second_->stage.stream();
-    s.peer_device = second_->stage.device();
+    s.peer_device = second_->stage.device(), s.peer_leaving = second_->stage.leaving();
 }
 
 model::ModelSession::ExpertCounts Model::expert_counts() const {

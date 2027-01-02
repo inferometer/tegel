@@ -208,7 +208,6 @@ bool Stage::buffers(std::string& err) {
     }
     for (int i = 0; i < (windows() ? 2 : 1); ++i)
         if (!room(gdn_state_[i], N * gdn_.state_floats(), "the recurrent state", err) || !room(gdn_history_[i], N * gdn_.history_floats(), "the recurrent state", err)) return false;
-    (moe() ? later_ : beside_) += N * (gdn_.state_floats() + gdn_.history_floats()) * 4 + backend::WeightMemory::kPage;   // the server's copy, which a checkpoint leaves by
     const size_t cells = static_cast<size_t>(n_attention_) * attention_ops::Cache::values(g.n_kv, s_.context, cells_form());
     kv_bytes_ = 4 * cells;
     if (moe() ? !caches_room(err) || !routed_buffers(err) : !room(kv_k_, cells, "the KV cache", err) || !room(kv_v_, cells, "the KV cache", err)) return false;
@@ -220,8 +219,8 @@ bool Stage::buffers(std::string& err) {
     attend_scratch_ = scratch;
     if (windows() && (!room(raw_log_, N * W * C, what, err) || !room(h_log_, N * W * C, what, err) || !room(ab_log_, N * W * 2 * HV, what, err))) return false;
     dense_room_.rows = s_.chunk, dense_room_.few = s_.few_codes ? model::Conversation::kExactRows : 0;
-    dense_room_.few_types = basalt::oldgpu::kFewLow | basalt::oldgpu::kFewMore;   // this model's gate admitted the K types and IQ4 too (docs/oldgpu/QWEN38_27B.md)
-    if (s_.few_fine) dense_room_.few_fine = true, dense_room_.few_types = basalt::oldgpu::kFewAll;
+    dense_room_.few_types = kInt8Types;
+    if (s_.few_fine) dense_room_.few_fine = true, dense_room_.few_types = basalt::oldgpu::kFewAll;   // without NVFP4: no run measured it in 16 bits
     beside_ += dense_room_.bytes() + backend::WeightMemory::kBlock;
     dense_room_.half_cores = s_.half_cores;
     if (!counting_ && !dense_.open(dense_room_, err)) return false;
@@ -311,6 +310,7 @@ bool Stage::reset(std::string& err) {
     restored(0);
     std::vector<core::DeviceRegion> r;
     running_state(r);
+    leaving_.before_write(r);
     for (const core::DeviceRegion& x : r)
         if (!good(cudaMemsetAsync(x.dev, 0, x.bytes, stream_), "clearing the state", err)) return false;
     return true;
@@ -349,6 +349,34 @@ attention_ops::Cache Stage::cache(int i) const {
     return c;
 }
 
+// ---- pictures ----------------------------------------------------------------------------------------------------------
+
+uint8_t* Stage::lend(uint64_t bytes, uint64_t spare, int64_t positions) {
+    const core::OnDevice on(s_.device);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return nullptr;
+    if (uint8_t* at = lent_.plain(bytes, spare)) return at;
+    if (moe()) return nullptr;   // the routed-expert variant's K/V grows head by head: it has no end to lend
+    std::vector<basalt::oldgpu::Held> held;
+    const size_t used = static_cast<size_t>(std::clamp<int64_t>(positions, 0, s_.context)) * static_cast<size_t>(attention_ops::cell_words(cells_form())) * sizeof(uint16_t);
+    for (const attention_ops::Cache& c : caches()) {
+        held.push_back({reinterpret_cast<uint8_t*>(c.k), used});
+        held.push_back({reinterpret_cast<uint8_t*>(c.v), used});
+    }
+    const size_t cells = static_cast<size_t>(n_attention_) * attention_ops::Cache::values(s_.pack->geo.n_kv, s_.context, cells_form());
+    return lent_.lend(reinterpret_cast<uint8_t*>(kv_k_), reinterpret_cast<uint8_t*>(kv_v_ + cells), bytes, held, stream_);
+}
+
+bool Stage::give_back(std::string& err) {
+    const core::OnDevice on(s_.device);
+    return lent_.give_back(stream_, err);
+}
+
+bool Stage::turns(int64_t from, int64_t end, const float* rows, std::string& err) {
+    const core::OnDevice on(s_.device);
+    const size_t row = static_cast<size_t>(attn_.rot);   // rot / 2 pairs of a cosine and a sine
+    return good(cudaMemcpyAsync(turns_ + static_cast<size_t>(from) * row, rows, static_cast<size_t>(end - from) * row * 4, cudaMemcpyHostToDevice, stream_), "the positions' angles", err);
+}
+
 // ---- the forward ------------------------------------------------------------------------------------------------------
 
 bool Stage::take(const float* host, int rows, std::string& err) {
@@ -368,6 +396,8 @@ bool Stage::recurrent(const Layer& l, float* out, int rows, bool window, bool co
     const bool one = rows == 1 && !cores && !window && l.qkv_z.n_out != 0;   // raw and z are its row
     if (window) raw = raw_log_ + log * C, h = h_log_ + log * C, ab = ab_log_ + log * 2 * HV;
     const int before = now_, after = window ? now_ ^ 1 : now_;
+    leaving_.before_write(state(l, after), gdn_.state_floats() * 4);
+    leaving_.before_write(history(l, after), gdn_.history_floats() * 4);
     if (one ? !dense_.run(stream_, l.qkv_z, normed_, raw, 1, false, err)
             : !dense_.run(stream_, l.qkv, normed_, raw, rows, cores, err) || !dense_.run(stream_, l.z, normed_, z, rows, cores, err, true))
         return false;
@@ -470,6 +500,7 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, bool unrea
     if (cells) return forward_rows_ = 0, true;
     add_norm(x_, owed ? update_ : nullptr, output_norm_, rows, g.n_embd, g.eps, hidden_, stream_, 0, invalid_.card());
     forward_pos_ = pos0, forward_rows_ = rows;
+    if (carried_ != nullptr) leaving_.before_write(carried_, E * 4);
     return carried_ == nullptr || good(cudaMemcpyAsync(carried_, hidden_ + static_cast<size_t>(rows - 1) * E, E * 4, cudaMemcpyDeviceToDevice, stream_), "the last row", err);
 } catch (const std::exception& e) {
     err = e.what();
@@ -479,6 +510,9 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, bool unrea
 bool Stage::keep(int rows, std::string& err) try {
     const core::OnDevice on(s_.device);
     const size_t W = static_cast<size_t>(s_.window), C = static_cast<size_t>(gdn_.channels()), HV = static_cast<size_t>(gdn_.v_heads), E = static_cast<size_t>(s_.pack->geo.n_embd);
+    std::vector<core::DeviceRegion> state_now;
+    running_state(state_now);
+    leaving_.before_write(state_now);
     for (const Layer& l : layers_) {
         if (!l.recurrent) continue;
         const size_t log = static_cast<size_t>(l.state) * W;

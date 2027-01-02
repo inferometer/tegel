@@ -432,7 +432,7 @@ private:
     double drafter_ms_ = 0.0;                               // and what it took after it
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<int32_t> unused_copy_;   // the lookup's proposal where the policy chose another window
-    basalt::spec::WideCopy wide_copy_;   // how wide the request's copies go while it samples or a grammar holds it
+    basalt::spec::WideCopy wide_copy_;   // how wide the request's copies go, by how its own held
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
     FILE* draft_log_ = nullptr;

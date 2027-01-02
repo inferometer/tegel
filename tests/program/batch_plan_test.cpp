@@ -411,6 +411,8 @@ int run_batch_plan_test() {
     check(batch_groups({10, 8, 6}, 16) == Groups{{0, 2}, {1}}, "first fit: a later window fills the first group");
     check(batch_groups({1, 16, 1}, 16) == Groups{{0, 2}, {1}}, "first fit skips a window that does not fit");
     check(batch_groups({}, 16).empty(), "no windows, no groups");
+    check(batch_groups({1, 4, 1, 8, 1}, 8, 64, 1) == Groups{{0, 2, 4}, {1}, {3}}, "one row of a session at most: longer windows run alone, the single rows together");
+    check(batch_groups({1, 1, 1}, 2, 64, 1) == Groups{{0, 1}, {2}}, "single rows past the cap take another batch");
     {
         // More than kWindowSegsMax windows with room in `cap` must split so no group exceeds kWindowSegsMax segments.
         const size_t kMax = (size_t) basalt::kernels::kWindowSegsMax;
@@ -599,6 +601,54 @@ int run_batch_plan_test() {
         drop.observe(100, 100.0 / 0.28);
         drop.draft(1);
         check(retried && !drop.draft(4), "SpecPolicy: lone slot during a retry closes it cleanly");
+    }
+
+    {   // drafted windows that run alone against a row in a pass the slots share (SharedPass, own_windows, SlotDrafts)
+        using basalt::program::serve::own_windows;
+        using basalt::program::serve::SharedPass;
+        using basalt::program::serve::SlotDrafts;
+        const auto line = [](double base, double row, std::initializer_list<int> counts) {
+            SharedPass p;
+            for (const int n : counts)
+                for (int i = 0; i < 20; ++i) p.observe(n, (base + row * n) * (i % 2 == 0 ? 1.02 : 0.98));
+            return p;
+        };
+        double row = 0.0;
+        const SharedPass none;
+        check(own_windows({1.0, 1.0}, none, 8, row) == std::vector<bool>({false, false}), "own windows: the shared pass is measured first");
+        const SharedPass one = line(0.0, 8.0, {4});
+        check(std::fabs(one.ms(4, 8) - 32.0) < 0.5 && std::fabs(one.ms(2, 8) - 16.0) < 0.5, "SharedPass: one number of rows measured is all by the row");
+        const SharedPass p = line(5.0, 4.5, {1, 2, 4});
+        check(std::fabs(p.ms(1, 8) - 9.5) < 0.3 && std::fabs(p.ms(3, 8) - 18.5) < 0.5 && std::fabs(p.ms(8, 8) - 41.0) < 1.0, "SharedPass: the line gives the numbers between and beyond");
+        check(std::fabs(p.ms(12, 8) - p.ms(8, 8) - p.ms(4, 8)) < 1e-9, "SharedPass: more rows than a pass takes are more passes");
+        // a pass with a base of 5 ms and 4.5 ms a row: a window whose tokens cost less than a row runs alone
+        check(own_windows({7.0, 4.0, 0.0, 9.0}, p, 8, row) == std::vector<bool>({false, true, false, false}) && std::fabs(row - 4.5) < 0.1,
+              "own windows: the slot whose tokens cost less than its row runs alone, the others share");
+        check(own_windows({6.0, 7.0, 8.0, 6.0}, p, 8, row) == std::vector<bool>(4, false) && row == 0.0, "own windows: none where every token costs more than a row");
+        check(own_windows({6.5, 6.5}, p, 8, row) == std::vector<bool>({true, true}) && std::fabs(row - 7.0) < 0.1,
+              "own windows: two that pay only together both run alone, and share the saved pass");
+        check(own_windows({6.5, 0.0}, p, 8, row) == std::vector<bool>({false, false}), "own windows: not one of them where the other has none");
+        // hardly any gain from sharing (the experts off the card): the drafts that pay for one chat pay for several
+        check(own_windows({7.0, 7.5, 12.0}, line(0.5, 10.0, {1, 3}), 8, row) == std::vector<bool>({true, true, false}), "own windows: most slots where a pass is as dear as its rows");
+
+        check(own_windows({60.0, 50.0, 0.0}, p, 8, row, true) == std::vector<bool>({false, true, false}) && std::fabs(row - 4.5) < 0.1,
+              "own windows: where none ran for long, the cheapest is tried again");
+        check(own_windows({0.0, 0.0}, p, 8, row, true) == std::vector<bool>({false, false}), "own windows: no retry without a drafted window");
+
+        const auto drafted = [](SlotDrafts& d, double saved, int windows) {
+            int n = 0;
+            for (int i = 0; i < windows; ++i) {
+                n += d.on();
+                if (d.on()) d.observe(saved);
+                else d.rested();
+            }
+            return n;
+        };
+        SlotDrafts pays, loses, turns;
+        check(drafted(pays, 2.0, 200) == 200, "SlotDrafts: the drafter goes on while its windows save time");
+        check(drafted(loses, -1.6, 1000) == 5 * SlotDrafts::kTrial, "SlotDrafts: trials of a slot that loses are ever further apart");
+        drafted(turns, -1.6, 8);
+        check(!turns.on() && drafted(turns, 2.0, 300) > 250, "SlotDrafts: a slot whose text drafts well again is found at the next trial");
     }
 
     {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor

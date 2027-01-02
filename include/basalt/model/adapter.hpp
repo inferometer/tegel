@@ -125,9 +125,11 @@ struct LoadRequest {
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
+    bool reproducible = false;        ///< --reproducible: no time taken at the start decides anything
+    std::string window_prices;        ///< --window-prices: the file where a model that times its windows at the load keeps the times (empty: nowhere)
+    std::string timed_on;             ///< what they depend on beside the model's own placement, in words: model file, cards, CPU threads, program
     bool draft = false;               ///< run the drafter the pack carries, if any
     std::string drafter_file;         ///< --mtp: a drafter as a pack of its own (empty: none)
-    bool reproducible = false;        ///< --reproducible: no time taken at the start decides anything
     int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
@@ -259,6 +261,10 @@ public:
     virtual int prefill_mixed_chunk_rows() const { return 0; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
+    /// The most rows one session brings to a decode_batch of several; a longer window runs alone. 0: what batch_rows() leaves.
+    /// Where a session's own windows are longer, a round runs those alone whose tokens cost less than a row in the pass that the
+    /// others share, by the times measured of both.
+    virtual int batch_session_rows() const { return 0; }
     /// The rows one batch window may hold: what decode_batch accepts. A model whose packing cap (batch_rows) can move between
     /// a round's planning and its window returns the larger one here.
     virtual int batch_capacity() const { return batch_rows(); }
@@ -725,6 +731,8 @@ public:
     Result start(const LoadRequest& req, Started& out) const;
     /// The file names under data/profiles the engine ships for the pack `key` ("<arch>-<layers>x<experts>") names; the
     /// start refuses when one is missing. Empty for a pack the engine ships no profile for.
+    /// Optional override for the profile key derived from pack metadata (defaults to `base_key`).
+    virtual std::string profile_key_override(const core::Json& /*meta*/, const std::string& base_key) const { return base_key; }
     virtual std::vector<std::string> shipped_profiles(const std::string& /*key*/) const { return {}; }
     virtual std::vector<SideTableSpec> side_tables(const ModelDesc&) const { return {}; }
     virtual TokenizerSpec tokenizer_spec() const = 0;

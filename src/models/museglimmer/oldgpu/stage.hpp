@@ -68,7 +68,9 @@ public:
     /// The rows' residual and their first layer's input: the tokens' embeddings, normed, or as the stage before left both
     /// (`from` in host memory, once `after` has happened, the first of `given` rows): one kernel makes a layer's input
     /// wherever the cards' cut is.
-    bool embed(const int32_t* tokens, int rows, std::string& err);
+    /// `picture`: a row's values where a picture's cell stands (they are the tower's, normed already), null for a token's.
+    using PictureRow = std::function<const float*(int row)>;
+    bool embed(const int32_t* tokens, int rows, std::string& err, const PictureRow& picture = {});
     bool take(const float* from, int rows, int given, cudaEvent_t after, std::string& err);
     /// The residual and the next layer's input to host memory, 2 * rows * n_embd values; `done` marks their end.
     bool give(float* to, int rows, cudaEvent_t done, std::string& err);
@@ -98,6 +100,7 @@ public:
     /// Of the MLPs in host memory.
     uint64_t hosted_bytes() const { return host_.held(); }
     const Matrix& head_matrix() const { return head_; }
+    const basalt::oldgpu::Dense::Room& dense_room() const { return mem_.room; }
 
 private:
     struct Layer {

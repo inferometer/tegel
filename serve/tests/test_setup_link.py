@@ -259,7 +259,8 @@ def test_from_a_link_to_the_settings(link_pc, site, tiny, tmp_path):
     assert "memory" in link_pc.model and "estimate" not in link_pc.model
     assert (tmp_path / "models/a--Tiny-Q8_0.basalt").is_file() and "a--Tiny-GGUF/Tiny-Q8_0.gguf" in view["can_delete"][0]
     link_pc.save("recommended")
-    assert json.loads(link_pc.config.read_text())["models"][0] == {"model": "models/a--Tiny-Q8_0.basalt", "alias": "tiny", "gpu": "0", "max-context": 131072}
+    assert json.loads(link_pc.config.read_text())["models"][0] == {"model": "models/a--Tiny-Q8_0.basalt", "alias": "tiny", "gpu": "0", "max-context": 131072,
+                                                                    "ram-reserve-mib": 6553}
     link_pc.state = guided.SETTINGS
     link_pc.delete_sources()
     assert sorted(p.name for p in (tmp_path / "models").iterdir()) == [".setup.lock", "a--Tiny-Q8_0.basalt"]

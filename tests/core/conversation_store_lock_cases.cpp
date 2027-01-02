@@ -1,7 +1,9 @@
 // tests/core/conversation_store_lock_cases.cpp - conversation_store_test cases for the directory and writer locks: a failed queued
-// replacement keeping the persisted snapshot, and the directory lock failing closed under an outside holder.
+// replacement keeping the persisted snapshot, and the directory lock failing closed under an outside holder; a full drive, a return
+// to a chat still being written, and files a killed program left.
 #include "conversation_store_fixture.hpp"
 #include "../../src/core/conversation_store_format.hpp"
+#include "../platform/file_limit.hpp"
 
 using namespace basalt::core;
 
@@ -53,6 +55,133 @@ void put_failure_keeps_stored(const std::string& dir, uint64_t id) {
         Store st;
         CHECK(st.open(dir, id, 1ull << 30, err) && st.stats().files == 1 && st.holds(ids, {}, true));
     }
+    remove_dir(dir);
+}
+
+// The drive takes no more bytes in the middle of a queued write: the kernel ends each file at `limit` bytes. That chat is
+// dropped, with nothing of it left in the folder under a name a later start would read; the copy of it stored before
+// still resumes with its own bytes, in this store and in the next; and the store writes again once there is room.
+void drive_full_in_a_write(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids;
+    const SavedConversation old = shaped(kShapes[5], ids);
+    std::vector<int32_t> more = ids;
+    more.resize(ids.size() + 5000, 23);
+    const SavedConversation longer = image(more, {1000, 2048, 4096, 6000, 9500, more.size()});
+    const std::vector<int32_t> prompt = prompt_at(more, more.size());
+    const auto old_resumes = [&](Store& st) {
+        const auto m = st.best(prompt.data(), prompt.size(), {}, true);
+        SavedConversation got;
+        CHECK(m.tokens > 0 && m.tokens <= (int64_t) ids.size() && st.load(m, got, err));
+        CHECK(std::equal(got.live.ids.begin(), got.live.ids.end(), ids.begin()));
+    };
+    uint64_t largest = 0;   // of the longer one's files
+    {
+        Store st;
+        CHECK(st.open(dir + "-room", id, 1ull << 30, err) && st.write(source(longer), err));
+        for (const auto& [name, bytes] : dir_files(dir + "-room")) largest = std::max<uint64_t>(largest, bytes.size());
+        CHECK(largest > 1u << 20);
+    }
+    remove_dir(dir + "-room");
+    {
+        Store st;
+        CHECK(st.open(dir, id, 1ull << 30, err) && st.put(SavedConversation(old), 1ull << 30));
+        st.flush();
+        for (const uint64_t limit : {uint64_t{0}, uint64_t{4096}, largest / 3, largest / 2 + 1, largest - 1}) {
+            const uint64_t dropped = st.stats().dropped;
+            {
+                const basalt::test::FileSizeLimit full(limit);
+                if (!full.set()) return;   // a system without such a limit
+                CHECK(st.put(SavedConversation(longer), 1ull << 30));   // the request that hands it over goes on
+                st.flush();
+            }
+            CHECK(st.stats().dropped == dropped + 1 && st.queued_bytes() == 0 && st.enabled());
+            CHECK(!st.holds(more, {}, true) && st.stats().files == 1);
+            for (const auto& [name, bytes] : dir_files(dir)) CHECK(!name.ends_with(".tmp"));
+            old_resumes(st);
+            Store next;
+            CHECK(next.open(dir, id, 1ull << 30, err) && next.stats().files == 1);
+            old_resumes(next);
+        }
+        CHECK(st.put(SavedConversation(longer), 1ull << 30));
+        st.flush();
+        const auto m = st.best(prompt.data(), prompt.size(), {}, true);
+        SavedConversation got;
+        CHECK(m.tokens == (int64_t) more.size() && st.load(m, got, err) && same_kv(got.kv, longer.kv));
+    }
+    remove_dir(dir);
+}
+
+// A chat that comes back while the writer still has it is taken from the writer's image, the same bytes, and the write
+// goes on behind it; so does one whose next turn is handed over before the first one is on the drive.
+void back_while_it_is_written(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids, others;
+    const SavedConversation a = shaped(kShapes[0], ids), b = shaped(kShapes[3], others);
+    std::vector<int32_t> more = ids;
+    more.resize(ids.size() + 700, 31);
+    const SavedConversation longer = image(more, {1000, more.size()});
+    const auto resumes = [&](Store& st, const std::vector<int32_t>& of, const SavedConversation& want) {
+        const std::vector<int32_t> p = prompt_at(of, of.size());
+        const auto m = st.best(p.data(), p.size(), {}, true);
+        SavedConversation got;
+        return m.tokens == (int64_t) of.size() && st.load(m, got, err) && same_kv(got.kv, want.kv) && got.live.ids == of;
+    };
+    {
+        Store st;
+        CHECK(st.open(dir, id, 1ull << 30, err));
+        basalt::platform::FileLock held;   // the drive that does not get on: a write waits for this lock
+        CHECK(basalt::platform::lock_file(dir + "/.shared/writer", held));
+        CHECK(st.put(SavedConversation(a), 1ull << 30) && st.put(SavedConversation(b), 1ull << 30));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));   // the writer has taken the first one
+        CHECK(st.stats().written == 0 && st.queued_bytes() > 0);
+        CHECK(resumes(st, ids, a) && resumes(st, others, b));
+        CHECK(st.put(SavedConversation(longer), 1ull << 30) && resumes(st, more, longer));
+        CHECK(st.stats().written == 0);
+        basalt::platform::unlock_file(held);
+        st.flush();
+        CHECK(st.queued_bytes() == 0 && resumes(st, more, longer) && resumes(st, others, b));
+    }
+    {
+        Store st;
+        CHECK(st.open(dir, id, 1ull << 30, err) && resumes(st, more, longer) && resumes(st, others, b));
+    }
+    remove_dir(dir);
+}
+
+// A program that ended in the middle of a write: whatever length its unfinished file has, under the temporary name or
+// (a drive that lost its last writes) under the real one, the next start does not take it for a whole chat.
+void cut_off_file(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids;
+    const SavedConversation a = shaped(kShapes[0], ids);
+    {
+        Store st;
+        CHECK(st.open(dir, id, 1ull << 30, err) && st.write(source(a), err));
+    }
+    const auto whole = dir_files(dir);
+    const std::vector<int32_t> p = prompt_at(ids, ids.size());
+    for (const auto& [name, bytes] : whole)
+        for (const size_t left : {size_t{0}, size_t{4096}, bytes.size() / 2, bytes.size() - 1})
+            for (const bool named : {false, true}) {
+                const std::string path = dir + "/" + name;
+                CHECK(basalt::platform::remove_file(path));
+                std::FILE* f = basalt::platform::open_file_utf8(named ? path : path + ".7.tmp", "wb");
+                CHECK(f != nullptr);
+                if (f == nullptr) return;
+                CHECK(std::fwrite(bytes.data(), 1, left, f) == left);
+                std::fclose(f);
+                Store st;
+                CHECK(st.open(dir, id, 1ull << 30, err));
+                const auto m = st.best(p.data(), p.size(), {}, true);
+                SavedConversation got;
+                CHECK(m.tokens == 0 || !st.load(m, got, err));   // read again from its first token
+                CHECK(st.put(SavedConversation(a), 1ull << 30));   // and stored anew
+                st.flush();
+                const auto again = st.best(p.data(), p.size(), {}, true);
+                CHECK(again.tokens == (int64_t) ids.size() && st.load(again, got, err) && same_kv(got.kv, a.kv));
+                basalt::platform::remove_file(path + ".7.tmp");
+            }
     remove_dir(dir);
 }
 

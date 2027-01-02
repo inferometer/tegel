@@ -211,6 +211,37 @@ void parity(const Type& t, int n_in, int n_out) {
     expect(ran && out.host() == few, std::string(t.name) + "     a chunk without tensor cores has the bits of rows " + err);
 }
 
+/// A chunk in longer pieces (Room::piece) has the bits of pieces of kPiece rows.
+void long_pieces() {
+    constexpr int rows = 2500, n_in = 2688, n_out = 3712;
+    const std::vector<float> x = normal(static_cast<size_t>(rows) * n_in);
+    Dev<float> dx(x), out(static_cast<size_t>(rows) * n_out);
+    for (const Type& t : kTypes) {
+        if (static_cast<int>(t.f) != basalt::oldgpu::kQ8) continue;
+        std::vector<uint8_t> w = weights(t, n_out, n_in);
+        Matrix m;
+        m.type = static_cast<int>(t.f), m.n_out = n_out, m.n_in = n_in, m.tail = matrix_tail(m.type, n_in);
+        w.resize(w.size() + m.tail, 0);
+        Dev<uint8_t> dw(w);
+        m.w = dw.p;
+        std::vector<float> got[2];
+        std::string err;
+        bool ran = true;
+        for (const int i : {0, 1}) {
+            Dense d;
+            Dense::Room room;
+            room.rows = rows, room.piece = i == 0 ? Dense::kPiece : 4 * Dense::kPiece;
+            room.need(m.type, n_in);
+            if (!(ran = ran && d.open(room, err))) break;
+            d.load(m);
+            ran = d.run(nullptr, m, dx.p, out.p, rows, true, err);
+            got[i] = out.host();
+        }
+        expect(ran && std::memcmp(got[0].data(), got[1].data(), got[0].size() * 4) == 0,
+               std::string(t.name) + "     " + std::to_string(rows) + " rows have the same bits in pieces of 512 and 2,048 " + err);
+    }
+}
+
 /// MLPs in host memory: the CPU's rows against the card's, and their copies on the card in the order of three chunks.
 void host_mlps() {
     using basalt::oldgpu::HostMlps, basalt::oldgpu::Mlp;
@@ -476,7 +507,7 @@ int main(int argc, char** argv) {
             hosted(kTypes[1], 17408, 5120, 12);
             continue;
         }
-        if (!timed && !divided) host_mlps();
+        if (!timed && !divided) host_mlps(), long_pieces();
         for (const Type& t : kTypes) {
             if ((timed || divided) && argc > 2 && std::strstr(argv[2], t.name) == nullptr) continue;
             if (timed) bench(t, true);

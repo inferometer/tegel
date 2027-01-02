@@ -97,15 +97,17 @@ private:
 
 class Model final : public StagedOn<FakeStage, FakeSecond> {
 public:
-    bool open(bool two, int chunk, int window, int64_t context, int64_t kv_room = 0) {
+    bool open(bool two, int chunk, int window, int64_t context, int64_t kv_room = 0, int chats = 1) {
         FakeStage::Setup a, b;
-        a.first = 0, a.last = two ? 2 : 5, a.context = context, a.kv_room = kv_room;
+        a.first = 0, a.last = two ? 2 : 5, a.context = context, a.kv_room = kv_room, a.chats = chats;
         b = a, b.device = 1, b.first = 2, b.last = 5;
         context_ = context, chunk_ = chunk, window_ = window;
-        return open_stages(a, two ? &b : nullptr, static_cast<size_t>(chunk) * kWidth, err_);
+        if (!open_stages(a, two ? &b : nullptr, static_cast<size_t>(chunk) * kWidth, err_)) return false;
+        open_chats(chats);
+        return true;
     }
     int64_t vocab() const override { return kWidth; }
-    const FakeStage& first() const { return *first_; }
+    FakeStage& first() const { return *first_; }
     const FakeStage& last() const { return *stages_.back(); }
 };
 
@@ -142,6 +144,20 @@ void conversation(bool two) {
     expect(a.position() == 300 && a.first().hows[2] == 300 && a.first().hows[1] == 0 && c.last().hows[2] == 300, cards + "every row of a long read is rounded, however few a feed has");
     expect(a.first().holds == 1 && c.first().holds == 1, cards + "the read's room is asked for once");
 
+    // a chunk whose logits nobody asks for: the stages hear it, for that feed alone
+    Model u;
+    std::vector<float> none, rest;
+    expect(u.open(two, 512, 8, 4096), cards + "open");
+    u.reading(300, true), u.no_logits();
+    expect(u.feed(t.data(), 200, true) && u.settle() && u.last().hows[3] == 200 && !u.logits(199, none), cards + "a chunk without logits, and none are given");
+    expect(u.feed(t.data() + 200, 100, true) && u.settle() && u.last().hows[2] == 100 && u.logits(99, rest) && rest == whole && u.last().state_ == sw[1], cards + "the next chunk has them again");
+    u.no_logits();
+    expect(u.feed(t.data(), 1, false) && u.last().hows[0] == 1 && u.logits(0, none), cards + "a decoded row always has its logits");
+    u.first().refuse_room = true, u.reading(100, true), u.no_logits();
+    expect(!u.feed(t.data(), 100, true), cards + "a chunk without room is refused");
+    u.first().refuse_room = false;
+    expect(u.feed(t.data(), 100, true) && u.settle() && u.last().hows[3] == 200 && u.logits(99, rest), cards + "a refused chunk takes the wish for no logits with it");
+
     // a short read is exact, a decoded window too
     Model d;
     std::vector<float> few;
@@ -169,6 +185,7 @@ void conversation(bool two) {
     core::RunningState rs;
     a.running_state(rs);
     expect(rs.regions.size() == 1 && rs.peer_regions.size() == (two ? 1u : 0u) && rs.peer_device == (two ? 1 : -1), cards + "the running state by card");
+    expect(rs.leaving != nullptr && (rs.peer_leaving != nullptr) == two && rs.leaving != rs.peer_leaving, cards + "each card's part leaves by its own stage");
 
     // no room: refused, and nothing has moved
     Model f;
@@ -182,6 +199,73 @@ void conversation(bool two) {
     expect((!fed || !g.settle()) && g.error() == model::kReadStopped, cards + "a stopped read ends with its error");
     g.stop_when({});
     expect(g.reset() && g.position() == 0 && read(g, t, 512, true, single, ss) && single == whole, cards + "and the next read after a reset is whole");
+}
+
+/// Several conversations in one runtime: each writes what it writes in a runtime of its own, whoever shares its passes.
+void chats(bool two) {
+    const std::string cards = two ? "two cards: " : "one card: ";
+    constexpr int kChats = 3;
+    const int prompt[kChats] = {300, 40, 130};
+    Model m, alone[kChats];
+    std::vector<float> out, want;
+    int64_t state[2];
+    bool ok = m.open(two, 512, 8, 4096, 0, kChats) && m.slots_rows() == kChats;
+    // the prompts in turn, the long one in two reads with another conversation's between them
+    const std::vector<int32_t> t = tokens(300);
+    const auto part = [&](int c, int from, int n) {
+        const std::vector<int32_t> p(t.begin() + from, t.begin() + from + n);
+        ok = ok && m.select(c) && read(m, p, 100, true, out, state) && read(alone[c], p, 100, true, want, state) && out == want;
+    };
+    for (Model& a : alone) ok = ok && a.open(two, 512, 8, 4096);
+    part(0, 0, 200), part(1, 0, prompt[1]), part(0, 200, 100), part(2, 0, prompt[2]);
+    expect(ok, cards + "prompts of three conversations in turn give the rows of each alone");
+
+    // passes of two and three of them, in any order
+    int64_t written[kChats] = {};
+    const auto pass = [&](const std::vector<int>& who) {
+        std::vector<int32_t> tok;
+        std::vector<model::SlotRows> rows;
+        for (const int c : who) tok.push_back(static_cast<int32_t>((c * 31 + written[c]++ * 17) % 101));
+        for (size_t i = 0; i < who.size(); ++i) rows.push_back({who[i], &tok[i], 1});
+        ok = ok && m.feed_slots(rows);
+        for (size_t i = who.size(); i-- > 0;)   // read in another order than fed
+            ok = ok && m.select(who[i]) && m.logits(0, out) && !m.logits(1, want) && alone[who[i]].feed(&tok[i], 1, false) && alone[who[i]].logits(0, want) && out == want &&
+                 m.position() == alone[who[i]].position();
+    };
+    pass({0, 1, 2}), pass({2, 0}), pass({1, 2}), pass({2, 1, 0});
+    expect(ok && m.first().together == 4 && m.last().together == 4, cards + "written tokens of several in one pass have the rows of each alone");
+    for (int c = 0; c < kChats; ++c) ok = ok && m.select(c) && m.first().state_ == alone[c].first().state_ && m.last().state_ == alone[c].last().state_;
+    expect(ok, cards + "and leave each one's state");
+
+    // rows that another conversation's have replaced are refused, and so is a window of them
+    pass({0, 1});
+    expect(ok && m.select(2) && !m.logits(0, out) && m.select(1) && m.logits(0, out), cards + "a conversation outside the last pass has no logits");
+    const std::vector<int32_t> w = {5, 6, 7, 8};
+    expect(m.select(0) && m.feed(w.data(), 4, false) && m.select(1) && !m.logits(0, out) && m.select(0) && m.logits(3, out) && m.keep(m.position() - 2) && m.logits(1, out) && !m.logits(2, out),
+           cards + "a window of one is its own, also after a look at another one");
+    expect(alone[0].feed(w.data(), 2, false) && alone[0].logits(1, want) && m.logits(1, out) && out == want, cards + "and is kept as alone");
+    const int64_t end = m.position();
+    expect(m.feed(w.data(), 4, false) && m.select(1) && m.feed(w.data(), 1, false) && m.select(0) && !m.keep(end + 1) && m.keep(end + 4), cards + "a window that another feed has replaced is not cut");
+
+    // a read that pauses behind a chunk without logits
+    m.reading(200, true), m.no_logits();
+    const model::SlotRows both[] = {{1, w.data(), 1}, {2, w.data() + 1, 1}};
+    ok = m.feed(t.data(), 100, true) && m.feed_slots(both) && m.select(1) && m.logits(0, out) && m.select(2) && m.logits(0, out) && m.select(0) && !m.logits(99, out);
+    expect(ok, cards + "a chunk without logits is that conversation's alone");
+    const model::SlotRows twice[] = {{1, w.data(), 1}, {1, w.data(), 1}}, wide[] = {{1, w.data(), 2}}, none[] = {{3, w.data(), 1}};
+    expect(!m.feed_slots(twice) && !m.feed_slots(wide) && !m.feed_slots(none) && !m.select(3), cards + "a pass takes one row of each of its conversations");
+
+    // together they have one context's room; one that leaves the cards gives its part back at once
+    Model r;
+    ok = r.open(two, 512, 1, 1000, 0, 2) && read(r, tokens(700), 512, true, out, state) && r.select(1);
+    expect(ok && !r.hold(400) && r.refused(), cards + "room that another conversation has is refused");
+    expect(r.select(0) && (r.trim(0), r.select(1)) && r.hold(400) && read(r, tokens(400), 512, true, out, state), cards + "and is there once that one has left");
+    Model one;
+    ok = one.open(two, 512, 1, 1000) && read(one, tokens(700), 512, true, out, state);
+    const int holds = one.first().holds;
+    one.trim(0);
+    const model::SlotRows lone[] = {{0, w.data(), 1}};
+    expect(ok && one.first().holds == holds && one.slots_rows() == 0 && !one.feed_slots(lone), cards + "a runtime of one conversation keeps its room and has no such pass");
 }
 
 void laying() {
@@ -212,7 +296,24 @@ void laying() {
     expect(run(ask, 1000000, out, a, b) && out.cards == Laid::Cards::split && a.helper == -1 && a.last == 2 && b.first == 2 && b.device == 1 && out.chunk == b.chunk,
            "lay: a main card too small for the helper's chunk divides the layers");
     expect(!out.told.empty() && out.told.front().find("gpu-mode auto: split") == 0, "lay: and says why");
+    // a main card with room for every expert leaves a helper nothing to compute: automatic divides the layers, a forced helper stays
+    bool every = true;
+    int asked = 0;
+    ask.helper_idle = [&](std::string& why, std::string&) {
+        ++asked;
+        if (every) why = "card 0 has room for every expert and a helper card none to compute";
+        return true;
+    };
+    expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::split && a.helper == -1 && b.device == 1 && asked == 1 && out.told.size() == 1 &&
+               out.told.front() == "gpu-mode auto: split, card 0 has room for every expert and a helper card none to compute",
+           "lay: a helper with nothing to compute gives way to the split, and the line says so without a context to shorten");
+    every = false;
+    expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::peer && a.helper == 1 && asked == 2, "lay: with experts left for the helper the pair stays main card and helper");
+    every = true;
+    expect(run(ask, 1000000, out, a, b) && out.cards == Laid::Cards::split && asked == 2, "lay: a helper that does not fit is not asked what it would compute");
     ask.mode = LayAsk::Mode::peer;
+    expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::peer && a.helper == 1 && asked == 2, "lay: a forced helper is not asked either");
+    ask.helper_idle = nullptr;
     expect(run(ask, 900000, out, a, b) && out.refusal.find("--gpu-mode peer:") == 0, "lay: a forced helper that does not fit is refused");
     ask.mode = LayAsk::Mode::split;
     expect(run(ask, 2000000, out, a, b) && out.cards == Laid::Cards::split, "lay: a forced split");
@@ -300,7 +401,8 @@ void trial() {
     const auto turns = [](const std::vector<int>& w, size_t from) { return w.size() >= from + 8 && w[from] == 0 && w[from + 1] == 1 && w[from + 2] == 1 && w[from + 3] == 0 && w[from + 4] == 0 && w[from + 5] == 1; };
     Trying a;
     const std::vector<int32_t> prompt = tokens(40);
-    expect(a.open(4, 8192) && a.feed(prompt.data(), 40, true) && a.settle() && a.ways[0].empty() && a.ways[1].empty(), "the trial: a prompt asks for no way");
+    expect(a.open(4, 8192) && a.window_rows() == 4 && a.lookup_rows() == 4 && !a.lookup_held(), "copies are as wide as drafted windows");
+    expect(a.feed(prompt.data(), 40, true) && a.settle() && a.ways[0].empty() && a.ways[1].empty(), "the trial: a prompt asks for no way");
     bool ok = true;
     for (int i = 0; i < 6 && ok; ++i) ok = a.write(1, false);
     expect(ok && a.ways[0] == std::vector<int>(6, 0), "the trial: a step whose logits nobody asked for is not counted, and the turn stays");
@@ -336,6 +438,8 @@ int main() {
     trial();
     conversation(false);
     conversation(true);
+    chats(false);
+    chats(true);
     laying();
     shared_lines();
     std::printf("%s\n", failures ? "FAILED" : "all ok");

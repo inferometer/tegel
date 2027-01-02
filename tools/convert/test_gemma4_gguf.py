@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -118,6 +119,17 @@ class Gemma4Gguf(unittest.TestCase):
     def convert(self, src, out, *more):
         return subprocess.run([sys.executable, str(ROOT / "tools" / "convert" / "convert.py"), "--gguf", str(src), "--out", str(out),
                                "--workers", "1", *more], capture_output=True, text=True)
+
+    def test_q1_0_is_refused_before_anything_is_written(self):
+        """This path copies the experts as stored, and the engine has no products for Q1_0."""
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = pathlib.Path(tmp) / "g.gguf", pathlib.Path(tmp) / "g.basalt"
+            with mock.patch.dict(globals(), EXPERTS=[("IQ2_XXS", "IQ4_NL"), ("Q1_0", "Q8_0")]):
+                write_gguf(src)
+            r = self.convert(src, out)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("blk.1.ffn_gate_up_exps.weight is Q1_0", r.stdout + r.stderr)
+            self.assertFalse(out.exists())
 
     def test_moe_pack_keeps_the_stored_weights(self):
         with tempfile.TemporaryDirectory() as tmp:

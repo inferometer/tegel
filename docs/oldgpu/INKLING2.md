@@ -86,12 +86,13 @@ It has been tried on one RTX 2070 SUPER with a text of 219 tokens. Its speed has
   before and 1,567 ms after.
   A chunk borrows the places its own rows need, in pieces of 512: a turn of 600 tokens in a chat takes the places of 1,024 rows, not of
   the longest chunk, so fewer experts leave the card and come back.
-  When the loan ends, all the places a loan can take are given out anew, to the experts the reply misses first: a reply's first hundred
-  tokens then find 2 to 5 points more of their experts on the card (RTX 2070, turns of 762 to 2,400 new tokens), and a conversation of
-  six turns with 256 tokens written each is 1 to 4 % shorter ([lent places](TECHNIQUES.md#5-lend-expert-places-to-long-chunks)).
-- 512 MiB of each card stay free for the desktop and other programs, not the 1 GiB of the upstream runtime, and 700 on
-  Windows and WSL2; `--vram-reserve-mib` changes it.
-  Another 244 MiB of the first card are left for a copy of the conversation's state, which only the server takes.
+  The experts on the card follow the reply: a use counts half after 24 tokens, a prompt row's 0.3 of a written token's, and the layers
+  that a token passes three times keep the share of places they start with, four of five at the most
+  ([how it was chosen](TECHNIQUES.md#7-expert-swaps-and-a-start-profile)).
+- 300 MiB of each card stay free for the desktop and other programs, as for Qwen4, not the 1 GiB of the upstream runtime (700 on
+  Windows and WSL2, which page device memory); `--vram-reserve-mib` changes it. The program itself takes nothing of them: on an RTX 3070 the memory in use moved by 2 MiB at most
+  after the load, in seven starts with reads of up to 33,000 tokens and 1,300 written ones each.
+  A checkpoint of a chat needs none of the card: its 244 MiB leave from where they lie ([how](TECHNIQUES.md#49-checkpoints-that-leave-from-where-the-state-lies)).
 
 `--max-context` is 32,768 unless given.
 
@@ -155,6 +156,18 @@ On a page of their own: [INKLING2_KV.md](INKLING2_KV.md).
   512 rows, before and after: a window layer 4.68 to 3.69 ms on a GTX 1080, 4.15 to 3.01 ms on an RTX 2070 SUPER and 2.04 to 1.66 ms on an
   RTX 3070; a full layer over 8,000 keys 30.0 to 25.7 ms, 26.6 to 21.2 ms and 13.3 to 11.8 ms. On the GTX 1080 a cold prompt of 8,190
   tokens (`--max-context 16384`) was read in 14.5 and 14.4 s against 15.6 and 15.4 s before (567 against 529 tok/s), the same logits.
+- The same kernel gives a warp rows of its own and scores three tiles of keys at once, since commit 108daf1df, with the same bits: a read of
+  shared memory serves three or four sums where it served one ([how](TECHNIQUES.md#27-ask-for-several-cache-cells-before-the-first-is-used)).
+  The kernel alone on a GTX 1080, 512 rows: a window layer 3.63 to 2.31 ms, a full layer over 8,000 keys 25.3 to 16.0 ms, over 32,000 keys
+  97.3 to 61.2 ms. A cold prompt there (PCIe 3.0 x8, 180 W, Ryzen 5 2600, IQ4_NL, FP16 K/V, `--max-context 36864`, 1,154 of 3,072 experts
+  in VRAM, 16 tokens written, da1864799 against 108daf1df, old new new old, the same logits):
+
+  | Prompt | Before, ms | After, ms | tok/s |
+  |---|---|---|---|
+  | 4,095 | 6,394 and 6,386 | 5,876 and 5,938 | 641 to 693 |
+  | 16,383 | 29,828 and 29,676 | 25,811 and 25,605 | 551 to 637 |
+  | 32,639 | 72,184 and 72,413 | 59,685 and 59,660 | 451 to 547 |
+
 - A long chunk's expert products read their small tables (bounds, rows, expert pointers) on the card, since commit f5190d70e, with the same
   bits. They lay in page-locked host memory, and on the GTX 1080 rounding 2,560 rows by row numbers kept there took 1.36 ms against
   0.13 ms with the numbers on the card. Every launch of every layer paid that.
@@ -303,4 +316,4 @@ by 0.9 and 1.0 % of the rows' norm for pictures of 196 and 1,024 cells. No pictu
 
 ## Not there yet
 
-At most four conversations at a time ([several chats](INKLING2_KV.md#several-chats-at-once)); no video, no drafting, `--kv` fp16, int8 or zha only.
+At most eight conversations at a time ([several chats](INKLING2_KV.md#several-chats-at-once)); no video, no drafting, `--kv` fp16, int8 or zha only.

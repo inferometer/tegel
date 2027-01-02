@@ -1,6 +1,7 @@
 // src/models/qwen4exp/oldgpu_prompt_rows.cpp - see oldgpu_prompt_rows.hpp.
 #include "models/qwen4exp/oldgpu_prompt_rows.hpp"
 
+#include "basalt/core/progress.hpp"
 #include "oldgpu/parts.hpp"
 
 #include <algorithm>
@@ -56,6 +57,7 @@ bool PromptRows::fetch(Chunk& c, bool parts, bool ask, std::string& err) {
             if (!take_(&c.rows[first], n, &c.bytes[first * row_bytes_], e)) return false;
             missed += drive_() - before;
             rows += n;
+            core::progress_beat();   // these rows are here: a layer that waits for a slow drive is no stall
         }
         return true;
     };
@@ -93,6 +95,14 @@ void PromptRows::name(const std::vector<int32_t>& seq, int64_t pos, int n) {
     const size_t p = static_cast<size_t>(pos);
     now_.set(pos, p >= 2 ? seq[p - 2] : -1, p >= 1 ? seq[p - 1] : -1, seq.data() + p, n);
     name_rows(now_);
+    ask_(now_.rows.data(), now_.rows.size());
+}
+
+void PromptRows::name(std::span<const std::array<int32_t, 3>> each) {
+    now_.set(-1, -1, -1, nullptr, 0);
+    now_.tokens.resize(each.size() + 2);   // a part's length; the rows below go by each conversation's own tokens
+    now_.rows.resize(each.size() * PLE_N_HEADS);
+    for (size_t i = 0; i < each.size(); ++i) kernels::ngram_rows(&each[i][2], each[i].data(), 1, consts_, &now_.rows[i * PLE_N_HEADS]);
     ask_(now_.rows.data(), now_.rows.size());
 }
 

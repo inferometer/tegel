@@ -579,9 +579,10 @@ Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const Qs
     if (args.attn_gated != nullptr && args.q_full == nullptr)
         return err(std::string(who) + ": attn_gated requested but q_full gate is null");
     if (args.rows == 0) return {};
-    if (args.cap <= 0) return err(std::string(who) + ": cap must be positive");
-    if (args.q == nullptr || args.new_k == nullptr || args.new_v == nullptr || args.ids == nullptr ||
-        args.steps == nullptr || args.attn == nullptr || args.pools.page_table == nullptr)
+    const bool appends = prompt && args.attn == nullptr && args.attn_gated == nullptr;   // the rows' K/V alone
+    if (!appends && args.cap <= 0) return err(std::string(who) + ": cap must be positive");
+    if (args.new_k == nullptr || args.new_v == nullptr || args.steps == nullptr || args.pools.page_table == nullptr ||
+        (!appends && (args.q == nullptr || args.ids == nullptr || args.attn == nullptr)))
         return err(std::string(who) + ": null q/new_k/new_v/ids/steps/attn/page_table");
     if (plan.kv_mode == QsaKvMode::F16) {
         if (args.pools.k_pool == nullptr || args.pools.v_pool == nullptr)
@@ -591,6 +592,11 @@ Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const Qs
             args.pools.v_scale == nullptr)
             return err(std::string(who) + ": INT8 pools need k_q, v_q, k_scale and v_scale");
     }
+    const auto append = [&] {
+        Result r = append_rows(plan, args, args.pools, who);
+        return r.ok() && args.history.page_table != nullptr ? append_rows(plan, args, args.history, who) : r;
+    };
+    if (appends) return append();
     const int64_t D = plan.shape.head_dim;
     const int64_t n_head = plan.shape.n_head;
     const int64_t n_head_kv = plan.shape.n_head_kv;
@@ -607,9 +613,7 @@ Result qsa_attention_forward(backend::Device&, const QsaAttnPlan& plan, const Qs
 
     cudaStream_t stream = static_cast<cudaStream_t>(args.stream.handle);
     // Append active rows' K/V first; attention reads the updated pools afterwards on the same stream.
-    if (Result r = append_rows(plan, args, args.pools, who); !r.ok()) return r;
-    if (args.history.page_table != nullptr)
-        if (Result r = append_rows(plan, args, args.history, who); !r.ok()) return r;
+    if (Result r = append(); !r.ok()) return r;
 
     if (prompt && prompt_arithmetic() && prompt_qsa_covers(plan.shape)) return prompt_qsa(plan, args);
     const int64_t cells = args.cells > 0 ? std::min(args.cells, args.cap) : args.cap, tiles = (cells + kQsaAttnTile - 1) / kQsaAttnTile;

@@ -8,11 +8,13 @@
 //
 //   copy_out / copy_in   the state lands (or is back) when the call returns;
 //   CheckpointDeferral   the state is snapshotted on the device at once, in the order of the stream's own work, and
-//                        reaches the host while the caller goes on; its bytes are valid after finish().
+//                        reaches the host while the caller goes on; its bytes are valid after finish(). For a model with a
+//                        LeavingState there is no snapshot: it leaves from where it lies.
 #pragma once
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/leaving_state.hpp"
 
 #include <cuda_runtime.h>
 
@@ -57,8 +59,9 @@ public:
     /// once.  Regions saved afterwards must lie on this device.
     bool reserve(size_t bytes, std::string& error);
     size_t capacity() const { return cap_; }
-    /// `key` names the save in flight (pending()): the address of the checkpoint's bytes.
-    bool save(const std::vector<SaveSegment>& segments, cudaStream_t stream, const void* key, std::string& error);
+    /// `key` names the save in flight (pending()): the address of the checkpoint's bytes. With `leaving` one segment on
+    /// page-locked bytes takes that way, which needs no reserve(); where it cannot, the save is made at once.
+    bool save(const std::vector<SaveSegment>& segments, cudaStream_t stream, const void* key, std::string& error, LeavingState* leaving = nullptr);
     /// The running state's bytes back into its regions through the spare (the save in flight lands first); without a
     /// spare that holds them, a copy per region. Returns once the host bytes are free.
     bool restore(const std::vector<RestoreSegment>& segments, cudaStream_t stream, std::string& error);
@@ -81,6 +84,7 @@ private:
     cudaStream_t stream_ = nullptr;
     cudaEvent_t snapshot_ = nullptr, landed_ = nullptr;
     std::vector<Bounced> tail_;
+    LeavingState* leaving_ = nullptr;   ///< whose copies the save in flight is
     const void* dst_ = nullptr;
 };
 

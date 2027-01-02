@@ -56,19 +56,16 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const bool sampled = sampled_copies(b);
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int64_t available = std::min<int64_t>(room, sl.limit.of(sl.max_new) - sl.produced);
-        const bool greedy = sp.greedy || sp.temperature <= 0.0f;
-        const bool constrained = sl.guard && sl.guard->on();
         const int widest = s.policy_window();
-        // as wide as this request's own copies have earned, where they have to, as in the solo loop
-        const bool priced = bpolicy->priced(), earned = basalt::spec::WideCopy::earned(greedy, constrained, priced);
+        // as wide as this request's own copies have earned, as in the solo loop
         int copy_cap = 0, series_cap = 0;
-        if (earned && widest > most && available > most) {
+        if (widest > most && available > most) {
             int32_t next = 0;
             if (sl.sfx->propose(1, &next) > 0) copy_cap = sl.wide_copy.cap(s.max_window(), widest, sl.sfx->last_match());
-            series_cap = sl.wide_copy.series_cap(s.max_window(), widest, priced);
+            series_cap = sl.wide_copy.series_cap(s.max_window(), widest, bpolicy->priced());
         }
-        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, widest, available, earned, copy_cap);
-        const int series_rows = basalt::spec::SuffixDrafter::lookup_rows(most, widest, available, earned, series_cap);
+        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, widest, available, copy_cap);
+        const int series_rows = basalt::spec::SuffixDrafter::lookup_rows(most, widest, available, series_cap);
         if ((size_t) std::max(series_rows, lookup) > sl.sbuf.size()) sl.sbuf.resize((size_t) std::max(series_rows, lookup));
         const int series = series_rows > most ? series_window(*sl.sfx, (size_t) sl.produced, series_rows, sl.sbuf.data(), sl.dr, sl.n_dr) : 0;
         if (series > 0) {
@@ -448,7 +445,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             emit_err("%s", r.message.c_str());
             return false;
         }
-        gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
+        w.draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
+        gap_work_ms += w.draft_ms;
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
         if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
             double joint = 1.0;
@@ -470,11 +468,9 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     // skipped is a lookup window too and must reach the rate, or the rate freezes at the value that started the skipping
     // and a bad decision can never be unlearned. (w.sfx_skip is the NEXT window's match, never this one's.)
     if (fin == nullptr) {
-        if (const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
-            basalt::spec::WideCopy::earned(sp.greedy || sp.temperature <= 0.0f, sl.guard && sl.guard->on(), bpolicy->priced()))
-            sl.wide_copy.observe(s.max_window(), s.policy_window(), w.from_sfx, w.match, T, a);
+        sl.wide_copy.observe(s.max_window(), s.policy_window(), w.from_sfx, w.match, T, a);
         if (!w.from_grammar) bpolicy->observe_unused(w.unused_copy.data(), (int) w.unused_copy.size(), w.out.data(), a + 1, w.match, sampled_copies(b));
-        if (w.solo || !w.drafting) {
+        if (w.solo || (!w.drafting && s.batch_session_rows() == 0)) {   // a pass shared with others is not the price of a window that runs alone
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms, sampled_copies(b));

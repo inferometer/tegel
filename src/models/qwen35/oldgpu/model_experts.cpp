@@ -123,7 +123,7 @@ bool Model::lay_experts(const model::LoadRequest& req, std::vector<Stage::Setup>
         Stage::Need need;
         uint64_t main = 0, helper = 0;
         if (!Stage::need(s, need, err) || !free_on(s.device, main, err) || (s.helper >= 0 && !free_on(s.helper, helper, err))) return false;
-        const uint64_t takes = need.main + need.later + s.keep_free;
+        const uint64_t takes = need.main + s.keep_free;
         const uint64_t layer_experts = static_cast<uint64_t>(g.moe_experts) * pack_.experts.largest(true);
         if (takes > main)
             why = "layers " + std::to_string(s.first) + " to " + std::to_string(s.last - 1) + " take " + gib(takes) + " on card " + std::to_string(s.device) + " with a context of " +

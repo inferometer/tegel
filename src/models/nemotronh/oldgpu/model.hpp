@@ -7,6 +7,7 @@
 #include "basalt/platform/mapped_file.hpp"
 #include "model/conversation_session.hpp"
 #include "models/nemotronh/oldgpu/stage.hpp"
+#include "models/nemotronh/oldgpu/windows.hpp"
 #include "oldgpu/cell_copies.hpp"
 #include "oldgpu/second_stage.hpp"
 
@@ -51,7 +52,8 @@ private:
     bool settle() override { return !second_ || second_->settle(err_); }
     bool logits(int row, std::vector<float>& out) override;
     bool shortlist(int row, int n, float temperature, model::ShortList& out) override;
-    int window_rows() const override { return window_; }
+    int window_rows() const override { return windows_.drafted; }
+    int lookup_rows() const override { return windows_.copies; }
     bool keep(int64_t position) override;
     double off_card_expert_share() const override;
     void running_state(core::RunningState& s) const override;
@@ -65,15 +67,17 @@ private:
     model::WeightPlaces weight_places() const override;
     const std::string& error() const override { return err_; }
 
-    static constexpr int kChunk = 4096;   ///< a prompt's rows at a time
-    static constexpr int kWindow = 8;     ///< rows a decoded feed has at most
+    static constexpr int kChunk = 4096, kLongChunk = 8192;   ///< a prompt's rows at a time: where two cards take turns, and on one card
+    /// Without --prefill: every chunk brings most of the experts off the card up again, so one card reads a long prompt in fewer;
+    /// a second card would wait longer for its first rows.
+    static int usual_chunk(size_t cards) { return cards > 1 ? kChunk : kLongChunk; }
 
     Pack pack_;
     model::ModelDesc desc_;
     platform::MappedFile map_;
     int64_t context_ = 0;
-    int chunk_ = kChunk;
-    int window_ = 1;                     ///< rows a decoded feed may hold (--spec)
+    int chunk_ = 0;
+    basalt::oldgpu::DecodeWindows windows_;   ///< rows a drafted window may hold (--spec), and one of copies
     std::unique_ptr<Stage> first_;
     std::unique_ptr<basalt::oldgpu::SecondStage<Stage>> second_;
     std::vector<Stage*> stages_;         ///< first_ and the second card's

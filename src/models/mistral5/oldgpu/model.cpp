@@ -13,6 +13,7 @@
 #include "models/mistral5/oldgpu/attend_part.hpp"
 #include "models/mistral5/vision.hpp"
 #include "oldgpu/cells.hpp"
+#include "oldgpu/expert_ranking.hpp"
 #include "oldgpu/lay.hpp"
 #include "oldgpu/window.hpp"
 
@@ -52,6 +53,7 @@ bool rank_experts(const std::string& profile, const Pack& p, std::vector<std::pa
     std::vector<std::pair<int32_t, int32_t>> listed;
     int64_t slots = 0;
     if (!profile.empty() && !core::read_expert_profile(core::FileRange(profile), layers, experts, listed, slots, err)) return false;
+    basalt::oldgpu::say_ranking(profile, listed.size());
     std::vector<uint8_t> seen(static_cast<size_t>(layers * experts), 0);
     const auto add = [&](int32_t l, int32_t e) {
         uint8_t& s = seen[static_cast<size_t>(l * experts + e)];
@@ -264,7 +266,8 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
     s.context = context_;
     s.fp8_kv = req.kv == "fp8";
     s.chats = std::max(1, req.sessions);
-    s.window = window_ = std::clamp(req.spec, 1, kWindow);
+    windows_ = windows(req.spec);
+    s.window = windows_.copies;
     // every chunk brings up most of the experts off the card, so a long prompt goes in fewer; a short context keeps the room
     const bool given = req.prompt_chunk > 0;
     const int chunk = static_cast<int>(std::min<int64_t>(given ? req.prompt_chunk : context_ > kLongChunk ? kLongChunk : kChunk, context_));
@@ -282,9 +285,9 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
         basalt::log::warn("basalt mistral5", "pictures: untested, no picture was read with this model on an old-GPU build yet; its answers about pictures may be wrong");
     }
     uint64_t context_bytes = 0;   // of the drafter, in a checkpoint
-    if (!req.drafter_file.empty() && req.draft && window_ > 1) {
+    if (!req.drafter_file.empty() && req.draft && windows_.drafted > 1) {
         drafter_ = std::make_unique<Drafter>();
-        if (!drafter_->find(req.drafter_file, pack_, err_) || !drafter_->need(chunk, context_, s.chats, s.drafter, context_bytes, err_)) return fail(err_);
+        if (!drafter_->find(req.drafter_file, pack_, err_) || !drafter_->need(chunk, context_, s.drafter, context_bytes, err_)) return fail(err_);
         context_bytes += Drafter::kStateHead;   // a block set aside for less takes no checkpoint
     } else if (!req.drafter_file.empty()) {
         basalt::log::warn("basalt mistral5", "%s", "--mtp: no drafter is loaded, since --spec leaves no room for a draft or --spec-oracle gives them");
@@ -364,18 +367,18 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan&, std::v
                           static_cast<double>(t->kv_bytes()) / kGiB, static_cast<double>(t->most_kv_bytes()) / kGiB,
                           static_cast<long long>(t->experts().lendable()), Stage::kPiece);
     if (s.chats > 1)
-        basalt::log::info("basalt mistral5", "%d conversations: a recurrent state of %.0f MiB each on the cards and as much kept free for its checkpoint; their K/V share one context's room; "
+        basalt::log::info("basalt mistral5", "%d conversations: a recurrent state of %.0f MiB each on the cards; their K/V share one context's room; "
                           "while several write, each writes a token a pass%s",
                           s.chats, static_cast<double>(static_cast<uint64_t>(g.gdp_layers()) * state_layout(g.gdp).block() * sizeof(float)) / 1048576.0,
-                          window_ > 1 ? ", and the windows of --spec are for one that writes alone" : "");
+                          windows_.drafted > 1 ? ", and the windows of --spec are for one that writes alone" : "");
     if (helper)
         for (const auto& side : first_->experts().sides())
             basalt::log::info("basalt mistral5", "card %d%s: %lld experts, %.0f%% of a prompt's uploads", side->device(), side->helper() ? " (experts only)" : "",
                               static_cast<long long>(side->card.places()), 100.0 * side->link);
     if (drafter_ && !req.reproducible) {
-        if (!model::time_windows(*this, window_, prices_, kPriceTimes)) return fail(err_);
+        if (!model::time_windows(*this, windows_.drafted, prices_, kPriceTimes)) return fail(err_);
         basalt::log::info("basalt mistral5", "window prices: %.1f ms for 1 row, %.1f for %d, %.1f for a draft, timed in %.2f s", prices_.check.empty() ? 0.0 : prices_.check.front(),
-                          prices_.check.empty() ? 0.0 : prices_.check.back(), window_, prices_.draft, prices_.seconds);
+                          prices_.check.empty() ? 0.0 : prices_.check.back(), windows_.drafted, prices_.draft, prices_.seconds);
     }
     return {};
 }
@@ -539,7 +542,7 @@ bool Model::feed(const int32_t* tokens, int n, bool prompt) {
 
 bool Model::advance(const int32_t* tokens, int n, bool prompt) {
     if (n < 1 || n > chunk_ || pos_ + n > context_) return err_ = "a feed outside the chunk or the context", false;
-    if (!prompt && n > window_) return err_ = "this runtime decodes up to " + std::to_string(window_) + " tokens at a time", false;
+    if (!prompt && n > windows_.copies) return err_ = "this runtime decodes up to " + std::to_string(windows_.copies) + " tokens at a time", false;
     Stage& s = *first_;
     const bool cores = prompt && (rounded_ || n > Stage::kFewRows);
     const int aside = prompt ? std::exchange(aside_next_, -1) : -1;
@@ -605,16 +608,16 @@ bool Model::shortlist(int row, int n, float temperature, model::ShortList& out) 
 }
 
 void Model::running_state(core::RunningState& s) const {
-    CardState first{{}, first_->stream(), first_->device()}, second, context;
+    CardState first{{}, first_->stream(), first_->device(), first_->leaving()}, second, context;
     first_->running_state(first.regions);
-    if (second_) second.stream = second_->stage.stream(), second.device = second_->stage.device(), second_->stage.running_state(second.regions);
+    if (second_) second.stream = second_->stage.stream(), second.device = second_->stage.device(), second.leaving = second_->stage.leaving(), second_->stage.running_state(second.regions);
     if (drafter_) context = drafter_->state(pos_, false, s.head);
     lay_state(s, std::move(first), std::move(second), std::move(context));
 }
 
 void Model::aside_state(int copy, core::RunningState& s) const {
     second_->settle_through(aside_job_[copy]);   // the second card's copy is made; a chunk that failed there fails the next settle()
-    CardState first{{}, first_->stream(), first_->device()}, second{{}, second_->stage.stream(), second_->stage.device()}, context;
+    CardState first{{}, first_->stream(), first_->device(), first_->leaving()}, second{{}, second_->stage.stream(), second_->stage.device(), second_->stage.leaving()}, context;
     first_->aside_state(copy, first.regions);
     second_->stage.aside_state(copy, second.regions);
     if (drafter_) context = drafter_->state(pos_, true, s.head);

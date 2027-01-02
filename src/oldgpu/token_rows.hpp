@@ -79,6 +79,9 @@ struct TokenRows {
             case QuantFormat::Q3_K:
                 for (int i = 0; i < width; i += elems, from += bytes) dequantize_q3_K(from, out + i);
                 break;
+            case QuantFormat::IQ4_NL:   // an n-gram table's rows: several a token
+                for (int i = 0; i < width; i += elems, from += bytes) dequantize_iq4_nl(from, out + i);
+                break;
             case QuantFormat::NVFP4: {   // 64 values: four scales, then sixteen 4-bit codes each, the low halves of 8 bytes first
                 const CodeValues& of = code_values();
                 for (int i = 0; i < width; i += elems, from += bytes)

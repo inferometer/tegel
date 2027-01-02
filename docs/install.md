@@ -33,7 +33,8 @@ together. To check the installation, open a terminal in it:
 | Linux | `bin/tegel doctor` |
 | Windows | `.\bin\tegel.exe doctor` |
 
-It says what is missing. That cuBLAS is not installed is no fault: Tegel does not need it on these cards.
+It says what is missing. That cuBLAS is not installed is no fault: Tegel's own runtimes do not need it. Only Basalt's
+for DeepSeek-V4.1-Flash, ERNIE-5.5-Flash and the pictures of Hy4-flash do.
 
 ## 3. Set it up
 

@@ -1,9 +1,10 @@
 // tests/oldgpu/attention_bench.cpp - the attention kernels alone on one card, with the shapes two models give them: Gemma 4
 // 26B's full layers (16 query heads over 2 key heads of 512, keys derived from the values) and window layers (16 over 8 of
 // 256, window 1,024), Muse Glimmer 1.5's global and window layers (32 over 2 of 128, window 2,048). A prompt's launch of
-// 512 rows that ends at 2,048, 8,192 and 16,384 keys, and written rows at 8,192.
+// 512 rows that ends at 2,048, 8,192 and 16,384 keys, and a few written rows at 304, 2,048, 8,192 and 32,768.
 //
-//     oldgpu_attention_bench [gemma|muse]      a line a case and arm: microseconds a launch, the fastest of five batches
+//     oldgpu_attention_bench [gemma|muse [written]]   a line a case and arm: microseconds a launch, the fastest of five
+//                                                     batches; with `written`, the written rows' lines alone
 //
 // Random cells and queries: the times are the kernels', the values say nothing about a model.
 #include "models/gemma4/oldgpu/kernels.hpp"
@@ -102,12 +103,15 @@ void line(const char* layer, int rows, int64_t keys, const char* arm, double us,
 }
 
 constexpr int64_t kDepths[] = {2048, 8192, 16384};
+constexpr int64_t kWritten[] = {304, 2048, 8192, 32768};   ///< the keys a few written rows are timed at
+constexpr int64_t kMost = 32768;
+bool g_prompts = true;   ///< false: the written rows' lines alone
 constexpr int kPrompt = 512;
 
 void gemma(const char* name, int n_head, int n_kv, int hd, int rot, int window, bool one, std::initializer_list<int> written) {
     basalt::models::gemma4::LayerShape sh;
     sh.n_head = n_head, sh.n_kv = n_kv, sh.hd = hd, sh.rot = rot, sh.window = window, sh.one = one;
-    const int64_t positions = kDepths[2], cap = window > 0 ? window + kPrompt : positions;
+    const int64_t positions = kMost, cap = window > 0 ? window + kPrompt : positions;
     std::vector<float> lo(gqa::rope_lo_floats(hd)), hi(gqa::rope_hi_floats(hd, positions));
     gqa::rope_tables(hd, rot, one ? 1e6 : 1e4, positions, lo.data(), hi.data());
     const size_t qd = static_cast<size_t>(n_head) * hd;
@@ -121,32 +125,44 @@ void gemma(const char* name, int n_head, int n_kv, int hd, int rot, int window, 
         for (int r = 0; r < rows; ++r) keys += static_cast<double>(window > 0 ? std::min<int64_t>(window, end - rows + r + 1) : end - rows + r + 1);
         return keys * n_head * hd * 2;
     };
-    float* scratch = nullptr;
-    size_t have = 0;
+    constexpr size_t kScratch = size_t{12} << 20;   // floats: the stage's
+    float* scratch = dev<float>(kScratch);
     const auto rows_fp32 = [&](int rows, int64_t end) {
-        a.pos0 = end - rows;
-        const size_t need = g4::attend_scratch_floats(rows, n_head, hd, g4::attend_parts(a, rows));
-        if (need > have) scratch = dev<float>(have = need);
-        line(name, rows, end, "base FP32 rows", us_of([&] { g4::attend(a, rows, scratch, nullptr); }), work(rows, end));
+        const auto all = [&] {   // in the calls a stage makes of them
+            for (int r = 0; r < rows;) {
+                g4::Attend b = a;
+                b.q += static_cast<size_t>(r) * qd, b.pos0 = end - rows + r, b.out += static_cast<size_t>(r) * qd;
+                const int n = g4::attend_rows_at_once(b, rows - r, kScratch);
+                g4::attend(b, n, scratch, nullptr);
+                r += n;
+            }
+        };
+        line(name, rows, end, "FP32", us_of(all), work(rows, end));
     };
-    for (const int rows : written) rows_fp32(rows, kDepths[1]);
+    if (g_prompts)
+        for (const int64_t end : kDepths) rows_fp32(kPrompt, end);
+    for (const int64_t end : kWritten)
+        for (const int rows : written) rows_fp32(rows, end);
     gqa::Cores c;
     c.q = a.q, c.k_weight = a.k_norm, c.rope = a.rope, c.kv = a.kv, c.out = a.out;
     c.sh.n_head = n_head, c.sh.n_kv = n_kv, c.sh.hd = hd, c.sh.rot = rot, c.sh.window = window;
     const char* why = nullptr;
     if (!gqa::cores_can(c, why)) return (void) std::printf("%s: %s\n", name, why);
-    for (const int64_t end : kDepths) c.pos0 = end - kPrompt, line(name, kPrompt, end, "cores", us_of([&] { gqa::attend_on_cores(c, kPrompt, false, nullptr); }), work(kPrompt, end));
-    for (const int64_t end : kDepths) c.pos0 = end - kPrompt, line(name, kPrompt, end, "cores, two terms", us_of([&] { gqa::attend_on_cores(c, kPrompt, true, nullptr); }), work(kPrompt, end));
+    if (g_prompts)
+        for (const int64_t end : kDepths) c.pos0 = end - kPrompt, line(name, kPrompt, end, "cores", us_of([&] { gqa::attend_on_cores(c, kPrompt, false, nullptr); }), work(kPrompt, end));
+    if (g_prompts)
+        for (const int64_t end : kDepths) c.pos0 = end - kPrompt, line(name, kPrompt, end, "cores, two terms", us_of([&] { gqa::attend_on_cores(c, kPrompt, true, nullptr); }), work(kPrompt, end));
     float* parts = dev<float>(gqa::cores_scratch_floats(c, 16));
-    for (const int rows : written)
-        c.pos0 = kDepths[1] - rows, line(name, rows, kDepths[1], "cores, keys in parts", us_of([&] { gqa::attend_few_on_cores(c, rows, parts, nullptr); }), work(rows, kDepths[1]));
+    for (const int64_t end : kWritten)
+        for (const int rows : written)
+            c.pos0 = end - rows, line(name, rows, end, "cores, keys in parts", us_of([&] { gqa::attend_few_on_cores(c, rows, parts, nullptr); }), work(rows, end));
 }
 
 void museglimmer(const char* name, int window, std::initializer_list<int> written) {
     constexpr int n_head = 32, n_kv = 2, hd = gqa::kDim;
     gqa::Shape sh;
     sh.n_head = n_head, sh.n_kv = n_kv, sh.hd = hd, sh.rot = window > 0 ? hd / 2 : 0, sh.window = window;
-    const int64_t positions = kDepths[2], cap = window > 0 ? (window + kPrompt + gqa::kKeys - 1) / gqa::kKeys * gqa::kKeys : positions;
+    const int64_t positions = kMost, cap = window > 0 ? (window + kPrompt + gqa::kKeys - 1) / gqa::kKeys * gqa::kKeys : positions;
     const size_t qd = static_cast<size_t>(n_head) * hd;
     gqa::Attend a;
     a.sh = sh, a.kv.cap = cap, a.kv.k = cells(static_cast<size_t>(cap) * n_kv * hd), a.kv.v = cells(static_cast<size_t>(cap) * n_kv * hd + 1);
@@ -161,19 +177,21 @@ void museglimmer(const char* name, int window, std::initializer_list<int> writte
     void* scratch = dev<uint8_t>(gqa::attend_scratch_bytes(16, positions, n_kv));
     for (const int64_t end : kDepths) {
         a.pos0 = end - kPrompt;
-        if (muse::attend_cores()) line(name, kPrompt, end, "base tensor-core chunk", us_of([&] { muse::attend_chunk(a, kPrompt, nullptr); }), work(kPrompt, end));
+        if (g_prompts && muse::attend_cores()) line(name, kPrompt, end, "base tensor-core chunk", us_of([&] { muse::attend_chunk(a, kPrompt, nullptr); }), work(kPrompt, end));
     }
-    for (const int rows : written) {
-        a.pos0 = kDepths[1] - rows;
-        line(name, rows, kDepths[1], "base FP32 rows", us_of([&] { gqa::attend_rows(a, rows, scratch, nullptr); }), work(rows, kDepths[1]));
-    }
+    for (const int64_t end : kWritten)
+        for (const int rows : written) {
+            a.pos0 = end - rows;
+            line(name, rows, end, "base FP32 rows", us_of([&] { gqa::attend_rows(a, rows, scratch, nullptr); }), work(rows, end));
+        }
     gqa::Cores c;
     c.q = a.q, c.gate = a.gate, c.sh = sh, c.kv = a.kv, c.out = a.out;
     const char* why = nullptr;
     if (!gqa::cores_can(c, why)) return (void) std::printf("%s: %s\n", name, why);
     float* parts = dev<float>(gqa::cores_scratch_floats(c, 16));
-    for (const int rows : written)
-        c.pos0 = kDepths[1] - rows, line(name, rows, kDepths[1], "cores, keys in parts", us_of([&] { gqa::attend_few_on_cores(c, rows, parts, nullptr); }), work(rows, kDepths[1]));
+    for (const int64_t end : kWritten)
+        for (const int rows : written)
+            c.pos0 = end - rows, line(name, rows, end, "cores, keys in parts", us_of([&] { gqa::attend_few_on_cores(c, rows, parts, nullptr); }), work(rows, end));
 }
 
 }  // namespace
@@ -187,6 +205,7 @@ int main(int argc, char** argv) {
     const basalt::oldgpu::CoreSums cores = basalt::oldgpu::core_sum_rates(nullptr, basalt::oldgpu::kClockWait);
     std::printf("the cores alone: %.1f T products/s with FP32 sums, %.1f with FP16 sums\n", cores.wide * 1e-12, cores.half * 1e-12);
     const std::string only = argc > 1 ? argv[1] : "";
+    g_prompts = !(argc > 2 && std::string(argv[2]) == "written");
     if (only.empty() || only == "gemma") {
         gemma("gemma full", 16, 2, 512, 64, 0, true, {1, 2, 4, 8});
         gemma("gemma window", 16, 8, 256, 128, 1024, false, {1, 2, 4, 8});

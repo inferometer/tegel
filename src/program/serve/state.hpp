@@ -139,6 +139,7 @@ public:
     int shutdown();
     int init_protocol();
     void note_free_vram();
+    void note_ram_left();
     int announce();
     // ---- start and end
     virtual int init_before_input() = 0;
@@ -424,9 +425,11 @@ public:
         return basalt::program::serve::ParkModeRoute::Auto;
     }
     /// which route this park asks for first: written from the session, or held as a whole image for the writer.
-    /// `tier_refuses` is the RAM tier's verdict on a park of this size, `ram_admits` whether RAM admits its image.
-    basalt::program::serve::ParkRoute chosen_park_route(bool can_stream, bool tier_refuses, bool ram_admits) const {
-        return basalt::program::serve::park_route(park_mode_route(), can_stream, tier_refuses, ram_admits);
+    /// `tier_refuses` is the RAM tier's verdict on a park of this size, `ram_admits` whether RAM admits its image,
+    /// `writer_takes` whether the disk tier's writer can have the image instead.
+    basalt::program::serve::ParkRoute chosen_park_route(bool can_stream, bool tier_refuses, bool ram_admits,
+                                                       bool writer_takes) const {
+        return basalt::program::serve::park_route(park_mode_route(), can_stream, tier_refuses, ram_admits, writer_takes);
     }
     /// what the boot line says the mode is.
     const char* park_mode_text() const {
@@ -588,7 +591,8 @@ public:
         int n_dr = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         std::vector<int32_t> sbuf;   // a copy proposal can be wider than the neural drafts
-        basalt::spec::WideCopy wide_copy;   // how wide the request's copies go while it samples or a grammar holds it
+        basalt::spec::WideCopy wide_copy;   // how wide the request's copies go, by how its own held
+        SlotDrafts drafts;                  // whether its drafter runs beside other slots that write
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE
@@ -643,9 +647,11 @@ public:
     std::unique_ptr<SplitPipe, SplitPipeDeleter> split_pipe_{};
     /// The batch windows' draft policy, which the runtime sets up, and each slot's sampling (slot_set_sampling).
     std::optional<basalt::spec::DraftPolicy> bpolicy{};
-    int64_t gp_rounds_ = 0;
+    int64_t gp_rounds_ = 0, choice_windows_ = 0, alone_windows_ = 0;
+    int since_alone_ = kOwnRetry;   ///< rounds since a drafted window ran alone beside others; none has: the first is tried at once
     GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
     SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
+    SharedPass shared_pass{};   ///< what a row of each slot together costs, where drafted windows run alone
     int64_t dc_rounds_ = 0;
     DraftCost dcost{};       ///< a round's draft rows priced from the windows' calibrated cost model
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};

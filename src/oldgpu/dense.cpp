@@ -96,7 +96,19 @@ bool find_top(const uint8_t* host, Matrix& m) {
     return true;
 }
 
+bool few_takes(uint64_t types, int type, int64_t n_in) {
+    return type >= 0 && type < 64 && ((types >> type) & 1) != 0 && q8_rows_take(static_cast<backend::QuantFormat>(type), n_in);
+}
+
+int Dense::Room::rounded() const {
+    int n = 0;
+    for (int type = 0; few > 0 && type < 64; ++type) n += ((few_types >> type) & 1) != 0 ? takes[type] : 0;
+    return n;
+}
+
 void Dense::Room::need(int type, int width) {
+    ++matrices;
+    if (few_takes(~uint64_t{0}, type, width)) ++takes[type];
     n_in = std::max(n_in, width);
     half = half || on_half(type);
     codes = codes || !on_half(type);
@@ -106,7 +118,7 @@ void Dense::Room::need(int type, int width) {
 static uint64_t few_bytes(const Dense::Room& r) { return r.few_fine ? q16_codes_bytes(r.few, r.n_in) : q8_codes_bytes(r.few, r.n_in); }
 
 uint64_t Dense::Room::bytes() const {
-    const uint64_t n = static_cast<uint64_t>(std::min(rows, kPiece));
+    const uint64_t n = static_cast<uint64_t>(std::min(rows, piece));
     return (half ? n * static_cast<uint64_t>(n_in) * 2 : 0) + static_cast<uint64_t>(columns_out) * 32 * 4 +
            (few > 0 ? few_bytes(*this) : 0) + (codes ? (wide ? 2 : 1) * mmq::q8_bytes(static_cast<int64_t>(n), n_in) + n * 12 + 8 : 0);
 }
@@ -118,8 +130,8 @@ Dense::~Dense() {
 }
 
 bool Dense::open(const Room& room, std::string& err) {
-    const int rows = std::min(room.rows, kPiece);
-    half_cores_ = room.half_cores, rows_ = rows;
+    const int rows = std::min(room.rows, room.piece);
+    half_cores_ = room.half_cores, rows_ = rows, piece_ = room.piece;
     auto& mem = backend::WeightMemory::instance();
     cudaError_t e = cudaSuccess;
     if (room.half) e = mem.alloc(reinterpret_cast<void**>(&half_), static_cast<size_t>(rows) * static_cast<size_t>(room.n_in) * 2);
@@ -171,8 +183,7 @@ bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out
         if (e != cudaSuccess) err = std::string("a product by columns: ") + cudaGetErrorString(e);
         return e == cudaSuccess;
     }
-    if (!cores && few_rows_ > 0 && !(few_fine_ && m.on_cpu) && m.type >= 0 && m.type < 64 && ((few_types_ >> m.type) & 1) != 0 && q8_rows_take(static_cast<backend::QuantFormat>(m.type), m.n_in))
-        return few_codes(s, m, x, out, rows, err, same_x, ld_out);
+    if (!cores && few_rows_ > 0 && few_takes(few_types_, m.type, m.n_in)) return few_codes(s, m, x, out, rows, err, same_x, ld_out);
     if ((m.on_cpu && !cores) || (!on_half(m.type) && !(cores && m.int8))) {
         if (m.type == kQ8 && !m.on_cpu && rows > 1) {   // one read of the weights for the rows
             const cudaError_t e = q8_window(s, m.w, m.n_out, m.n_in, x, out, ld, rows);
@@ -185,11 +196,16 @@ bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out
         if (row_product_scales(type)) by = 1.0f;
         return row_product(s, type, m.w, m.n_out, m.n_in, x, out, ld_out, rows, err, scale);
     }
+    if (!cores && m.type == kMxfp8 && rows > 1) {   // as Q8_0 above
+        const cudaError_t e = mxfp8_window(s, m.w, m.n_out, m.n_in, x, out, ld, rows);
+        if (e != cudaSuccess) err = std::string("a window's product: ") + cudaGetErrorString(e);
+        return e == cudaSuccess;
+    }
     if (!cores) return m.type == kBf16 ? mx::bf16_rows(s, bf16(m), x, out, rows, err, ld) : mx::mxfp8_rows(s, mxfp8(m), x, out, rows, err, ld);
     const int layout = on_half(m.type) ? -1 : 2 * mmq::activation_layout(m.type) + (on_wide(m.type) ? 1 : 0);
     const bool held = layout >= 0 && coded_ == x && coded_as_ == layout;
-    for (int r = 0; r < rows; r += kPiece) {
-        const int n = std::min(kPiece, rows - r);
+    for (int r = 0; r < rows; r += piece_) {
+        const int n = std::min(piece_, rows - r);
         const float* xr = x + static_cast<size_t>(r) * static_cast<size_t>(m.n_in);
         float* to = out + static_cast<size_t>(r) * static_cast<size_t>(ld_out);
         if (m.type == kBf16 && !mx::bf16_batch(s, bf16(m), xr, to, n, half_, err, ld)) return false;
@@ -203,7 +219,7 @@ bool Dense::multiply(cudaStream_t s, const Matrix& m, const float* x, float* out
         p.dst = to, p.ld_dst = ld_out;
         int8_->run(p, s);
     }
-    if (layout >= 0) coded_ = rows <= kPiece ? x : nullptr, coded_as_ = layout;
+    if (layout >= 0) coded_ = rows <= piece_ ? x : nullptr, coded_as_ = layout;
     return true;
 }
 

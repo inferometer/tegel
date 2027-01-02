@@ -29,6 +29,7 @@ bool move_kv(core::PooledKv& kv, core::SharedKvPool& pool, core::ExpertCache& ti
         return kv.back(m.want, pool, m.stream, refused, err);
     } else {
         const int64_t keep = tier.mapped_bytes() - static_cast<int64_t>(growth);
+        if (keep < m.floor) return m.refused = kv.usable(), err = "the conversations' K/V together would pass one whole context's room on the card", false;
         if (!tier.lends_to(keep, pages)) return m.refused = kv.usable(), err = "the experts' places that the K/V may take do not cover its step", false;
         const uint64_t had = pages.owned_pages() - pages.floor_pages();
         m.lend(places_in(tier, keep));

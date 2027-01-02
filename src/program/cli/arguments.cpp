@@ -4,6 +4,7 @@
 
 #include "basalt/core/diag.hpp"
 #include "basalt/core/kv_floor.hpp"
+#include "basalt/core/prompt_weights.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
@@ -114,6 +115,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         o.prefill_cpu_share = v.real;
         o.prefill_cpu_share_given = true;
         break;
+    case Flag::prompt_weights: basalt::core::prompt_weights::bytes() = text == "bytes"; break;   // TEGEL: prefill/moe_mmq takes it
     case Flag::pool_affinity:
         o.pool_affinity_given = true;
         o.pool_affinity = text == "auto" ? basalt::kernels::cpu::PoolAffinity::Auto
@@ -221,6 +223,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::stop_eos: o.stop_eos = true; break;
     case Flag::serve: o.serve = true; break;
     case Flag::reproducible: o.reproducible = true; break;
+    case Flag::window_prices: o.window_prices = text; break;
     case Flag::vision: o.vision = true; o.vision_in_engine = true; break;
     case Flag::vision_external: o.vision = true; break;
     case Flag::image_full_size: o.image_full_size = true; break;
@@ -399,6 +402,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         return 2;
     }
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
+    o.ram_at_start = basalt::platform::available_memory();
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
     // a served start runs --max-running slots; 1 given is the same as unset (flag_rules.hpp): a pooled start runs one slot

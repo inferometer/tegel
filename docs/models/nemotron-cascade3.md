@@ -68,7 +68,7 @@ How it works:
 
 - The dense weights (1.96 GB) and the state are on the card; the token table is read from the pack in RAM. What VRAM is left
   holds routed experts, the most used ones; the others are kept in page-locked RAM, 16.5 GB for all of them.
-- A prompt is read in chunks of 4096 rows, or of the length `--prefill` gives (same tokens with 4,096, 3,584 and 1,536, 15,000 tokens read). Experts that are not on the card are uploaded for the chunk. For a decoded row the
+- A prompt is read in chunks of 8,192 rows on one card and 4,096 on two, or of the length `--prefill` gives (same tokens with 4,096, 3,584 and 1,536, 15,000 tokens read, and with 8,192 and 4,096, 26,000 read). Experts that are not on the card are uploaded for the chunk. For a decoded row the
   CPU computes most of them.
 - The buffers of a chunk over 512 rows lie in places that hold experts the rest of the time. On two RTX 3070 8 GB (120 W each, PCIe 3.0 x16,
   context 8,192) that made room for 2,098 instead of 1,785 of the 2,944 experts and wrote 4 % faster, with the same output (commit e65fc3b5d, two runs each):
@@ -85,7 +85,8 @@ How it works:
 - With `--conversation-cache-disk-mib` a chat also comes back after a new start, even if that one divides the layers between two cards
   elsewhere. One run on the same two cards: 4,999 of the 5,000 tokens were kept. The one read again counts as part of the new prompt and is rounded, so the logits differ
   slightly (mean KL 0.0032 over 40 rows, the top token the same in all).
-- The model has no draft layer. Where a reply repeats text of its conversation, a file written out again for example, the server verifies up to 4
-  tokens a pass (prompt lookup); the tokens are those of plain decoding. `--spec N` sets the window (2 to 8), `--spec 0`, `--suffix-draft 0` or
-  `--reproducible` turn it off. What it gains: [Nemotron Cascade 3 on old GPUs](../oldgpu/NEMOTRON_CASCADE3.md#windows-for-repeated-text).
+- The model has no draft layer. Where a reply repeats text of its conversation, a file written out again for example, the server verifies
+  several tokens a pass (prompt lookup): `--spec N` rows at first (2 to 8, default 4), up to 16 while the copies hold. `--spec 0`,
+  `--suffix-draft 0` or `--reproducible` turn it off. The tokens are those of plain decoding. How that was checked and
+  what it gains: [Nemotron Cascade 3 on old GPUs](../oldgpu/NEMOTRON_CASCADE3.md#windows-for-repeated-text).
 - Not there: several slots, a drafter, quantized KV, `--route-tail-skip` and `--route-prior`.

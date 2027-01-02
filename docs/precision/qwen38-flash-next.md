@@ -89,10 +89,52 @@ for this model:** neither what it costs in accuracy nor what it gains.
 
 ### Old-GPU prompts
 
-On RTX 20, RTX 30 and GTX cards (the old-GPU runtime) a feed of more than 64 tokens rounds its rows for integer products: to 8 bits
-before the routed experts, to 16 bits before the dense projections. The hyper-connections' and the other BF16 matrices run in FP32.
-Against the same program with every prompt product in FP32 (pack `GSQ-RCO-IQ3_XXS`, RTX 3070 with RTX 2070 SUPER, `--kv fp16`, the
-last 128 rows of a conversation or 199 of a text, scored after a read of all before them):
+On RTX 20, RTX 30 and GTX cards (the old-GPU runtime) a feed of more than 64 tokens rounds its rows.
+
+| Product | As it is | `--prompt-products fast`, on runs whose cards are all RTX |
+| --- | --- | --- |
+| Routed experts | 8-bit rows | the same |
+| Dense projections | 16-bit rows | 8-bit rows |
+| Hyper-connections, other BF16 matrices | FP32 | FP16 rows and weights, FP32 sums |
+
+#### What `--prompt-products fast` gives and costs
+
+It is off by default, because it could not be shown to keep the output on long prompts. The three changes come together and were measured
+together (pack `GSQ-RCO-IQ3_XXS`, RTX 3070 with RTX 2070 SUPER, `--kv fp16`).
+
+Speed, both programs in turns:
+
+| Read | Off | `fast` | |
+| --- | ---: | ---: | ---: |
+| 8,646 new tokens, RTX 2070 SUPER at 215 W | 1,089 tok/s | 1,377 tok/s | +27% |
+| 10,000 to 11,130 new tokens behind 60,968 kept, RTX 2070 SUPER at 240 W | 878 tok/s | 1,054 tok/s | +20% |
+
+Turns of about 600 tokens took 1,090 ms for 1,219, and writing is unchanged (45.9 and 46.1 tok/s).
+
+Accuracy, against the same program with every prompt product in FP32. Public or own texts, 1,000 rows each. "At most" and "at least" are
+one-sided 95% bounds with a text as one sample. Limits: KLD +0.002, best token -0.3 points.
+
+| `fast` minus off | KLD to FP32 | at most | Same best token as FP32 | at least | Within the limits |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 14 texts, 12,000 to 16,000 tokens | +0.00034 | +0.00135 | -0.01 points | -0.17 | yes |
+| 16 texts, 60,000 tokens | -0.01474 | +0.00995 | +0.94 points | -0.57 | not shown |
+| the same without two chats (for information) | +0.00027 | +0.00076 | -0.05 points | -0.21 | |
+
+- **At 60,000 tokens no loss was shown, and safety was not shown either.** On average `fast` was closer to FP32 than the default, but two
+  chats spread the figures so far that the bounds miss the limits, and by the rule fixed before the round undecided counts as not passed.
+  The last line leaves those two out after the fact and is no result.
+- **The two chats are far from FP32 with the default too** (KLD 0.295 and 0.051, all other texts at most 0.009). In the first, nearly all of
+  it is the end-of-turn token inside one user message of 13,000 tokens: FP32 gives it more weight there than the rounded forms.
+- **At 12,000 to 16,000 tokens it is a small loss.** 12 of the 14 texts were further from FP32 than without it. The largest single row had a KLD of
+  4.89, for 1.29 without; there the text can go on in two ways, and the choice tipped over.
+- **Any run with a GTX card ignores the flag**: only the three changes together were measured, and two of them need an RTX card's FP16 tensor cores.
+- **Left out: the recurrence in chunks of 16 rows**, which Qwen4-35B-A3B has. All four together moved two of 34 conversations, one to a
+  KLD of 0.0066 from 0.0008; without any one of the four it was back at 0.0007 or 0.0008. The recurrence gained least.
+
+#### How the error goes with text and depth
+
+The default, against FP32, the last 128 rows of a conversation or 199 of a text, scored after a read of all
+before them:
 
 | Read | Rows | KLD, mean | KLD, median | Rows over 0.05 | Entropy of the next token, nats |
 | --- | ---: | ---: | ---: | ---: | ---: |
