@@ -143,7 +143,8 @@ int main() {
     Watchdog watchdog;
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
-    if (basalt::test::card_below(8, 0, "the waiting kernel of this test")) return 77;
+    // The shared doorbell_wait kernel in elementwise.cu is built for sm_75 and newer; GTX 10 has no image of it.
+    if (basalt::test::card_below(7, 5, "the waiting kernel of this test")) return 77;
 
     Bell *host = nullptr, *device = nullptr;
     uint32_t* seq = nullptr;
