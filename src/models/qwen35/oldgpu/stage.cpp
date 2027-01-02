@@ -634,7 +634,7 @@ bool Stage::forward(int rows, int64_t pos0, Rows how, const Tap& tap, bool unrea
 bool Stage::forward_slots(int rows, const SlotRow* at, std::string& err) try {
     const core::OnDevice on(s_.device);
     const dense::Geometry& g = s_.pack->geo;
-    if (rows < 1 || rows > static_cast<int>(chats_.size()) || rows > kFewRows) return err = "a fused pass outside its conversations or rows", false;
+    if (rows < 1 || rows > static_cast<int>(chats_.size()) || rows > kFewRows || rows > s_.chunk) return err = "a fused pass outside its conversations, rows or chunk", false;
     if (windows()) return err = "fused written passes run without decoded windows", false;
     for (int r = 0; r < rows; ++r)
         if (at[r].slot < 0 || at[r].slot >= static_cast<int>(chats_.size()) || at[r].pos < 0 || at[r].pos + 1 > s_.context)

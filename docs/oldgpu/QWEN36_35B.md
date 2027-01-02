@@ -357,13 +357,15 @@ On one card, when several conversations write together, one written token of eac
 one fused forward pass: the dense projections (qkv/z/ab/out, attention q/k/v/o), the shared expert, the router and the routed
 experts read the weights once and compute all rows together in the exact few-row arithmetic of decoded rows. The GDN scan
 (inputs, history, recurrence, close) and attention store/queries/attend still loop over the rows, each using its own
-conversation's recurrent state and K/V cells at its own position; no batched mixer kernel is claimed. With two cards the written
-pass falls back to the earlier timesliced loop (one conversation's token after another). Prompts still read one at a time.
+conversation's recurrent state and K/V cells at its own position; no batched mixer kernel is claimed. With the layers divided over two cards
+the written pass falls back to the earlier timesliced loop (one conversation's token after another); a helper card that only computes
+experts is one stage and runs the fused pass. Prompts still read one at a time.
 
-Each conversation has its own recurrent state (the gated delta-net state and history) and its own `PooledKv` K/V. The first
-2,048 positions of every conversation's K/V are backed at start, and further growth runs through the experts' tier with the
-`more_kv`/`hold_kv` rule (as NemoChonk and Inkling 2 Mini do): an active conversation grows into the room it needs, an idle or
-trimmed one gives room back, and the tier's growth past one whole context's room is refused. The start's fit check counts every
+Each conversation has its own recurrent state (the gated delta-net state and history) and its own `PooledKv` K/V. On a card
+with room, all conversations' K/V is backed whole at start; otherwise the first 2,048 positions of every conversation's K/V are
+backed at start, and further growth runs through the experts' tier with the `more_kv`/`hold_kv` rule (as NemoChonk and Inkling 2
+Mini do): an active conversation grows into the room it needs, an idle or trimmed one gives room back, and all chats together
+share one whole context's room in the experts' places. The start's fit check counts every
 conversation's first K/V step and its state. When N > 1 the drafters and multi-token windows are off (`--spec` has no effect on them): every
 conversation decodes single plain rows, and its tokens and logits are the same bits as its plain single-conversation decode.
 Slot 0's allocations and the single-conversation code path are unchanged.

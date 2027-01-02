@@ -282,7 +282,7 @@ With `--max-running N` (N from 2 to 8; 1, or leaving it out, is the single conve
 On one card, when several conversations write together, one written token of each active conversation (one row per slot) runs in
 one fused forward pass: the dense projections (qkv/z/ab/out, attention q/k/v/o) and the MLP read the weights once and compute all
 rows together in the exact few-row arithmetic of decoded rows; the GDN scan and attention store/queries/attend loop over the rows,
-each with its own conversation's state and K/V at its own position. With two cards the written pass falls back to the timesliced
+each with its own conversation's state and K/V at its own position. With the layers divided over two cards the written pass falls back to the timesliced
 loop (one conversation's token after another). Prompts still read one at a time.
 
 Each conversation has its own recurrent state (the gated delta-net state and history) and its own K/V. For the dense model every

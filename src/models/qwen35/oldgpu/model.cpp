@@ -285,25 +285,33 @@ model::Result Model::attach(const model::LoadRequest& req, std::vector<std::uniq
     return {};
 }
 
-bool Model::select(int slot) {
-    if (slot == chat_) return true;
-    if (slot < 0 || slot >= static_cast<int>(chats_.size())) return err_ = "no such conversation", false;
-    if (!settle()) return false;   // a second card runs a chunk behind
+void Model::save_current() {
     Chat& from = chats_[static_cast<size_t>(chat_)];
     from.pos = pos_, from.read_to = read_to_, from.written = written_, from.fed_pos = fed_pos_;
     from.fed_rows = fed_rows_, from.refused = refused_, from.no_logits = no_logits_, from.fed_prompt = fed_prompt_, from.draft_told = draft_told_;
     from.how = how_;
     for (int i = 0; i < 2; ++i) from.unread[i] = unread_[i];
     for (int i = 0; i < kLookup; ++i) from.window_tokens[i] = window_tokens_[i], from.best[i] = best_[i];
-    for (const auto& s : stages_) s->select(slot);
+}
+
+void Model::load_chat(int slot) {
     const Chat& to = chats_[static_cast<size_t>(slot)];
     pos_ = to.pos, read_to_ = to.read_to, written_ = to.written, fed_pos_ = to.fed_pos;
     fed_rows_ = to.fed_rows, refused_ = to.refused, no_logits_ = to.no_logits, fed_prompt_ = to.fed_prompt, draft_told_ = to.draft_told;
     how_ = to.how;
     for (int i = 0; i < 2; ++i) unread_[i] = to.unread[i];
     for (int i = 0; i < kLookup; ++i) window_tokens_[i] = to.window_tokens[i], best_[i] = to.best[i];
-    side_.drop();
     chat_ = slot;
+}
+
+bool Model::select(int slot) {
+    if (slot == chat_) return true;
+    if (slot < 0 || slot >= static_cast<int>(chats_.size())) return err_ = "no such conversation", false;
+    if (!settle()) return false;   // a second card runs a chunk behind
+    save_current();
+    for (const auto& s : stages_) s->select(slot);
+    load_chat(slot);
+    side_.drop();
     return true;
 }
 
@@ -314,17 +322,10 @@ bool Model::feed_slots(std::span<const model::SlotRows> rows) {
     if (rows.empty() || rows.size() > chats_.size()) return err_ = "a fused feed outside its conversations", false;
     if (side_.on()) side_.drop();   // the side queues' trial counts single rows; a fused row pass runs the flags as set
     // the current conversation's fields join the table, so every slot is read and written there
-    {
-        Chat& from = chats_[static_cast<size_t>(chat_)];
-        from.pos = pos_, from.read_to = read_to_, from.written = written_, from.fed_pos = fed_pos_;
-        from.fed_rows = fed_rows_, from.refused = refused_, from.no_logits = no_logits_, from.fed_prompt = fed_prompt_, from.draft_told = draft_told_;
-        from.how = how_;
-        for (int i = 0; i < 2; ++i) from.unread[i] = unread_[i];
-        for (int i = 0; i < kLookup; ++i) from.window_tokens[i] = window_tokens_[i], from.best[i] = best_[i];
-    }
+    save_current();
     struct Pending {
         int slot = 0;
-        int64_t pos = 0, positions = 0;
+        int64_t pos = 0, positions = 0, read_to = 0, written = 0;
         bool give_back = false;
         int32_t token = 0;
     };
@@ -341,10 +342,11 @@ bool Model::feed_slots(std::span<const model::SlotRows> rows) {
         seen[static_cast<size_t>(r.slot)] = 1;
         Chat& c = chats_[static_cast<size_t>(r.slot)];
         if (c.pos + 1 > context_) return err_ = "a feed outside the context", false;
-        const basalt::oldgpu::FeedRoom room = basalt::oldgpu::feed_room(c.pos, 1, false, context_, c.read_to, c.written);
+        int64_t read_to = c.read_to, written = c.written;
+        const basalt::oldgpu::FeedRoom room = basalt::oldgpu::feed_room(c.pos, 1, false, context_, read_to, written);
         tokens[i] = r.tokens[0];
         at[i] = SlotRow{r.slot, c.pos};
-        pending.push_back({r.slot, c.pos, room.positions, room.give_back, r.tokens[0]});
+        pending.push_back({r.slot, c.pos, room.positions, read_to, written, room.give_back, r.tokens[0]});
     }
     // room in every row's K/V before anything of the pass is computed
     if (!settle()) return false;
@@ -367,28 +369,24 @@ bool Model::feed_slots(std::span<const model::SlotRows> rows) {
         basalt::log::info("basalt qwen35", "fused written pass: %zu conversation rows in one forward (projections, MLP, router and routed experts shared; GDN scan and attention per row on its conversation's state and K/V)",
                           rows.size());
     }
-    if (!slot_row_.empty()) std::fill(slot_row_.begin(), slot_row_.end(), kNoLogitsRow);
     Stage& s = *stages_.front();
     if (!s.drain(err_) || !embed(tokens.data(), static_cast<int>(tokens.size()), rows_h_)) return false;
     if (!s.take(rows_h_, static_cast<int>(tokens.size()), err_) || !s.forward_slots(static_cast<int>(tokens.size()), at.data(), err_)) return false;
     std::vector<int32_t> best(rows.size());
     if (!last().heads(best.data(), err_)) return false;
+    if (!slot_row_.empty()) std::fill(slot_row_.begin(), slot_row_.end(), kNoLogitsRow);
     for (size_t i = 0; i < pending.size(); ++i) {
         const Pending& p = pending[i];
         Chat& c = chats_[static_cast<size_t>(p.slot)];
-        c.pos = p.pos + 1, c.fed_pos = p.pos, c.fed_rows = 1, c.fed_prompt = false, c.no_logits = false;
+        c.pos = p.pos + 1, c.read_to = p.read_to, c.written = p.written;
+        c.fed_pos = p.pos, c.fed_rows = 1, c.fed_prompt = false, c.no_logits = false;
         c.refused = false;
         c.unread[0] = c.unread[1] = false;
         c.window_tokens[0] = p.token;
         c.best[0] = best[i];
         slot_row_[static_cast<size_t>(p.slot)] = static_cast<int>(i);
     }
-    const Chat& back = chats_[static_cast<size_t>(chat_)];
-    pos_ = back.pos, read_to_ = back.read_to, written_ = back.written, fed_pos_ = back.fed_pos;
-    fed_rows_ = back.fed_rows, refused_ = back.refused, no_logits_ = back.no_logits, fed_prompt_ = back.fed_prompt, draft_told_ = back.draft_told;
-    how_ = back.how;
-    for (int i = 0; i < 2; ++i) unread_[i] = back.unread[i];
-    for (int i = 0; i < kLookup; ++i) window_tokens_[i] = back.window_tokens[i], best_[i] = back.best[i];
+    load_chat(chat_);
     return true;
 }
 
@@ -396,12 +394,7 @@ void Model::trim(int64_t positions) {
     // one conversation keeps its room; with several, what a chat has past it is another's room at once
     if (chats_.empty()) return;
     const int64_t at = std::max<int64_t>(positions, 1);
-    bool refused = false;
-    std::string ignored;
-    for (const auto& s : stages_) {
-        if (!s->moves_kv(at, true, true)) continue;
-        if (!settle() || !s->hold_kv(at, true, refused, ignored, true)) return;
-    }
+    (void)basalt::oldgpu::hold_kv(stages_, at, true, [this] { return settle(); }, refused_, err_, true);
 }
 
 bool Model::choose_queues(const std::string& setting, std::vector<std::string>& told) {

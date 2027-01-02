@@ -382,6 +382,7 @@ void several(const std::string& dir) {
         Run solo[2], both;
         bool ok = solo[0].open(pack, 0) && solo[1].open(pack, 0) && both.open(pack, 0, -1, 8192, 2);
         check(ok, tag + ": one runtime with two conversations opens" + (ok ? std::string() : ": " + solo[0].err + solo[1].err + both.err));
+        if (ok) check(both.m.slots_rows() > 0, tag + ": the runtime takes two rows in one fused pass");
         if (!ok) continue;
         Rows prompt[2], written[2], prompt_both[2], written_both[2];
         ok = solo[0].read(t0, 0, p0, p0, &prompt[0]) && solo[1].read(t1, 0, p1, p1, &prompt[1]) &&

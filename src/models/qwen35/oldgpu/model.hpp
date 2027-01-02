@@ -33,6 +33,8 @@ public:
     int64_t context() const override { return context_; }
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
+    /// One written token of each active conversation in one pass over the weights on one card; 0 on two stages (timesliced).
+    int slots_rows() const override { return stages_.size() <= 1 ? kMostChats : 0; }
     /// The experts' places that prompt chunks over Dense::kPiece tokens borrow for their buffers, over the cards; 0 where such
     /// chunks have memory of their own (every expert fits beside it, or the places are too few).
     int64_t lent_places() const {
@@ -88,8 +90,6 @@ private:
     bool refused() const override { return refused_; }
     /// With several conversations the calls above reach the one select() named last; by default one conversation at a time.
     bool select(int slot) override;
-    /// One written token of each active conversation in one pass over the weights on one card; 0 on two cards (timesliced).
-    int slots_rows() const override { return stages_.size() <= 1 ? kMostChats : 0; }
     /// Written tokens of distinct conversations in one pass (one row each, distinct slots); false with error().
     bool feed_slots(std::span<const model::SlotRows> rows) override;
     void trim(int64_t positions) override;
@@ -120,6 +120,9 @@ private:
     static constexpr int kLookup = kCopies;   ///< a window of copies where the few-row kernel runs: exact rows as every window
     static_assert(kLookup >= Stage::kWindow);
 
+    /// Saves the current slot's members into chats_[chat_], and puts chats_[slot] into them.
+    void save_current();
+    void load_chat(int slot);
     /// One conversation's metadata: saved when another slot runs and put back by select().
     struct Chat {
         int64_t pos = 0, read_to = 0, written = 0, fed_pos = 0;
